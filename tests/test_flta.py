@@ -10,6 +10,12 @@ class LinearRouter:
     def shortest_path(self, start, end):
         return (0.0, (start,)) if start == end else (1.0, (start, end))
 
+    def shortest_distance(self, start, end):
+        return self.shortest_path(start, end)[0]
+
+    def lower_bound_distance(self, start, end):
+        return self.shortest_distance(start, end)
+
     def point_on_path(self, path, progress):
         return self.points[path[-1]]
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import copy
 import csv
 import json
 from datetime import datetime
@@ -15,7 +14,7 @@ from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
 from flta.data import load_chengdu_platforms
-from flta.federated import FA2CConfig, FederatedBidPolicy, train_episode
+from flta.federated import FA2CConfig, FederatedBidPolicy, clone_platforms_for_episode, train_episode
 
 
 ROOT = Path(__file__).resolve().parent
@@ -79,7 +78,7 @@ def main() -> None:
 
                 try:
                     stats = train_episode(
-                        policy, {platform.platform_id: platform for platform in copy.deepcopy(base_platforms)}, router,
+                        policy, clone_platforms_for_episode(base_platforms), router,
                         simulation["ev_max_speed_km_per_s"], simulation["cost_per_km"], simulation["batch_size_s"],
                         auction["basic_fare"], auction["revenue_sharing_ratio"], auction["platform_preferences"], max_tasks,
                         update_batch_progress, top_k_ev=acceleration["top_k_ev"], candidate_pool_size=acceleration["candidate_ev_pool_size"],

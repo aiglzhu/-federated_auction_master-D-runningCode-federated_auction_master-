@@ -1,7 +1,7 @@
 """Federated Actor-Critic (FA2C) bid-or-not policy for public-parcel batches."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from math import exp
 from pathlib import Path
@@ -190,6 +190,27 @@ class FederatedBidPolicy:
         return policy
 
 
+def clone_platforms_for_episode(platforms: Iterable[Platform]) -> Dict[str, Platform]:
+    """Clone mutable platform/EV state while sharing immutable parcel values."""
+    cloned: Dict[str, Platform] = {}
+    for platform in platforms:
+        vehicles = [
+            replace(
+                vehicle,
+                schedule=list(vehicle.schedule),
+                active_path=list(vehicle.active_path),
+                reload_dropoff_templates=list(vehicle.reload_dropoff_templates),
+            )
+            for vehicle in platform.vehicles
+        ]
+        cloned[platform.platform_id] = replace(
+            platform,
+            vehicles=vehicles,
+            local_parcels=list(platform.local_parcels),
+        )
+    return cloned
+
+
 def _batch_tasks(platforms: Dict[str, Platform], batch_size_s: int, max_tasks: int | None) -> list[tuple[int, dict[str, list[Parcel]]]]:
     tasks = sorted((parcel for platform in platforms.values() for parcel in platform.local_parcels), key=lambda parcel: parcel.arrival_time)
     if max_tasks is not None and len(tasks) > max_tasks:
@@ -246,23 +267,30 @@ def train_episode(policy: FederatedBidPolicy, platforms: Dict[str, Platform], ro
                 if platform_id == parcel.source_platform_id or not actions[platform_id][parcel_index]:
                     continue
                 pool = region_indexes[platform_id].nearest(parcel.location, candidate_pool_size)
-                vehicles = sorted((vehicle for vehicle in pool if vehicle.remaining_capacity > 0), key=lambda vehicle: router.lower_bound_distance(vehicle.current_node, parcel.node_id))[:top_k_ev]
-                feasible = [(*candidate, platform, vehicle) for vehicle in vehicles if (candidate := best_insertion(vehicle, parcel, now, router, speed_km_per_s)) is not None]
+                ranked = [
+                    (router.lower_bound_distance(vehicle.current_node, parcel.node_id), vehicle)
+                    for vehicle in pool
+                    if vehicle.remaining_capacity > 0
+                ]
+                ranked.sort(key=lambda item: item[0])
+                feasible = []
+                for lower_bound, vehicle in ranked[:top_k_ev]:
+                    if not vehicle.active_path and now + lower_bound / speed_km_per_s > parcel.deadline:
+                        continue
+                    candidate = best_insertion(vehicle, parcel, now, router, speed_km_per_s)
+                    if candidate is not None:
+                        feasible.append((*candidate, platform, vehicle))
                 if not feasible:
                     continue
-                distance, insertion_index, _, _ = min(feasible, key=lambda item: item[0])
+                distance, insertion_index, _, vehicle = min(feasible, key=lambda item: item[0])
                 preference = platform_preferences[platform_id]
                 potential = sum(vehicle.remaining_capacity > 0 for vehicle in platform.vehicles) / max(1, len(platform.vehicles))
                 bid = basic_fare + (float(preference["alpha_potential_quality"]) * potential + float(preference["beta_historical_quality"]) * float(preference["historical_service_quality"])) * revenue_sharing_ratio * parcel.fare
-                candidates.append((bid, distance, insertion_index, platform))
+                candidates.append((bid, distance, insertion_index, platform, vehicle))
             if candidates:
                 candidates.sort(key=lambda item: item[0])
-                bid, distance, insertion_index, winner = candidates[0]
+                bid, distance, insertion_index, winner, vehicle = candidates[0]
                 payment = candidates[1][0] if len(candidates) > 1 else bid
-                pool = region_indexes[winner.platform_id].nearest(parcel.location, candidate_pool_size)
-                vehicles = sorted((vehicle for vehicle in pool if vehicle.remaining_capacity > 0), key=lambda vehicle: router.lower_bound_distance(vehicle.current_node, parcel.node_id))[:top_k_ev]
-                vehicle_choices = [(result[0], result[1], vehicle) for vehicle in vehicles if (result := best_insertion(vehicle, parcel, now, router, speed_km_per_s)) is not None]
-                _, insertion_index, vehicle = min(vehicle_choices, key=lambda item: item[0])
                 travel_cost = cost_per_km * distance
                 if parcel.fare - travel_cost <= 0:
                     continue
@@ -278,7 +306,7 @@ def train_episode(policy: FederatedBidPolicy, platforms: Dict[str, Platform], ro
         for platform_id, agent in policy.agents.items():
             reward = local_rewards[platform_id] + cross_rewards[platform_id]
             platform_metrics[platform_id]["rewards"].append(reward)
-            result = agent.learn(states[platform_id], actions[platform_id], reward, policy.state_batch(platforms[platform_id], public, now), False)
+            result = agent.learn(states[platform_id], actions[platform_id], reward, states[platform_id], False)
             if result is not None:
                 actor_loss, critic_loss = result
                 platform_metrics[platform_id]["actor_losses"].append(actor_loss)

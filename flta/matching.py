@@ -169,12 +169,13 @@ def best_insertion(
     if parcel.kind != "pickup" or vehicle.remaining_capacity <= 0:
         return None
     schedule = vehicle.schedule
-    arrivals, loads, nodes = [], [], [vehicle.current_node]
+    arrivals, loads, nodes, edge_distances = [], [], [vehicle.current_node], []
     elapsed, load = float(now), vehicle.load
     for index, task in enumerate(schedule):
         distance = vehicle.active_path_length_km - vehicle.active_progress_km if index == 0 and vehicle.active_path else router.shortest_distance(nodes[-1], task.node_id)
         if not math.isfinite(distance):
             return None
+        edge_distances.append(distance)
         elapsed += distance / speed_km_per_s; load += task.load_change
         if elapsed > task.deadline or not 0 <= load <= vehicle.max_capacity:
             return None
@@ -197,7 +198,7 @@ def best_insertion(
         if index == len(schedule):
             extra = first_leg
         else:
-            replaced = router.shortest_distance(nodes[index], schedule[index].node_id)
+            replaced = edge_distances[index]
             second_leg = router.shortest_distance(parcel.node_id, schedule[index].node_id)
             extra = first_leg + second_leg - replaced
             if not math.isfinite(extra) or extra > suffix_deadline_slack[index] or suffix_capacity_room[index] < 1:
@@ -226,9 +227,12 @@ def assign_parcels(
         candidates = []
         pool = candidate_index.nearest(parcel.location, candidate_pool_size) if candidate_index else platform.vehicles
         eligible = [vehicle for vehicle in pool if vehicle.remaining_capacity > 0]
-        eligible.sort(key=lambda vehicle: router.lower_bound_distance(vehicle.current_node, parcel.node_id))
-        for vehicle in eligible[:top_k_ev]:
-            lower_bound = router.lower_bound_distance(vehicle.current_node, parcel.node_id)
+        ranked = [
+            (router.lower_bound_distance(vehicle.current_node, parcel.node_id), vehicle)
+            for vehicle in eligible
+        ]
+        ranked.sort(key=lambda item: item[0])
+        for lower_bound, vehicle in ranked[:top_k_ev]:
             if lower_bound > vehicle.service_radius_km or now + lower_bound / speed_km_per_s > parcel.deadline:
                 continue
             result = best_insertion(vehicle, parcel, now, router, speed_km_per_s)

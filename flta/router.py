@@ -75,9 +75,8 @@ class RoadRouter:
             return_predecessors=True,
         )
 
-    @lru_cache(maxsize=256)
     def _distance_from_source(self, start: str):
-        return dijkstra(self._dijkstra_graph, directed=False, indices=self.node_index[str(start)])
+        return self._from_source(str(start))[0]
 
     @lru_cache(maxsize=250_000)
     def shortest_distance(self, start: str, end: str) -> float:
