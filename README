@@ -1,0 +1,90 @@
+关键提问：
+（一）
+***  动态capacity  ***
+当前的实验结果太差了，完成率只有4%，我们需要从头梳理一下实验结果，或者我们先不考虑bid-or-not的RL决策，先让其始终等于1，然后我们梳理一下其他的仿真实验流程。
+我首先要明确的是，每个ev_max_carrying_capacity是很大的，我们一般默认设置为20，而且EV的capacity是动态变化的，每个EV在出发前要先一次性装载一定数量的drop-off包裹，我们设置是15个，后续就不再考虑drop-off包裹了，只需要考虑pickup包裹，而且需要注意的是，当EV到达drop-off包裹的位置后，capacity就要+1，因为派送一个包裹后，容量就多出一个。相反，当EV到达pickup包裹位置后，capacity就要-1。需要注意的是，我们不考虑包裹的处理时间，认为当EV到达包裹位置后就算完成任务了。
+而且你需要实时更新每个EV的位置。
+我建议你先从Didichuxing的数据先来，有一个D:\runningCode\federated_auction_master\dataset\Didichuxing\Chengdu\roadnetwork\regions\region_centers.data，数据，我们可以任务这个center就是快递站，EV要从这个快递站出发，装载好drop-off包裹后再出发。
+还要注意的是experiment.json中是设置的每个平台的EV数量和包裹数量。
+还有drop-off和pickup 需要放到每个EV的schedule中，插入顺序按照最小绕路距离为原则。路径规划算法用最短距离迪杰斯科拉算法。
+（二）
+***  关于数据初始化，我觉得你可以如下处理：  ***
+1)对于EV位置，他直接可以在每个region的位置，数量根据pickup包裹数量占比分配。你最好将EV的数据持久化，这样我们就可以后续保持实验结果相对初始化稳定。
+2）对于pickup数据，我们在测试时（训练只涉及在bid-or-not的RL训练，我们暂时不涉及，后续在考虑）只选取一天的7：00-8:00的数据就可以，不同平台的数据可以将不同日期的7：00-8:00的数据映射到同一天。包裹到达时间就是实际数据的到达时间，位置就是实际数据的订单开始位置的经纬度，deadline就是我们超参数设置。需要解释的是，D:\runningCode\federated_auction_master\dataset\Didichuxing\Chengdu\dataset\order_20161101中每列的数据是订单的id、订单到达时间、订单完成时间，订单开始和结束位置的经、纬度。3）对于drop-off数据，他可以实际数据的采样，只需要保障加载给EV的drop-off包裹在EV的服务范围就可以。但是最好也是对数据进行持久化。
+3）对于roadnetwork数据，你可以直接用我的D:\runningCode\federated_auction_master\dataset\Didichuxing\Chengdu\roadnetwork\chengdu.graphml，当无法找到路径时也可以使用在线的osmnx等包求最短路径。
+（三）
+***  参数配置  ***
+1）我需要记录和调整啊auction model的参数，因此，你需要在config/experiment.json中吧他们体现出，主要包含，basic fare，revenue-sharing ratio，the coefficients α_P and β_P represent the preference weights of P for potential and historical service quality,我们可以为每个平台设定为一个历史服务质量常数
+2）潜在服务质量则需要通过计算，他需要计算在public所在区域的available的数量，数量越多我们认为潜在服务质量越高，且要归一化到0-1区间
+3）本论文一个重要的动机就是合作平台要评估服务内部包裹和公共包裹的潜在收益，因此，二者之间的差值不能过大，这就需要详细的分析二者收益，请帮我分析，我们经过多轮交互后确定收益
+4）在Location obfuscation段落还有个参数是predefined threshold t_\overline{D}我们设定为120s。remaining deadline slack就是常规的deadline减去当前时间
+（四）
+***  关于本地包裹和公共包裹的收入：  ***
+收益比较应使用：
+U_local  = F - C_local
+U_public = B + ρF - C_public
+其中 F 为客户包裹 fare，B 为 basic fare，ρ 为 revenue-sharing ratio，C 为绕路行驶成本。
+两者差值：
+ΔU = |B - (1 - ρ)F + C_public - C_local|
+默认 F=10, B=2, ρ=0.7：
+public gross revenue = 2 + 0.7×10 = 9
+local gross revenue  = 10
+未计行驶成本时差 1；公共任务通常绕路更大，实际 U_public 会更低。若目标是 public/local 净收益接近，建议首轮改为：
+"revenue_sharing_ratio": 0.82
+因为预留约 0.2 的公共额外行驶成本后：
+2 + 0.82×10 - 0.2 ≈ 10
+（五）
+***  将DDQN改为A2C:  ***
+1）请基于我这个最新的Federated bid-or-not decision设计，来更新相关强化学习代码
+2）下面标的符号都需要手动设定参数，请把他们提炼出来，写到experiment.json中，RL部分的参数写到rl_settings.json中。
+3）你也可以访问D:\runningCode\federated_auction_master\paper目录下，paper.pdf和definition.tex和solution.tex掌握我的整个设计思路
+（六）
+***  capacity重置机制：  ***
+1）Actor 与 encoder 联邦聚合，这个是错误的，只需要聚合actor就行，encoder还是要本地。
+2）每个EV的角色是一边派送包裹，一边取包裹，如果EV里面没有派件包裹，且取件包裹沾满了整个最大容量，就可以返回所属的station，将最大容量重新恢复，并且重新加载预设数量的派件包裹，并重新出发一边取件一边派件
+请修改这些业务模式
+（七）
+***  实际数据介入，RL训练，以及capacity清零机制，结果实时展示  ***
+我发现在我的服务器上，使用一天的数据来训练确实太大了，我要降低，只选取7：00-9:00的数据来训练就可以了，不在使用全天的数据。我会从新说一下我的需求，如果你没有修改对应修改一下：
+1）一个模型都是包含训练和执行两个阶段，我现在要做的是训练阶段，请把使用原始文件一天中7：00-9:00订单，将pickup_duration_s 改为7：00-9:00，直接跑1000轮。
+2）现在帮我接入一天的真实数据进行训练，方法采用上序介绍的.我可以在描述一遍：
+将每天（一个文件）中7：00-9:00的数据作为一个平台的pickup数据，但要注意的是要将训练其他三个平台的训练数据对应到第一个平台的时间，也就是需要修改他的时间戳，使得日期与第一个平台数据一致，时间保留。关于dropoff数据，因为他只需要加载位置和deadline，
+因此，你可以直接从其他未被使用的数据中读取，记得要持久化dropoff数据。
+3）注意每个EV的业务模式：每个EV的角色是一边派送包裹，一边取包裹，如果EV里面没有派件包裹，且取件包裹沾满了整个最大容量，就可以返回所属的station，将最大容量重新恢复，并且重新加载预设数量的派件包裹，并重新出发一边取件一边派件。
+4） 写一个训练进度打印的逻辑，比如 rich 或者 tqdm 这两个库，自动打印并刷新进度
+5）展示和保存原始训练数据（保存到一个文件中，后续我可以自己画图），展示一个聚合的total utility结果，整体平台的bid-rate，四个平台的训练loss结果、和bid_rate、reward收益结果
+
+（八）
+*** schedule中节点相对位置不变  **
+你的将包裹位置或候选包裹位置真实或者虚拟插入时，都不要改变schedule中已有节点的相对位置（顺序），只需要找到引起绕路最优的插入位置然后虚拟或者真是插入即可
+
+（九）
+*** 加速技巧  ***
+问题发现：每个batch的处理时间逐渐增加这么多55.40s/batch，甚至到100s/batch，非常耗时
+问题解析：后续 batch 更慢，早期 EV schedule 短，插入位置少，故 2–7 秒/batch。订单不断分配后，EV schedule 变长：候选插入位置更多；
+每次 _simulate_schedule() 需遍历更长 schedule；产生大量新的起点/终点组合，最短路缓存无法全部命中；shared parcel 还会额外跨平台尝试插单。所以复杂度随 schedule 长度近似平方增长，表现为：
+
+方法：我们的加速技术可以采用如下：
+1）每个平台在运行自己的local assignment和RL training时，都开一个独立的进程。
+2）使用top-K EV 筛选，K=3，并在config中记录一下，后续我可以修改K值
+3）Landmark / ALT 下界
+预计算少量 landmark 到全部 node 距离。
+max |d(L,u)-d(L,v)| 是真实最短路下界。若下界已超过 deadline/service radius，直接剪枝。此方法保持严格正确，不会误删可行候选。
+4）距离接口与路径接口分离
+可行性检查只需 distance，不需完整 node path。
+最终被选中的 EV 下一 stop 才需要完整 path。当前每次 shortest-path 都构造 path tuple，浪费 CPU/内存。
+5）增量插单
+当前每尝试一个插入位置，都重新遍历整个 schedule。
+可维护每个 stop 的：插入新订单时，只计算相邻两条边变化；仅检查受影响后缀。避免从 schedule 起点重算。
+
+结果：第 1 项“每个平台 local assignment 与 RL 各自独立进程”未直接接入。原因：当前 shared auction 每 batch 需要四平台最新 schedule；RL 又共享 GPU 且每 10 batch Actor 聚合。
+简单 ProcessPool 会复制 300 MB 路网和平台状态、产生 GPU/optimizer 副本，通常更慢且会破坏同步聚合语义。
+
+（十）
+*** RL在一个值上下震荡，EVs设置数量  ***
+我的RL-based bid-or-not的trainign 结果中，total utiltiy并没有呈现先上升后收敛的趋势，而是一直在total_utility=2800左右震荡，这个并不符合我的预期，因为我希望通过引入多平台合作，使得我的任务完成量最大化，请帮我分析原因，你也需要帮我做如下事情：
+1）我现在设置本地平台完成任务和跨平台完成任务的reward和warfare utiltiy收益趋于一致，这样总utitliy就会和完成任务数量呈现正相关。
+2）帮我分析，在当前包裹数量下，设置每个平台设置多少EVs比较好，"vehicles_per_platform": 10,肯定是不够的，我默认设置了50个区域，每个区域一个station，每个station至少要管理一个EV，而且EV必须该station出发或者返回。
+
+（十一）
+***

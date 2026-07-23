@@ -1,0 +1,22 @@
+{
+  "_comment": "FA2C-only hyperparameters. delta* is fusion_sensitivity_threshold; fusion_temperature is beta in adaptive fusion.",
+  "state_dim": 10,
+  "hidden_dim": 64,
+  "latent_dim": 16,
+  "actor_learning_rate": 0.001,
+  "critic_learning_rate": 0.001,
+  "discount": 0.95,
+  "entropy_coefficient": 0.01,
+  "gradient_clip_norm": 5.0,
+  "federation_interval": 10,
+  "fusion_sensitivity_threshold": 2.0,
+  "fusion_temperature": 1.0,
+  "fare_normalizer": 20.0,
+  "deadline_normalizer_s": 900,
+  "seed": 20260721,
+  "episodes": 1000,
+  "max_tasks_per_episode": null,
+  "model_path": "output/fa2c/bid_policy_7to715.pt",
+  "figure_path": "output/fa2c/training_curve_7to715.png",
+  "tensorboard_log_dir": "output/tensorboard/bid_or_not"
+}

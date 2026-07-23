@@ -1,0 +1,7 @@
+{
+  "place": "New York City, New York, USA",
+  "network_type": "drive",
+  "nodes": 55255,
+  "directed_edges": 139117,
+  "graphml": "D:\\runningCode\\federated_auction_master\\dataset\\NewYork\\roadnetwork\\new_york_city_drive.graphml"
+}
