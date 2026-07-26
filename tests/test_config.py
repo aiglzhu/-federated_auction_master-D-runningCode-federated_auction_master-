@@ -56,7 +56,10 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
 @pytest.mark.parametrize(
     "invalid_config",
     (
-        replace(ExperimentConfig(), graph=GraphConfig(shortest_path_cache_size=0)),
+        replace(
+            ExperimentConfig(),
+            graph=GraphConfig(shortest_path_source_cache_size=0),
+        ),
         replace(ExperimentConfig(), regions=RegionConfig(region_count=0)),
         replace(ExperimentConfig(), stations=StationConfig(station_count=0)),
         replace(ExperimentConfig(), dataset=DatasetConfig(pickup_count_per_platform=-1)),
@@ -116,7 +119,9 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
         ),
         replace(
             ExperimentConfig(),
-            graph=GraphConfig(shortest_path_cache_size=float("nan")),  # type: ignore[arg-type]
+            graph=GraphConfig(  # type: ignore[arg-type]
+                shortest_path_source_cache_size=float("nan")
+            ),
         ),
         replace(
             ExperimentConfig(),

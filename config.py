@@ -88,7 +88,7 @@ class GraphConfig:
     source_edge_length_attribute: str = "length"
     source_node_x_attribute: str = "x"
     source_node_y_attribute: str = "y"
-    shortest_path_cache_size: int = 100_000
+    shortest_path_source_cache_size: int = 16
 
     def validate(self) -> None:
         if not all(
@@ -100,7 +100,8 @@ class GraphConfig:
         ):
             raise ValueError("graph attribute names must be non-empty")
         _require_positive(
-            "graph.shortest_path_cache_size", self.shortest_path_cache_size
+            "graph.shortest_path_source_cache_size",
+            self.shortest_path_source_cache_size,
         )
 
 
