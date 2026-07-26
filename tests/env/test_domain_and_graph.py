@@ -144,6 +144,13 @@ def test_road_network_collapses_parallel_edges_and_exposes_graph_truth(
         longitude_deg=2.0,
         latitude_deg=0.0,
     )
+    assert road.nearest_node_ids_within(
+        (
+            GeoPoint(longitude_deg=2.0, latitude_deg=0.0),
+            GeoPoint(longitude_deg=50.0, latitude_deg=50.0),
+        ),
+        max_distance_m=1_000.0,
+    ) == ("pickup", None)
 
 
 def test_road_network_uses_one_bounded_lru_for_distance_and_path(

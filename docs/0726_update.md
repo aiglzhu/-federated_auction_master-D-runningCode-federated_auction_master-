@@ -102,8 +102,10 @@
 ### 1.1 Station、drop-off 与 EV
 
 1. `Station` 是全局共享物理设施，不属于任何平台。
-2. station 的静态位置全局共享；drop-off inventory 的逻辑地址是 `(platform_id, station_id)`。
-3. P1 的 EV 到任一 station 后，只能领取 P1 在该 station 的 drop-off queue。
+2. station 的静态位置全局共享；drop-off inventory 的唯一逻辑地址是
+   `(station_id, origin_platform_id)`。
+3. P1 的 EV 到任一 station 后，只能领取
+   `queue[(station_id, "P1")]` 中的 drop-off。
 4. EV 的平台归属固定，station 归属不固定，不设置永久 `home_station`。
 5. EV 返站时选择道路距离最近的可达 station，不得按“有货 station”筛选。
 6. drop-off 没有 deadline，使用 `deadline_s=None`，不得用极大整数代替。
@@ -115,7 +117,7 @@
 
    ```text
    卸下全部 onboard pickup
-   → 尝试装载此刻已在“本平台 × 本 station”队列中的 drop-off
+   → 尝试装载此刻已在 `(本 station, EV 的 origin platform)` 队列中的 drop-off
    → 立即 StationDeparted
    ```
 
@@ -188,11 +190,37 @@
 8. 跨平台 pickup 在 station 卸载后只做归档和容量释放，不转化为任何平台的 drop-off。
 9. 仅未分配且 `deadline_s < current_time_s` 的 pickup 过期；等于当前时刻仍允许本步决策。
 10. drop-off 永远不进入 DDQN、public pool 或 auction。
-11. 原始订单中的 deadline 列在解析边界即被忽略；不得先按该列排序、抽样或划分后再覆盖。
-12. pickup deadline 只由 `config.py` 的 fixed/uniform 规则生成；uniform 模式按
-    `(master_seed, canonical_order_id)` 稳定派生，不依赖文件或平台遍历顺序。
-13. 多个源文件中的局部订单 ID 不视为全局 ID；统一使用
-    `source_partition + ":" + local_order_id` 形成 canonical ID。
+11. 成都 `order_*` 每行严格为七列，字段依次为
+    `(raw_id, start_ts, end_ts, start_lng, start_lat, end_lng, end_lat)`。
+    `start_*`/`end_*` 分别表示历史行程起点/目的地；第 6、7 列是目的地经度和纬度，
+    数据中不存在 parcel deadline 列。
+12. `end_ts`（即原始 `trip_end`）只是历史行程结束时刻，解析时仅跨过该字段；
+    它不得参与校验后的任务语义、时间窗口过滤、排序、抽样、去重、canonical
+    ID、平台划分或 deadline 生成。修改甚至破坏该字段，不得改变任务结果。
+13. `raw_id` 不是唯一键。`canonical_order_id` 统一定义为
+    `source_partition + ":" + sha256(semantic_content)`，其中
+    `semantic_content` 是确定性编码后的
+    `(raw_id, start_ts, start_lng, start_lat, end_lng, end_lat)`，明确排除
+    `end_ts`；相同
+    canonical ID 在进入候选池前只保留一份。
+14. 数据坐标系必须由配置显式声明：成都源坐标默认为 `GCJ-02`，道路图坐标为
+    `EPSG:4326`，只允许使用配置指定且经测试的 `gcj02_to_wgs84` 转换。读取时校验
+    经度/纬度顺序、有限值和合法范围；CRS 缺失、不匹配或转换不受支持时直接失败，
+    不允许静默当成同一坐标系或交换经纬度。
+15. 去重后只建立一个全局候选池，由纯划分函数一次性、全局无放回地分配到
+    `(origin_platform_id, parcel_type)`。平台之间以及 pickup/drop-off 之间不得重叠；
+    每个平台拥有独立任务 ownership，并使用由 platform ID 派生的独立 RNG 选择
+    active-region 集合；active-region 集合允许跨平台重叠，但任务 ID 不得重叠。
+    结果不得依赖平台、文件或记录遍历顺序。
+16. 先冻结全局 `PartitionManifest`，再 materialize parcel。pickup deadline
+    仅由纯函数根据 `arrival_time_s`、`canonical_order_id`、`master_seed` 和
+    `config.py` 的 fixed/uniform 规则生成；drop-off 始终为 `None`。deadline
+    不得反向参与候选池、去重、抽样或划分。
+17. 系统只有一个覆盖全部平台和两类任务的 `PartitionManifest`，以及一个按
+    `(arrival_time_s, canonical_order_id)` 稳定排序的全局 `ArrivalStream`。
+    stream 通过单一 cursor 将到期任务恰好释放一次到其 origin platform；
+    drop-off 依据目的地 Region 的 station 进入
+    `(station_id, origin_platform_id)` queue。
 
 ### 1.5 三动作状态机
 
@@ -584,15 +612,30 @@ class Auctioneer(Protocol):
 
 #### `env/utils/TaskUtils.py`
 
-包含：
+保持为一个文件，对外只提供四组紧凑接口：
 
-- 原始订单读取与统一 schema；
-- pickup/drop-off 生成；
-- `TaskPartitioner`；
-- 稀疏 region 采样；
-- 互斥性和数量校验；
-- `PartitionManifest` 持久化；
-- `ArrivalStream` 与 release cursor。
+```python
+def read_canonical_orders(...) -> tuple[CanonicalOrder, ...]: ...
+def build_partition_manifest(...) -> PartitionManifest: ...
+def materialize_parcels(...) -> tuple[Parcel, ...]: ...
+
+class ArrivalStream:
+    @classmethod
+    def from_parcels(cls, parcels: tuple[Parcel, ...]) -> "ArrivalStream": ...
+
+    def release_through(self, current_time_s: int) -> ReleasedParcelBatch: ...
+```
+
+- `read_canonical_orders` 负责成都七列 schema、CRS 转换、语义 hash、去重和
+  时间窗口过滤；不解释 `end_ts`（`trip_end`）。
+- `build_partition_manifest` 从统一候选池做全局无放回划分、独立 platform/region
+  随机数流、数量/稀疏性校验，并持久化唯一全局 manifest；不同平台的 active-region
+  集合可以重叠，canonical order ownership 不可重叠。
+- `materialize_parcels` 在 manifest 冻结后，以纯函数生成 pickup deadline，
+  将 drop-off 映射到目的地 Region 的 station 和
+  `(station_id, origin_platform_id)` queue。
+- `ArrivalStream` 是全局稳定有序流；单一 cursor 保证初始化和后续 step 不重复释放。
+- 解析、hash、采样等辅助函数保持为本文件私有实现，不再拆分数据子包。
 
 不得处理匹配、路线或 reward。
 
@@ -868,6 +911,7 @@ class ExperimentConfig:
 - station 数量/生成方式；
 - `platform_num`；
 - 每平台 pickup/drop-off 数量和 active region 数；
+- 成都订单 schema、source/graph CRS 和唯一允许的坐标转换；
 - EV 数量、速度、容量、service radius、drop-off load target；
 - step/start/end time；
 - pickup deadline 生成范围；
@@ -891,6 +935,7 @@ class ExperimentConfig:
 - deadline 范围合法；
 - 容量和 load target 合法；
 - 各 seed domain 不复用；
+- 成都订单 schema 固定为七列，source/graph CRS 与转换组合受支持；
 - 生产模式不得把 pairwise shared secret 或 DP private RNG key 写入配置快照、manifest 或日志；
 - FL participant 与 platform ID 一致；
 - 数据请求量不超过互斥数据池；
@@ -1148,8 +1193,9 @@ Environment 只校验 platform 集合和 environment frame；Trainer/FLTA 校验
 ```text
 加载一次 road network
 → 构建一次 Regions/Stations/index/cache
-→ 加载一次统一订单源
-→ 按 manifest 划分 N 个平台互斥 pickup/drop-off
+→ 加载、CRS 转换并去重一次统一订单源
+→ 全局无放回划分并冻结唯一 PartitionManifest
+→ 划分后 materialize pickup/drop-off，构建唯一全局 ArrivalStream
 → 构建 N 个 PlatformEnvironment
 → 为每个平台用独立 RNG 生成 EV
 → 构建 GlobalClock
@@ -1907,31 +1953,48 @@ python -m pytest tests/env/test_domain_and_graph.py -q
 
 **Files**
 
+- Modify: `config.py`
+- Modify: `tests/test_config.py`
 - Create: `env/utils/TaskUtils.py`
 - Create: `tests/env/test_task_partition.py`
 
 **Actions**
 
-- 读取成都订单并标准化；
-- 校验原始列数但完全跳过数据集 deadline 列，在任何排序、抽样和划分前按配置生成 deadline；
-- 使用 `source_partition:local_order_id` 形成跨文件唯一 canonical ID；
-- 统一候选池后一次性分割；
-- 每平台独立 pickup/drop-off；
-- 控制数量、active region 和稀疏性；
-- 写 `PartitionManifest`；
-- 实现 arrival stream/cursor。
+- 按字段名映射严格读取成都七列：
+  `(raw_id, start_ts, end_ts, start_lng, start_lat, end_lng, end_lat)`；
+  明确第 6、7 列是目的地
+  坐标而非 deadline。
+- 完全跳过 `end_ts`（`trip_end`）的任务语义；不得解析或用于过滤、排序、抽样、hash、
+  划分或 deadline。
+- 显式校验 `GCJ-02 → EPSG:4326` 配置、经纬度顺序/范围和转换结果，再做 road-node
+  与 Region 映射。
+- 使用排除 `end_ts` 的语义内容 hash 构造跨文件
+  `canonical_order_id`，并在统一候选池中去重。
+- 以与遍历顺序无关的确定性 RNG，从统一候选池一次性全局无放回划分；每个平台的
+  pickup/drop-off ownership 和随机数流独立，active-region 集合独立抽取但允许重叠。
+- 先写唯一全局 `PartitionManifest`，再由纯函数 materialize parcel 和 pickup
+  deadline；drop-off 映射到目的地 Region 的 station，并携带
+  `(station_id, origin_platform_id)` queue key。
+- 在同一 `TaskUtils.py` 中实现全局 `ArrivalStream`/单一 release cursor，不再拆分
+  数据子模块。
 
 **Tests**
 
-- 原始 ID 全局互斥；
+- 七列字段映射正确，第 6、7 列作为目的地坐标；
+- `end_ts`（`trip_end`）改值或不可解析都不改变 canonical order、manifest 或 deadline；
+- 重复的非唯一 `raw_id` 不冲突，完整语义重复只保留一个 canonical ID；
+- CRS 缺失/不匹配/非法坐标失败，显式转换结果可用于图索引；
+- canonical ID 全局互斥；
 - 平台之间无重叠；
 - pickup/drop-off 无重叠；
+- 每个平台任务 ownership 独立，active-region 集合由独立随机流生成且允许重叠；
 - 数量与稀疏性满足配置；
 - 固定 seed manifest 相同；
-- 平台遍历顺序不影响结果；
-- 只修改或破坏数据集 deadline 列不改变标准化任务、平台划分或生成 deadline；
-- uniform deadline 对同一 `(master_seed, canonical_order_id)` 稳定且与遍历顺序无关；
-- 初始化/首步不重复 release。
+- 文件、记录和平台遍历顺序不影响结果；
+- manifest 冻结前不生成 deadline，deadline 改动不改变划分；
+- uniform deadline 对同一 `(master_seed, canonical_order_id)` 稳定且仅在划分后生成；
+- drop-off 的 station/owner queue key 为 `(station_id, origin_platform_id)`；
+- 全局 ArrivalStream 在初始化/首步不重复 release。
 
 #### Task 9：实现 `RouteUtils.py`
 

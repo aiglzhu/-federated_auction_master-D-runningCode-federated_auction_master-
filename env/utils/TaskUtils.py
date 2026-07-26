@@ -1,0 +1,1129 @@
+"""Deterministic Chengdu task parsing, partitioning, and arrival streams."""
+
+from __future__ import annotations
+
+from bisect import bisect_right
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
+import csv
+from dataclasses import dataclass
+from datetime import datetime
+from hashlib import blake2b, sha256
+import heapq
+import json
+from math import isfinite, pi, sin, sqrt
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from types import MappingProxyType
+from zoneinfo import ZoneInfo
+
+import numpy as np
+
+from config import DatasetConfig, ParcelConfig, SeedDomain
+from env.Domain import GeoPoint, Parcel, ParcelType
+from env.utils.GraphUtils import RegionIndex, RoadNetwork, StationIndex
+
+
+_MANIFEST_SCHEMA_VERSION = 1
+_PARTITION_ALGORITHM_VERSION = "global-without-replacement-v1"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CanonicalOrder:
+    """Task-relevant source data; the ignored trip end is intentionally absent."""
+
+    canonical_order_id: str
+    source_partition: str
+    raw_order_id: str
+    start_epoch_s: int
+    arrival_time_s: int
+    pickup_location: GeoPoint
+    dropoff_location: GeoPoint
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("canonical_order_id", self.canonical_order_id),
+            ("source_partition", self.source_partition),
+            ("raw_order_id", self.raw_order_id),
+        ):
+            if not value:
+                raise ValueError(f"{name} must be non-empty")
+        if self.start_epoch_s < 0 or self.arrival_time_s < 0:
+            raise ValueError("order timestamps must be non-negative")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ManifestEntry:
+    """A frozen ownership assignment before fare/deadline materialization."""
+
+    canonical_order_id: str
+    source_partition: str
+    raw_order_id: str
+    origin_platform_id: str
+    parcel_type: ParcelType
+    arrival_time_s: int
+    road_node_id: str
+    location: GeoPoint
+    region_id: str
+    dispatch_station_id: str | None
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("canonical_order_id", self.canonical_order_id),
+            ("source_partition", self.source_partition),
+            ("raw_order_id", self.raw_order_id),
+            ("origin_platform_id", self.origin_platform_id),
+            ("road_node_id", self.road_node_id),
+            ("region_id", self.region_id),
+        ):
+            if not value:
+                raise ValueError(f"{name} must be non-empty")
+        if self.arrival_time_s < 0:
+            raise ValueError("arrival_time_s must be non-negative")
+        if self.parcel_type is ParcelType.PICKUP:
+            if self.dispatch_station_id is not None:
+                raise ValueError("pickup manifest entry cannot name a station")
+        elif not self.dispatch_station_id:
+            raise ValueError("drop-off manifest entry requires a station")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PlatformRegionSelection:
+    platform_id: str
+    active_region_ids: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not self.platform_id:
+            raise ValueError("platform_id must be non-empty")
+        if len(set(self.active_region_ids)) != len(self.active_region_ids):
+            raise ValueError("active Region IDs must be unique")
+        object.__setattr__(
+            self,
+            "active_region_ids",
+            tuple(sorted(self.active_region_ids, key=_identifier_key)),
+        )
+        if not self.active_region_ids:
+            raise ValueError("active_region_ids must be non-empty")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PartitionManifest:
+    """The one global, immutable ownership manifest for every platform."""
+
+    dataset_name: str
+    master_seed: int
+    platform_ids: tuple[str, ...]
+    region_selections: tuple[PlatformRegionSelection, ...]
+    entries: tuple[ManifestEntry, ...]
+    schema_version: int = _MANIFEST_SCHEMA_VERSION
+    algorithm_version: str = _PARTITION_ALGORITHM_VERSION
+
+    def __post_init__(self) -> None:
+        if not self.dataset_name or not self.algorithm_version:
+            raise ValueError("manifest identity fields must be non-empty")
+        if self.schema_version != _MANIFEST_SCHEMA_VERSION:
+            raise ValueError("unsupported manifest schema version")
+        if self.master_seed < 0:
+            raise ValueError("master_seed must be non-negative")
+        platform_ids = tuple(
+            sorted(set(self.platform_ids), key=_identifier_key)
+        )
+        if not platform_ids:
+            raise ValueError("manifest requires at least one platform")
+        if len(platform_ids) != len(self.platform_ids):
+            raise ValueError("manifest platform IDs must be unique")
+        object.__setattr__(self, "platform_ids", platform_ids)
+        selections = tuple(
+            sorted(self.region_selections, key=lambda item: _identifier_key(
+                item.platform_id
+            ))
+        )
+        if tuple(item.platform_id for item in selections) != platform_ids:
+            raise ValueError("manifest Region selections must cover platforms")
+        object.__setattr__(self, "region_selections", selections)
+        entries = tuple(
+            sorted(
+                self.entries,
+                key=lambda item: (
+                    _identifier_key(item.origin_platform_id),
+                    _parcel_type_rank(item.parcel_type),
+                    item.canonical_order_id,
+                ),
+            )
+        )
+        if any(entry.origin_platform_id not in platform_ids for entry in entries):
+            raise ValueError("manifest entry names an unknown platform")
+        source_ids = tuple(entry.canonical_order_id for entry in entries)
+        if len(set(source_ids)) != len(source_ids):
+            raise ValueError("manifest reuses a canonical order")
+        object.__setattr__(self, "entries", entries)
+
+    @property
+    def fingerprint(self) -> str:
+        return sha256(self.to_jsonl().encode("utf-8")).hexdigest()
+
+    def active_regions_for(self, platform_id: str) -> frozenset[str]:
+        for selection in self.region_selections:
+            if selection.platform_id == platform_id:
+                return frozenset(selection.active_region_ids)
+        raise KeyError(f"unknown platform: {platform_id}")
+
+    def to_jsonl(self) -> str:
+        header = {
+            "record_type": "header",
+            "schema_version": self.schema_version,
+            "algorithm_version": self.algorithm_version,
+            "dataset_name": self.dataset_name,
+            "master_seed": self.master_seed,
+            "platform_ids": list(self.platform_ids),
+            "region_selections": [
+                {
+                    "platform_id": selection.platform_id,
+                    "active_region_ids": list(selection.active_region_ids),
+                }
+                for selection in self.region_selections
+            ],
+            "entry_count": len(self.entries),
+        }
+        lines = [_canonical_json(header)]
+        lines.extend(
+            _canonical_json(
+                {
+                    "record_type": "assignment",
+                    "canonical_order_id": entry.canonical_order_id,
+                    "source_partition": entry.source_partition,
+                    "raw_order_id": entry.raw_order_id,
+                    "origin_platform_id": entry.origin_platform_id,
+                    "parcel_type": entry.parcel_type.value,
+                    "arrival_time_s": entry.arrival_time_s,
+                    "road_node_id": entry.road_node_id,
+                    "longitude_deg": entry.location.longitude_deg,
+                    "latitude_deg": entry.location.latitude_deg,
+                    "region_id": entry.region_id,
+                    "dispatch_station_id": entry.dispatch_station_id,
+                }
+            )
+            for entry in self.entries
+        )
+        return "\n".join(lines) + "\n"
+
+    def write(self, path: Path) -> None:
+        """Atomically persist the single global JSONL manifest."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path: Path | None = None
+        try:
+            with NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                newline="\n",
+                dir=path.parent,
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as stream:
+                temporary_path = Path(stream.name)
+                stream.write(self.to_jsonl())
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary_path, path)
+        finally:
+            if temporary_path is not None and temporary_path.exists():
+                temporary_path.unlink()
+
+    @classmethod
+    def read(cls, path: Path) -> PartitionManifest:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        if not lines:
+            raise ValueError("manifest is empty")
+        header = json.loads(lines[0])
+        if header.get("record_type") != "header":
+            raise ValueError("manifest header is missing")
+        entries: list[ManifestEntry] = []
+        for line_number, line in enumerate(lines[1:], start=2):
+            payload = json.loads(line)
+            if payload.get("record_type") != "assignment":
+                raise ValueError(
+                    f"invalid manifest record at line {line_number}"
+                )
+            entries.append(
+                ManifestEntry(
+                    canonical_order_id=payload["canonical_order_id"],
+                    source_partition=payload["source_partition"],
+                    raw_order_id=payload["raw_order_id"],
+                    origin_platform_id=payload["origin_platform_id"],
+                    parcel_type=ParcelType(payload["parcel_type"]),
+                    arrival_time_s=int(payload["arrival_time_s"]),
+                    road_node_id=payload["road_node_id"],
+                    location=GeoPoint(
+                        longitude_deg=float(payload["longitude_deg"]),
+                        latitude_deg=float(payload["latitude_deg"]),
+                    ),
+                    region_id=payload["region_id"],
+                    dispatch_station_id=payload["dispatch_station_id"],
+                )
+            )
+        if int(header.get("entry_count", -1)) != len(entries):
+            raise ValueError("manifest entry count does not match header")
+        return cls(
+            schema_version=int(header["schema_version"]),
+            algorithm_version=header["algorithm_version"],
+            dataset_name=header["dataset_name"],
+            master_seed=int(header["master_seed"]),
+            platform_ids=tuple(header["platform_ids"]),
+            region_selections=tuple(
+                PlatformRegionSelection(
+                    platform_id=item["platform_id"],
+                    active_region_ids=tuple(item["active_region_ids"]),
+                )
+                for item in header["region_selections"]
+            ),
+            entries=tuple(entries),
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PlatformTaskDataset:
+    platform_id: str
+    pickup_parcels: tuple[Parcel, ...]
+    dropoff_parcels: tuple[Parcel, ...]
+    active_region_ids: frozenset[str]
+
+    def __post_init__(self) -> None:
+        if not self.platform_id:
+            raise ValueError("platform_id must be non-empty")
+        for name in ("pickup_parcels", "dropoff_parcels"):
+            object.__setattr__(
+                self,
+                name,
+                tuple(
+                    sorted(
+                        getattr(self, name),
+                        key=_parcel_arrival_key,
+                    )
+                ),
+            )
+        object.__setattr__(
+            self,
+            "active_region_ids",
+            frozenset(self.active_region_ids),
+        )
+        if any(
+            parcel.origin_platform_id != self.platform_id
+            or parcel.parcel_type is not ParcelType.PICKUP
+            for parcel in self.pickup_parcels
+        ):
+            raise ValueError("pickup dataset mixes type or platform ownership")
+        if any(
+            parcel.origin_platform_id != self.platform_id
+            or parcel.parcel_type is not ParcelType.DROPOFF
+            for parcel in self.dropoff_parcels
+        ):
+            raise ValueError("drop-off dataset mixes type or platform ownership")
+        if any(
+            parcel.region_id not in self.active_region_ids
+            for parcel in (*self.pickup_parcels, *self.dropoff_parcels)
+        ):
+            raise ValueError("parcel lies outside platform active Regions")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TaskPartition:
+    manifest: PartitionManifest
+    datasets: Mapping[str, PlatformTaskDataset]
+
+    def __post_init__(self) -> None:
+        copied = dict(self.datasets)
+        if tuple(sorted(copied, key=_identifier_key)) != self.manifest.platform_ids:
+            raise ValueError("partition datasets do not match manifest platforms")
+        object.__setattr__(self, "datasets", MappingProxyType(copied))
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _LocatedCandidate:
+    order: CanonicalOrder
+    parcel_type: ParcelType
+    road_node_id: str
+    location: GeoPoint
+    region_id: str
+    dispatch_station_id: str | None
+
+
+def read_canonical_orders(
+    paths: Sequence[Path],
+    dataset_config: DatasetConfig,
+) -> tuple[CanonicalOrder, ...]:
+    """Read strict seven-column Chengdu rows into a stable semantic pool.
+
+    Column three (``end_ts``/``trip_end``) is deliberately never parsed.
+    """
+    dataset_config.validate()
+    ordered_paths = tuple(
+        sorted((Path(path) for path in paths), key=lambda item: (item.name, str(item)))
+    )
+    if not ordered_paths:
+        raise ValueError("at least one order source file is required")
+    partition_names = tuple(path.name for path in ordered_paths)
+    if len(set(partition_names)) != len(partition_names):
+        raise ValueError("source file basenames must be unique partitions")
+
+    timezone = ZoneInfo(dataset_config.timezone)
+    by_canonical_id: dict[str, CanonicalOrder] = {}
+    for path in ordered_paths:
+        if not path.is_file():
+            raise FileNotFoundError(f"order source does not exist: {path}")
+        with path.open("r", encoding="utf-8", newline="") as stream:
+            reader = csv.reader(stream, strict=True)
+            for line_number, row in enumerate(reader, start=1):
+                if len(row) != 7:
+                    raise ValueError(
+                        f"{path}:{line_number}: expected exactly 7 columns, "
+                        f"found {len(row)}"
+                    )
+                raw_order_id = row[0].strip()
+                if not raw_order_id:
+                    raise ValueError(
+                        f"{path}:{line_number}: raw_id must be non-empty"
+                    )
+                try:
+                    start_epoch_s = int(row[1])
+                    raw_pickup = GeoPoint(
+                        longitude_deg=float(row[3]),
+                        latitude_deg=float(row[4]),
+                    )
+                    raw_dropoff = GeoPoint(
+                        longitude_deg=float(row[5]),
+                        latitude_deg=float(row[6]),
+                    )
+                except (TypeError, ValueError) as error:
+                    raise ValueError(
+                        f"{path}:{line_number}: invalid task-relevant field"
+                    ) from error
+                if start_epoch_s < 0:
+                    raise ValueError(
+                        f"{path}:{line_number}: start_ts must be non-negative"
+                    )
+                arrival_time_s = _local_seconds_of_day(
+                    start_epoch_s,
+                    timezone,
+                )
+                if not (
+                    _in_half_open_window(
+                        arrival_time_s,
+                        dataset_config.pickup_window_start_s,
+                        dataset_config.pickup_window_duration_s,
+                    )
+                    or _in_half_open_window(
+                        arrival_time_s,
+                        dataset_config.dropoff_window_start_s,
+                        dataset_config.dropoff_window_duration_s,
+                    )
+                ):
+                    continue
+
+                semantic_payload = _canonical_json(
+                    [
+                        raw_order_id,
+                        start_epoch_s,
+                        _canonical_float(raw_pickup.longitude_deg),
+                        _canonical_float(raw_pickup.latitude_deg),
+                        _canonical_float(raw_dropoff.longitude_deg),
+                        _canonical_float(raw_dropoff.latitude_deg),
+                    ]
+                )
+                semantic_hash = sha256(
+                    semantic_payload.encode("utf-8")
+                ).hexdigest()
+                canonical_order_id = f"{path.name}:{semantic_hash}"
+                if canonical_order_id in by_canonical_id:
+                    continue
+                by_canonical_id[canonical_order_id] = CanonicalOrder(
+                    canonical_order_id=canonical_order_id,
+                    source_partition=path.name,
+                    raw_order_id=raw_order_id,
+                    start_epoch_s=start_epoch_s,
+                    arrival_time_s=arrival_time_s,
+                    pickup_location=_transform_source_point(raw_pickup),
+                    dropoff_location=_transform_source_point(raw_dropoff),
+                )
+
+    records = tuple(by_canonical_id.values())
+    if len(records) > dataset_config.max_source_records:
+        records = tuple(
+            heapq.nsmallest(
+                dataset_config.max_source_records,
+                records,
+                key=lambda item: (
+                    _stable_u64(
+                        0,
+                        "source-pool",
+                        item.canonical_order_id,
+                    ),
+                    item.canonical_order_id,
+                ),
+            )
+        )
+    return tuple(sorted(records, key=lambda item: item.canonical_order_id))
+
+
+def parse_chengdu_orders(
+    paths: Sequence[Path],
+    dataset_config: DatasetConfig,
+) -> tuple[CanonicalOrder, ...]:
+    """Compatibility name for the canonical Chengdu reader."""
+    return read_canonical_orders(paths, dataset_config)
+
+
+class TaskPartitioner:
+    """Small facade for global manifest creation and parcel materialization."""
+
+    __slots__ = (
+        "_dataset_config",
+        "_master_seed",
+        "_parcel_config",
+        "_region_index",
+        "_road_network",
+        "_station_index",
+    )
+
+    def __init__(
+        self,
+        *,
+        road_network: RoadNetwork,
+        region_index: RegionIndex,
+        station_index: StationIndex,
+        dataset_config: DatasetConfig,
+        parcel_config: ParcelConfig,
+        master_seed: int,
+    ) -> None:
+        dataset_config.validate()
+        parcel_config.validate()
+        if master_seed < 0:
+            raise ValueError("master_seed must be non-negative")
+        self._road_network = road_network
+        self._region_index = region_index
+        self._station_index = station_index
+        self._dataset_config = dataset_config
+        self._parcel_config = parcel_config
+        self._master_seed = master_seed
+
+    def partition(
+        self,
+        orders: Iterable[CanonicalOrder],
+        *,
+        platform_ids: Sequence[str],
+    ) -> TaskPartition:
+        manifest = build_partition_manifest(
+            orders=tuple(orders),
+            platform_ids=platform_ids,
+            road_network=self._road_network,
+            region_index=self._region_index,
+            station_index=self._station_index,
+            dataset_config=self._dataset_config,
+            master_seed=self._master_seed,
+        )
+        parcels = materialize_parcels(
+            manifest=manifest,
+            parcel_config=self._parcel_config,
+            master_seed=self._master_seed,
+        )
+        parcels_by_platform: dict[str, list[Parcel]] = {
+            platform_id: [] for platform_id in manifest.platform_ids
+        }
+        for parcel in parcels:
+            parcels_by_platform[parcel.origin_platform_id].append(parcel)
+        datasets = {
+            platform_id: PlatformTaskDataset(
+                platform_id=platform_id,
+                pickup_parcels=tuple(
+                    parcel
+                    for parcel in parcels_by_platform[platform_id]
+                    if parcel.parcel_type is ParcelType.PICKUP
+                ),
+                dropoff_parcels=tuple(
+                    parcel
+                    for parcel in parcels_by_platform[platform_id]
+                    if parcel.parcel_type is ParcelType.DROPOFF
+                ),
+                active_region_ids=manifest.active_regions_for(platform_id),
+            )
+            for platform_id in manifest.platform_ids
+        }
+        return TaskPartition(manifest=manifest, datasets=datasets)
+
+
+def build_partition_manifest(
+    *,
+    orders: Sequence[CanonicalOrder],
+    platform_ids: Sequence[str],
+    road_network: RoadNetwork,
+    region_index: RegionIndex,
+    station_index: StationIndex,
+    dataset_config: DatasetConfig,
+    master_seed: int,
+) -> PartitionManifest:
+    """Assign one canonical source to at most one platform and parcel type."""
+    dataset_config.validate()
+    ordered_platform_ids = tuple(
+        sorted(set(platform_ids), key=_identifier_key)
+    )
+    if not ordered_platform_ids or len(ordered_platform_ids) != len(platform_ids):
+        raise ValueError("platform_ids must be non-empty and unique")
+    if any(not platform_id for platform_id in ordered_platform_ids):
+        raise ValueError("platform IDs must be non-empty")
+
+    ordered_orders = tuple(
+        sorted(orders, key=lambda item: item.canonical_order_id)
+    )
+    if len({item.canonical_order_id for item in ordered_orders}) != len(
+        ordered_orders
+    ):
+        raise ValueError("canonical order pool contains duplicate IDs")
+    candidates = _locate_candidates(
+        orders=ordered_orders,
+        road_network=road_network,
+        region_index=region_index,
+        station_index=station_index,
+        dataset_config=dataset_config,
+    )
+    candidates_by_type = {
+        parcel_type: tuple(
+            candidate
+            for candidate in candidates
+            if candidate.parcel_type is parcel_type
+        )
+        for parcel_type in ParcelType
+    }
+
+    used_source_ids: set[str] = set()
+    selections: list[PlatformRegionSelection] = []
+    entries: list[ManifestEntry] = []
+    for platform_id in ordered_platform_ids:
+        active_regions, selected_by_type = _select_platform_candidates(
+            platform_id=platform_id,
+            candidates_by_type=candidates_by_type,
+            used_source_ids=used_source_ids,
+            dataset_config=dataset_config,
+            master_seed=master_seed,
+        )
+        selections.append(
+            PlatformRegionSelection(
+                platform_id=platform_id,
+                active_region_ids=active_regions,
+            )
+        )
+        for parcel_type in (ParcelType.PICKUP, ParcelType.DROPOFF):
+            for candidate in selected_by_type[parcel_type]:
+                source_id = candidate.order.canonical_order_id
+                if source_id in used_source_ids:
+                    raise RuntimeError("partition attempted to reuse a source")
+                used_source_ids.add(source_id)
+                entries.append(
+                    ManifestEntry(
+                        canonical_order_id=source_id,
+                        source_partition=candidate.order.source_partition,
+                        raw_order_id=candidate.order.raw_order_id,
+                        origin_platform_id=platform_id,
+                        parcel_type=parcel_type,
+                        arrival_time_s=candidate.order.arrival_time_s,
+                        road_node_id=candidate.road_node_id,
+                        location=candidate.location,
+                        region_id=candidate.region_id,
+                        dispatch_station_id=candidate.dispatch_station_id,
+                    )
+                )
+
+    return PartitionManifest(
+        dataset_name=dataset_config.name,
+        master_seed=master_seed,
+        platform_ids=ordered_platform_ids,
+        region_selections=tuple(selections),
+        entries=tuple(entries),
+    )
+
+
+def materialize_parcels(
+    *,
+    manifest: PartitionManifest,
+    parcel_config: ParcelConfig,
+    master_seed: int,
+) -> tuple[Parcel, ...]:
+    """Create parcels after assignment; deadlines cannot affect partitioning."""
+    parcel_config.validate()
+    if manifest.master_seed != master_seed:
+        raise ValueError("manifest and materialization seeds differ")
+    parcels: list[Parcel] = []
+    for entry in manifest.entries:
+        is_pickup = entry.parcel_type is ParcelType.PICKUP
+        deadline_s = (
+            _generated_pickup_deadline_s(
+                arrival_time_s=entry.arrival_time_s,
+                canonical_order_id=entry.canonical_order_id,
+                master_seed=master_seed,
+                parcel_config=parcel_config,
+            )
+            if is_pickup
+            else None
+        )
+        parcels.append(
+            Parcel(
+                parcel_id=entry.canonical_order_id,
+                parcel_type=entry.parcel_type,
+                origin_platform_id=entry.origin_platform_id,
+                road_node_id=entry.road_node_id,
+                location=entry.location,
+                region_id=entry.region_id,
+                arrival_time_s=entry.arrival_time_s,
+                deadline_s=deadline_s,
+                fare_amount=(
+                    parcel_config.pickup_fare_amount
+                    if is_pickup
+                    else parcel_config.dropoff_fare_amount
+                ),
+                dispatch_station_id=entry.dispatch_station_id,
+                capacity_units=parcel_config.capacity_units_per_parcel,
+            )
+        )
+    return tuple(sorted(parcels, key=_parcel_arrival_key))
+
+
+class ArrivalStream:
+    """Episode-local monotone cursor over one global immutable parcel stream."""
+
+    __slots__ = ("_arrival_times_s", "_cursor", "_last_time_s", "_parcels")
+
+    def __init__(self, parcels: Iterable[Parcel]) -> None:
+        self._parcels = tuple(sorted(parcels, key=_parcel_arrival_key))
+        self._arrival_times_s = tuple(
+            parcel.arrival_time_s for parcel in self._parcels
+        )
+        self._cursor = 0
+        self._last_time_s: int | None = None
+
+    @classmethod
+    def from_parcels(cls, parcels: tuple[Parcel, ...]) -> ArrivalStream:
+        return cls(parcels)
+
+    def reset(self) -> None:
+        self._cursor = 0
+        self._last_time_s = None
+
+    def release_through(self, current_time_s: int) -> tuple[Parcel, ...]:
+        if current_time_s < 0:
+            raise ValueError("current_time_s must be non-negative")
+        if (
+            self._last_time_s is not None
+            and current_time_s < self._last_time_s
+        ):
+            raise ValueError("arrival stream time cannot move backward")
+        next_cursor = bisect_right(
+            self._arrival_times_s,
+            current_time_s,
+            lo=self._cursor,
+        )
+        released = self._parcels[self._cursor:next_cursor]
+        self._cursor = next_cursor
+        self._last_time_s = current_time_s
+        return released
+
+
+def _locate_candidates(
+    *,
+    orders: tuple[CanonicalOrder, ...],
+    road_network: RoadNetwork,
+    region_index: RegionIndex,
+    station_index: StationIndex,
+    dataset_config: DatasetConfig,
+) -> tuple[_LocatedCandidate, ...]:
+    candidates: list[_LocatedCandidate] = []
+    for parcel_type in (ParcelType.PICKUP, ParcelType.DROPOFF):
+        eligible_orders = tuple(
+            order
+            for order in orders
+            if _in_half_open_window(
+                order.arrival_time_s,
+                (
+                    dataset_config.pickup_window_start_s
+                    if parcel_type is ParcelType.PICKUP
+                    else dataset_config.dropoff_window_start_s
+                ),
+                (
+                    dataset_config.pickup_window_duration_s
+                    if parcel_type is ParcelType.PICKUP
+                    else dataset_config.dropoff_window_duration_s
+                ),
+            )
+        )
+        service_points = tuple(
+            order.pickup_location
+            if parcel_type is ParcelType.PICKUP
+            else order.dropoff_location
+            for order in eligible_orders
+        )
+        matched_nodes = road_network.nearest_node_ids_within(
+            service_points,
+            max_distance_m=dataset_config.max_map_match_distance_m,
+        )
+        for order, location, road_node_id in zip(
+            eligible_orders,
+            service_points,
+            matched_nodes,
+            strict=True,
+        ):
+            if road_node_id is None:
+                continue
+            region_id = region_index.region_id_for_node(road_node_id)
+            candidates.append(
+                _LocatedCandidate(
+                    order=order,
+                    parcel_type=parcel_type,
+                    road_node_id=road_node_id,
+                    location=location,
+                    region_id=region_id,
+                    dispatch_station_id=(
+                        None
+                        if parcel_type is ParcelType.PICKUP
+                        else station_index.station_for_region(
+                            region_id
+                        ).station_id
+                    ),
+                )
+            )
+    return tuple(candidates)
+
+
+def _select_platform_candidates(
+    *,
+    platform_id: str,
+    candidates_by_type: Mapping[ParcelType, tuple[_LocatedCandidate, ...]],
+    used_source_ids: set[str],
+    dataset_config: DatasetConfig,
+    master_seed: int,
+) -> tuple[
+    tuple[str, ...],
+    Mapping[ParcelType, tuple[_LocatedCandidate, ...]],
+]:
+    available = {
+        parcel_type: tuple(
+            candidate
+            for candidate in candidates_by_type[parcel_type]
+            if candidate.order.canonical_order_id not in used_source_ids
+        )
+        for parcel_type in ParcelType
+    }
+    all_region_ids = tuple(
+        sorted(
+            {
+                candidate.region_id
+                for typed_candidates in available.values()
+                for candidate in typed_candidates
+            },
+            key=_identifier_key,
+        )
+    )
+    active_count = dataset_config.active_regions_per_platform
+    if len(all_region_ids) < active_count:
+        raise ValueError(
+            f"{platform_id} has only {len(all_region_ids)} eligible Regions, "
+            f"fewer than required {active_count}"
+        )
+    combined_supply = Counter(
+        candidate.region_id
+        for typed_candidates in available.values()
+        for candidate in typed_candidates
+    )
+    rng = np.random.default_rng(
+        _stable_u64(
+            master_seed,
+            SeedDomain.DATASET_ACTIVE_REGIONS.value,
+            platform_id,
+        )
+    )
+    attempt_limit = max(32, len(all_region_ids) * 4)
+    supports: list[tuple[str, ...]] = []
+    for _ in range(attempt_limit):
+        random_mass = rng.gamma(
+            shape=dataset_config.sparse_sampling_concentration,
+            scale=1.0,
+            size=len(all_region_ids),
+        )
+        scored_regions = sorted(
+            zip(
+                all_region_ids,
+                random_mass,
+                strict=True,
+            ),
+            key=lambda item: (
+                -float(item[1]) * combined_supply[item[0]],
+                _identifier_key(item[0]),
+            ),
+        )
+        support = tuple(
+            sorted(
+                (item[0] for item in scored_regions[:active_count]),
+                key=_identifier_key,
+            )
+        )
+        if support not in supports:
+            supports.append(support)
+    fallback = tuple(
+        sorted(
+            sorted(
+                all_region_ids,
+                key=lambda region_id: (
+                    -combined_supply[region_id],
+                    _identifier_key(region_id),
+                ),
+            )[:active_count],
+            key=_identifier_key,
+        )
+    )
+    if fallback not in supports:
+        supports.append(fallback)
+
+    pickup_count = dataset_config.pickup_count_per_platform
+    dropoff_count = dataset_config.dropoff_count_per_platform
+    for active_regions in supports:
+        support_set = frozenset(active_regions)
+        selected_pickups = _select_candidate_subset(
+            candidates=available[ParcelType.PICKUP],
+            active_region_ids=support_set,
+            excluded_source_ids=used_source_ids,
+            requested_count=pickup_count,
+            seed=_stable_u64(
+                master_seed,
+                SeedDomain.DATASET_PICKUP.value,
+                platform_id,
+            ),
+        )
+        if len(selected_pickups) != pickup_count:
+            continue
+        pickup_source_ids = {
+            candidate.order.canonical_order_id
+            for candidate in selected_pickups
+        }
+        selected_dropoffs = _select_candidate_subset(
+            candidates=available[ParcelType.DROPOFF],
+            active_region_ids=support_set,
+            excluded_source_ids=used_source_ids | pickup_source_ids,
+            requested_count=dropoff_count,
+            seed=_stable_u64(
+                master_seed,
+                SeedDomain.DATASET_DROPOFF.value,
+                platform_id,
+            ),
+        )
+        if len(selected_dropoffs) != dropoff_count:
+            continue
+        return active_regions, MappingProxyType(
+            {
+                ParcelType.PICKUP: selected_pickups,
+                ParcelType.DROPOFF: selected_dropoffs,
+            }
+        )
+    raise ValueError(
+        f"insufficient globally unique Region supply for {platform_id}: "
+        f"pickup={pickup_count}, dropoff={dropoff_count}, "
+        f"active_regions={active_count}"
+    )
+
+
+def _select_candidate_subset(
+    *,
+    candidates: tuple[_LocatedCandidate, ...],
+    active_region_ids: frozenset[str],
+    excluded_source_ids: set[str],
+    requested_count: int,
+    seed: int,
+) -> tuple[_LocatedCandidate, ...]:
+    if requested_count == 0:
+        return ()
+    eligible = (
+        candidate
+        for candidate in candidates
+        if candidate.region_id in active_region_ids
+        and candidate.order.canonical_order_id not in excluded_source_ids
+    )
+    return tuple(
+        heapq.nsmallest(
+            requested_count,
+            eligible,
+            key=lambda candidate: (
+                _stable_u64(
+                    seed,
+                    candidate.parcel_type.value,
+                    candidate.order.canonical_order_id,
+                ),
+                candidate.order.canonical_order_id,
+            ),
+        )
+    )
+
+
+def _generated_pickup_deadline_s(
+    *,
+    arrival_time_s: int,
+    canonical_order_id: str,
+    master_seed: int,
+    parcel_config: ParcelConfig,
+) -> int:
+    minimum = parcel_config.pickup_deadline_min_s
+    maximum = parcel_config.pickup_deadline_max_s
+    if parcel_config.pickup_deadline_policy == "fixed":
+        delta_s = minimum
+    else:
+        span = maximum - minimum + 1
+        delta_s = minimum + (
+            _stable_u64(
+                master_seed,
+                SeedDomain.DATASET_DEADLINE.value,
+                canonical_order_id,
+            )
+            % span
+        )
+    return arrival_time_s + delta_s
+
+
+def _transform_source_point(point: GeoPoint) -> GeoPoint:
+    longitude = point.longitude_deg
+    latitude = point.latitude_deg
+    if not (72.004 <= longitude <= 137.8347 and 0.8293 <= latitude <= 55.8271):
+        return point
+    delta_latitude = _transform_latitude(longitude - 105.0, latitude - 35.0)
+    delta_longitude = _transform_longitude(
+        longitude - 105.0,
+        latitude - 35.0,
+    )
+    latitude_radians = latitude / 180.0 * pi
+    sine = sin(latitude_radians)
+    magic = 1 - 0.00669342162296594323 * sine * sine
+    square_root_magic = sqrt(magic)
+    delta_latitude = (
+        delta_latitude
+        * 180.0
+        / (
+            (6_378_245.0 * (1 - 0.00669342162296594323))
+            / (magic * square_root_magic)
+            * pi
+        )
+    )
+    delta_longitude = (
+        delta_longitude
+        * 180.0
+        / (
+            6_378_245.0
+            / square_root_magic
+            * np.cos(latitude_radians)
+            * pi
+        )
+    )
+    return GeoPoint(
+        longitude_deg=longitude - delta_longitude,
+        latitude_deg=latitude - delta_latitude,
+    )
+
+
+def _transform_latitude(longitude: float, latitude: float) -> float:
+    result = (
+        -100.0
+        + 2.0 * longitude
+        + 3.0 * latitude
+        + 0.2 * latitude * latitude
+        + 0.1 * longitude * latitude
+        + 0.2 * sqrt(abs(longitude))
+    )
+    result += (
+        20.0 * sin(6.0 * longitude * pi)
+        + 20.0 * sin(2.0 * longitude * pi)
+    ) * 2.0 / 3.0
+    result += (
+        20.0 * sin(latitude * pi)
+        + 40.0 * sin(latitude / 3.0 * pi)
+    ) * 2.0 / 3.0
+    result += (
+        160.0 * sin(latitude / 12.0 * pi)
+        + 320.0 * sin(latitude * pi / 30.0)
+    ) * 2.0 / 3.0
+    return result
+
+
+def _transform_longitude(longitude: float, latitude: float) -> float:
+    result = (
+        300.0
+        + longitude
+        + 2.0 * latitude
+        + 0.1 * longitude * longitude
+        + 0.1 * longitude * latitude
+        + 0.1 * sqrt(abs(longitude))
+    )
+    result += (
+        20.0 * sin(6.0 * longitude * pi)
+        + 20.0 * sin(2.0 * longitude * pi)
+    ) * 2.0 / 3.0
+    result += (
+        20.0 * sin(longitude * pi)
+        + 40.0 * sin(longitude / 3.0 * pi)
+    ) * 2.0 / 3.0
+    result += (
+        150.0 * sin(longitude / 12.0 * pi)
+        + 300.0 * sin(longitude / 30.0 * pi)
+    ) * 2.0 / 3.0
+    return result
+
+
+def _local_seconds_of_day(epoch_s: int, timezone: ZoneInfo) -> int:
+    local = datetime.fromtimestamp(epoch_s, timezone)
+    return local.hour * 3_600 + local.minute * 60 + local.second
+
+
+def _in_half_open_window(time_s: int, start_s: int, duration_s: int) -> bool:
+    return start_s <= time_s < start_s + duration_s
+
+
+def _stable_u64(seed: int, domain: str, identity: str) -> int:
+    payload = f"{seed}\0{domain}\0{identity}".encode("utf-8")
+    return int.from_bytes(
+        blake2b(
+            payload,
+            digest_size=8,
+            person=b"flta-task-v1",
+        ).digest(),
+        "big",
+    )
+
+
+def _canonical_float(value: float) -> str:
+    if not isfinite(value):
+        raise ValueError("coordinate must be finite")
+    return "0" if value == 0 else format(value, ".12g")
+
+
+def _canonical_json(value: object) -> str:
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _identifier_key(identifier: str) -> tuple[str, int, str]:
+    prefix = identifier.rstrip("0123456789")
+    suffix = identifier[len(prefix):]
+    return (
+        prefix,
+        int(suffix) if suffix else -1,
+        identifier,
+    )
+
+
+def _parcel_type_rank(parcel_type: ParcelType) -> int:
+    return 0 if parcel_type is ParcelType.PICKUP else 1
+
+
+def _parcel_arrival_key(parcel: Parcel) -> tuple[int, int, str]:
+    return (
+        parcel.arrival_time_s,
+        _parcel_type_rank(parcel.parcel_type),
+        parcel.parcel_id,
+    )

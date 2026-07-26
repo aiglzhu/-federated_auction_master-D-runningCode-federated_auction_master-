@@ -22,6 +22,7 @@ from env.Domain import GeoPoint, Station
 
 
 RoadGraph = nx.MultiDiGraph | nx.DiGraph
+_METERS_PER_LATITUDE_DEGREE = 111_195.0
 
 
 def load_road_graph(path: Path, config: GraphConfig) -> RoadGraph:
@@ -319,6 +320,39 @@ class RoadNetwork:
             )
         _, indexes = self._coordinate_tree.query(coordinates, k=1)
         return tuple(self._node_ids[int(index)] for index in np.atleast_1d(indexes))
+
+    def nearest_node_ids_within(
+        self,
+        points: Sequence[GeoPoint],
+        *,
+        max_distance_m: float,
+    ) -> tuple[str | None, ...]:
+        """Batch map-match points, rejecting endpoints too far from the graph."""
+        if not isfinite(max_distance_m) or max_distance_m <= 0:
+            raise ValueError("max_distance_m must be finite and positive")
+        if not points:
+            return ()
+        coordinates = np.empty((len(points), 2), dtype=np.float64)
+        for index, point in enumerate(points):
+            coordinates[index] = (
+                point.longitude_deg * self._longitude_scale,
+                point.latitude_deg,
+            )
+        distances_deg, indexes = self._coordinate_tree.query(coordinates, k=1)
+        distances_m = (
+            np.atleast_1d(distances_deg) * _METERS_PER_LATITUDE_DEGREE
+        )
+        node_positions = np.atleast_1d(indexes)
+        return tuple(
+            self._node_ids[int(node_position)]
+            if float(distance_m) <= max_distance_m
+            else None
+            for distance_m, node_position in zip(
+                distances_m,
+                node_positions,
+                strict=True,
+            )
+        )
 
     def nearest_reachable_target_positions(
         self,

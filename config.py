@@ -32,6 +32,7 @@ class SeedDomain(str, Enum):
     DATASET_ACTIVE_REGIONS = "dataset-active-regions"
     DATASET_PICKUP = "dataset-pickup"
     DATASET_DROPOFF = "dataset-dropoff"
+    DATASET_DEADLINE = "dataset-deadline"
     EV_INIT = "ev-init"
     LOCATION_LSH = "location-lsh"
     DDQN_INIT = "ddqn-init"
@@ -151,7 +152,12 @@ class DatasetConfig:
     """Mutually exclusive platform partition and sparse-demand settings."""
 
     name: str = "chengdu"
+    schema_name: Literal["didi_chengdu_order_v1"] = "didi_chengdu_order_v1"
     source_glob: str = "order_*"
+    source_crs: Literal["GCJ-02"] = "GCJ-02"
+    graph_crs: Literal["EPSG:4326"] = "EPSG:4326"
+    coordinate_transform: Literal["gcj02_to_wgs84"] = "gcj02_to_wgs84"
+    max_map_match_distance_m: float = 1_000.0
     pickup_count_per_platform: int = 1_000
     dropoff_count_per_platform: int = 1_500
     active_regions_per_platform: int = 10
@@ -167,6 +173,18 @@ class DatasetConfig:
     def validate(self) -> None:
         if not self.name or not self.source_glob:
             raise ValueError("dataset name and source_glob must be non-empty")
+        if self.schema_name != "didi_chengdu_order_v1":
+            raise ValueError("unsupported dataset schema")
+        if (
+            self.source_crs,
+            self.graph_crs,
+            self.coordinate_transform,
+        ) != ("GCJ-02", "EPSG:4326", "gcj02_to_wgs84"):
+            raise ValueError("unsupported dataset coordinate transform")
+        _require_positive(
+            "dataset.max_map_match_distance_m",
+            self.max_map_match_distance_m,
+        )
         _require_nonnegative(
             "dataset.pickup_count_per_platform", self.pickup_count_per_platform
         )
@@ -176,7 +194,7 @@ class DatasetConfig:
         _require_positive(
             "dataset.active_regions_per_platform", self.active_regions_per_platform
         )
-        _require_probability(
+        _require_positive(
             "dataset.sparse_sampling_concentration",
             self.sparse_sampling_concentration,
         )

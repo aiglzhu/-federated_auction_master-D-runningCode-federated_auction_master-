@@ -40,6 +40,12 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
     assert config.parcel.pickup_deadline_max_s == 900
     assert config.regions.generation_method == "precomputed"
     assert config.stations.generation_method == "precomputed_region_centers"
+    assert config.dataset.schema_name == "didi_chengdu_order_v1"
+    assert config.dataset.source_crs == "GCJ-02"
+    assert config.dataset.graph_crs == "EPSG:4326"
+    assert config.dataset.coordinate_transform == "gcj02_to_wgs84"
+    assert config.dataset.sparse_sampling_concentration > 0
+    assert SeedDomain.DATASET_DEADLINE.value == "dataset-deadline"
     assert (
         config.simulation.end_time_s
         >= config.dataset.pickup_window_start_s
@@ -138,6 +144,15 @@ def test_invalid_config_boundaries_are_rejected(
 ) -> None:
     with pytest.raises(ValueError):
         invalid_config.validate()
+
+
+def test_sparse_sampling_concentration_is_positive_not_a_probability() -> None:
+    config = replace(
+        ExperimentConfig(),
+        dataset=DatasetConfig(sparse_sampling_concentration=2.0),
+    )
+
+    config.validate()
 
 
 def test_missing_input_paths_are_rejected(tmp_path: Path) -> None:
