@@ -529,7 +529,8 @@ truth kernel 是仿真实现边界，不得在论文或代码注释中冒充现�
 
 - `ParcelType`、`ParcelStatus`、`VehicleStatus`、`StopType`、`ParcelAction`；
 - `Parcel`、`Vehicle`、`Station`、`RouteStop`；
-- `PlatformObservation`、`ParcelDecisionObservation`、`PolicyDecisionContext`；
+- `PlatformObservation`、`ParcelDecisionObservation`、`PickupPlanningRequest`、
+  `PolicyDecisionContext`；
 - `PlatformActionBatch`、`LocalAssignmentProposal`；
 - `PublicParcelDescriptor`、`OpaqueAuctionLot`、`ServingQualitySnapshot`；
 - `SealedBidIntent`、`CandidatePrivateReceipt`、`CandidateIntentBundle`；
@@ -550,7 +551,7 @@ class RoutePlanningService(Protocol):
 
     def feasible_insertions(
         self,
-        parcel: ParcelDecisionObservation,
+        parcel: PickupPlanningRequest,
         own_planning_state: PlatformPlanningSnapshot,
     ) -> tuple[RouteInsertionOption, ...]: ...
 
@@ -2004,16 +2005,25 @@ python -m pytest tests/env/test_domain_and_graph.py -q
 
 **Files**
 
+- Modify: `env/Domain.py`
+- Extend: `tests/env/test_domain_and_graph.py`
 - Create: `env/utils/RouteUtils.py`
 - Create: `tests/env/test_route_feasibility.py`
 
 **Actions**
 
-- route projection；
-- 以单一 `InsertionPlan` 完成可行插入枚举和效用选择，禁止“验证一个插入点、提交另一个插入点”；
+- 为 `VehicleSnapshot` 补齐 `speed_km_per_s`、`service_radius_km` 和
+  `active_leg_remaining_distance_km`，并要求 active target 恒为首个 route stop；
+- 新增只含私有路由事实的 `PickupPlanningRequest`，使 local/cross truth kernel
+  不依赖仅允许 `WAITING` 状态的 RL observation；
+- 用连续 `float` 秒和精确有向道路距离完成 route projection；
+- 以同一个不可变 `RouteInsertionOption` 完成构造、验证与返回，禁止“验证一个插入点、
+  提交另一个插入点”；RouteUtils 只枚举精确可行项，经济效用选择留给 matcher；
 - deadline/capacity/service radius/active-leg lock；
 - 已接受任务保护；
 - proposal evidence、到达时间表、负载轨迹、增量距离和 route version；
+- 图距离/path cache 只归 `GraphUtils.RoadNetwork`；不得缓存随 frame、load、
+  route version 或 active-leg 进度变化的 feasibility；
 - 全过程无副作用。
 
 **Tests**
@@ -2025,6 +2035,8 @@ python -m pytest tests/env/test_domain_and_graph.py -q
 - locked stop 前不可插；
 - service radius 用道路距离；
 - unreachable 失败；
+- active leg 使用剩余道路距离，不得从 stale current node 重算；
+- deadline 和 service radius 边界相等时可行，到达时间不逐段取整；
 - 最终 proposal 必须来自已验证集合，route version 变化后统一结算必须重验；
 - planner 不修改 canonical route。
 

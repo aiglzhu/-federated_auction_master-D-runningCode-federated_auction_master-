@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Hashable, Iterable
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
-from math import isfinite
+from math import isclose, isfinite
 from types import MappingProxyType
 from typing import Mapping, Protocol
 
@@ -345,11 +345,14 @@ class VehicleSnapshot:
     current_location: GeoPoint
     status: VehicleStatus
     max_capacity: int
+    speed_km_per_s: float
+    service_radius_km: float
     load_count: int
     route_version: int
     route_stops: tuple[RouteStop, ...]
     onboard_parcel_ids: tuple[str, ...]
     active_leg_target_stop_id: str | None
+    active_leg_remaining_distance_km: float
 
     def __post_init__(self) -> None:
         _require_ids(
@@ -360,20 +363,51 @@ class VehicleSnapshot:
         _freeze_tuple_field(self, "route_stops")
         _freeze_tuple_field(self, "onboard_parcel_ids")
         _require_positive_int("max_capacity", self.max_capacity)
+        _require_positive_finite("speed_km_per_s", self.speed_km_per_s)
+        _require_positive_finite("service_radius_km", self.service_radius_km)
         _require_nonnegative_int("load_count", self.load_count)
         _require_nonnegative_int("route_version", self.route_version)
+        _require_nonnegative_finite(
+            "active_leg_remaining_distance_km",
+            self.active_leg_remaining_distance_km,
+        )
         if self.load_count > self.max_capacity:
             raise ValueError("vehicle load exceeds capacity")
         _require_unique("route stop", (stop.stop_id for stop in self.route_stops))
         _require_unique("onboard parcel", self.onboard_parcel_ids)
-        if self.active_leg_target_stop_id is not None:
+        if any(
+            stop.stop_type is StopType.STATION_RETURN
+            for stop in self.route_stops[:-1]
+        ):
+            raise ValueError("station return must be the terminal route stop")
+        if self.active_leg_target_stop_id is None:
+            if self.active_leg_remaining_distance_km != 0:
+                raise ValueError(
+                    "active-leg distance requires an active-leg target"
+                )
+        else:
             _require_id(
                 "active_leg_target_stop_id", self.active_leg_target_stop_id
             )
-            if self.active_leg_target_stop_id not in {
-                stop.stop_id for stop in self.route_stops
-            }:
-                raise ValueError("active-leg target is absent from route")
+            if (
+                not self.route_stops
+                or self.active_leg_target_stop_id != self.route_stops[0].stop_id
+            ):
+                raise ValueError("active-leg target must be the first route stop")
+            if self.active_leg_remaining_distance_km <= 0:
+                raise ValueError(
+                    "active-leg target requires positive remaining distance"
+                )
+            if self.status is VehicleStatus.IDLE:
+                raise ValueError("idle vehicle cannot have an active leg")
+        if (
+            self.status is VehicleStatus.RETURNING
+            and (
+                not self.route_stops
+                or self.route_stops[-1].stop_type is not StopType.STATION_RETURN
+            )
+        ):
+            raise ValueError("returning vehicle requires a terminal station stop")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -399,6 +433,7 @@ class ParcelDecisionObservation:
     deadline_s: int
     fare_amount: float
     status: ParcelStatus
+    capacity_units: int = 1
 
     def __post_init__(self) -> None:
         _require_ids(
@@ -412,8 +447,33 @@ class ParcelDecisionObservation:
         if self.deadline_s < self.arrival_time_s:
             raise ValueError("pickup deadline precedes arrival")
         _require_nonnegative_finite("fare_amount", self.fare_amount)
+        _require_positive_int("capacity_units", self.capacity_units)
         if self.status is not ParcelStatus.WAITING:
             raise ValueError("decision observation must describe a waiting pickup")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PickupPlanningRequest:
+    """Private routing facts needed for local or cross-platform planning."""
+
+    parcel_id: str
+    origin_platform_id: str
+    road_node_id: str
+    arrival_time_s: int
+    deadline_s: int
+    capacity_units: int
+
+    def __post_init__(self) -> None:
+        _require_ids(
+            parcel_id=self.parcel_id,
+            origin_platform_id=self.origin_platform_id,
+            road_node_id=self.road_node_id,
+        )
+        _require_nonnegative_int("arrival_time_s", self.arrival_time_s)
+        _require_nonnegative_int("deadline_s", self.deadline_s)
+        if self.deadline_s < self.arrival_time_s:
+            raise ValueError("pickup deadline precedes arrival")
+        _require_positive_int("capacity_units", self.capacity_units)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -533,14 +593,24 @@ class PlatformPlanningSnapshot:
 class PlatformLocalActionView:
     frame: DecisionFrameRef
     platform_id: str
-    local_parcel_ids: tuple[str, ...]
+    local_pickups: tuple[PickupPlanningRequest, ...]
 
     def __post_init__(self) -> None:
         _require_id("platform_id", self.platform_id)
-        _freeze_tuple_field(self, "local_parcel_ids")
-        for parcel_id in self.local_parcel_ids:
-            _require_id("local parcel ID", parcel_id)
-        _require_unique("local parcel", self.local_parcel_ids)
+        _freeze_tuple_field(self, "local_pickups")
+        if any(
+            request.origin_platform_id != self.platform_id
+            for request in self.local_pickups
+        ):
+            raise ValueError("local action view mixes platform ownership")
+        _require_unique(
+            "local parcel",
+            (request.parcel_id for request in self.local_pickups),
+        )
+
+    @property
+    def local_parcel_ids(self) -> tuple[str, ...]:
+        return tuple(request.parcel_id for request in self.local_pickups)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -567,17 +637,17 @@ class RouteInsertionOption:
     vehicle_id: str
     insertion_index: int
     extra_distance_km: float
-    projected_pickup_time_s: int
+    projected_pickup_time_s: float
     base_route_version: int
     proposed_route_stops: tuple[RouteStop, ...]
-    projected_arrival_times_s: tuple[int, ...]
+    projected_arrival_times_s: tuple[float, ...]
     projected_load_counts: tuple[int, ...]
 
     def __post_init__(self) -> None:
         _require_ids(parcel_id=self.parcel_id, vehicle_id=self.vehicle_id)
         _require_nonnegative_int("insertion_index", self.insertion_index)
         _require_nonnegative_finite("extra_distance_km", self.extra_distance_km)
-        _require_nonnegative_int(
+        _require_nonnegative_finite(
             "projected_pickup_time_s", self.projected_pickup_time_s
         )
         _require_nonnegative_int("base_route_version", self.base_route_version)
@@ -599,6 +669,34 @@ class RouteInsertionOption:
             "proposed route stop",
             (item.stop_id for item in self.proposed_route_stops),
         )
+        inserted_stop = self.proposed_route_stops[self.insertion_index]
+        if (
+            inserted_stop.stop_type is not StopType.PICKUP
+            or inserted_stop.parcel_id != self.parcel_id
+        ):
+            raise ValueError("insertion index does not identify the new pickup")
+        previous_arrival_s = -1.0
+        for arrival_s in self.projected_arrival_times_s:
+            _require_nonnegative_finite("projected arrival time", arrival_s)
+            if arrival_s < previous_arrival_s:
+                raise ValueError("projected arrival times must be monotonic")
+            previous_arrival_s = float(arrival_s)
+        for load_count in self.projected_load_counts:
+            _require_nonnegative_int("projected load count", load_count)
+        for index in range(1, route_length):
+            if (
+                self.projected_load_counts[index]
+                - self.projected_load_counts[index - 1]
+                != self.proposed_route_stops[index].load_delta
+            ):
+                raise ValueError("projected load evidence contradicts route deltas")
+        if not isclose(
+            self.projected_pickup_time_s,
+            self.projected_arrival_times_s[self.insertion_index],
+            rel_tol=1e-12,
+            abs_tol=1e-12,
+        ):
+            raise ValueError("projected pickup time contradicts route evidence")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -940,7 +1038,7 @@ class RoutePlanningService(Protocol):
 
     def feasible_insertions(
         self,
-        parcel: ParcelDecisionObservation,
+        parcel: PickupPlanningRequest,
         own_planning_state: PlatformPlanningSnapshot,
     ) -> tuple[RouteInsertionOption, ...]: ...
 

@@ -575,11 +575,14 @@ def test_observation_context_and_action_batch_are_platform_private() -> None:
         current_location=GeoPoint(longitude_deg=104.0, latitude_deg=30.7),
         status=VehicleStatus.IDLE,
         max_capacity=20,
+        speed_km_per_s=0.02,
+        service_radius_km=30.0,
         load_count=0,
         route_version=0,
         route_stops=(),
         onboard_parcel_ids=(),
         active_leg_target_stop_id=None,
+        active_leg_remaining_distance_km=0.0,
     )
     observation = PlatformObservation(
         frame=frame,
