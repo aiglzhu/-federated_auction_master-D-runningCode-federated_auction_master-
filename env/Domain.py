@@ -413,10 +413,14 @@ class VehicleSnapshot:
 @dataclass(frozen=True, slots=True, kw_only=True)
 class StationQueueSnapshot:
     station_id: str
+    platform_id: str
     queued_dropoff_count: int
 
     def __post_init__(self) -> None:
-        _require_id("station_id", self.station_id)
+        _require_ids(
+            station_id=self.station_id,
+            platform_id=self.platform_id,
+        )
         _require_nonnegative_int(
             "queued_dropoff_count", self.queued_dropoff_count
         )
@@ -495,6 +499,10 @@ class PlatformObservation:
             raise ValueError("observation contains another platform's pickup")
         if any(vehicle.platform_id != self.platform_id for vehicle in self.vehicles):
             raise ValueError("observation contains another platform's vehicle")
+        if any(
+            queue.platform_id != self.platform_id for queue in self.station_queues
+        ):
+            raise ValueError("observation contains another platform's station queue")
         _require_unique(
             "waiting pickup", (item.parcel_id for item in self.waiting_pickups)
         )
@@ -902,6 +910,70 @@ class Assignment:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class OriginAssignmentReceipt:
+    """Assignment facts safe to return to the parcel's origin platform."""
+
+    assignment_id: str
+    parcel_id: str
+    outcome_code: DecisionOutcomeCode
+    origin_utility_amount: float
+    noisy_payment_amount: float | None
+    committed_time_s: int
+
+    def __post_init__(self) -> None:
+        _require_ids(
+            assignment_id=self.assignment_id,
+            parcel_id=self.parcel_id,
+        )
+        if self.outcome_code not in {
+            DecisionOutcomeCode.LOCAL_COMMITTED,
+            DecisionOutcomeCode.CROSS_COMMITTED,
+        }:
+            raise ValueError("origin receipt requires a committed outcome")
+        _require_finite("origin_utility_amount", self.origin_utility_amount)
+        if self.noisy_payment_amount is not None:
+            _require_finite(
+                "noisy_payment_amount",
+                self.noisy_payment_amount,
+            )
+        if (
+            self.outcome_code is DecisionOutcomeCode.LOCAL_COMMITTED
+            and self.noisy_payment_amount is not None
+        ):
+            raise ValueError("local assignment cannot have an auction payment")
+        if (
+            self.outcome_code is DecisionOutcomeCode.CROSS_COMMITTED
+            and self.noisy_payment_amount is None
+        ):
+            raise ValueError("cross assignment requires an auction payment")
+        _require_nonnegative_int("committed_time_s", self.committed_time_s)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ServingAssignmentReceipt:
+    """Opaque assignment facts safe to return to the serving platform."""
+
+    assignment_id: str
+    parcel_token: str
+    serving_platform_id: str
+    vehicle_id: str
+    winner_utility_amount: float
+    noisy_payment_amount: float
+    committed_time_s: int
+
+    def __post_init__(self) -> None:
+        _require_ids(
+            assignment_id=self.assignment_id,
+            parcel_token=self.parcel_token,
+            serving_platform_id=self.serving_platform_id,
+            vehicle_id=self.vehicle_id,
+        )
+        _require_finite("winner_utility_amount", self.winner_utility_amount)
+        _require_finite("noisy_payment_amount", self.noisy_payment_amount)
+        _require_nonnegative_int("committed_time_s", self.committed_time_s)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class DecisionOutcome:
     parcel_id: str
     origin_platform_id: str
@@ -916,6 +988,47 @@ class DecisionOutcome:
             origin_platform_id=self.origin_platform_id,
         )
         _require_finite("reward_amount", self.reward_amount)
+        _require_bool("done", self.done)
+        terminal_codes = {
+            DecisionOutcomeCode.LOCAL_COMMITTED,
+            DecisionOutcomeCode.CROSS_COMMITTED,
+            DecisionOutcomeCode.EXPIRED,
+            DecisionOutcomeCode.TERMINAL_UNSERVED,
+        }
+        if self.done is not (self.outcome_code in terminal_codes):
+            raise ValueError("decision outcome done flag contradicts outcome code")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class BoundaryTransitionAdjustment:
+    """Penalty applied to a previously pending decision transition."""
+
+    parcel_id: str
+    origin_platform_id: str
+    outcome_code: DecisionOutcomeCode
+    reward_adjustment_amount: float
+    done: bool
+
+    def __post_init__(self) -> None:
+        _require_ids(
+            parcel_id=self.parcel_id,
+            origin_platform_id=self.origin_platform_id,
+        )
+        if self.outcome_code not in {
+            DecisionOutcomeCode.EXPIRED,
+            DecisionOutcomeCode.TERMINAL_UNSERVED,
+        }:
+            raise ValueError(
+                "boundary adjustment requires EXPIRED or TERMINAL_UNSERVED"
+            )
+        _require_finite(
+            "reward_adjustment_amount",
+            self.reward_adjustment_amount,
+        )
+        if self.reward_adjustment_amount > 0:
+            raise ValueError("reward_adjustment_amount must be non-positive")
+        if self.done is not True:
+            raise ValueError("boundary adjustment must set done=True")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -987,43 +1100,117 @@ class ParcelLifecycleEvent:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class JointStepResult:
-    frame: DecisionFrameRef
-    next_platform_observations: Mapping[str, PlatformObservation]
-    assignments: tuple[Assignment, ...]
+class PlatformStepResult:
+    platform_id: str
+    next_observation: PlatformObservation
     decision_outcomes: tuple[DecisionOutcome, ...]
-    lifecycle_events: tuple[ParcelLifecycleEvent, ...]
-    boundary_events: tuple[ParcelLifecycleEvent, ...]
-    ledger: SettlementLedger
+    boundary_adjustments: tuple[BoundaryTransitionAdjustment, ...]
+    origin_assignment_receipts: tuple[OriginAssignmentReceipt, ...]
+    serving_assignment_receipts: tuple[ServingAssignmentReceipt, ...]
+    ledger_delta: PlatformLedgerDelta
     done: bool
 
     def __post_init__(self) -> None:
-        observations = dict(self.next_platform_observations)
-        for platform_id, observation in observations.items():
-            _require_id("observation platform ID", platform_id)
-            if observation.platform_id != platform_id:
-                raise ValueError("observation key and platform identity differ")
-        object.__setattr__(
-            self,
-            "next_platform_observations",
-            MappingProxyType(observations),
-        )
+        _require_id("platform_id", self.platform_id)
+        if self.next_observation.platform_id != self.platform_id:
+            raise ValueError("next observation belongs to another platform")
+        if self.ledger_delta.platform_id != self.platform_id:
+            raise ValueError("ledger delta belongs to another platform")
+        _require_bool("done", self.done)
         for name in (
-            "assignments",
             "decision_outcomes",
-            "lifecycle_events",
-            "boundary_events",
+            "boundary_adjustments",
+            "origin_assignment_receipts",
+            "serving_assignment_receipts",
         ):
             _freeze_tuple_field(self, name)
+        if any(
+            outcome.origin_platform_id != self.platform_id
+            for outcome in self.decision_outcomes
+        ):
+            raise ValueError("decision outcome belongs to another platform")
+        if any(
+            adjustment.origin_platform_id != self.platform_id
+            for adjustment in self.boundary_adjustments
+        ):
+            raise ValueError("boundary adjustment belongs to another platform")
+        if any(
+            receipt.serving_platform_id != self.platform_id
+            for receipt in self.serving_assignment_receipts
+        ):
+            raise ValueError("serving receipt belongs to another platform")
         _require_unique(
-            "assignment", (item.assignment_id for item in self.assignments)
+            "decision outcome", (item.parcel_id for item in self.decision_outcomes)
         )
         _require_unique(
-            "decision outcome",
-            (
-                (item.origin_platform_id, item.parcel_id)
-                for item in self.decision_outcomes
-            ),
+            "boundary adjustment",
+            (item.parcel_id for item in self.boundary_adjustments),
+        )
+        _require_unique(
+            "origin assignment receipt",
+            (item.assignment_id for item in self.origin_assignment_receipts),
+        )
+        _require_unique(
+            "serving assignment receipt",
+            (item.assignment_id for item in self.serving_assignment_receipts),
+        )
+        committed_outcomes = {
+            item.parcel_id: item.outcome_code
+            for item in self.decision_outcomes
+            if item.outcome_code
+            in {
+                DecisionOutcomeCode.LOCAL_COMMITTED,
+                DecisionOutcomeCode.CROSS_COMMITTED,
+            }
+        }
+        if any(
+            committed_outcomes.get(receipt.parcel_id)
+            is not receipt.outcome_code
+            for receipt in self.origin_assignment_receipts
+        ):
+            raise ValueError(
+                "origin receipt does not match a committed decision outcome"
+            )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class JointStepResult:
+    frame: DecisionFrameRef
+    platform_results: Mapping[str, PlatformStepResult]
+    done: bool
+
+    def __post_init__(self) -> None:
+        _require_bool("done", self.done)
+        results = dict(sorted(self.platform_results.items()))
+        if not results:
+            raise ValueError("joint result requires at least one platform")
+        for platform_id, result in results.items():
+            _require_id("platform result ID", platform_id)
+            if result.platform_id != platform_id:
+                raise ValueError("result key and platform identity differ")
+            if result.done is not self.done:
+                raise ValueError("platform and joint done flags differ")
+            next_frame = result.next_observation.frame
+            if (
+                next_frame.environment_id != self.frame.environment_id
+                or next_frame.episode_id != self.frame.episode_id
+            ):
+                raise ValueError("next observation belongs to another episode")
+            if next_frame.current_time_s < self.frame.current_time_s:
+                raise ValueError("next observation precedes the settled frame")
+        object.__setattr__(
+            self,
+            "platform_results",
+            MappingProxyType(results),
+        )
+
+    @property
+    def next_platform_observations(self) -> Mapping[str, PlatformObservation]:
+        return MappingProxyType(
+            {
+                platform_id: result.next_observation
+                for platform_id, result in self.platform_results.items()
+            }
         )
 
 
@@ -1127,6 +1314,11 @@ def _require_probability(name: str, value: float) -> None:
     _require_finite(name, value)
     if not 0 <= value <= 1:
         raise ValueError(f"{name} must be in [0, 1]")
+
+
+def _require_bool(name: str, value: bool) -> None:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a bool")
 
 
 def _require_nonnegative_int(name: str, value: int) -> None:

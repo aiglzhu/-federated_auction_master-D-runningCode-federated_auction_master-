@@ -12,14 +12,18 @@ import pytest
 from env.Domain import (
     Assignment,
     Auctioneer,
+    BoundaryTransitionAdjustment,
     CandidateIntentBundle,
     CandidatePrivateReceipt,
+    DecisionOutcome,
     DecisionFrameRef,
     DecisionOutcomeCode,
     FrozenFederatedEmbedding,
     GeoPoint,
     InvalidLifecycleTransition,
+    JointStepResult,
     OpaqueAuctionLot,
+    OriginAssignmentReceipt,
     OwnReleaseHistorySnapshot,
     Parcel,
     ParcelAction,
@@ -30,10 +34,13 @@ from env.Domain import (
     ParcelStatus,
     ParcelType,
     PlatformActionBatch,
+    PlatformLedgerDelta,
     PlatformObservation,
+    PlatformStepResult,
     PolicyDecisionContext,
     PublicParcelDescriptor,
     SealedBidIntent,
+    ServingAssignmentReceipt,
     ServingQualitySnapshot,
     Station,
     StationQueueSnapshot,
@@ -590,7 +597,11 @@ def test_observation_context_and_action_batch_are_platform_private() -> None:
         waiting_pickups=[waiting],  # type: ignore[arg-type]
         vehicles=[vehicle],  # type: ignore[arg-type]
         station_queues=[
-            StationQueueSnapshot(station_id="S1", queued_dropoff_count=0)
+            StationQueueSnapshot(
+                station_id="S1",
+                platform_id="P1",
+                queued_dropoff_count=0,
+            )
         ],  # type: ignore[arg-type]
     )
     context = PolicyDecisionContext(
@@ -628,6 +639,328 @@ def test_observation_context_and_action_batch_are_platform_private() -> None:
                 ParcelDecision(parcel_id="pickup-1", action=ParcelAction.WAIT),
                 ParcelDecision(parcel_id="pickup-1", action=ParcelAction.RELEASE),
             ),
+        )
+
+
+def test_observation_rejects_another_platform_station_queue() -> None:
+    frame = DecisionFrameRef(
+        environment_id="env-1",
+        episode_id="episode-1",
+        decision_frame_id="frame-1",
+        current_time_s=100,
+    )
+
+    with pytest.raises(ValueError, match="station queue"):
+        PlatformObservation(
+            frame=frame,
+            platform_id="P1",
+            waiting_pickups=(),
+            vehicles=(),
+            station_queues=(
+                StationQueueSnapshot(
+                    station_id="S1",
+                    platform_id="P2",
+                    queued_dropoff_count=1,
+                ),
+            ),
+        )
+
+
+def test_boundary_adjustment_only_closes_expired_or_terminal_transition() -> None:
+    adjustment = BoundaryTransitionAdjustment(
+        parcel_id="pickup-1",
+        origin_platform_id="P1",
+        outcome_code=DecisionOutcomeCode.EXPIRED,
+        reward_adjustment_amount=-10.0,
+        done=True,
+    )
+
+    assert adjustment.done is True
+    with pytest.raises(FrozenInstanceError):
+        adjustment.done = False  # type: ignore[misc]
+    with pytest.raises(ValueError, match="boundary adjustment"):
+        BoundaryTransitionAdjustment(
+            parcel_id="pickup-1",
+            origin_platform_id="P1",
+            outcome_code=DecisionOutcomeCode.WAIT_CONTINUES,
+            reward_adjustment_amount=0.0,
+            done=True,
+        )
+    with pytest.raises(ValueError, match="done"):
+        BoundaryTransitionAdjustment(
+            parcel_id="pickup-1",
+            origin_platform_id="P1",
+            outcome_code=DecisionOutcomeCode.TERMINAL_UNSERVED,
+            reward_adjustment_amount=-10.0,
+            done=False,
+        )
+    with pytest.raises(ValueError, match="non-positive"):
+        BoundaryTransitionAdjustment(
+            parcel_id="pickup-1",
+            origin_platform_id="P1",
+            outcome_code=DecisionOutcomeCode.EXPIRED,
+            reward_adjustment_amount=1.0,
+            done=True,
+        )
+
+
+@pytest.mark.parametrize(
+    ("outcome_code", "done"),
+    (
+        (DecisionOutcomeCode.LOCAL_COMMITTED, True),
+        (DecisionOutcomeCode.CROSS_COMMITTED, True),
+        (DecisionOutcomeCode.EXPIRED, True),
+        (DecisionOutcomeCode.TERMINAL_UNSERVED, True),
+        (DecisionOutcomeCode.WAIT_CONTINUES, False),
+        (DecisionOutcomeCode.NO_VALID_BIDDER, False),
+        (DecisionOutcomeCode.PRIVACY_ENCODING_FAILED, False),
+        (DecisionOutcomeCode.LOCAL_RESOURCE_CONFLICT, False),
+    ),
+)
+def test_decision_outcome_done_flag_matches_transition_semantics(
+    outcome_code: DecisionOutcomeCode,
+    done: bool,
+) -> None:
+    outcome = DecisionOutcome(
+        parcel_id="pickup-1",
+        origin_platform_id="P1",
+        action=ParcelAction.WAIT,
+        outcome_code=outcome_code,
+        reward_amount=0.0,
+        done=done,
+    )
+
+    assert outcome.done is done
+    with pytest.raises(ValueError, match="done"):
+        DecisionOutcome(
+            parcel_id="pickup-1",
+            origin_platform_id="P1",
+            action=ParcelAction.WAIT,
+            outcome_code=outcome_code,
+            reward_amount=0.0,
+            done=not done,
+        )
+
+
+def test_assignment_receipts_expose_only_role_safe_fields() -> None:
+    origin_receipt = OriginAssignmentReceipt(
+        assignment_id="assignment-1",
+        parcel_id="pickup-1",
+        outcome_code=DecisionOutcomeCode.CROSS_COMMITTED,
+        origin_utility_amount=6.0,
+        noisy_payment_amount=4.0,
+        committed_time_s=100,
+    )
+    serving_receipt = ServingAssignmentReceipt(
+        assignment_id="assignment-1",
+        parcel_token="opaque-pickup-1",
+        serving_platform_id="P2",
+        vehicle_id="P2-EV1",
+        winner_utility_amount=2.0,
+        noisy_payment_amount=4.0,
+        committed_time_s=100,
+    )
+
+    assert tuple(item.name for item in fields(OriginAssignmentReceipt)) == (
+        "assignment_id",
+        "parcel_id",
+        "outcome_code",
+        "origin_utility_amount",
+        "noisy_payment_amount",
+        "committed_time_s",
+    )
+    assert {
+        "serving_platform_id",
+        "vehicle_id",
+        "parcel_token",
+        "road_node_id",
+        "location",
+        "route",
+    }.isdisjoint(item.name for item in fields(OriginAssignmentReceipt))
+    assert tuple(item.name for item in fields(ServingAssignmentReceipt)) == (
+        "assignment_id",
+        "parcel_token",
+        "serving_platform_id",
+        "vehicle_id",
+        "winner_utility_amount",
+        "noisy_payment_amount",
+        "committed_time_s",
+    )
+    assert {
+        "parcel_id",
+        "origin_platform_id",
+        "road_node_id",
+        "location",
+        "route",
+    }.isdisjoint(item.name for item in fields(ServingAssignmentReceipt))
+    assert origin_receipt.noisy_payment_amount == 4.0
+    assert serving_receipt.parcel_token == "opaque-pickup-1"
+
+    with pytest.raises(ValueError, match="local assignment"):
+        OriginAssignmentReceipt(
+            assignment_id="assignment-2",
+            parcel_id="pickup-2",
+            outcome_code=DecisionOutcomeCode.LOCAL_COMMITTED,
+            origin_utility_amount=5.0,
+            noisy_payment_amount=1.0,
+            committed_time_s=100,
+        )
+    with pytest.raises(ValueError, match="cross assignment"):
+        OriginAssignmentReceipt(
+            assignment_id="assignment-3",
+            parcel_id="pickup-3",
+            outcome_code=DecisionOutcomeCode.CROSS_COMMITTED,
+            origin_utility_amount=5.0,
+            noisy_payment_amount=None,
+            committed_time_s=100,
+        )
+
+
+def test_platform_and_joint_results_expose_only_platform_private_views() -> None:
+    current_frame = DecisionFrameRef(
+        environment_id="env-1",
+        episode_id="episode-1",
+        decision_frame_id="frame-1",
+        current_time_s=100,
+    )
+    next_frame = DecisionFrameRef(
+        environment_id="env-1",
+        episode_id="episode-1",
+        decision_frame_id="frame-2",
+        current_time_s=110,
+    )
+    next_observation = PlatformObservation(
+        frame=next_frame,
+        platform_id="P1",
+        waiting_pickups=(),
+        vehicles=(),
+        station_queues=(
+            StationQueueSnapshot(
+                station_id="S1",
+                platform_id="P1",
+                queued_dropoff_count=0,
+            ),
+        ),
+    )
+    outcome = DecisionOutcome(
+        parcel_id="pickup-1",
+        origin_platform_id="P1",
+        action=ParcelAction.RELEASE,
+        outcome_code=DecisionOutcomeCode.CROSS_COMMITTED,
+        reward_amount=6.0,
+        done=True,
+    )
+    adjustment = BoundaryTransitionAdjustment(
+        parcel_id="pickup-old",
+        origin_platform_id="P1",
+        outcome_code=DecisionOutcomeCode.EXPIRED,
+        reward_adjustment_amount=-10.0,
+        done=True,
+    )
+    origin_receipt = OriginAssignmentReceipt(
+        assignment_id="assignment-1",
+        parcel_id="pickup-1",
+        outcome_code=DecisionOutcomeCode.CROSS_COMMITTED,
+        origin_utility_amount=6.0,
+        noisy_payment_amount=4.0,
+        committed_time_s=100,
+    )
+    ledger_delta = PlatformLedgerDelta(
+        platform_id="P1",
+        origin_cross_utility_amount=6.0,
+        expiry_penalty_amount=-10.0,
+    )
+    platform_result = PlatformStepResult(
+        platform_id="P1",
+        next_observation=next_observation,
+        decision_outcomes=(outcome,),
+        boundary_adjustments=(adjustment,),
+        origin_assignment_receipts=(origin_receipt,),
+        serving_assignment_receipts=(),
+        ledger_delta=ledger_delta,
+        done=False,
+    )
+    platform_results = {"P1": platform_result}
+    joint_result = JointStepResult(
+        frame=current_frame,
+        platform_results=platform_results,
+        done=False,
+    )
+    platform_results.clear()
+
+    assert tuple(item.name for item in fields(PlatformStepResult)) == (
+        "platform_id",
+        "next_observation",
+        "decision_outcomes",
+        "boundary_adjustments",
+        "origin_assignment_receipts",
+        "serving_assignment_receipts",
+        "ledger_delta",
+        "done",
+    )
+    assert tuple(item.name for item in fields(JointStepResult)) == (
+        "frame",
+        "platform_results",
+        "done",
+    )
+    assert joint_result.platform_results == {"P1": platform_result}
+    assert joint_result.next_platform_observations == {
+        "P1": next_observation
+    }
+    assert isinstance(joint_result.platform_results, MappingProxyType)
+    assert isinstance(joint_result.next_platform_observations, MappingProxyType)
+    assert {
+        "assignments",
+        "lifecycle_events",
+        "boundary_events",
+        "ledger",
+    }.isdisjoint(item.name for item in fields(JointStepResult))
+    with pytest.raises(ValueError, match="at least one platform"):
+        JointStepResult(
+            frame=current_frame,
+            platform_results={},
+            done=False,
+        )
+
+    with pytest.raises(ValueError, match="decision outcome"):
+        PlatformStepResult(
+            platform_id="P1",
+            next_observation=next_observation,
+            decision_outcomes=(
+                DecisionOutcome(
+                    parcel_id="pickup-p2",
+                    origin_platform_id="P2",
+                    action=ParcelAction.WAIT,
+                    outcome_code=DecisionOutcomeCode.WAIT_CONTINUES,
+                    reward_amount=0.0,
+                    done=False,
+                ),
+            ),
+            boundary_adjustments=(),
+            origin_assignment_receipts=(),
+            serving_assignment_receipts=(),
+            ledger_delta=ledger_delta,
+            done=False,
+        )
+    with pytest.raises(ValueError, match="origin receipt"):
+        PlatformStepResult(
+            platform_id="P1",
+            next_observation=next_observation,
+            decision_outcomes=(outcome,),
+            boundary_adjustments=(),
+            origin_assignment_receipts=(
+                OriginAssignmentReceipt(
+                    assignment_id="assignment-wrong",
+                    parcel_id="pickup-other",
+                    outcome_code=DecisionOutcomeCode.CROSS_COMMITTED,
+                    origin_utility_amount=6.0,
+                    noisy_payment_amount=4.0,
+                    committed_time_s=100,
+                ),
+            ),
+            serving_assignment_receipts=(),
+            ledger_delta=ledger_delta,
+            done=False,
         )
 
 
