@@ -544,6 +544,99 @@ def test_stale_route_version_rejects_the_original_validated_option(
     )
 
 
+def test_checker_uses_recomputed_arrival_for_deadline_at_large_times(
+    road_network: RoadNetwork,
+) -> None:
+    current_time_s = 10**15
+    parcel = _request(
+        arrival_time_s=current_time_s,
+        deadline_s=current_time_s + 29,
+    )
+    stop = _pickup_stop(
+        parcel.parcel_id,
+        deadline_s=parcel.deadline_s,
+    )
+    forged_option = RouteInsertionOption(
+        parcel_id=parcel.parcel_id,
+        vehicle_id="P1-EV1",
+        insertion_index=0,
+        extra_distance_km=0.3,
+        projected_pickup_time_s=float(parcel.deadline_s),
+        base_route_version=7,
+        proposed_route_stops=(stop,),
+        projected_arrival_times_s=(float(parcel.deadline_s),),
+        projected_load_counts=(1,),
+    )
+
+    assert not FeasibilityChecker(road_network).is_feasible(
+        vehicle=_vehicle(service_radius_km=0.3),
+        parcel=parcel,
+        option=forged_option,
+        service_distance_km=0.3,
+        current_time_s=current_time_s,
+    )
+
+
+def test_unreachable_canonical_route_fails_fast_before_pickup_shortcuts(
+    road_network: RoadNetwork,
+) -> None:
+    corrupt_route = (_pickup_stop("accepted", node_id="isolated"),)
+    vehicle = _vehicle(
+        route_stops=corrupt_route,
+        service_radius_km=0.01,
+    )
+
+    with pytest.raises(ValueError, match="canonical.*unreachable"):
+        InsertionPlanner(road_network).enumerate_feasible(
+            parcel=_request(deadline_s=100),
+            vehicle=vehicle,
+            current_time_s=0,
+        )
+
+
+def test_cross_platform_pickup_request_is_route_plannable(
+    road_network: RoadNetwork,
+) -> None:
+    cross_request = replace(
+        _request(deadline_s=30),
+        origin_platform_id="P2",
+    )
+
+    options = InsertionPlanner(road_network).enumerate_feasible(
+        parcel=cross_request,
+        vehicle=_vehicle(service_radius_km=0.3),
+        current_time_s=0,
+    )
+
+    assert len(options) == 1
+    assert options[0].parcel_id == cross_request.parcel_id
+
+
+def test_directed_extra_distance_matches_manual_route_delta(
+    road_network: RoadNetwork,
+) -> None:
+    existing = _dropoff_stop()
+    vehicle = _vehicle(
+        load_count=1,
+        route_stops=(existing,),
+        onboard_parcel_ids=("dropoff-1",),
+        service_radius_km=1.0,
+    )
+
+    options = InsertionPlanner(road_network).enumerate_feasible(
+        parcel=_request(node_id="station_east", deadline_s=200),
+        vehicle=vehicle,
+        current_time_s=0,
+    )
+
+    after_existing = next(
+        option for option in options if option.insertion_index == 1
+    )
+    # Base is west -> dropoff = 0.1 km.  Appending the pickup adds the
+    # directed dropoff -> pickup -> east path = 0.5 km.
+    assert after_existing.extra_distance_km == pytest.approx(0.5)
+
+
 def test_station_return_is_terminal_for_pickup_insertion(
     road_network: RoadNetwork,
 ) -> None:

@@ -693,7 +693,7 @@ class RouteInsertionOption:
         if not isclose(
             self.projected_pickup_time_s,
             self.projected_arrival_times_s[self.insertion_index],
-            rel_tol=1e-12,
+            rel_tol=0.0,
             abs_tol=1e-12,
         ):
             raise ValueError("projected pickup time contradicts route evidence")

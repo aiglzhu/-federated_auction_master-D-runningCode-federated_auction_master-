@@ -195,12 +195,7 @@ class FeasibilityChecker:
             or parcel.arrival_time_s > current_time_s
         ):
             return False
-        if (
-            not isfinite(service_distance_km)
-            or service_distance_km < 0
-            or service_distance_km
-            > vehicle.service_radius_km + _NUMERIC_TOLERANCE
-        ):
+        if not isfinite(service_distance_km) or service_distance_km < 0:
             return False
         recomputed_service_distance_km = (
             self._projector.current_to_node_distance_km(
@@ -210,10 +205,12 @@ class FeasibilityChecker:
         )
         if (
             recomputed_service_distance_km is None
+            or recomputed_service_distance_km
+            > vehicle.service_radius_km + _NUMERIC_TOLERANCE
             or not isclose(
                 service_distance_km,
                 recomputed_service_distance_km,
-                rel_tol=_NUMERIC_TOLERANCE,
+                rel_tol=0.0,
                 abs_tol=_NUMERIC_TOLERANCE,
             )
         ):
@@ -243,7 +240,7 @@ class FeasibilityChecker:
                 not isclose(
                     actual,
                     claimed,
-                    rel_tol=_NUMERIC_TOLERANCE,
+                    rel_tol=0.0,
                     abs_tol=_NUMERIC_TOLERANCE,
                 )
                 for actual, claimed in zip(
@@ -255,7 +252,7 @@ class FeasibilityChecker:
             or not isclose(
                 option.extra_distance_km,
                 expected_extra_distance_km,
-                rel_tol=_NUMERIC_TOLERANCE,
+                rel_tol=0.0,
                 abs_tol=_NUMERIC_TOLERANCE,
             )
         ):
@@ -295,8 +292,8 @@ class FeasibilityChecker:
         previous_load = vehicle.load_count
         for stop, arrival_s, load_count in zip(
             option.proposed_route_stops,
-            option.projected_arrival_times_s,
-            option.projected_load_counts,
+            projection.arrival_times_s,
+            projection.load_counts,
             strict=True,
         ):
             if load_count != previous_load + stop.load_delta:
@@ -347,6 +344,13 @@ class InsertionPlanner:
             )
         ):
             return ()
+        base_projection = self._projector.project(
+            vehicle=vehicle,
+            route_stops=vehicle.route_stops,
+            current_time_s=current_time_s,
+        )
+        if base_projection is None:
+            raise ValueError("canonical vehicle route is unreachable")
         service_distance_km = (
             self._projector.current_to_node_distance_km(
                 vehicle=vehicle,
@@ -359,13 +363,6 @@ class InsertionPlanner:
             > vehicle.service_radius_km + _NUMERIC_TOLERANCE
         ):
             return ()
-        base_projection = self._projector.project(
-            vehicle=vehicle,
-            route_stops=vehicle.route_stops,
-            current_time_s=current_time_s,
-        )
-        if base_projection is None:
-            raise ValueError("canonical vehicle route is unreachable")
 
         first_insertion_index = (
             1 if vehicle.active_leg_target_stop_id is not None else 0
