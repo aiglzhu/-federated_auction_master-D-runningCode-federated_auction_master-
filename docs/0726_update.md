@@ -211,7 +211,9 @@
     `(origin_platform_id, parcel_type)`。平台之间以及 pickup/drop-off 之间不得重叠；
     每个平台拥有独立任务 ownership，并使用由 platform ID 派生的独立 RNG 选择
     active-region 集合；active-region 集合允许跨平台重叠，但任务 ID 不得重叠。
-    结果不得依赖平台、文件或记录遍历顺序。
+    support 冻结后以 `canonical_order_id capacity = 1` 的统一容量匹配同时满足全部
+    `(platform, parcel_type)` quota；不得用平台顺序贪心造成“存在全局解却报告供给
+    不足”。结果不得依赖平台、文件或记录遍历顺序。
 16. 先冻结全局 `PartitionManifest`，再 materialize parcel。pickup deadline
     仅由纯函数根据 `arrival_time_s`、`canonical_order_id`、`master_seed` 和
     `config.py` 的 fixed/uniform 规则生成；drop-off 始终为 `None`。deadline
@@ -1971,7 +1973,8 @@ python -m pytest tests/env/test_domain_and_graph.py -q
 - 使用排除 `end_ts` 的语义内容 hash 构造跨文件
   `canonical_order_id`，并在统一候选池中去重。
 - 以与遍历顺序无关的确定性 RNG，从统一候选池一次性全局无放回划分；每个平台的
-  pickup/drop-off ownership 和随机数流独立，active-region 集合独立抽取但允许重叠。
+  pickup/drop-off ownership 和随机数流独立，active-region 集合独立抽取但允许重叠；
+  用 source-capacity-one 的统一容量匹配联合满足所有平台/类型 quota。
 - 先写唯一全局 `PartitionManifest`，再由纯函数 materialize parcel 和 pickup
   deadline；drop-off 映射到目的地 Region 的 station，并携带
   `(station_id, origin_platform_id)` queue key。
@@ -1987,6 +1990,7 @@ python -m pytest tests/env/test_domain_and_graph.py -q
 - canonical ID 全局互斥；
 - 平台之间无重叠；
 - pickup/drop-off 无重叠；
+- pickup/drop-off 共享候选及跨平台稀缺候选存在全局解时不得被顺序贪心误拒绝；
 - 每个平台任务 ownership 独立，active-region 集合由独立随机流生成且允许重叠；
 - 数量与稀疏性满足配置；
 - 固定 seed manifest 相同；

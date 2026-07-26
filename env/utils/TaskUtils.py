@@ -124,6 +124,8 @@ class PartitionManifest:
             raise ValueError("manifest identity fields must be non-empty")
         if self.schema_version != _MANIFEST_SCHEMA_VERSION:
             raise ValueError("unsupported manifest schema version")
+        if self.algorithm_version != _PARTITION_ALGORITHM_VERSION:
+            raise ValueError("unsupported partition algorithm version")
         if self.master_seed < 0:
             raise ValueError("master_seed must be non-negative")
         platform_ids = tuple(
@@ -157,6 +159,16 @@ class PartitionManifest:
         source_ids = tuple(entry.canonical_order_id for entry in entries)
         if len(set(source_ids)) != len(source_ids):
             raise ValueError("manifest reuses a canonical order")
+        active_regions_by_platform = {
+            selection.platform_id: frozenset(selection.active_region_ids)
+            for selection in selections
+        }
+        if any(
+            entry.region_id
+            not in active_regions_by_platform[entry.origin_platform_id]
+            for entry in entries
+        ):
+            raise ValueError("manifest entry lies outside platform active Regions")
         object.__setattr__(self, "entries", entries)
 
     @property
@@ -369,6 +381,8 @@ def read_canonical_orders(
 
     timezone = ZoneInfo(dataset_config.timezone)
     by_canonical_id: dict[str, CanonicalOrder] = {}
+    seen_canonical_ids: set[str] = set()
+    selection_heap: list[tuple[int, str]] = []
     for path in ordered_paths:
         if not path.is_file():
             raise FileNotFoundError(f"order source does not exist: {path}")
@@ -435,9 +449,10 @@ def read_canonical_orders(
                     semantic_payload.encode("utf-8")
                 ).hexdigest()
                 canonical_order_id = f"{path.name}:{semantic_hash}"
-                if canonical_order_id in by_canonical_id:
+                if canonical_order_id in seen_canonical_ids:
                     continue
-                by_canonical_id[canonical_order_id] = CanonicalOrder(
+                seen_canonical_ids.add(canonical_order_id)
+                order = CanonicalOrder(
                     canonical_order_id=canonical_order_id,
                     source_partition=path.name,
                     raw_order_id=raw_order_id,
@@ -446,24 +461,27 @@ def read_canonical_orders(
                     pickup_location=_transform_source_point(raw_pickup),
                     dropoff_location=_transform_source_point(raw_dropoff),
                 )
+                selection_rank = _source_pool_rank(canonical_order_id)
+                if len(by_canonical_id) < dataset_config.max_source_records:
+                    by_canonical_id[canonical_order_id] = order
+                    heapq.heappush(
+                        selection_heap,
+                        (-selection_rank, canonical_order_id),
+                    )
+                elif selection_rank < -selection_heap[0][0]:
+                    _, removed_order_id = heapq.heapreplace(
+                        selection_heap,
+                        (-selection_rank, canonical_order_id),
+                    )
+                    del by_canonical_id[removed_order_id]
+                    by_canonical_id[canonical_order_id] = order
 
-    records = tuple(by_canonical_id.values())
-    if len(records) > dataset_config.max_source_records:
-        records = tuple(
-            heapq.nsmallest(
-                dataset_config.max_source_records,
-                records,
-                key=lambda item: (
-                    _stable_u64(
-                        0,
-                        "source-pool",
-                        item.canonical_order_id,
-                    ),
-                    item.canonical_order_id,
-                ),
-            )
+    return tuple(
+        sorted(
+            by_canonical_id.values(),
+            key=lambda item: item.canonical_order_id,
         )
-    return tuple(sorted(records, key=lambda item: item.canonical_order_id))
+    )
 
 
 def parse_chengdu_orders(
@@ -595,32 +613,26 @@ def build_partition_manifest(
         for parcel_type in ParcelType
     }
 
-    used_source_ids: set[str] = set()
-    selections: list[PlatformRegionSelection] = []
+    active_regions_by_platform, selected_by_bucket = _assign_globally(
+        platform_ids=ordered_platform_ids,
+        candidates_by_type=candidates_by_type,
+        dataset_config=dataset_config,
+        master_seed=master_seed,
+    )
+    selections = [
+        PlatformRegionSelection(
+            platform_id=platform_id,
+            active_region_ids=active_regions_by_platform[platform_id],
+        )
+        for platform_id in ordered_platform_ids
+    ]
     entries: list[ManifestEntry] = []
     for platform_id in ordered_platform_ids:
-        active_regions, selected_by_type = _select_platform_candidates(
-            platform_id=platform_id,
-            candidates_by_type=candidates_by_type,
-            used_source_ids=used_source_ids,
-            dataset_config=dataset_config,
-            master_seed=master_seed,
-        )
-        selections.append(
-            PlatformRegionSelection(
-                platform_id=platform_id,
-                active_region_ids=active_regions,
-            )
-        )
         for parcel_type in (ParcelType.PICKUP, ParcelType.DROPOFF):
-            for candidate in selected_by_type[parcel_type]:
-                source_id = candidate.order.canonical_order_id
-                if source_id in used_source_ids:
-                    raise RuntimeError("partition attempted to reuse a source")
-                used_source_ids.add(source_id)
+            for candidate in selected_by_bucket[(platform_id, parcel_type)]:
                 entries.append(
                     ManifestEntry(
-                        canonical_order_id=source_id,
+                        canonical_order_id=candidate.order.canonical_order_id,
                         source_partition=candidate.order.source_partition,
                         raw_order_id=candidate.order.raw_order_id,
                         origin_platform_id=platform_id,
@@ -792,30 +804,84 @@ def _locate_candidates(
     return tuple(candidates)
 
 
-def _select_platform_candidates(
+def _assign_globally(
     *,
-    platform_id: str,
+    platform_ids: tuple[str, ...],
     candidates_by_type: Mapping[ParcelType, tuple[_LocatedCandidate, ...]],
-    used_source_ids: set[str],
     dataset_config: DatasetConfig,
     master_seed: int,
 ) -> tuple[
-    tuple[str, ...],
-    Mapping[ParcelType, tuple[_LocatedCandidate, ...]],
+    Mapping[str, tuple[str, ...]],
+    Mapping[tuple[str, ParcelType], tuple[_LocatedCandidate, ...]],
 ]:
-    available = {
-        parcel_type: tuple(
-            candidate
-            for candidate in candidates_by_type[parcel_type]
-            if candidate.order.canonical_order_id not in used_source_ids
+    """Choose sparse supports, then solve one capacitated global matching."""
+    support_options = {
+        platform_id: _active_region_options(
+            platform_id=platform_id,
+            candidates_by_type=candidates_by_type,
+            dataset_config=dataset_config,
+            master_seed=master_seed,
         )
-        for parcel_type in ParcelType
+        for platform_id in platform_ids
     }
+    combinations: list[tuple[tuple[str, tuple[str, ...]], ...]] = []
+    for attempt in range(64):
+        combination = tuple(
+            (
+                platform_id,
+                support_options[platform_id][
+                    0
+                    if attempt == 0
+                    else _stable_u64(
+                        master_seed,
+                        f"support-combination-{attempt}",
+                        platform_id,
+                    )
+                    % len(support_options[platform_id])
+                ],
+            )
+            for platform_id in platform_ids
+        )
+        if combination not in combinations:
+            combinations.append(combination)
+    fallback = tuple(
+        (platform_id, support_options[platform_id][-1])
+        for platform_id in platform_ids
+    )
+    if fallback not in combinations:
+        combinations.append(fallback)
+
+    for combination in combinations:
+        active_regions_by_platform = dict(combination)
+        selected = _capacitated_global_match(
+            platform_ids=platform_ids,
+            active_regions_by_platform=active_regions_by_platform,
+            candidates_by_type=candidates_by_type,
+            dataset_config=dataset_config,
+            master_seed=master_seed,
+        )
+        if selected is not None:
+            return (
+                MappingProxyType(active_regions_by_platform),
+                MappingProxyType(selected),
+            )
+    raise ValueError(
+        "insufficient globally unique supply for all platform/type quotas"
+    )
+
+
+def _active_region_options(
+    *,
+    platform_id: str,
+    candidates_by_type: Mapping[ParcelType, tuple[_LocatedCandidate, ...]],
+    dataset_config: DatasetConfig,
+    master_seed: int,
+) -> tuple[tuple[str, ...], ...]:
     all_region_ids = tuple(
         sorted(
             {
                 candidate.region_id
-                for typed_candidates in available.values()
+                for typed_candidates in candidates_by_type.values()
                 for candidate in typed_candidates
             },
             key=_identifier_key,
@@ -829,7 +895,7 @@ def _select_platform_candidates(
         )
     combined_supply = Counter(
         candidate.region_id
-        for typed_candidates in available.values()
+        for typed_candidates in candidates_by_type.values()
         for candidate in typed_candidates
     )
     rng = np.random.default_rng(
@@ -839,20 +905,15 @@ def _select_platform_candidates(
             platform_id,
         )
     )
-    attempt_limit = max(32, len(all_region_ids) * 4)
     supports: list[tuple[str, ...]] = []
-    for _ in range(attempt_limit):
+    for _ in range(max(32, len(all_region_ids) * 2)):
         random_mass = rng.gamma(
             shape=dataset_config.sparse_sampling_concentration,
             scale=1.0,
             size=len(all_region_ids),
         )
         scored_regions = sorted(
-            zip(
-                all_region_ids,
-                random_mass,
-                strict=True,
-            ),
+            zip(all_region_ids, random_mass, strict=True),
             key=lambda item: (
                 -float(item[1]) * combined_supply[item[0]],
                 _identifier_key(item[0]),
@@ -864,7 +925,14 @@ def _select_platform_candidates(
                 key=_identifier_key,
             )
         )
-        if support not in supports:
+        if (
+            support not in supports
+            and _support_has_local_supply(
+                support=support,
+                candidates_by_type=candidates_by_type,
+                dataset_config=dataset_config,
+            )
+        ):
             supports.append(support)
     fallback = tuple(
         sorted(
@@ -878,86 +946,160 @@ def _select_platform_candidates(
             key=_identifier_key,
         )
     )
-    if fallback not in supports:
+    if (
+        fallback not in supports
+        and _support_has_local_supply(
+            support=fallback,
+            candidates_by_type=candidates_by_type,
+            dataset_config=dataset_config,
+        )
+    ):
         supports.append(fallback)
+    if not supports:
+        raise ValueError(
+            f"no active-Region support can satisfy {platform_id} quotas"
+        )
+    return tuple(supports)
 
+
+def _support_has_local_supply(
+    *,
+    support: tuple[str, ...],
+    candidates_by_type: Mapping[ParcelType, tuple[_LocatedCandidate, ...]],
+    dataset_config: DatasetConfig,
+) -> bool:
+    support_set = frozenset(support)
+    pickup_ids = {
+        candidate.order.canonical_order_id
+        for candidate in candidates_by_type[ParcelType.PICKUP]
+        if candidate.region_id in support_set
+    }
+    dropoff_ids = {
+        candidate.order.canonical_order_id
+        for candidate in candidates_by_type[ParcelType.DROPOFF]
+        if candidate.region_id in support_set
+    }
     pickup_count = dataset_config.pickup_count_per_platform
     dropoff_count = dataset_config.dropoff_count_per_platform
-    for active_regions in supports:
-        support_set = frozenset(active_regions)
-        selected_pickups = _select_candidate_subset(
-            candidates=available[ParcelType.PICKUP],
-            active_region_ids=support_set,
-            excluded_source_ids=used_source_ids,
-            requested_count=pickup_count,
-            seed=_stable_u64(
-                master_seed,
-                SeedDomain.DATASET_PICKUP.value,
-                platform_id,
-            ),
-        )
-        if len(selected_pickups) != pickup_count:
-            continue
-        pickup_source_ids = {
-            candidate.order.canonical_order_id
-            for candidate in selected_pickups
-        }
-        selected_dropoffs = _select_candidate_subset(
-            candidates=available[ParcelType.DROPOFF],
-            active_region_ids=support_set,
-            excluded_source_ids=used_source_ids | pickup_source_ids,
-            requested_count=dropoff_count,
-            seed=_stable_u64(
-                master_seed,
-                SeedDomain.DATASET_DROPOFF.value,
-                platform_id,
-            ),
-        )
-        if len(selected_dropoffs) != dropoff_count:
-            continue
-        return active_regions, MappingProxyType(
-            {
-                ParcelType.PICKUP: selected_pickups,
-                ParcelType.DROPOFF: selected_dropoffs,
-            }
-        )
-    raise ValueError(
-        f"insufficient globally unique Region supply for {platform_id}: "
-        f"pickup={pickup_count}, dropoff={dropoff_count}, "
-        f"active_regions={active_count}"
+    return (
+        len(pickup_ids) >= pickup_count
+        and len(dropoff_ids) >= dropoff_count
+        and len(pickup_ids | dropoff_ids) >= pickup_count + dropoff_count
     )
 
 
-def _select_candidate_subset(
+def _capacitated_global_match(
     *,
-    candidates: tuple[_LocatedCandidate, ...],
-    active_region_ids: frozenset[str],
-    excluded_source_ids: set[str],
-    requested_count: int,
-    seed: int,
-) -> tuple[_LocatedCandidate, ...]:
-    if requested_count == 0:
-        return ()
-    eligible = (
-        candidate
-        for candidate in candidates
-        if candidate.region_id in active_region_ids
-        and candidate.order.canonical_order_id not in excluded_source_ids
+    platform_ids: tuple[str, ...],
+    active_regions_by_platform: Mapping[str, tuple[str, ...]],
+    candidates_by_type: Mapping[ParcelType, tuple[_LocatedCandidate, ...]],
+    dataset_config: DatasetConfig,
+    master_seed: int,
+) -> dict[tuple[str, ParcelType], tuple[_LocatedCandidate, ...]] | None:
+    """Solve source-capacity-one/bucket-capacity-many matching by augmentation."""
+    buckets = tuple(
+        (platform_id, parcel_type)
+        for platform_id in platform_ids
+        for parcel_type in (ParcelType.PICKUP, ParcelType.DROPOFF)
     )
-    return tuple(
-        heapq.nsmallest(
-            requested_count,
-            eligible,
-            key=lambda candidate: (
-                _stable_u64(
-                    seed,
-                    candidate.parcel_type.value,
-                    candidate.order.canonical_order_id,
+    quotas = {
+        (
+            platform_id,
+            parcel_type,
+        ): (
+            dataset_config.pickup_count_per_platform
+            if parcel_type is ParcelType.PICKUP
+            else dataset_config.dropoff_count_per_platform
+        )
+        for platform_id, parcel_type in buckets
+    }
+    candidates_by_id = {
+        parcel_type: {
+            candidate.order.canonical_order_id: candidate
+            for candidate in candidates_by_type[parcel_type]
+        }
+        for parcel_type in ParcelType
+    }
+    adjacency: dict[tuple[str, ParcelType], tuple[str, ...]] = {}
+    for platform_id, parcel_type in buckets:
+        support = frozenset(active_regions_by_platform[platform_id])
+        domain = (
+            SeedDomain.DATASET_PICKUP.value
+            if parcel_type is ParcelType.PICKUP
+            else SeedDomain.DATASET_DROPOFF.value
+        )
+        preference_seed = _stable_u64(master_seed, domain, platform_id)
+        adjacency[(platform_id, parcel_type)] = tuple(
+            sorted(
+                (
+                    source_id
+                    for source_id, candidate in candidates_by_id[
+                        parcel_type
+                    ].items()
+                    if candidate.region_id in support
                 ),
-                candidate.order.canonical_order_id,
+                key=lambda source_id: (
+                    _stable_u64(preference_seed, parcel_type.value, source_id),
+                    source_id,
+                ),
+            )
+        )
+    if any(len(adjacency[bucket]) < quotas[bucket] for bucket in buckets):
+        return None
+
+    ordered_buckets = tuple(
+        sorted(
+            buckets,
+            key=lambda bucket: (
+                len(adjacency[bucket]) - quotas[bucket],
+                _identifier_key(bucket[0]),
+                _parcel_type_rank(bucket[1]),
             ),
         )
     )
+    assigned_ids: dict[tuple[str, ParcelType], list[str]] = {
+        bucket: [] for bucket in buckets
+    }
+    owner_by_source_id: dict[str, tuple[str, ParcelType]] = {}
+
+    def augment(
+        bucket: tuple[str, ParcelType],
+        visited_buckets: set[tuple[str, ParcelType]],
+        visited_source_ids: set[str],
+    ) -> bool:
+        if bucket in visited_buckets:
+            return False
+        visited_buckets.add(bucket)
+        for source_id in adjacency[bucket]:
+            if source_id in visited_source_ids:
+                continue
+            current_owner = owner_by_source_id.get(source_id)
+            if current_owner == bucket:
+                continue
+            visited_source_ids.add(source_id)
+            if current_owner is None or augment(
+                current_owner,
+                visited_buckets,
+                visited_source_ids,
+            ):
+                if current_owner is not None:
+                    assigned_ids[current_owner].remove(source_id)
+                assigned_ids[bucket].append(source_id)
+                owner_by_source_id[source_id] = bucket
+                return True
+        return False
+
+    for bucket in ordered_buckets:
+        while len(assigned_ids[bucket]) < quotas[bucket]:
+            if not augment(bucket, set(), set()):
+                return None
+    return {
+        bucket: tuple(
+            candidates_by_id[bucket[1]][source_id]
+            for source_id in sorted(assigned_ids[bucket])
+        )
+        for bucket in buckets
+    }
 
 
 def _generated_pickup_deadline_s(
@@ -1092,10 +1234,17 @@ def _stable_u64(seed: int, domain: str, identity: str) -> int:
     )
 
 
+def _source_pool_rank(canonical_order_id: str) -> int:
+    return int.from_bytes(
+        sha256(canonical_order_id.encode("utf-8")).digest(),
+        "big",
+    )
+
+
 def _canonical_float(value: float) -> str:
     if not isfinite(value):
         raise ValueError("coordinate must be finite")
-    return "0" if value == 0 else format(value, ".12g")
+    return value.hex()
 
 
 def _canonical_json(value: object) -> str:
@@ -1121,9 +1270,5 @@ def _parcel_type_rank(parcel_type: ParcelType) -> int:
     return 0 if parcel_type is ParcelType.PICKUP else 1
 
 
-def _parcel_arrival_key(parcel: Parcel) -> tuple[int, int, str]:
-    return (
-        parcel.arrival_time_s,
-        _parcel_type_rank(parcel.parcel_type),
-        parcel.parcel_id,
-    )
+def _parcel_arrival_key(parcel: Parcel) -> tuple[int, str]:
+    return parcel.arrival_time_s, parcel.parcel_id

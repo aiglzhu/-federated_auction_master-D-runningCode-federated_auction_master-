@@ -22,6 +22,7 @@ from env.utils.GraphUtils import Region, RegionIndex, RoadNetwork, StationIndex
 
 _TIMEZONE = ZoneInfo("Asia/Shanghai")
 _WINDOW_START_S = 7 * 60 * 60
+_PARTITION_VERSION_FOR_TEST = "global-without-replacement-v1"
 
 
 def _epoch_at(hour: int, minute: int, second: int = 0) -> int:
@@ -295,6 +296,32 @@ def test_parser_semantically_deduplicates_rows_without_using_trip_end(
     assert len({order.canonical_order_id for order in orders}) == 2
 
 
+def test_canonical_identity_preserves_full_float_precision_and_row_order(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "order_20161101"
+    start = _epoch_at(7, 0)
+    rows = [
+        _raw_row(
+            raw_id="same",
+            start_ts=start,
+            trip_end="ignored",
+            pickup=GeoPoint(longitude_deg=longitude, latitude_deg=30.0),
+            dropoff=GeoPoint(longitude_deg=104.1, latitude_deg=30.0),
+        )
+        for longitude in (104.000000000001, 104.000000000002)
+    ]
+    _write_rows(source, rows)
+    forward = parse_chengdu_orders((source,), _dataset_config())
+    _write_rows(source, list(reversed(rows)))
+    reverse = parse_chengdu_orders((source,), _dataset_config())
+
+    assert len(forward) == 2
+    assert tuple(item.canonical_order_id for item in forward) == tuple(
+        item.canonical_order_id for item in reverse
+    )
+
+
 def test_local_timezone_window_is_start_inclusive_and_end_exclusive(
     tmp_path: Path,
 ) -> None:
@@ -366,6 +393,111 @@ def test_partition_has_exact_sparse_counts_and_is_globally_without_replacement(
     assert len(assigned_ids) == 2 * (3 + 4)
     assert len(set(assigned_ids)) == len(assigned_ids)
     assert set(assigned_ids) <= all_source_ids
+
+
+def test_joint_partition_does_not_consume_dropoff_only_shared_supply(
+    tmp_path: Path,
+) -> None:
+    road, regions, stations = _road_indexes()
+    config = _dataset_config(
+        pickup_count=2,
+        dropoff_count=2,
+        active_regions=1,
+    )
+    source = tmp_path / "order_20161101"
+    valid = road.location("task-0")
+    outlier = GeoPoint(longitude_deg=0.0, latitude_deg=0.0)
+    _write_rows(
+        source,
+        [
+            _raw_row(
+                raw_id="shared",
+                start_ts=_epoch_at(7, 0, ordinal),
+                trip_end="ignored",
+                pickup=pickup,
+                dropoff=dropoff,
+            )
+            for ordinal, (pickup, dropoff) in enumerate(
+                (
+                    (valid, valid),
+                    (valid, outlier),
+                    (valid, outlier),
+                    (outlier, valid),
+                )
+            )
+        ],
+    )
+    orders = parse_chengdu_orders((source,), config)
+
+    for master_seed in range(32):
+        partition = _partitioner(
+            road=road,
+            regions=regions,
+            stations=stations,
+            dataset_config=config,
+            master_seed=master_seed,
+        ).partition(orders, platform_ids=("P1",))
+        dataset = partition.datasets["P1"]
+        assigned_ids = {
+            parcel.parcel_id
+            for parcel in (*dataset.pickup_parcels, *dataset.dropoff_parcels)
+        }
+
+        assert len(dataset.pickup_parcels) == 2
+        assert len(dataset.dropoff_parcels) == 2
+        assert len(assigned_ids) == 4
+
+
+def test_global_matching_reassigns_shared_supply_across_platforms(
+    tmp_path: Path,
+) -> None:
+    road, regions, stations = _road_indexes()
+    config = _dataset_config(
+        pickup_count=1,
+        dropoff_count=1,
+        active_regions=1,
+    )
+    source = tmp_path / "order_20161101"
+    valid = road.location("task-0")
+    outlier = GeoPoint(longitude_deg=0.0, latitude_deg=0.0)
+    _write_rows(
+        source,
+        [
+            _raw_row(
+                raw_id="global-shared",
+                start_ts=_epoch_at(7, 0, ordinal),
+                trip_end="ignored",
+                pickup=pickup,
+                dropoff=dropoff,
+            )
+            for ordinal, (pickup, dropoff) in enumerate(
+                (
+                    (valid, valid),
+                    (valid, outlier),
+                    (valid, outlier),
+                    (outlier, valid),
+                )
+            )
+        ],
+    )
+    orders = parse_chengdu_orders((source,), config)
+
+    for master_seed in range(16):
+        partition = _partitioner(
+            road=road,
+            regions=regions,
+            stations=stations,
+            dataset_config=config,
+            master_seed=master_seed,
+        ).partition(orders, platform_ids=("P2", "P1"))
+        assigned_ids = [
+            parcel.parcel_id
+            for dataset in partition.datasets.values()
+            for parcel in (*dataset.pickup_parcels, *dataset.dropoff_parcels)
+        ]
+
+        assert len(assigned_ids) == 4
+        assert len(set(assigned_ids)) == 4
 
 
 def test_file_row_platform_and_input_order_do_not_change_partition(
@@ -550,6 +682,24 @@ def test_global_manifest_round_trips_before_deadline_materialization(
         restored.entries
     )
 
+    incompatible = partition.manifest.to_jsonl().replace(
+        _PARTITION_VERSION_FOR_TEST,
+        "unsupported-version",
+        1,
+    )
+    manifest_path.write_text(incompatible, encoding="utf-8")
+    with pytest.raises(ValueError, match="algorithm version"):
+        PartitionManifest.read(manifest_path)
+
+    outside_region = partition.manifest.to_jsonl().replace(
+        '"region_id":"R',
+        '"region_id":"OUTSIDE-R',
+        1,
+    )
+    manifest_path.write_text(outside_region, encoding="utf-8")
+    with pytest.raises(ValueError, match="outside platform active"):
+        PartitionManifest.read(manifest_path)
+
 
 def test_arrival_stream_releases_boundary_once_and_rejects_time_regression() -> None:
     point = GeoPoint(longitude_deg=104.0, latitude_deg=30.0)
@@ -562,6 +712,18 @@ def test_arrival_stream_releases_boundary_once_and_rejects_time_regression() -> 
             location=point,
             region_id="R1",
             arrival_time_s=20,
+            deadline_s=None,
+            fare_amount=0.0,
+            dispatch_station_id="S1",
+        ),
+        Parcel(
+            parcel_id="boundary-0-dropoff",
+            parcel_type=ParcelType.DROPOFF,
+            origin_platform_id="P1",
+            road_node_id="n1",
+            location=point,
+            region_id="R1",
+            arrival_time_s=10,
             deadline_s=None,
             fare_amount=0.0,
             dispatch_station_id="S1",
@@ -595,7 +757,7 @@ def test_arrival_stream_releases_boundary_once_and_rejects_time_regression() -> 
 
     assert tuple(
         parcel.parcel_id for parcel in stream.release_through(10)
-    ) == ("boundary-a", "boundary-b")
+    ) == ("boundary-0-dropoff", "boundary-a", "boundary-b")
     assert stream.release_through(10) == ()
     assert stream.release_through(19) == ()
     assert tuple(
