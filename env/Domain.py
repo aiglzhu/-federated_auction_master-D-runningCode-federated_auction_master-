@@ -1,0 +1,1034 @@
+"""Immutable domain records and algorithm boundaries for the simulator.
+
+This module intentionally contains no graph, matching, auction, privacy, or
+tensor implementation. It is the dependency-light contract shared by those
+components.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Hashable, Iterable
+from dataclasses import dataclass, field
+from enum import Enum, IntEnum
+from math import isfinite
+from types import MappingProxyType
+from typing import Mapping, Protocol
+
+
+class ParcelType(str, Enum):
+    PICKUP = "pickup"
+    DROPOFF = "dropoff"
+
+
+class ParcelStatus(str, Enum):
+    FUTURE = "future"
+    WAITING = "waiting"
+    PUBLIC_THIS_STEP = "public_this_step"
+    LOCAL_ASSIGNED = "local_assigned"
+    CROSS_ASSIGNED = "cross_assigned"
+    COLLECTED = "collected"
+    UNLOADED = "unloaded"
+    STATION_QUEUED = "station_queued"
+    ONBOARD = "onboard"
+    DELIVERED = "delivered"
+    EXPIRED = "expired"
+
+
+class VehicleStatus(str, Enum):
+    IDLE = "idle"
+    EN_ROUTE = "en_route"
+    RETURNING = "returning"
+
+
+class StopType(str, Enum):
+    PICKUP = "pickup"
+    DROPOFF = "dropoff"
+    STATION_RETURN = "station_return"
+
+
+class ParcelAction(IntEnum):
+    LOCAL = 0
+    WAIT = 1
+    RELEASE = 2
+
+
+class DecisionOutcomeCode(str, Enum):
+    LOCAL_COMMITTED = "local_committed"
+    CROSS_COMMITTED = "cross_committed"
+    WAIT_CONTINUES = "wait_continues"
+    NO_VALID_BIDDER = "no_valid_bidder"
+    PRIVACY_ENCODING_FAILED = "privacy_encoding_failed"
+    LOCAL_RESOURCE_CONFLICT = "local_resource_conflict"
+    EXPIRED = "expired"
+    TERMINAL_UNSERVED = "terminal_unserved"
+
+
+class InvalidLifecycleTransition(ValueError):
+    """Raised when a parcel transition violates its type-specific state graph."""
+
+
+_PICKUP_STATUSES = frozenset(
+    {
+        ParcelStatus.FUTURE,
+        ParcelStatus.WAITING,
+        ParcelStatus.PUBLIC_THIS_STEP,
+        ParcelStatus.LOCAL_ASSIGNED,
+        ParcelStatus.CROSS_ASSIGNED,
+        ParcelStatus.COLLECTED,
+        ParcelStatus.UNLOADED,
+        ParcelStatus.EXPIRED,
+    }
+)
+_DROPOFF_STATUSES = frozenset(
+    {
+        ParcelStatus.FUTURE,
+        ParcelStatus.STATION_QUEUED,
+        ParcelStatus.ONBOARD,
+        ParcelStatus.DELIVERED,
+    }
+)
+_ALLOWED_LIFECYCLE_TRANSITIONS = frozenset(
+    {
+        (ParcelType.PICKUP, ParcelStatus.FUTURE, ParcelStatus.WAITING),
+        (
+            ParcelType.PICKUP,
+            ParcelStatus.WAITING,
+            ParcelStatus.LOCAL_ASSIGNED,
+        ),
+        (
+            ParcelType.PICKUP,
+            ParcelStatus.WAITING,
+            ParcelStatus.PUBLIC_THIS_STEP,
+        ),
+        (
+            ParcelType.PICKUP,
+            ParcelStatus.PUBLIC_THIS_STEP,
+            ParcelStatus.WAITING,
+        ),
+        (
+            ParcelType.PICKUP,
+            ParcelStatus.PUBLIC_THIS_STEP,
+            ParcelStatus.CROSS_ASSIGNED,
+        ),
+        (
+            ParcelType.PICKUP,
+            ParcelStatus.LOCAL_ASSIGNED,
+            ParcelStatus.COLLECTED,
+        ),
+        (
+            ParcelType.PICKUP,
+            ParcelStatus.CROSS_ASSIGNED,
+            ParcelStatus.COLLECTED,
+        ),
+        (ParcelType.PICKUP, ParcelStatus.COLLECTED, ParcelStatus.UNLOADED),
+        (ParcelType.PICKUP, ParcelStatus.WAITING, ParcelStatus.EXPIRED),
+        (
+            ParcelType.DROPOFF,
+            ParcelStatus.FUTURE,
+            ParcelStatus.STATION_QUEUED,
+        ),
+        (
+            ParcelType.DROPOFF,
+            ParcelStatus.STATION_QUEUED,
+            ParcelStatus.ONBOARD,
+        ),
+        (ParcelType.DROPOFF, ParcelStatus.ONBOARD, ParcelStatus.DELIVERED),
+    }
+)
+
+
+def validate_lifecycle_transition(
+    parcel_type: ParcelType,
+    from_status: ParcelStatus,
+    to_status: ParcelStatus,
+) -> None:
+    transition = (parcel_type, from_status, to_status)
+    if transition not in _ALLOWED_LIFECYCLE_TRANSITIONS:
+        raise InvalidLifecycleTransition(
+            f"invalid {parcel_type.value} transition: "
+            f"{from_status.value} -> {to_status.value}"
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DecisionFrameRef:
+    environment_id: str
+    episode_id: str
+    decision_frame_id: str
+    current_time_s: int
+
+    def __post_init__(self) -> None:
+        _require_ids(
+            environment_id=self.environment_id,
+            episode_id=self.episode_id,
+            decision_frame_id=self.decision_frame_id,
+        )
+        _require_nonnegative_int("current_time_s", self.current_time_s)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class GeoPoint:
+    longitude_deg: float
+    latitude_deg: float
+
+    def __post_init__(self) -> None:
+        _require_finite("longitude_deg", self.longitude_deg)
+        _require_finite("latitude_deg", self.latitude_deg)
+        if not -180 <= self.longitude_deg <= 180:
+            raise ValueError("longitude_deg must be in [-180, 180]")
+        if not -90 <= self.latitude_deg <= 90:
+            raise ValueError("latitude_deg must be in [-90, 90]")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Parcel:
+    parcel_id: str
+    parcel_type: ParcelType
+    origin_platform_id: str
+    road_node_id: str
+    location: GeoPoint
+    region_id: str
+    arrival_time_s: int
+    deadline_s: int | None
+    fare_amount: float
+    dispatch_station_id: str | None
+    capacity_units: int = 1
+
+    def __post_init__(self) -> None:
+        _require_ids(
+            parcel_id=self.parcel_id,
+            origin_platform_id=self.origin_platform_id,
+            road_node_id=self.road_node_id,
+            region_id=self.region_id,
+        )
+        _require_nonnegative_int("arrival_time_s", self.arrival_time_s)
+        _require_nonnegative_finite("fare_amount", self.fare_amount)
+        _require_positive_int("capacity_units", self.capacity_units)
+        if self.parcel_type is ParcelType.PICKUP:
+            if self.deadline_s is None or self.deadline_s < self.arrival_time_s:
+                raise ValueError("pickup deadline must be at or after arrival")
+            if self.dispatch_station_id is not None:
+                raise ValueError("pickup cannot have a dispatch station")
+        else:
+            if self.deadline_s is not None:
+                raise ValueError("drop-off deadline must be None")
+            _require_id("dispatch_station_id", self.dispatch_station_id)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ParcelLifecycle:
+    parcel_id: str
+    parcel_type: ParcelType
+    origin_platform_id: str
+    status: ParcelStatus
+    serving_platform_id: str | None
+    vehicle_id: str | None
+    last_transition_time_s: int
+
+    def __post_init__(self) -> None:
+        _require_ids(
+            parcel_id=self.parcel_id,
+            origin_platform_id=self.origin_platform_id,
+        )
+        _require_nonnegative_int(
+            "last_transition_time_s", self.last_transition_time_s
+        )
+        allowed_statuses = (
+            _PICKUP_STATUSES
+            if self.parcel_type is ParcelType.PICKUP
+            else _DROPOFF_STATUSES
+        )
+        if self.status not in allowed_statuses:
+            raise ValueError(
+                f"{self.status.value} is invalid for {self.parcel_type.value}"
+            )
+        unassigned_statuses = {
+            ParcelStatus.FUTURE,
+            ParcelStatus.WAITING,
+            ParcelStatus.PUBLIC_THIS_STEP,
+            ParcelStatus.EXPIRED,
+            ParcelStatus.STATION_QUEUED,
+        }
+        if self.status in unassigned_statuses:
+            if self.serving_platform_id is not None or self.vehicle_id is not None:
+                raise ValueError("unassigned parcel cannot name a server or vehicle")
+            return
+        _require_ids(
+            serving_platform_id=self.serving_platform_id,
+            vehicle_id=self.vehicle_id,
+        )
+        if self.status is ParcelStatus.LOCAL_ASSIGNED:
+            if self.serving_platform_id != self.origin_platform_id:
+                raise ValueError("local assignment must be served by origin")
+        elif self.status is ParcelStatus.CROSS_ASSIGNED:
+            if self.serving_platform_id == self.origin_platform_id:
+                raise ValueError("cross assignment must use a non-origin platform")
+        elif self.parcel_type is ParcelType.DROPOFF:
+            if self.serving_platform_id != self.origin_platform_id:
+                raise ValueError("drop-off must be handled by its origin platform")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Station:
+    station_id: str
+    region_id: str
+    road_node_id: str
+    location: GeoPoint
+
+    def __post_init__(self) -> None:
+        _require_ids(
+            station_id=self.station_id,
+            region_id=self.region_id,
+            road_node_id=self.road_node_id,
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Vehicle:
+    vehicle_id: str
+    platform_id: str
+    initial_road_node_id: str
+    initial_location: GeoPoint
+    max_capacity: int
+    speed_km_per_s: float
+    service_radius_km: float
+
+    def __post_init__(self) -> None:
+        _require_ids(
+            vehicle_id=self.vehicle_id,
+            platform_id=self.platform_id,
+            initial_road_node_id=self.initial_road_node_id,
+        )
+        _require_positive_int("max_capacity", self.max_capacity)
+        _require_positive_finite("speed_km_per_s", self.speed_km_per_s)
+        _require_positive_finite("service_radius_km", self.service_radius_km)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RouteStop:
+    stop_id: str
+    stop_type: StopType
+    road_node_id: str
+    parcel_id: str | None
+    station_id: str | None
+    deadline_s: int | None
+    load_delta: int
+
+    def __post_init__(self) -> None:
+        _require_ids(stop_id=self.stop_id, road_node_id=self.road_node_id)
+        if self.stop_type is StopType.PICKUP:
+            _require_id("parcel_id", self.parcel_id)
+            if self.station_id is not None or self.deadline_s is None:
+                raise ValueError("pickup stop requires parcel/deadline only")
+            _require_nonnegative_int("deadline_s", self.deadline_s)
+            if self.load_delta <= 0:
+                raise ValueError("pickup stop must increase load")
+        elif self.stop_type is StopType.DROPOFF:
+            _require_id("parcel_id", self.parcel_id)
+            if self.station_id is not None or self.deadline_s is not None:
+                raise ValueError("drop-off stop requires only a parcel reference")
+            if self.load_delta >= 0:
+                raise ValueError("drop-off stop must decrease load")
+        else:
+            _require_id("station_id", self.station_id)
+            if self.parcel_id is not None or self.deadline_s is not None:
+                raise ValueError("station return cannot reference a parcel/deadline")
+            if self.load_delta != 0:
+                raise ValueError("station return load is resolved atomically")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class VehicleSnapshot:
+    vehicle_id: str
+    platform_id: str
+    current_road_node_id: str
+    current_location: GeoPoint
+    status: VehicleStatus
+    max_capacity: int
+    load_count: int
+    route_version: int
+    route_stops: tuple[RouteStop, ...]
+    onboard_parcel_ids: tuple[str, ...]
+    active_leg_target_stop_id: str | None
+
+    def __post_init__(self) -> None:
+        _require_ids(
+            vehicle_id=self.vehicle_id,
+            platform_id=self.platform_id,
+            current_road_node_id=self.current_road_node_id,
+        )
+        _freeze_tuple_field(self, "route_stops")
+        _freeze_tuple_field(self, "onboard_parcel_ids")
+        _require_positive_int("max_capacity", self.max_capacity)
+        _require_nonnegative_int("load_count", self.load_count)
+        _require_nonnegative_int("route_version", self.route_version)
+        if self.load_count > self.max_capacity:
+            raise ValueError("vehicle load exceeds capacity")
+        _require_unique("route stop", (stop.stop_id for stop in self.route_stops))
+        _require_unique("onboard parcel", self.onboard_parcel_ids)
+        if self.active_leg_target_stop_id is not None:
+            _require_id(
+                "active_leg_target_stop_id", self.active_leg_target_stop_id
+            )
+            if self.active_leg_target_stop_id not in {
+                stop.stop_id for stop in self.route_stops
+            }:
+                raise ValueError("active-leg target is absent from route")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class StationQueueSnapshot:
+    station_id: str
+    queued_dropoff_count: int
+
+    def __post_init__(self) -> None:
+        _require_id("station_id", self.station_id)
+        _require_nonnegative_int(
+            "queued_dropoff_count", self.queued_dropoff_count
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ParcelDecisionObservation:
+    parcel_id: str
+    origin_platform_id: str
+    road_node_id: str
+    location: GeoPoint
+    region_id: str
+    arrival_time_s: int
+    deadline_s: int
+    fare_amount: float
+    status: ParcelStatus
+
+    def __post_init__(self) -> None:
+        _require_ids(
+            parcel_id=self.parcel_id,
+            origin_platform_id=self.origin_platform_id,
+            road_node_id=self.road_node_id,
+            region_id=self.region_id,
+        )
+        _require_nonnegative_int("arrival_time_s", self.arrival_time_s)
+        _require_nonnegative_int("deadline_s", self.deadline_s)
+        if self.deadline_s < self.arrival_time_s:
+            raise ValueError("pickup deadline precedes arrival")
+        _require_nonnegative_finite("fare_amount", self.fare_amount)
+        if self.status is not ParcelStatus.WAITING:
+            raise ValueError("decision observation must describe a waiting pickup")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PlatformObservation:
+    frame: DecisionFrameRef
+    platform_id: str
+    waiting_pickups: tuple[ParcelDecisionObservation, ...]
+    vehicles: tuple[VehicleSnapshot, ...]
+    station_queues: tuple[StationQueueSnapshot, ...]
+
+    def __post_init__(self) -> None:
+        _require_id("platform_id", self.platform_id)
+        for name in ("waiting_pickups", "vehicles", "station_queues"):
+            _freeze_tuple_field(self, name)
+        if any(
+            pickup.origin_platform_id != self.platform_id
+            for pickup in self.waiting_pickups
+        ):
+            raise ValueError("observation contains another platform's pickup")
+        if any(vehicle.platform_id != self.platform_id for vehicle in self.vehicles):
+            raise ValueError("observation contains another platform's vehicle")
+        _require_unique(
+            "waiting pickup", (item.parcel_id for item in self.waiting_pickups)
+        )
+        _require_unique("vehicle", (item.vehicle_id for item in self.vehicles))
+        _require_unique(
+            "station queue", (item.station_id for item in self.station_queues)
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OwnReleaseHistorySnapshot:
+    platform_id: str
+    schema_version: int
+    normalized_features: tuple[float, ...]
+
+    def __post_init__(self) -> None:
+        _require_id("platform_id", self.platform_id)
+        _require_positive_int("schema_version", self.schema_version)
+        _freeze_tuple_field(self, "normalized_features")
+        for value in self.normalized_features:
+            _require_finite("normalized release-history feature", value)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FrozenFederatedEmbedding:
+    federated_round_id: int
+    federated_model_version: int
+    values: tuple[float, ...]
+
+    def __post_init__(self) -> None:
+        _require_nonnegative_int("federated_round_id", self.federated_round_id)
+        _require_nonnegative_int(
+            "federated_model_version", self.federated_model_version
+        )
+        _freeze_tuple_field(self, "values")
+        if not self.values:
+            raise ValueError("federated embedding cannot be empty")
+        for value in self.values:
+            _require_finite("federated embedding value", value)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PolicyDecisionContext:
+    raw_environment_observation: PlatformObservation
+    own_release_history: OwnReleaseHistorySnapshot
+    federated_embedding: FrozenFederatedEmbedding
+
+    def __post_init__(self) -> None:
+        if (
+            self.raw_environment_observation.platform_id
+            != self.own_release_history.platform_id
+        ):
+            raise ValueError("policy context mixes platform identities")
+
+    @property
+    def platform_id(self) -> str:
+        return self.raw_environment_observation.platform_id
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ParcelDecision:
+    parcel_id: str
+    action: ParcelAction
+
+    def __post_init__(self) -> None:
+        _require_id("parcel_id", self.parcel_id)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PlatformActionBatch:
+    frame: DecisionFrameRef
+    platform_id: str
+    decisions: tuple[ParcelDecision, ...]
+
+    def __post_init__(self) -> None:
+        _require_id("platform_id", self.platform_id)
+        _freeze_tuple_field(self, "decisions")
+        _require_unique("parcel decision", (item.parcel_id for item in self.decisions))
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PlatformPlanningSnapshot:
+    frame: DecisionFrameRef
+    platform_id: str
+    vehicles: tuple[VehicleSnapshot, ...]
+
+    def __post_init__(self) -> None:
+        _require_id("platform_id", self.platform_id)
+        _freeze_tuple_field(self, "vehicles")
+        if any(vehicle.platform_id != self.platform_id for vehicle in self.vehicles):
+            raise ValueError("planning snapshot mixes platform vehicles")
+        _require_unique("vehicle", (item.vehicle_id for item in self.vehicles))
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PlatformLocalActionView:
+    frame: DecisionFrameRef
+    platform_id: str
+    local_parcel_ids: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        _require_id("platform_id", self.platform_id)
+        _freeze_tuple_field(self, "local_parcel_ids")
+        for parcel_id in self.local_parcel_ids:
+            _require_id("local parcel ID", parcel_id)
+        _require_unique("local parcel", self.local_parcel_ids)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OwnReleaseTruthView:
+    frame: DecisionFrameRef
+    platform_id: str
+    parcels: tuple[Parcel, ...]
+
+    def __post_init__(self) -> None:
+        _require_id("platform_id", self.platform_id)
+        _freeze_tuple_field(self, "parcels")
+        if any(
+            parcel.parcel_type is not ParcelType.PICKUP
+            or parcel.origin_platform_id != self.platform_id
+            for parcel in self.parcels
+        ):
+            raise ValueError("release view must contain only own pickup parcels")
+        _require_unique("release parcel", (item.parcel_id for item in self.parcels))
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RouteInsertionOption:
+    parcel_id: str
+    vehicle_id: str
+    insertion_index: int
+    extra_distance_km: float
+    projected_pickup_time_s: int
+    base_route_version: int
+    proposed_route_stops: tuple[RouteStop, ...]
+    projected_arrival_times_s: tuple[int, ...]
+    projected_load_counts: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        _require_ids(parcel_id=self.parcel_id, vehicle_id=self.vehicle_id)
+        _require_nonnegative_int("insertion_index", self.insertion_index)
+        _require_nonnegative_finite("extra_distance_km", self.extra_distance_km)
+        _require_nonnegative_int(
+            "projected_pickup_time_s", self.projected_pickup_time_s
+        )
+        _require_nonnegative_int("base_route_version", self.base_route_version)
+        for name in (
+            "proposed_route_stops",
+            "projected_arrival_times_s",
+            "projected_load_counts",
+        ):
+            _freeze_tuple_field(self, name)
+        route_length = len(self.proposed_route_stops)
+        if route_length == 0 or self.insertion_index >= route_length:
+            raise ValueError("insertion index is outside proposed route")
+        if (
+            len(self.projected_arrival_times_s) != route_length
+            or len(self.projected_load_counts) != route_length
+        ):
+            raise ValueError("route evidence lengths do not match proposed route")
+        _require_unique(
+            "proposed route stop",
+            (item.stop_id for item in self.proposed_route_stops),
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LocalAssignmentProposal:
+    proposal_token: str
+    frame: DecisionFrameRef
+    platform_id: str
+    parcel_id: str
+    vehicle_id: str
+    insertion: RouteInsertionOption
+
+    def __post_init__(self) -> None:
+        _require_ids(
+            proposal_token=self.proposal_token,
+            platform_id=self.platform_id,
+            parcel_id=self.parcel_id,
+            vehicle_id=self.vehicle_id,
+        )
+        if (
+            self.insertion.parcel_id != self.parcel_id
+            or self.insertion.vehicle_id != self.vehicle_id
+        ):
+            raise ValueError("proposal and insertion identities differ")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PublicParcelDescriptor:
+    parcel_token: str
+    obfuscated_region_id: str
+    fare_amount: float
+    decision_frame_id: str
+
+    def __post_init__(self) -> None:
+        _require_ids(
+            parcel_token=self.parcel_token,
+            obfuscated_region_id=self.obfuscated_region_id,
+            decision_frame_id=self.decision_frame_id,
+        )
+        _require_nonnegative_finite("fare_amount", self.fare_amount)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OpaqueAuctionLot:
+    parcel_token: str
+    fare_amount: float
+    decision_frame_id: str
+
+    def __post_init__(self) -> None:
+        _require_ids(
+            parcel_token=self.parcel_token,
+            decision_frame_id=self.decision_frame_id,
+        )
+        _require_nonnegative_finite("fare_amount", self.fare_amount)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SealedBidIntent:
+    intent_token: str
+    parcel_token: str
+    bidder_platform_id: str
+    noisy_potential_component: float
+    noisy_beta: float
+    privacy_query_id: str
+    decision_frame_id: str
+
+    def __post_init__(self) -> None:
+        _require_ids(
+            intent_token=self.intent_token,
+            parcel_token=self.parcel_token,
+            bidder_platform_id=self.bidder_platform_id,
+            privacy_query_id=self.privacy_query_id,
+            decision_frame_id=self.decision_frame_id,
+        )
+        _require_finite(
+            "noisy_potential_component", self.noisy_potential_component
+        )
+        _require_finite("noisy_beta", self.noisy_beta)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CandidatePrivateReceipt:
+    intent_token: str
+    bidder_platform_id: str
+    true_potential_component: float = field(repr=False)
+    true_beta: float = field(repr=False)
+    private_candidate_vehicle_ids: tuple[str, ...] = field(repr=False)
+
+    def __post_init__(self) -> None:
+        _require_ids(
+            intent_token=self.intent_token,
+            bidder_platform_id=self.bidder_platform_id,
+        )
+        _require_probability(
+            "true_potential_component", self.true_potential_component
+        )
+        _require_probability("true_beta", self.true_beta)
+        _freeze_tuple_field(self, "private_candidate_vehicle_ids")
+        if not self.private_candidate_vehicle_ids:
+            raise ValueError("private receipt requires at least one candidate EV")
+        for vehicle_id in self.private_candidate_vehicle_ids:
+            _require_id("private candidate vehicle ID", vehicle_id)
+        _require_unique(
+            "private candidate vehicle", self.private_candidate_vehicle_ids
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CandidateIntentBundle:
+    server_payload: SealedBidIntent
+    private_receipt: CandidatePrivateReceipt = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if (
+            self.server_payload.intent_token != self.private_receipt.intent_token
+            or self.server_payload.bidder_platform_id
+            != self.private_receipt.bidder_platform_id
+        ):
+            raise ValueError("server payload and private receipt identities differ")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class VerifiedSealedIntent:
+    server_payload: SealedBidIntent
+    opaque_eligibility_token: str
+
+    def __post_init__(self) -> None:
+        _require_id("opaque_eligibility_token", self.opaque_eligibility_token)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ServingQualitySnapshot:
+    ledger_version: int
+    scores_by_platform_id: Mapping[str, float]
+
+    def __post_init__(self) -> None:
+        _require_nonnegative_int("ledger_version", self.ledger_version)
+        scores = dict(self.scores_by_platform_id)
+        for platform_id, score in scores.items():
+            _require_id("serving quality platform ID", platform_id)
+            _require_probability("serving quality score", score)
+        object.__setattr__(
+            self,
+            "scores_by_platform_id",
+            MappingProxyType(scores),
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SanitizedPublicSnapshot:
+    frame: DecisionFrameRef
+    descriptors: tuple[PublicParcelDescriptor, ...]
+
+    def __post_init__(self) -> None:
+        _freeze_tuple_field(self, "descriptors")
+        if any(
+            item.decision_frame_id != self.frame.decision_frame_id
+            for item in self.descriptors
+        ):
+            raise ValueError("public descriptor belongs to another frame")
+        _require_unique(
+            "public parcel token", (item.parcel_token for item in self.descriptors)
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OpaqueAuctionAward:
+    parcel_token: str
+    winner_intent_token: str
+    winner_platform_id: str
+    noisy_payment_amount: float
+    valid_bidder_count: int
+    decision_frame_id: str
+
+    def __post_init__(self) -> None:
+        _require_ids(
+            parcel_token=self.parcel_token,
+            winner_intent_token=self.winner_intent_token,
+            winner_platform_id=self.winner_platform_id,
+            decision_frame_id=self.decision_frame_id,
+        )
+        _require_finite("noisy_payment_amount", self.noisy_payment_amount)
+        _require_positive_int("valid_bidder_count", self.valid_bidder_count)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Assignment:
+    assignment_id: str
+    parcel_id: str
+    origin_platform_id: str
+    serving_platform_id: str
+    vehicle_id: str
+    committed_time_s: int
+
+    def __post_init__(self) -> None:
+        _require_ids(
+            assignment_id=self.assignment_id,
+            parcel_id=self.parcel_id,
+            origin_platform_id=self.origin_platform_id,
+            serving_platform_id=self.serving_platform_id,
+            vehicle_id=self.vehicle_id,
+        )
+        _require_nonnegative_int("committed_time_s", self.committed_time_s)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DecisionOutcome:
+    parcel_id: str
+    origin_platform_id: str
+    action: ParcelAction
+    outcome_code: DecisionOutcomeCode
+    reward_amount: float
+    done: bool
+
+    def __post_init__(self) -> None:
+        _require_ids(
+            parcel_id=self.parcel_id,
+            origin_platform_id=self.origin_platform_id,
+        )
+        _require_finite("reward_amount", self.reward_amount)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PlatformLedgerDelta:
+    platform_id: str
+    local_utility_amount: float = 0.0
+    origin_cross_utility_amount: float = 0.0
+    serving_cross_utility_amount: float = 0.0
+    dropoff_operational_utility_amount: float = 0.0
+    expiry_penalty_amount: float = 0.0
+    conflict_penalty_amount: float = 0.0
+    terminal_unserved_penalty_amount: float = 0.0
+
+    def __post_init__(self) -> None:
+        _require_id("platform_id", self.platform_id)
+        for name in (
+            "local_utility_amount",
+            "origin_cross_utility_amount",
+            "serving_cross_utility_amount",
+            "dropoff_operational_utility_amount",
+            "expiry_penalty_amount",
+            "conflict_penalty_amount",
+            "terminal_unserved_penalty_amount",
+        ):
+            _require_finite(name, getattr(self, name))
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SettlementLedger:
+    frame: DecisionFrameRef
+    entries: tuple[PlatformLedgerDelta, ...]
+
+    def __post_init__(self) -> None:
+        _freeze_tuple_field(self, "entries")
+        _require_unique("ledger platform", (item.platform_id for item in self.entries))
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ParcelLifecycleEvent:
+    parcel_id: str
+    parcel_type: ParcelType
+    from_status: ParcelStatus
+    to_status: ParcelStatus
+    event_time_s: int
+    origin_platform_id: str
+    serving_platform_id: str | None
+    vehicle_id: str | None
+
+    def __post_init__(self) -> None:
+        _require_ids(
+            parcel_id=self.parcel_id,
+            origin_platform_id=self.origin_platform_id,
+        )
+        _require_nonnegative_int("event_time_s", self.event_time_s)
+        validate_lifecycle_transition(
+            self.parcel_type,
+            self.from_status,
+            self.to_status,
+        )
+        if (self.serving_platform_id is None) != (self.vehicle_id is None):
+            raise ValueError("event serving platform and vehicle must appear together")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class JointStepResult:
+    frame: DecisionFrameRef
+    next_platform_observations: Mapping[str, PlatformObservation]
+    assignments: tuple[Assignment, ...]
+    decision_outcomes: tuple[DecisionOutcome, ...]
+    lifecycle_events: tuple[ParcelLifecycleEvent, ...]
+    boundary_events: tuple[ParcelLifecycleEvent, ...]
+    ledger: SettlementLedger
+    done: bool
+
+    def __post_init__(self) -> None:
+        observations = dict(self.next_platform_observations)
+        for platform_id, observation in observations.items():
+            _require_id("observation platform ID", platform_id)
+            if observation.platform_id != platform_id:
+                raise ValueError("observation key and platform identity differ")
+        object.__setattr__(
+            self,
+            "next_platform_observations",
+            MappingProxyType(observations),
+        )
+        for name in (
+            "assignments",
+            "decision_outcomes",
+            "lifecycle_events",
+            "boundary_events",
+        ):
+            _freeze_tuple_field(self, name)
+        _require_unique(
+            "assignment", (item.assignment_id for item in self.assignments)
+        )
+        _require_unique(
+            "decision outcome",
+            (
+                (item.origin_platform_id, item.parcel_id)
+                for item in self.decision_outcomes
+            ),
+        )
+
+
+class ParcelDecisionPolicy(Protocol):
+    platform_id: str
+
+    def decide(self, context: PolicyDecisionContext) -> PlatformActionBatch: ...
+
+
+class RoutePlanningService(Protocol):
+    platform_id: str
+
+    def feasible_insertions(
+        self,
+        parcel: ParcelDecisionObservation,
+        own_planning_state: PlatformPlanningSnapshot,
+    ) -> tuple[RouteInsertionOption, ...]: ...
+
+
+class LocalMatcher(Protocol):
+    platform_id: str
+
+    def plan(
+        self,
+        local_actions: PlatformLocalActionView,
+        own_shadow_state: PlatformPlanningSnapshot,
+        planning: RoutePlanningService,
+    ) -> tuple[LocalAssignmentProposal, ...]: ...
+
+
+class ReleaseSanitizer(Protocol):
+    platform_id: str
+
+    def sanitize(
+        self,
+        own_release_view: OwnReleaseTruthView,
+    ) -> tuple[PublicParcelDescriptor, ...]: ...
+
+
+class CrossBidder(Protocol):
+    platform_id: str
+
+    def build_intents(
+        self,
+        public_snapshot: SanitizedPublicSnapshot,
+        own_planning_state: PlatformPlanningSnapshot,
+    ) -> tuple[CandidateIntentBundle, ...]: ...
+
+
+class Auctioneer(Protocol):
+    def settle(
+        self,
+        lots: tuple[OpaqueAuctionLot, ...],
+        verified_opaque_intents: tuple[VerifiedSealedIntent, ...],
+        serving_quality: ServingQualitySnapshot,
+    ) -> tuple[OpaqueAuctionAward, ...]: ...
+
+
+def _freeze_tuple_field(instance: object, field_name: str) -> None:
+    value = getattr(instance, field_name)
+    if not isinstance(value, tuple):
+        object.__setattr__(instance, field_name, tuple(value))
+
+
+def _require_ids(**values: str | None) -> None:
+    for name, value in values.items():
+        _require_id(name, value)
+
+
+def _require_id(name: str, value: str | None) -> None:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{name} must be a non-empty string")
+
+
+def _require_unique(name: str, values: Iterable[Hashable]) -> None:
+    seen: set[Hashable] = set()
+    for value in values:
+        if value in seen:
+            raise ValueError(f"duplicate {name}: {value}")
+        seen.add(value)
+
+
+def _require_finite(name: str, value: float) -> None:
+    if not isfinite(float(value)):
+        raise ValueError(f"{name} must be finite")
+
+
+def _require_nonnegative_finite(name: str, value: float) -> None:
+    _require_finite(name, value)
+    if value < 0:
+        raise ValueError(f"{name} must be non-negative")
+
+
+def _require_positive_finite(name: str, value: float) -> None:
+    _require_finite(name, value)
+    if value <= 0:
+        raise ValueError(f"{name} must be positive")
+
+
+def _require_probability(name: str, value: float) -> None:
+    _require_finite(name, value)
+    if not 0 <= value <= 1:
+        raise ValueError(f"{name} must be in [0, 1]")
+
+
+def _require_nonnegative_int(name: str, value: int) -> None:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+
+
+def _require_positive_int(name: str, value: int) -> None:
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
