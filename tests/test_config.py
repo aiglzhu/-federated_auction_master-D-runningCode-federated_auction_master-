@@ -1,0 +1,226 @@
+from __future__ import annotations
+
+from dataclasses import FrozenInstanceError, fields, replace
+import json
+from pathlib import Path
+
+import pytest
+
+from config import (
+    AuctionConfig,
+    DatasetConfig,
+    DDQNConfig,
+    EVConfig,
+    ExperimentConfig,
+    FederatedConfig,
+    GraphConfig,
+    ParcelConfig,
+    PathConfig,
+    PrivacyConfig,
+    ProgressConfig,
+    RegionConfig,
+    RewardConfig,
+    RoutingConfig,
+    SeedDomain,
+    SimulationConfig,
+    StationConfig,
+    TrainingConfig,
+)
+
+
+def test_default_config_is_valid_frozen_and_complete() -> None:
+    config = ExperimentConfig()
+
+    config.validate()
+
+    assert config.platform_ids == ("P1", "P2", "P3", "P4")
+    assert config.federated.participant_platform_ids == config.platform_ids
+    assert config.parcel.pickup_deadline_policy == "fixed"
+    assert config.parcel.pickup_deadline_min_s == 900
+    assert config.parcel.pickup_deadline_max_s == 900
+    assert config.regions.generation_method == "precomputed"
+    assert config.stations.generation_method == "precomputed_region_centers"
+    assert (
+        config.simulation.end_time_s
+        >= config.dataset.pickup_window_start_s
+        + config.dataset.pickup_window_duration_s
+        + config.parcel.pickup_deadline_max_s
+    )
+    with pytest.raises(FrozenInstanceError):
+        config.master_seed = 1  # type: ignore[misc]
+
+    assert "dropoff_deadline_s" not in {item.name for item in fields(ParcelConfig)}
+    assert not hasattr(config.privacy, "max_travel_speed_km_per_s")
+
+
+@pytest.mark.parametrize(
+    "invalid_config",
+    (
+        replace(ExperimentConfig(), graph=GraphConfig(shortest_path_cache_size=0)),
+        replace(ExperimentConfig(), regions=RegionConfig(region_count=0)),
+        replace(ExperimentConfig(), stations=StationConfig(station_count=0)),
+        replace(ExperimentConfig(), dataset=DatasetConfig(pickup_count_per_platform=-1)),
+        replace(
+            ExperimentConfig(),
+            dataset=DatasetConfig(active_regions_per_platform=51),
+        ),
+        replace(
+            ExperimentConfig(),
+            dataset=DatasetConfig(
+                pickup_count_per_platform=20_000,
+                dropoff_count_per_platform=20_000,
+                max_source_records=100_000,
+            ),
+        ),
+        replace(
+            ExperimentConfig(),
+            parcel=ParcelConfig(
+                pickup_deadline_policy="fixed",
+                pickup_deadline_min_s=600,
+                pickup_deadline_max_s=900,
+            ),
+        ),
+        replace(ExperimentConfig(), ev=EVConfig(vehicle_capacity=0)),
+        replace(ExperimentConfig(), ev=EVConfig(dropoff_load_target=21)),
+        replace(ExperimentConfig(), routing=RoutingConfig(candidate_ev_limit=0)),
+        replace(ExperimentConfig(), simulation=SimulationConfig(platform_num=1)),
+        replace(
+            ExperimentConfig(),
+            simulation=SimulationConfig(start_time_s=100, end_time_s=100),
+        ),
+        replace(
+            ExperimentConfig(),
+            reward=RewardConfig(local_conflict_penalty_amount=1.0),
+        ),
+        replace(
+            ExperimentConfig(),
+            auction=AuctionConfig(revenue_sharing_ratio=1.1),
+        ),
+        replace(
+            ExperimentConfig(),
+            auction=AuctionConfig(
+                potential_quality_weight=0.8,
+                historical_quality_weight=0.8,
+            ),
+        ),
+        replace(ExperimentConfig(), privacy=PrivacyConfig(epsilon_a=0.0)),
+        replace(
+            ExperimentConfig(),
+            privacy=PrivacyConfig(potential_component_sensitivity=0.5),
+        ),
+        replace(ExperimentConfig(), ddqn=DDQNConfig(gamma=1.1)),
+        replace(ExperimentConfig(), ddqn=DDQNConfig(gamma=1.0)),
+        replace(
+            ExperimentConfig(),
+            ddqn=DDQNConfig(batch_size=256, replay_capacity=128),
+        ),
+        replace(
+            ExperimentConfig(),
+            graph=GraphConfig(shortest_path_cache_size=float("nan")),  # type: ignore[arg-type]
+        ),
+        replace(
+            ExperimentConfig(),
+            federated=FederatedConfig(
+                participant_platform_ids=("P1", "P2", "P3"),
+            ),
+        ),
+        replace(ExperimentConfig(), training=TrainingConfig(total_episodes=0)),
+        replace(ExperimentConfig(), progress=ProgressConfig(min_interval_s=-0.1)),
+    ),
+)
+def test_invalid_config_boundaries_are_rejected(
+    invalid_config: ExperimentConfig,
+) -> None:
+    with pytest.raises(ValueError):
+        invalid_config.validate()
+
+
+def test_missing_input_paths_are_rejected(tmp_path: Path) -> None:
+    config = replace(
+        ExperimentConfig(),
+        paths=PathConfig(
+            dataset_root=tmp_path / "missing-dataset",
+            graph_path=tmp_path / "missing.graphml",
+            output_root=tmp_path / "output",
+            checkpoint_dir=tmp_path / "output" / "checkpoints",
+            manifest_dir=tmp_path / "output" / "manifests",
+        ),
+    )
+
+    with pytest.raises(FileNotFoundError):
+        config.validate()
+
+
+def test_output_directories_are_created_explicitly(tmp_path: Path) -> None:
+    dataset_root = tmp_path / "dataset"
+    dataset_root.mkdir()
+    graph_path = tmp_path / "graph.graphml"
+    graph_path.touch()
+    config = replace(
+        ExperimentConfig(),
+        paths=PathConfig(
+            dataset_root=dataset_root,
+            graph_path=graph_path,
+            output_root=tmp_path / "output",
+            checkpoint_dir=tmp_path / "output" / "checkpoints",
+            manifest_dir=tmp_path / "output" / "manifests",
+        ),
+    )
+
+    config.validate()
+    created = config.prepare_output_directories()
+
+    assert created == (
+        tmp_path / "output",
+        tmp_path / "output" / "checkpoints",
+        tmp_path / "output" / "manifests",
+    )
+    assert all(path.is_dir() for path in created)
+
+
+def test_seed_derivation_is_stable_and_domain_separated() -> None:
+    config = ExperimentConfig(master_seed=20260727)
+    repeated = ExperimentConfig(master_seed=20260727)
+    seeds = {
+        (domain, platform_id): config.derive_seed(domain, platform_id)
+        for domain in SeedDomain
+        for platform_id in (None, *config.platform_ids)
+    }
+
+    assert seeds == {
+        key: repeated.derive_seed(*key)
+        for key in reversed(tuple(seeds))
+    }
+    assert len(set(seeds.values())) == len(seeds)
+    assert all(0 <= seed < 2**63 for seed in seeds.values())
+    assert (
+        config.derive_seed(SeedDomain.DDQN_REPLAY, "P1", stream_index=0)
+        != config.derive_seed(SeedDomain.DDQN_REPLAY, "P1", stream_index=1)
+    )
+
+
+def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
+    config = ExperimentConfig()
+
+    snapshot = config.to_snapshot_dict()
+    restored = ExperimentConfig.from_snapshot_dict(snapshot)
+    serialized = json.dumps(snapshot, sort_keys=True)
+
+    assert restored == config
+    assert isinstance(restored.paths.dataset_root, Path)
+    assert isinstance(restored.ddqn.hidden_dims, tuple)
+    assert isinstance(restored.federated.participant_platform_ids, tuple)
+    assert ExperimentConfig.from_json(config.to_json()) == config
+    assert restored.snapshot_fingerprint() == config.snapshot_fingerprint()
+    assert len(config.snapshot_fingerprint()) == 64
+    for forbidden in ("private_key", "shared_secret", "rng_key", "key_material"):
+        assert forbidden not in serialized.lower()
+
+
+def test_default_input_paths_are_project_relative_and_complete() -> None:
+    config = ExperimentConfig()
+
+    assert config.paths.dataset_root.is_absolute()
+    assert config.paths.graph_path.is_absolute()
+    assert config.paths.region_nodes_path.is_file()
+    assert config.paths.station_centers_path.is_file()

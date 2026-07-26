@@ -1,0 +1,803 @@
+"""Single, typed source of truth for every experiment setting.
+
+Runtime secrets are deliberately absent from these dataclasses. Configuration
+snapshots may name a runtime provider, but they can never contain DP key
+material or pairwise shared secrets.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from datetime import date
+from enum import Enum
+from hashlib import blake2b, sha256
+import json
+from math import isfinite
+import os
+from pathlib import Path
+from typing import Any, Literal, Mapping
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+CONFIG_SCHEMA_VERSION = 1
+
+
+class SeedDomain(str, Enum):
+    """Independent deterministic random streams used by the experiment."""
+
+    GRAPH = "graph"
+    REGION = "region"
+    STATION = "station"
+    DATASET_ACTIVE_REGIONS = "dataset-active-regions"
+    DATASET_PICKUP = "dataset-pickup"
+    DATASET_DROPOFF = "dataset-dropoff"
+    EV_INIT = "ev-init"
+    LOCATION_LSH = "location-lsh"
+    DDQN_INIT = "ddqn-init"
+    DDQN_EXPLORATION = "ddqn-exploration"
+    DDQN_REPLAY = "ddqn-replay"
+    FEDERATED_INIT = "federated-init"
+    TRAIN_SHUFFLE = "train-shuffle"
+    EVALUATION = "evaluation"
+
+
+@dataclass(frozen=True, slots=True)
+class PathConfig:
+    """Input and generated-artifact locations."""
+
+    dataset_root: Path = PROJECT_ROOT / "dataset/Didichuxing/Chengdu/dataset"
+    graph_path: Path = (
+        PROJECT_ROOT / "dataset/Didichuxing/Chengdu/roadnetwork/chengdu.graphml"
+    )
+    region_nodes_path: Path = (
+        PROJECT_ROOT
+        / "dataset/Didichuxing/Chengdu/roadnetwork/regions/region_nodes.data"
+    )
+    station_centers_path: Path = (
+        PROJECT_ROOT
+        / "dataset/Didichuxing/Chengdu/roadnetwork/regions/region_centers.data"
+    )
+    output_root: Path = PROJECT_ROOT / "output"
+    checkpoint_dir: Path = PROJECT_ROOT / "output/checkpoints"
+    manifest_dir: Path = PROJECT_ROOT / "output/manifests"
+
+    def validate(self) -> None:
+        if not self.dataset_root.is_dir():
+            raise FileNotFoundError(f"dataset_root is not a directory: {self.dataset_root}")
+        if not self.graph_path.is_file():
+            raise FileNotFoundError(f"graph_path is not a file: {self.graph_path}")
+        if not self.region_nodes_path.is_file():
+            raise FileNotFoundError(
+                f"region_nodes_path is not a file: {self.region_nodes_path}"
+            )
+        if not self.station_centers_path.is_file():
+            raise FileNotFoundError(
+                f"station_centers_path is not a file: {self.station_centers_path}"
+            )
+        for path in (self.output_root, self.checkpoint_dir, self.manifest_dir):
+            ancestor = _nearest_existing_ancestor(path)
+            if not ancestor.is_dir() or not os.access(ancestor, os.W_OK):
+                raise PermissionError(f"output path is not creatable: {path}")
+
+
+@dataclass(frozen=True, slots=True)
+class GraphConfig:
+    """Road-network schema and bounded cache settings."""
+
+    source_edge_length_attribute: str = "length"
+    source_node_x_attribute: str = "x"
+    source_node_y_attribute: str = "y"
+    shortest_path_cache_size: int = 100_000
+
+    def validate(self) -> None:
+        if not all(
+            (
+                self.source_edge_length_attribute,
+                self.source_node_x_attribute,
+                self.source_node_y_attribute,
+            )
+        ):
+            raise ValueError("graph attribute names must be non-empty")
+        _require_positive(
+            "graph.shortest_path_cache_size", self.shortest_path_cache_size
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class RegionConfig:
+    """Global Region partition shared by every platform."""
+
+    region_count: int = 50
+    generation_method: Literal["precomputed", "graph_partition", "grid"] = (
+        "precomputed"
+    )
+    bounds: tuple[float, float, float, float] | None = None
+
+    def validate(self) -> None:
+        _require_positive("regions.region_count", self.region_count)
+        if self.generation_method not in {"precomputed", "graph_partition", "grid"}:
+            raise ValueError("unsupported Region generation method")
+        if self.bounds is not None:
+            min_x, min_y, max_x, max_y = self.bounds
+            if not min_x < max_x or not min_y < max_y:
+                raise ValueError("Region bounds must have positive width and height")
+
+
+@dataclass(frozen=True, slots=True)
+class StationConfig:
+    """Global station generation settings; stations never belong to a platform."""
+
+    station_count: int = 50
+    generation_method: Literal[
+        "precomputed_region_centers",
+        "region_centroid",
+        "demand_medoid",
+    ] = "precomputed_region_centers"
+
+    def validate(self) -> None:
+        _require_positive("stations.station_count", self.station_count)
+        if self.generation_method not in {
+            "precomputed_region_centers",
+            "region_centroid",
+            "demand_medoid",
+        }:
+            raise ValueError("unsupported station generation method")
+
+
+@dataclass(frozen=True, slots=True)
+class DatasetConfig:
+    """Mutually exclusive platform partition and sparse-demand settings."""
+
+    name: str = "chengdu"
+    source_glob: str = "order_*"
+    pickup_count_per_platform: int = 1_000
+    dropoff_count_per_platform: int = 1_500
+    active_regions_per_platform: int = 10
+    sparse_sampling_concentration: float = 0.7
+    max_source_records: int = 100_000
+    pickup_window_start_s: int = 7 * 60 * 60
+    pickup_window_duration_s: int = 15 * 60
+    dropoff_window_start_s: int = 7 * 60 * 60
+    dropoff_window_duration_s: int = 15 * 60
+    reference_date: str = "2016-11-01"
+    timezone: str = "Asia/Shanghai"
+
+    def validate(self) -> None:
+        if not self.name or not self.source_glob:
+            raise ValueError("dataset name and source_glob must be non-empty")
+        _require_nonnegative(
+            "dataset.pickup_count_per_platform", self.pickup_count_per_platform
+        )
+        _require_nonnegative(
+            "dataset.dropoff_count_per_platform", self.dropoff_count_per_platform
+        )
+        _require_positive(
+            "dataset.active_regions_per_platform", self.active_regions_per_platform
+        )
+        _require_probability(
+            "dataset.sparse_sampling_concentration",
+            self.sparse_sampling_concentration,
+        )
+        _require_positive("dataset.max_source_records", self.max_source_records)
+        for name, value in (
+            ("pickup_window_start_s", self.pickup_window_start_s),
+            ("dropoff_window_start_s", self.dropoff_window_start_s),
+        ):
+            _require_nonnegative(f"dataset.{name}", value)
+        for name, value in (
+            ("pickup_window_duration_s", self.pickup_window_duration_s),
+            ("dropoff_window_duration_s", self.dropoff_window_duration_s),
+        ):
+            _require_positive(f"dataset.{name}", value)
+        for start_s, duration_s in (
+            (self.pickup_window_start_s, self.pickup_window_duration_s),
+            (self.dropoff_window_start_s, self.dropoff_window_duration_s),
+        ):
+            if start_s + duration_s > 24 * 60 * 60:
+                raise ValueError("dataset windows must fit within one day")
+        try:
+            date.fromisoformat(self.reference_date)
+        except ValueError as error:
+            raise ValueError("dataset.reference_date must be ISO-8601") from error
+        try:
+            ZoneInfo(self.timezone)
+        except ZoneInfoNotFoundError as error:
+            raise ValueError("dataset.timezone is unknown") from error
+
+
+@dataclass(frozen=True, slots=True)
+class ParcelConfig:
+    """Parcel capacity, fares, and generated pickup deadline policy."""
+
+    pickup_deadline_policy: Literal["fixed", "uniform"] = "fixed"
+    pickup_deadline_min_s: int = 900
+    pickup_deadline_max_s: int = 900
+    pickup_fare_amount: float = 10.0
+    dropoff_fare_amount: float = 0.0
+    capacity_units_per_parcel: int = 1
+
+    def validate(self) -> None:
+        if self.pickup_deadline_policy not in {"fixed", "uniform"}:
+            raise ValueError("pickup deadline policy must be fixed or uniform")
+        _require_positive(
+            "parcel.pickup_deadline_min_s", self.pickup_deadline_min_s
+        )
+        if self.pickup_deadline_max_s < self.pickup_deadline_min_s:
+            raise ValueError("pickup deadline range is invalid")
+        if (
+            self.pickup_deadline_policy == "fixed"
+            and self.pickup_deadline_min_s != self.pickup_deadline_max_s
+        ):
+            raise ValueError("fixed pickup deadline requires equal min/max values")
+        _require_nonnegative("parcel.pickup_fare_amount", self.pickup_fare_amount)
+        _require_nonnegative("parcel.dropoff_fare_amount", self.dropoff_fare_amount)
+        _require_positive(
+            "parcel.capacity_units_per_parcel", self.capacity_units_per_parcel
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class EVConfig:
+    """Per-platform EV fleet and capacity parameters."""
+
+    vehicles_per_platform: int = 100
+    speed_km_per_s: float = 0.02
+    vehicle_capacity: int = 20
+    service_radius_km: float = 30.0
+    dropoff_load_target: int = 15
+
+    def validate(self) -> None:
+        _require_positive("ev.vehicles_per_platform", self.vehicles_per_platform)
+        _require_positive("ev.speed_km_per_s", self.speed_km_per_s)
+        _require_positive("ev.vehicle_capacity", self.vehicle_capacity)
+        _require_positive("ev.service_radius_km", self.service_radius_km)
+        _require_nonnegative("ev.dropoff_load_target", self.dropoff_load_target)
+        if self.dropoff_load_target > self.vehicle_capacity:
+            raise ValueError("dropoff load target exceeds vehicle capacity")
+
+
+@dataclass(frozen=True, slots=True)
+class RoutingConfig:
+    """Exact insertion search and safe shortlist bounds."""
+
+    candidate_ev_limit: int = 10
+    top_k_ev: int = 3
+    insertion_candidate_limit: int = 64
+    landmark_count: int = 8
+    enable_lower_bound_pruning: bool = True
+
+    def validate(self) -> None:
+        _require_positive("routing.candidate_ev_limit", self.candidate_ev_limit)
+        _require_positive("routing.top_k_ev", self.top_k_ev)
+        _require_positive(
+            "routing.insertion_candidate_limit", self.insertion_candidate_limit
+        )
+        _require_positive("routing.landmark_count", self.landmark_count)
+
+
+@dataclass(frozen=True, slots=True)
+class SimulationConfig:
+    """Shared physical time and number of private platforms."""
+
+    platform_num: int = 4
+    start_time_s: int = 7 * 60 * 60
+    end_time_s: int = 7 * 60 * 60 + 30 * 60
+    step_size_s: int = 20
+
+    def validate(self) -> None:
+        if self.platform_num < 2:
+            raise ValueError("simulation.platform_num must be at least 2")
+        _require_nonnegative("simulation.start_time_s", self.start_time_s)
+        if self.end_time_s <= self.start_time_s:
+            raise ValueError("simulation end time must be after start time")
+        _require_positive("simulation.step_size_s", self.step_size_s)
+
+
+@dataclass(frozen=True, slots=True)
+class RewardConfig:
+    """Decision-attributable reward and operational ledger parameters."""
+
+    travel_cost_per_km: float = 0.1
+    local_conflict_penalty_amount: float = -1.0
+    expiry_penalty_amount: float = -10.0
+    terminal_unserved_penalty_amount: float = -10.0
+    dropoff_operational_utility_amount: float = 0.0
+    normalization_scale: float = 20.0
+
+    def validate(self) -> None:
+        _require_nonnegative("reward.travel_cost_per_km", self.travel_cost_per_km)
+        for name, value in (
+            ("local_conflict_penalty_amount", self.local_conflict_penalty_amount),
+            ("expiry_penalty_amount", self.expiry_penalty_amount),
+            (
+                "terminal_unserved_penalty_amount",
+                self.terminal_unserved_penalty_amount,
+            ),
+        ):
+            if value > 0:
+                raise ValueError(f"reward.{name} must be non-positive")
+        _require_positive("reward.normalization_scale", self.normalization_scale)
+
+
+@dataclass(frozen=True, slots=True)
+class AuctionConfig:
+    """Paper auction coefficients and server-side quality ledger settings."""
+
+    basic_fare_amount: float = 2.0
+    revenue_sharing_ratio: float = 0.7
+    potential_quality_weight: float = 0.5
+    historical_quality_weight: float = 0.5
+    serving_quality_window_size: int = 100
+    serving_quality_cold_start: float = 0.5
+
+    def validate(self) -> None:
+        _require_nonnegative("auction.basic_fare_amount", self.basic_fare_amount)
+        _require_probability(
+            "auction.revenue_sharing_ratio", self.revenue_sharing_ratio
+        )
+        _require_nonnegative(
+            "auction.potential_quality_weight", self.potential_quality_weight
+        )
+        _require_nonnegative(
+            "auction.historical_quality_weight", self.historical_quality_weight
+        )
+        if self.potential_quality_weight + self.historical_quality_weight <= 0:
+            raise ValueError("at least one auction quality weight must be positive")
+        if self.potential_quality_weight + self.historical_quality_weight > 1:
+            raise ValueError("auction quality weights must sum to at most 1")
+        _require_positive(
+            "auction.serving_quality_window_size",
+            self.serving_quality_window_size,
+        )
+        _require_probability(
+            "auction.serving_quality_cold_start",
+            self.serving_quality_cold_start,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PrivacyConfig:
+    """Location obfuscation and DP parameters; never stores secret key bytes."""
+
+    epsilon_a: float = 1.0
+    potential_component_sensitivity: float = 1.0
+    historical_component_sensitivity: float = 1.0
+    paper_reproduction_mode: bool = True
+    lsh_hash_count: int = 8
+    lsh_bucket_width: float = 0.02
+    location_landmark_count: int = 8
+    location_obfuscation_time_threshold_s: int = 120
+    dp_rng_provider_name: str = "runtime-private"
+
+    def validate(self) -> None:
+        _require_positive("privacy.epsilon_a", self.epsilon_a)
+        _require_positive(
+            "privacy.potential_component_sensitivity",
+            self.potential_component_sensitivity,
+        )
+        _require_positive(
+            "privacy.historical_component_sensitivity",
+            self.historical_component_sensitivity,
+        )
+        if self.paper_reproduction_mode and (
+            self.potential_component_sensitivity != 1.0
+            or self.historical_component_sensitivity != 1.0
+        ):
+            raise ValueError("paper mode fixes both DP sensitivities at 1")
+        _require_positive("privacy.lsh_hash_count", self.lsh_hash_count)
+        _require_positive("privacy.lsh_bucket_width", self.lsh_bucket_width)
+        _require_positive(
+            "privacy.location_landmark_count", self.location_landmark_count
+        )
+        _require_positive(
+            "privacy.location_obfuscation_time_threshold_s",
+            self.location_obfuscation_time_threshold_s,
+        )
+        if not self.dp_rng_provider_name:
+            raise ValueError("a runtime DP RNG provider name is required")
+
+
+@dataclass(frozen=True, slots=True)
+class DDQNConfig:
+    """Private per-platform Double-DQN architecture and optimizer settings."""
+
+    local_feature_dim: int = 32
+    release_history_dim: int = 8
+    federated_embedding_dim: int = 16
+    hidden_dims: tuple[int, ...] = (64, 64)
+    gamma: float = 0.95
+    learning_rate: float = 1e-3
+    batch_size: int = 64
+    replay_capacity: int = 100_000
+    warmup_transitions: int = 1_000
+    epsilon_start: float = 1.0
+    epsilon_end: float = 0.05
+    epsilon_decay_steps: int = 100_000
+    target_sync_interval_steps: int = 500
+    gradient_clip_norm: float = 5.0
+    max_replay_version_age: int = 2
+
+    def validate(self) -> None:
+        for name, value in (
+            ("local_feature_dim", self.local_feature_dim),
+            ("release_history_dim", self.release_history_dim),
+            ("federated_embedding_dim", self.federated_embedding_dim),
+            ("batch_size", self.batch_size),
+            ("replay_capacity", self.replay_capacity),
+            ("epsilon_decay_steps", self.epsilon_decay_steps),
+            ("target_sync_interval_steps", self.target_sync_interval_steps),
+        ):
+            _require_positive(f"ddqn.{name}", value)
+        if not self.hidden_dims or any(size <= 0 for size in self.hidden_dims):
+            raise ValueError("ddqn.hidden_dims must contain positive sizes")
+        _require_probability("ddqn.gamma", self.gamma)
+        if self.gamma >= 1:
+            raise ValueError("ddqn.gamma must be less than 1")
+        _require_positive("ddqn.learning_rate", self.learning_rate)
+        _require_nonnegative("ddqn.warmup_transitions", self.warmup_transitions)
+        _require_probability("ddqn.epsilon_start", self.epsilon_start)
+        _require_probability("ddqn.epsilon_end", self.epsilon_end)
+        if self.epsilon_end > self.epsilon_start:
+            raise ValueError("DDQN epsilon_end cannot exceed epsilon_start")
+        if self.batch_size > self.replay_capacity:
+            raise ValueError("DDQN batch size exceeds replay capacity")
+        _require_positive("ddqn.gradient_clip_norm", self.gradient_clip_norm)
+        _require_nonnegative(
+            "ddqn.max_replay_version_age", self.max_replay_version_age
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class FederatedConfig:
+    """Cross-value federation; complete DDQN parameters remain private."""
+
+    enabled: bool = True
+    participant_platform_ids: tuple[str, ...] = ("P1", "P2", "P3", "P4")
+    round_interval_episodes: int = 10
+    local_epochs: int = 1
+    shared_input_dim: int = 8
+    shared_hidden_dims: tuple[int, ...] = (64,)
+    shared_embedding_dim: int = 16
+    learning_rate: float = 1e-3
+    fusion_beta: float = 1.0
+    fusion_delta: float = 2.0
+    pairwise_mask_provider_name: str = "runtime-client-private"
+
+    def validate(self) -> None:
+        if not self.participant_platform_ids:
+            raise ValueError("federated participant set cannot be empty")
+        if len(set(self.participant_platform_ids)) != len(
+            self.participant_platform_ids
+        ):
+            raise ValueError("federated participant IDs must be unique")
+        _require_positive(
+            "federated.round_interval_episodes", self.round_interval_episodes
+        )
+        _require_positive("federated.local_epochs", self.local_epochs)
+        _require_positive("federated.shared_input_dim", self.shared_input_dim)
+        if not self.shared_hidden_dims or any(
+            size <= 0 for size in self.shared_hidden_dims
+        ):
+            raise ValueError("federated.shared_hidden_dims must be positive")
+        _require_positive(
+            "federated.shared_embedding_dim", self.shared_embedding_dim
+        )
+        _require_positive("federated.learning_rate", self.learning_rate)
+        _require_positive("federated.fusion_beta", self.fusion_beta)
+        _require_nonnegative("federated.fusion_delta", self.fusion_delta)
+        if not self.pairwise_mask_provider_name:
+            raise ValueError("a runtime pairwise mask provider name is required")
+
+
+@dataclass(frozen=True, slots=True)
+class TrainingConfig:
+    """Episode schedule, evaluation, and checkpoint cadence."""
+
+    total_episodes: int = 1_000
+    max_steps_per_episode: int | None = None
+    checkpoint_interval_episodes: int = 50
+    evaluation_interval_episodes: int = 50
+    device: str = "cpu"
+
+    def validate(self) -> None:
+        _require_positive("training.total_episodes", self.total_episodes)
+        if self.max_steps_per_episode is not None:
+            _require_positive(
+                "training.max_steps_per_episode", self.max_steps_per_episode
+            )
+        _require_positive(
+            "training.checkpoint_interval_episodes",
+            self.checkpoint_interval_episodes,
+        )
+        _require_positive(
+            "training.evaluation_interval_episodes",
+            self.evaluation_interval_episodes,
+        )
+        if not self.device:
+            raise ValueError("training.device must be non-empty")
+
+
+@dataclass(frozen=True, slots=True)
+class ProgressConfig:
+    """Single terminal progress-bar controls."""
+
+    enabled: bool = True
+    min_interval_s: float = 0.2
+
+    def validate(self) -> None:
+        _require_nonnegative("progress.min_interval_s", self.min_interval_s)
+
+
+@dataclass(frozen=True, slots=True)
+class ExperimentConfig:
+    """Root immutable configuration and stable seed/snapshot interface."""
+
+    master_seed: int = 20260717
+    paths: PathConfig = field(default_factory=PathConfig)
+    graph: GraphConfig = field(default_factory=GraphConfig)
+    regions: RegionConfig = field(default_factory=RegionConfig)
+    stations: StationConfig = field(default_factory=StationConfig)
+    dataset: DatasetConfig = field(default_factory=DatasetConfig)
+    parcel: ParcelConfig = field(default_factory=ParcelConfig)
+    ev: EVConfig = field(default_factory=EVConfig)
+    routing: RoutingConfig = field(default_factory=RoutingConfig)
+    simulation: SimulationConfig = field(default_factory=SimulationConfig)
+    reward: RewardConfig = field(default_factory=RewardConfig)
+    auction: AuctionConfig = field(default_factory=AuctionConfig)
+    privacy: PrivacyConfig = field(default_factory=PrivacyConfig)
+    ddqn: DDQNConfig = field(default_factory=DDQNConfig)
+    federated: FederatedConfig = field(default_factory=FederatedConfig)
+    training: TrainingConfig = field(default_factory=TrainingConfig)
+    progress: ProgressConfig = field(default_factory=ProgressConfig)
+
+    @property
+    def platform_ids(self) -> tuple[str, ...]:
+        return tuple(
+            f"P{platform_index}"
+            for platform_index in range(1, self.simulation.platform_num + 1)
+        )
+
+    def validate(self) -> None:
+        if not 0 <= self.master_seed < 2**63:
+            raise ValueError("master_seed must fit an unsigned 63-bit integer")
+        for section in (
+            self.paths,
+            self.graph,
+            self.regions,
+            self.stations,
+            self.dataset,
+            self.parcel,
+            self.ev,
+            self.routing,
+            self.simulation,
+            self.reward,
+            self.auction,
+            self.privacy,
+            self.ddqn,
+            self.federated,
+            self.training,
+            self.progress,
+        ):
+            section.validate()
+        if self.dataset.active_regions_per_platform > self.regions.region_count:
+            raise ValueError("active regions per platform exceeds Region count")
+        if self.routing.top_k_ev > self.routing.candidate_ev_limit:
+            raise ValueError("routing top_k_ev exceeds candidate EV limit")
+        if self.routing.candidate_ev_limit > self.ev.vehicles_per_platform:
+            raise ValueError("routing candidate EV limit exceeds fleet size")
+        requested_records = self.simulation.platform_num * (
+            self.dataset.pickup_count_per_platform
+            + self.dataset.dropoff_count_per_platform
+        )
+        if requested_records > self.dataset.max_source_records:
+            raise ValueError("requested mutually exclusive records exceed source limit")
+        for window_start_s, window_duration_s in (
+            (
+                self.dataset.pickup_window_start_s,
+                self.dataset.pickup_window_duration_s,
+            ),
+            (
+                self.dataset.dropoff_window_start_s,
+                self.dataset.dropoff_window_duration_s,
+            ),
+        ):
+            if window_start_s < self.simulation.start_time_s:
+                raise ValueError("dataset window starts before simulation")
+            if window_start_s + window_duration_s > self.simulation.end_time_s:
+                raise ValueError("dataset window ends after simulation")
+        if (
+            self.dataset.pickup_window_start_s
+            + self.dataset.pickup_window_duration_s
+            + self.parcel.pickup_deadline_max_s
+            > self.simulation.end_time_s
+        ):
+            raise ValueError("simulation horizon does not cover pickup deadlines")
+        if self.federated.participant_platform_ids != self.platform_ids:
+            raise ValueError("federated participant set must match platform IDs")
+        if (
+            self.federated.shared_embedding_dim
+            != self.ddqn.federated_embedding_dim
+        ):
+            raise ValueError("federated and DDQN embedding dimensions must match")
+
+    def derive_seed(
+        self,
+        domain: SeedDomain,
+        platform_id: str | None = None,
+        stream_index: int = 0,
+    ) -> int:
+        if not isinstance(domain, SeedDomain):
+            raise TypeError("domain must be a SeedDomain")
+        if platform_id is not None and platform_id not in self.platform_ids:
+            raise ValueError(f"unknown platform_id: {platform_id}")
+        if stream_index < 0:
+            raise ValueError("stream_index must be non-negative")
+        identity = platform_id if platform_id is not None else "GLOBAL"
+        payload = (
+            f"{self.master_seed}\0{domain.value}\0{identity}\0{stream_index}"
+        ).encode("utf-8")
+        digest = blake2b(
+            payload,
+            digest_size=8,
+            person=b"flta-seed-v1",
+        ).digest()
+        return int.from_bytes(digest, "big") & (2**63 - 1)
+
+    def prepare_output_directories(self) -> tuple[Path, Path, Path]:
+        directories = (
+            self.paths.output_root,
+            self.paths.checkpoint_dir,
+            self.paths.manifest_dir,
+        )
+        for directory in directories:
+            directory.mkdir(parents=True, exist_ok=True)
+        return directories
+
+    def to_snapshot_dict(self) -> dict[str, Any]:
+        snapshot = _json_safe(asdict(self))
+        return {
+            "schema_version": CONFIG_SCHEMA_VERSION,
+            **snapshot,
+        }
+
+    def to_json(self) -> str:
+        return json.dumps(
+            self.to_snapshot_dict(),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+    def snapshot_fingerprint(self) -> str:
+        return sha256(self.to_json().encode("utf-8")).hexdigest()
+
+    @classmethod
+    def from_json(cls, serialized: str) -> ExperimentConfig:
+        payload = json.loads(serialized)
+        if not isinstance(payload, dict):
+            raise TypeError("configuration JSON must contain an object")
+        return cls.from_snapshot_dict(payload)
+
+    @classmethod
+    def from_snapshot_dict(
+        cls,
+        snapshot: Mapping[str, Any],
+    ) -> ExperimentConfig:
+        payload = dict(snapshot)
+        schema_version = payload.pop("schema_version", None)
+        if schema_version != CONFIG_SCHEMA_VERSION:
+            raise ValueError(f"unsupported config schema version: {schema_version}")
+
+        paths = dict(_require_mapping(payload.pop("paths"), "paths"))
+        for key in (
+            "dataset_root",
+            "graph_path",
+            "region_nodes_path",
+            "station_centers_path",
+            "output_root",
+            "checkpoint_dir",
+            "manifest_dir",
+        ):
+            paths[key] = Path(paths[key])
+
+        regions = dict(_require_mapping(payload.pop("regions"), "regions"))
+        if regions.get("bounds") is not None:
+            regions["bounds"] = tuple(regions["bounds"])
+
+        ddqn = dict(_require_mapping(payload.pop("ddqn"), "ddqn"))
+        ddqn["hidden_dims"] = tuple(ddqn["hidden_dims"])
+
+        federated = dict(
+            _require_mapping(payload.pop("federated"), "federated")
+        )
+        federated["participant_platform_ids"] = tuple(
+            federated["participant_platform_ids"]
+        )
+        federated["shared_hidden_dims"] = tuple(
+            federated["shared_hidden_dims"]
+        )
+
+        config = cls(
+            master_seed=int(payload.pop("master_seed")),
+            paths=PathConfig(**paths),
+            graph=GraphConfig(
+                **_require_mapping(payload.pop("graph"), "graph")
+            ),
+            regions=RegionConfig(**regions),
+            stations=StationConfig(
+                **_require_mapping(payload.pop("stations"), "stations")
+            ),
+            dataset=DatasetConfig(
+                **_require_mapping(payload.pop("dataset"), "dataset")
+            ),
+            parcel=ParcelConfig(
+                **_require_mapping(payload.pop("parcel"), "parcel")
+            ),
+            ev=EVConfig(**_require_mapping(payload.pop("ev"), "ev")),
+            routing=RoutingConfig(
+                **_require_mapping(payload.pop("routing"), "routing")
+            ),
+            simulation=SimulationConfig(
+                **_require_mapping(payload.pop("simulation"), "simulation")
+            ),
+            reward=RewardConfig(
+                **_require_mapping(payload.pop("reward"), "reward")
+            ),
+            auction=AuctionConfig(
+                **_require_mapping(payload.pop("auction"), "auction")
+            ),
+            privacy=PrivacyConfig(
+                **_require_mapping(payload.pop("privacy"), "privacy")
+            ),
+            ddqn=DDQNConfig(**ddqn),
+            federated=FederatedConfig(**federated),
+            training=TrainingConfig(
+                **_require_mapping(payload.pop("training"), "training")
+            ),
+            progress=ProgressConfig(
+                **_require_mapping(payload.pop("progress"), "progress")
+            ),
+        )
+        if payload:
+            raise ValueError(f"unknown configuration fields: {sorted(payload)}")
+        config.validate()
+        return config
+
+
+def _nearest_existing_ancestor(path: Path) -> Path:
+    candidate = path
+    while not candidate.exists() and candidate != candidate.parent:
+        candidate = candidate.parent
+    return candidate
+
+
+def _require_mapping(value: Any, name: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise TypeError(f"{name} must be a mapping")
+    return value
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+def _require_positive(name: str, value: float) -> None:
+    if not isfinite(float(value)) or value <= 0:
+        raise ValueError(f"{name} must be positive")
+
+
+def _require_nonnegative(name: str, value: float) -> None:
+    if not isfinite(float(value)) or value < 0:
+        raise ValueError(f"{name} must be non-negative")
+
+
+def _require_probability(name: str, value: float) -> None:
+    if not isfinite(float(value)) or not 0 <= value <= 1:
+        raise ValueError(f"{name} must be in [0, 1]")
