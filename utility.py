@@ -1,0 +1,387 @@
+"""Canonical paper, DDQN, federation, and reward formulas.
+
+Random sampling, state mutation, and winner selection do not belong here.
+Callers pass already-sanitized scalar values and receive deterministic results.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from math import exp, isfinite
+from typing import TYPE_CHECKING
+
+from env.Domain import DecisionOutcomeCode, PlatformLedgerDelta
+
+if TYPE_CHECKING:
+    from torch import Tensor
+
+
+def travel_cost(extra_distance_km: float, cost_per_km: float) -> float:
+    """Return the operational cost of exact incremental road distance."""
+    _require_nonnegative("extra_distance_km", extra_distance_km)
+    _require_nonnegative("cost_per_km", cost_per_km)
+    return extra_distance_km * cost_per_km
+
+
+def local_net_utility(
+    fare_amount: float,
+    extra_distance_km: float,
+    cost_per_km: float,
+) -> float:
+    """Paper Eq. (1): parcel fare minus incremental travel cost."""
+    _require_nonnegative("fare_amount", fare_amount)
+    return fare_amount - travel_cost(extra_distance_km, cost_per_km)
+
+
+def potential_service_quality(
+    available_evs_in_region: int,
+    total_available_evs: int,
+) -> float:
+    """Project definition of candidate supply quality in an obfuscated Region."""
+    _require_nonnegative_int(
+        "available_evs_in_region", available_evs_in_region
+    )
+    _require_nonnegative_int("total_available_evs", total_available_evs)
+    if available_evs_in_region > total_available_evs:
+        raise ValueError("regional available EV count exceeds platform total")
+    if total_available_evs == 0:
+        return 0.0
+    return available_evs_in_region / total_available_evs
+
+
+def paper_private_bid(
+    basic_fare_amount: float,
+    revenue_sharing_ratio: float,
+    parcel_fare_amount: float,
+    true_potential_component: float,
+    true_beta: float,
+    public_historical_quality_score: float,
+    valid_candidate_count: int,
+) -> float:
+    """Paper Eq. (2), including the project's single-candidate branch."""
+    _validate_bid_public_inputs(
+        basic_fare_amount=basic_fare_amount,
+        revenue_sharing_ratio=revenue_sharing_ratio,
+        parcel_fare_amount=parcel_fare_amount,
+        public_historical_quality_score=public_historical_quality_score,
+    )
+    _require_probability(
+        "true_potential_component", true_potential_component
+    )
+    _require_probability("true_beta", true_beta)
+    if true_potential_component + true_beta > 1.0 + 1e-12:
+        raise ValueError("true potential and beta components exceed paper bound")
+    _require_positive_int("valid_candidate_count", valid_candidate_count)
+    shared_revenue = revenue_sharing_ratio * parcel_fare_amount
+    if valid_candidate_count == 1:
+        return basic_fare_amount + shared_revenue
+    quality = (
+        true_potential_component
+        + true_beta * public_historical_quality_score
+    )
+    return basic_fare_amount + quality * shared_revenue
+
+
+def laplace_scale(sensitivity: float, epsilon: float) -> float:
+    """Paper Eq. (16) Laplace scale; sampling occurs in ``flta/Privacy.py``."""
+    _require_nonnegative("sensitivity", sensitivity)
+    _require_positive("epsilon", epsilon)
+    return sensitivity / epsilon
+
+
+def paper_dp_bid(
+    basic_fare_amount: float,
+    revenue_sharing_ratio: float,
+    parcel_fare_amount: float,
+    noisy_potential_component: float,
+    noisy_beta: float,
+    public_historical_quality_score: float,
+) -> float:
+    """Paper Eq. (17) from unbounded, already-noised DP components."""
+    _validate_bid_public_inputs(
+        basic_fare_amount=basic_fare_amount,
+        revenue_sharing_ratio=revenue_sharing_ratio,
+        parcel_fare_amount=parcel_fare_amount,
+        public_historical_quality_score=public_historical_quality_score,
+    )
+    _require_finite("noisy_potential_component", noisy_potential_component)
+    _require_finite("noisy_beta", noisy_beta)
+    quality = (
+        noisy_potential_component
+        + noisy_beta * public_historical_quality_score
+    )
+    return (
+        basic_fare_amount
+        + quality * revenue_sharing_ratio * parcel_fare_amount
+    )
+
+
+def reverse_vickrey_payment(
+    sorted_valid_bid_amounts: Sequence[float],
+) -> float:
+    """Return self-payment for one bidder, otherwise the second-lowest bid."""
+    if len(sorted_valid_bid_amounts) == 0:
+        raise ValueError("reverse Vickrey payment requires at least one bid")
+    previous = float(sorted_valid_bid_amounts[0])
+    _require_finite("bid amount", previous)
+    for bid in sorted_valid_bid_amounts[1:]:
+        current = float(bid)
+        _require_finite("bid amount", current)
+        if current < previous:
+            raise ValueError("bid amounts must be sorted in ascending order")
+        previous = current
+    payment_index = 0 if len(sorted_valid_bid_amounts) == 1 else 1
+    return float(sorted_valid_bid_amounts[payment_index])
+
+
+def origin_platform_utility(
+    fare_amount: float,
+    noisy_payment_amount: float,
+) -> float:
+    _require_nonnegative("fare_amount", fare_amount)
+    _require_finite("noisy_payment_amount", noisy_payment_amount)
+    return fare_amount - noisy_payment_amount
+
+
+def winning_platform_utility(
+    noisy_payment_amount: float,
+    true_private_bid_amount: float,
+) -> float:
+    _require_finite("noisy_payment_amount", noisy_payment_amount)
+    _require_finite("true_private_bid_amount", true_private_bid_amount)
+    return noisy_payment_amount - true_private_bid_amount
+
+
+def auction_social_welfare(
+    fare_amount: float,
+    true_private_bid_amount: float,
+) -> float:
+    _require_nonnegative("fare_amount", fare_amount)
+    _require_finite("true_private_bid_amount", true_private_bid_amount)
+    return fare_amount - true_private_bid_amount
+
+
+def double_dqn_target(
+    reward: Tensor,
+    done: Tensor,
+    gamma: float,
+    online_next_q: Tensor,
+    target_next_q: Tensor,
+    next_action_mask: Tensor,
+) -> Tensor:
+    """Double-DQN target: online argmax, target-network evaluation."""
+    import torch
+
+    _require_finite("gamma", gamma)
+    if not 0 <= gamma < 1:
+        raise ValueError("gamma must be in [0, 1)")
+    if online_next_q.ndim != 2 or online_next_q.shape[1] != 3:
+        raise ValueError("online_next_q must have shape [batch, 3]")
+    if target_next_q.shape != online_next_q.shape:
+        raise ValueError("online and target Q tensors must have equal shape")
+    if next_action_mask.shape != online_next_q.shape:
+        raise ValueError("next_action_mask must match Q tensor shape")
+    batch_size = online_next_q.shape[0]
+    if batch_size == 0:
+        raise ValueError("DDQN target batch cannot be empty")
+    if reward.shape != (batch_size,) or done.shape != (batch_size,):
+        raise ValueError("reward and done must have shape [batch]")
+    if next_action_mask.dtype != torch.bool or done.dtype != torch.bool:
+        raise TypeError("action mask and done tensors must be boolean")
+    if not (
+        reward.is_floating_point()
+        and online_next_q.is_floating_point()
+        and target_next_q.is_floating_point()
+    ):
+        raise TypeError("reward and Q tensors must be floating point")
+    if not (
+        reward.dtype == online_next_q.dtype == target_next_q.dtype
+        and reward.device
+        == done.device
+        == online_next_q.device
+        == target_next_q.device
+        == next_action_mask.device
+    ):
+        raise ValueError("DDQN target tensors must share dtype and device")
+    if not bool(torch.isfinite(reward).all()):
+        raise ValueError("reward must be finite")
+    if not bool(torch.isfinite(online_next_q[next_action_mask]).all()):
+        raise ValueError("legal online Q values must be finite")
+    if not bool(torch.isfinite(target_next_q[next_action_mask]).all()):
+        raise ValueError("legal target Q values must be finite")
+    has_legal_action = next_action_mask.any(dim=1)
+    if bool((~done & ~has_legal_action).any()):
+        raise ValueError("nonterminal next state has no legal action")
+
+    with torch.no_grad():
+        masked_online_q = online_next_q.masked_fill(
+            ~next_action_mask,
+            -torch.inf,
+        )
+        next_actions = masked_online_q.argmax(dim=1, keepdim=True)
+        selected_target_q = target_next_q.gather(1, next_actions).squeeze(1)
+        bootstrap = torch.where(
+            done,
+            torch.zeros_like(selected_target_q),
+            selected_target_q,
+        )
+        return (reward + gamma * bootstrap).detach()
+
+
+def federated_sample_weight(
+    local_sample_count: int,
+    total_sample_count: int,
+) -> float:
+    _require_nonnegative_int("local_sample_count", local_sample_count)
+    _require_positive_int("total_sample_count", total_sample_count)
+    if local_sample_count > total_sample_count:
+        raise ValueError("local sample count exceeds federated total")
+    return local_sample_count / total_sample_count
+
+
+def adaptive_fusion_weight(
+    parameter_distance: float,
+    beta: float,
+    delta: float,
+) -> float:
+    """Numerically stable paper Eq. (13) global-model fusion weight."""
+    _require_nonnegative("parameter_distance", parameter_distance)
+    _require_positive("beta", beta)
+    _require_nonnegative("delta", delta)
+    scaled_distance = beta * (parameter_distance - delta)
+    if scaled_distance >= 0:
+        inverse_exponential = exp(-scaled_distance)
+        return inverse_exponential / (1.0 + inverse_exponential)
+    return 1.0 / (1.0 + exp(scaled_distance))
+
+
+def decision_attributable_reward(
+    outcome_code: DecisionOutcomeCode,
+    *,
+    local_utility_amount: float,
+    origin_cross_utility_amount: float,
+    local_conflict_penalty_amount: float,
+    expiry_penalty_amount: float,
+    terminal_unserved_penalty_amount: float,
+) -> float:
+    """Map one exclusive decision outcome to its raw, signed reward."""
+    if not isinstance(outcome_code, DecisionOutcomeCode):
+        raise TypeError("outcome_code must be a DecisionOutcomeCode")
+    for name, value in (
+        ("local_utility_amount", local_utility_amount),
+        ("origin_cross_utility_amount", origin_cross_utility_amount),
+        ("local_conflict_penalty_amount", local_conflict_penalty_amount),
+        ("expiry_penalty_amount", expiry_penalty_amount),
+        ("terminal_unserved_penalty_amount", terminal_unserved_penalty_amount),
+    ):
+        _require_finite(name, value)
+    for name, value in (
+        ("local_conflict_penalty_amount", local_conflict_penalty_amount),
+        ("expiry_penalty_amount", expiry_penalty_amount),
+        ("terminal_unserved_penalty_amount", terminal_unserved_penalty_amount),
+    ):
+        if value > 0:
+            raise ValueError(f"{name} must be non-positive")
+
+    if outcome_code is DecisionOutcomeCode.LOCAL_COMMITTED:
+        return local_utility_amount
+    if outcome_code is DecisionOutcomeCode.CROSS_COMMITTED:
+        return origin_cross_utility_amount
+    if outcome_code in {
+        DecisionOutcomeCode.WAIT_CONTINUES,
+        DecisionOutcomeCode.NO_VALID_BIDDER,
+        DecisionOutcomeCode.PRIVACY_ENCODING_FAILED,
+    }:
+        return 0.0
+    if outcome_code is DecisionOutcomeCode.LOCAL_RESOURCE_CONFLICT:
+        return local_conflict_penalty_amount
+    if outcome_code is DecisionOutcomeCode.EXPIRED:
+        return expiry_penalty_amount
+    if outcome_code is DecisionOutcomeCode.TERMINAL_UNSERVED:
+        return terminal_unserved_penalty_amount
+    raise AssertionError(f"unhandled decision outcome: {outcome_code}")
+
+
+def normalize_decision_reward(
+    raw_reward_amount: float,
+    normalization_scale: float,
+) -> float:
+    _require_finite("raw_reward_amount", raw_reward_amount)
+    _require_positive("normalization_scale", normalization_scale)
+    return raw_reward_amount / normalization_scale
+
+
+def decision_attributable_ledger_total(
+    ledger_delta: PlatformLedgerDelta,
+) -> float:
+    """Raw utility causally attributable to origin pickup decisions."""
+    return (
+        ledger_delta.local_utility_amount
+        + ledger_delta.origin_cross_utility_amount
+        + ledger_delta.expiry_penalty_amount
+        + ledger_delta.conflict_penalty_amount
+        + ledger_delta.terminal_unserved_penalty_amount
+    )
+
+
+def nondecision_ledger_total(ledger_delta: PlatformLedgerDelta) -> float:
+    """Serving/drop-off utility that must not be spread across DDQN actions."""
+    return (
+        ledger_delta.serving_cross_utility_amount
+        + ledger_delta.dropoff_operational_utility_amount
+    )
+
+
+def platform_ledger_total(ledger_delta: PlatformLedgerDelta) -> float:
+    return decision_attributable_ledger_total(
+        ledger_delta
+    ) + nondecision_ledger_total(ledger_delta)
+
+
+def _validate_bid_public_inputs(
+    *,
+    basic_fare_amount: float,
+    revenue_sharing_ratio: float,
+    parcel_fare_amount: float,
+    public_historical_quality_score: float,
+) -> None:
+    _require_nonnegative("basic_fare_amount", basic_fare_amount)
+    _require_probability("revenue_sharing_ratio", revenue_sharing_ratio)
+    _require_nonnegative("parcel_fare_amount", parcel_fare_amount)
+    _require_probability(
+        "public_historical_quality_score",
+        public_historical_quality_score,
+    )
+
+
+def _require_finite(name: str, value: float) -> None:
+    if not isfinite(float(value)):
+        raise ValueError(f"{name} must be finite")
+
+
+def _require_nonnegative(name: str, value: float) -> None:
+    _require_finite(name, value)
+    if value < 0:
+        raise ValueError(f"{name} must be non-negative")
+
+
+def _require_positive(name: str, value: float) -> None:
+    _require_finite(name, value)
+    if value <= 0:
+        raise ValueError(f"{name} must be positive")
+
+
+def _require_probability(name: str, value: float) -> None:
+    _require_finite(name, value)
+    if not 0 <= value <= 1:
+        raise ValueError(f"{name} must be in [0, 1]")
+
+
+def _require_nonnegative_int(name: str, value: int) -> None:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+
+
+def _require_positive_int(name: str, value: int) -> None:
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")

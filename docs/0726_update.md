@@ -943,7 +943,10 @@ def reverse_vickrey_payment(
     sorted_valid_bid_amounts: Sequence[float],
 ) -> float: ...
 
-def origin_platform_utility(fare_amount: float, payment_amount: float) -> float: ...
+def origin_platform_utility(
+    fare_amount: float,
+    noisy_payment_amount: float,
+) -> float: ...
 
 def winning_platform_utility(
     noisy_payment_amount: float,
@@ -969,7 +972,25 @@ def federated_sample_weight(local_sample_count: int, total_sample_count: int) ->
 def adaptive_fusion_weight(parameter_distance: float, beta: float, delta: float) -> float: ...
 
 def decision_attributable_reward(...) -> float: ...
+
+def normalize_decision_reward(
+    raw_reward_amount: float,
+    normalization_scale: float,
+) -> float: ...
+
+def decision_attributable_ledger_total(
+    ledger_delta: PlatformLedgerDelta,
+) -> float: ...
+
+def nondecision_ledger_total(ledger_delta: PlatformLedgerDelta) -> float: ...
+
+def platform_ledger_total(ledger_delta: PlatformLedgerDelta) -> float: ...
 ```
+
+`paper_private_bid` 的敏感分量固定为 `A = alpha * xi` 与 `B = beta`；
+多 candidate 使用 `f_b + (A + B * xi_bar) * mu * fare`，单 candidate
+使用项目边界规则 `f_b + mu * fare`。不得把已经乘过 `xi_bar` 的值再次作为
+`true_beta` 传入。
 
 项目对 potential quality 的首版操作化定义是：
 

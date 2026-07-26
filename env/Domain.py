@@ -843,6 +843,13 @@ class PlatformLedgerDelta:
             "terminal_unserved_penalty_amount",
         ):
             _require_finite(name, getattr(self, name))
+        for name in (
+            "expiry_penalty_amount",
+            "conflict_penalty_amount",
+            "terminal_unserved_penalty_amount",
+        ):
+            if getattr(self, name) > 0:
+                raise ValueError(f"{name} must be non-positive")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
