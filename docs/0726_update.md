@@ -188,6 +188,11 @@
 8. 跨平台 pickup 在 station 卸载后只做归档和容量释放，不转化为任何平台的 drop-off。
 9. 仅未分配且 `deadline_s < current_time_s` 的 pickup 过期；等于当前时刻仍允许本步决策。
 10. drop-off 永远不进入 DDQN、public pool 或 auction。
+11. 原始订单中的 deadline 列在解析边界即被忽略；不得先按该列排序、抽样或划分后再覆盖。
+12. pickup deadline 只由 `config.py` 的 fixed/uniform 规则生成；uniform 模式按
+    `(master_seed, canonical_order_id)` 稳定派生，不依赖文件或平台遍历顺序。
+13. 多个源文件中的局部订单 ID 不视为全局 ID；统一使用
+    `source_partition + ":" + local_order_id` 形成 canonical ID。
 
 ### 1.5 三动作状态机
 
@@ -1869,6 +1874,8 @@ python -m pytest tests/env/test_domain_and_graph.py -q
 **Actions**
 
 - 读取成都订单并标准化；
+- 校验原始列数但完全跳过数据集 deadline 列，在任何排序、抽样和划分前按配置生成 deadline；
+- 使用 `source_partition:local_order_id` 形成跨文件唯一 canonical ID；
 - 统一候选池后一次性分割；
 - 每平台独立 pickup/drop-off；
 - 控制数量、active region 和稀疏性；
@@ -1883,6 +1890,8 @@ python -m pytest tests/env/test_domain_and_graph.py -q
 - 数量与稀疏性满足配置；
 - 固定 seed manifest 相同；
 - 平台遍历顺序不影响结果；
+- 只修改或破坏数据集 deadline 列不改变标准化任务、平台划分或生成 deadline；
+- uniform deadline 对同一 `(master_seed, canonical_order_id)` 稳定且与遍历顺序无关；
 - 初始化/首步不重复 release。
 
 #### Task 9：实现 `RouteUtils.py`
@@ -1895,10 +1904,10 @@ python -m pytest tests/env/test_domain_and_graph.py -q
 **Actions**
 
 - route projection；
-- insertion search；
+- 以单一 `InsertionPlan` 完成可行插入枚举和效用选择，禁止“验证一个插入点、提交另一个插入点”；
 - deadline/capacity/service radius/active-leg lock；
 - 已接受任务保护；
-- proposal evidence 和 route signature；
+- proposal evidence、到达时间表、负载轨迹、增量距离和 route version；
 - 全过程无副作用。
 
 **Tests**
@@ -1910,6 +1919,7 @@ python -m pytest tests/env/test_domain_and_graph.py -q
 - locked stop 前不可插；
 - service radius 用道路距离；
 - unreachable 失败；
+- 最终 proposal 必须来自已验证集合，route version 变化后统一结算必须重验；
 - planner 不修改 canonical route。
 
 #### Task 10：实现 `DynamicsUtils.py`
