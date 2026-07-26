@@ -88,7 +88,7 @@ class GraphConfig:
     source_edge_length_attribute: str = "length"
     source_node_x_attribute: str = "x"
     source_node_y_attribute: str = "y"
-    shortest_path_source_cache_size: int = 16
+    shortest_path_source_cache_size: int = 64
 
     def validate(self) -> None:
         if not all(

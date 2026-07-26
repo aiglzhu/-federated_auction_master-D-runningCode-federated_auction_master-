@@ -6,13 +6,15 @@ from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 import csv
 from dataclasses import dataclass
-from math import inf, isfinite
+from math import cos, inf, isclose, isfinite, radians
 from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping
 
 import networkx as nx
 import numpy as np
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 
 from config import GraphConfig
@@ -79,8 +81,8 @@ class ShortestPathCacheInfo:
 
 @dataclass(frozen=True, slots=True)
 class _SourceShortestTree:
-    predecessors: Mapping[str, tuple[str, ...]]
-    distances_m: Mapping[str, float]
+    predecessors: np.ndarray
+    distances_m: np.ndarray
 
 
 class RoadNetwork:
@@ -89,10 +91,14 @@ class RoadNetwork:
     __slots__ = (
         "_cache_hits",
         "_cache_misses",
+        "_coordinates",
         "_coordinate_tree",
-        "_graph",
+        "_directed_csr",
+        "_longitude_scale",
         "_node_id_set",
         "_node_ids",
+        "_node_positions",
+        "_reverse_csr",
         "_source_cache",
         "_source_cache_size",
     )
@@ -127,6 +133,10 @@ class RoadNetwork:
             if graph.is_multigraph()
             else graph.edges(data=True)
         )
+        node_positions = {
+            node_id: index for index, node_id in enumerate(node_ids)
+        }
+        shortest_direct_edges: dict[tuple[int, int], float] = {}
         for edge in edge_iterator:
             attributes = edge[3] if graph.is_multigraph() else edge[2]
             length_m = attributes.get("length_m")
@@ -136,13 +146,51 @@ class RoadNetwork:
                 or float(length_m) <= 0
             ):
                 raise ValueError("every road edge requires normalized length_m")
+            source_position = node_positions[edge[0]]
+            target_position = node_positions[edge[1]]
+            edge_key = (source_position, target_position)
+            shortest_direct_edges[edge_key] = min(
+                shortest_direct_edges.get(edge_key, inf),
+                float(length_m),
+            )
 
-        self._graph = graph
+        ordered_edges = tuple(sorted(shortest_direct_edges.items()))
+        rows = np.fromiter(
+            (edge[0][0] for edge in ordered_edges),
+            dtype=np.int64,
+            count=len(ordered_edges),
+        )
+        columns = np.fromiter(
+            (edge[0][1] for edge in ordered_edges),
+            dtype=np.int64,
+            count=len(ordered_edges),
+        )
+        lengths_m = np.fromiter(
+            (edge[1] for edge in ordered_edges),
+            dtype=np.float64,
+            count=len(ordered_edges),
+        )
+        directed_csr = csr_matrix(
+            (lengths_m, (rows, columns)),
+            shape=(len(node_ids), len(node_ids)),
+            dtype=np.float64,
+        )
+        directed_csr.sort_indices()
+
         self._node_ids = node_ids
         self._node_id_set = frozenset(node_ids)
-        self._coordinate_tree = cKDTree(coordinates)
+        self._node_positions = MappingProxyType(node_positions)
+        coordinates.setflags(write=False)
+        self._coordinates = coordinates
+        longitude_scale = cos(radians(float(np.mean(coordinates[:, 1]))))
+        self._longitude_scale = longitude_scale
+        spatial_coordinates = coordinates.copy()
+        spatial_coordinates[:, 0] *= longitude_scale
+        self._coordinate_tree = cKDTree(spatial_coordinates)
+        self._directed_csr = directed_csr
+        self._reverse_csr = directed_csr.transpose().tocsr()
         self._source_cache_size = source_cache_size
-        self._source_cache: OrderedDict[str, _SourceShortestTree] = OrderedDict()
+        self._source_cache: OrderedDict[int, _SourceShortestTree] = OrderedDict()
         self._cache_hits = 0
         self._cache_misses = 0
 
@@ -162,39 +210,79 @@ class RoadNetwork:
             max_size=self._source_cache_size,
         )
 
+    def clear_cache(self) -> None:
+        """Clear all source trees and reset cache statistics."""
+        self._source_cache.clear()
+        self._cache_hits = 0
+        self._cache_misses = 0
+
+    def location(self, node_id: str) -> GeoPoint:
+        """Return the normalized graph coordinate for a road node."""
+        position = self._node_position(node_id)
+        longitude, latitude = self._coordinates[position]
+        return GeoPoint(
+            longitude_deg=float(longitude),
+            latitude_deg=float(latitude),
+        )
+
+    def edge_length_m(
+        self,
+        source_node_id: str,
+        target_node_id: str,
+    ) -> float:
+        """Return the shortest direct parallel arc, or infinity if absent."""
+        source_position = self._node_position(source_node_id)
+        target_position = self._node_position(target_node_id)
+        row_start = self._directed_csr.indptr[source_position]
+        row_end = self._directed_csr.indptr[source_position + 1]
+        columns = self._directed_csr.indices[row_start:row_end]
+        offset = int(np.searchsorted(columns, target_position))
+        if offset == len(columns) or columns[offset] != target_position:
+            return inf
+        return float(self._directed_csr.data[row_start + offset])
+
     def distances_from(self, source_node_id: str) -> Mapping[str, float]:
-        return self._source_tree(source_node_id).distances_m
+        tree = self._source_tree(source_node_id)
+        return MappingProxyType(
+            {
+                node_id: float(tree.distances_m[position])
+                for position, node_id in enumerate(self._node_ids)
+                if np.isfinite(tree.distances_m[position])
+            }
+        )
 
     def shortest_distance_m(
         self,
         source_node_id: str,
         target_node_id: str,
     ) -> float:
-        self._require_node(target_node_id)
-        return self.distances_from(source_node_id).get(target_node_id, inf)
+        target_position = self._node_position(target_node_id)
+        return float(
+            self._source_tree(source_node_id).distances_m[target_position]
+        )
 
     def shortest_path(
         self,
         source_node_id: str,
         target_node_id: str,
     ) -> tuple[str, ...] | None:
-        self._require_node(target_node_id)
+        source_position = self._node_position(source_node_id)
+        target_position = self._node_position(target_node_id)
         tree = self._source_tree(source_node_id)
-        if target_node_id not in tree.distances_m:
+        if not np.isfinite(tree.distances_m[target_position]):
             return None
-        if source_node_id == target_node_id:
+        if source_position == target_position:
             return (source_node_id,)
 
-        reverse_path = [target_node_id]
-        cursor = target_node_id
-        while cursor != source_node_id:
-            predecessors = tree.predecessors.get(cursor, ())
-            if not predecessors:
+        reverse_positions = [target_position]
+        cursor = target_position
+        while cursor != source_position:
+            cursor = int(tree.predecessors[cursor])
+            if cursor < 0:
                 return None
-            cursor = min(predecessors)
-            reverse_path.append(cursor)
-        reverse_path.reverse()
-        return tuple(reverse_path)
+            reverse_positions.append(cursor)
+        reverse_positions.reverse()
+        return tuple(self._node_ids[position] for position in reverse_positions)
 
     def travel_time_s(
         self,
@@ -209,7 +297,10 @@ class RoadNetwork:
 
     def nearest_node_id(self, point: GeoPoint) -> str:
         _, index = self._coordinate_tree.query(
-            (point.longitude_deg, point.latitude_deg),
+            (
+                point.longitude_deg * self._longitude_scale,
+                point.latitude_deg,
+            ),
             k=1,
         )
         return self._node_ids[int(index)]
@@ -222,42 +313,85 @@ class RoadNetwork:
             return ()
         coordinates = np.empty((len(points), 2), dtype=np.float64)
         for index, point in enumerate(points):
-            coordinates[index] = (point.longitude_deg, point.latitude_deg)
+            coordinates[index] = (
+                point.longitude_deg * self._longitude_scale,
+                point.latitude_deg,
+            )
         _, indexes = self._coordinate_tree.query(coordinates, k=1)
         return tuple(self._node_ids[int(index)] for index in np.atleast_1d(indexes))
 
+    def nearest_reachable_target_positions(
+        self,
+        target_node_ids: Sequence[str],
+    ) -> np.ndarray:
+        """Find the nearest directed target ordinal for every graph node.
+
+        The returned read-only array is aligned with ``node_ids``. Each value is
+        an ordinal into ``target_node_ids``; ``-1`` means no target is reachable.
+        This reverse-graph batch query deliberately bypasses the source LRU.
+        """
+        if not target_node_ids:
+            raise ValueError("target_node_ids must be non-empty")
+        target_positions = np.asarray(
+            [self._node_position(node_id) for node_id in target_node_ids],
+            dtype=np.int64,
+        )
+        distances_to_targets = np.atleast_2d(
+            dijkstra(
+                self._reverse_csr,
+                directed=True,
+                indices=target_positions,
+                return_predecessors=False,
+            )
+        )
+        best_ordinals = np.argmin(distances_to_targets, axis=0).astype(
+            np.int32,
+            copy=False,
+        )
+        source_positions = np.arange(len(self._node_ids))
+        best_distances = distances_to_targets[
+            best_ordinals,
+            source_positions,
+        ]
+        result = np.where(
+            np.isfinite(best_distances),
+            best_ordinals,
+            -1,
+        ).astype(np.int32, copy=False)
+        result.setflags(write=False)
+        return result
+
     def _source_tree(self, source_node_id: str) -> _SourceShortestTree:
-        self._require_node(source_node_id)
-        cached = self._source_cache.pop(source_node_id, None)
+        source_position = self._node_position(source_node_id)
+        cached = self._source_cache.pop(source_position, None)
         if cached is not None:
             self._cache_hits += 1
-            self._source_cache[source_node_id] = cached
+            self._source_cache[source_position] = cached
             return cached
 
         self._cache_misses += 1
-        predecessors, distances = nx.dijkstra_predecessor_and_distance(
-            self._graph,
-            source_node_id,
-            weight="length_m",
+        distances, predecessors = dijkstra(
+            self._directed_csr,
+            directed=True,
+            indices=source_position,
+            return_predecessors=True,
         )
+        distances = np.asarray(distances, dtype=np.float64)
+        predecessors = np.asarray(predecessors, dtype=np.int32)
+        distances.setflags(write=False)
+        predecessors.setflags(write=False)
         tree = _SourceShortestTree(
-            predecessors=MappingProxyType(
-                {
-                    node_id: tuple(sorted(node_predecessors))
-                    for node_id, node_predecessors in predecessors.items()
-                }
-            ),
-            distances_m=MappingProxyType(
-                {
-                    node_id: float(distance_m)
-                    for node_id, distance_m in distances.items()
-                }
-            ),
+            predecessors=predecessors,
+            distances_m=distances,
         )
-        self._source_cache[source_node_id] = tree
+        self._source_cache[source_position] = tree
         if len(self._source_cache) > self._source_cache_size:
             self._source_cache.popitem(last=False)
         return tree
+
+    def _node_position(self, node_id: str) -> int:
+        self._require_node(node_id)
+        return self._node_positions[node_id]
 
     def _require_node(self, node_id: str) -> None:
         if node_id not in self._node_id_set:
@@ -335,15 +469,19 @@ class RegionIndex:
         except KeyError as error:
             raise KeyError(f"unknown Region: {region_id}") from error
 
+    def nodes_for_region(self, region_id: str) -> frozenset[str]:
+        return self.region(region_id).node_ids
+
 
 class StationIndex:
     """Global Station lookup and directed nearest-reachable query."""
 
     __slots__ = (
-        "_nearest_by_source",
+        "_nearest_station_ordinals",
         "_road_network",
         "_stations",
         "_stations_by_id",
+        "_stations_by_region_id",
     )
 
     def __init__(
@@ -358,18 +496,29 @@ class StationIndex:
         if not ordered_stations:
             raise ValueError("StationIndex requires at least one Station")
         stations_by_id: dict[str, Station] = {}
+        stations_by_region_id: dict[str, Station] = {}
         for station in ordered_stations:
             if station.station_id in stations_by_id:
                 raise ValueError(f"duplicate Station ID: {station.station_id}")
+            if station.region_id in stations_by_region_id:
+                raise ValueError(
+                    f"duplicate Station Region: {station.region_id}"
+                )
             if station.road_node_id not in road_network.node_id_set:
                 raise ValueError(
                     f"Station {station.station_id} is not on the road graph"
                 )
             stations_by_id[station.station_id] = station
+            stations_by_region_id[station.region_id] = station
         self._stations = ordered_stations
         self._stations_by_id = MappingProxyType(stations_by_id)
+        self._stations_by_region_id = MappingProxyType(stations_by_region_id)
         self._road_network = road_network
-        self._nearest_by_source: dict[str, Station | None] = {}
+        self._nearest_station_ordinals = (
+            road_network.nearest_reachable_target_positions(
+                tuple(station.road_node_id for station in ordered_stations)
+            )
+        )
 
     @property
     def stations(self) -> tuple[Station, ...]:
@@ -381,24 +530,23 @@ class StationIndex:
         except KeyError as error:
             raise KeyError(f"unknown Station: {station_id}") from error
 
+    def station_for_region(self, region_id: str) -> Station:
+        try:
+            return self._stations_by_region_id[region_id]
+        except KeyError as error:
+            raise KeyError(f"Region has no Station: {region_id}") from error
+
     def nearest_reachable_station(
         self,
         source_node_id: str,
     ) -> Station | None:
-        if source_node_id in self._nearest_by_source:
-            return self._nearest_by_source[source_node_id]
-        distances = self._road_network.distances_from(source_node_id)
-        best: tuple[float, str, Station] | None = None
-        for station in self._stations:
-            distance_m = distances.get(station.road_node_id)
-            if distance_m is None:
-                continue
-            candidate = (distance_m, station.station_id, station)
-            if best is None or candidate[:2] < best[:2]:
-                best = candidate
-        nearest = None if best is None else best[2]
-        self._nearest_by_source[source_node_id] = nearest
-        return nearest
+        source_position = self._road_network._node_position(source_node_id)
+        station_ordinal = int(self._nearest_station_ordinals[source_position])
+        return (
+            None
+            if station_ordinal < 0
+            else self._stations[station_ordinal]
+        )
 
 
 def load_precomputed_regions_and_stations(
@@ -420,7 +568,11 @@ def load_precomputed_regions_and_stations(
                 raise ValueError(f"Region file references unknown node: {node_id}")
             if node_id in seen_nodes:
                 raise ValueError(f"duplicate road node in Region file: {node_id}")
-            _validate_csv_coordinate(row)
+            _validate_csv_coordinate(
+                row=row,
+                node_id=node_id,
+                road_network=road_network,
+            )
             nodes_by_region.setdefault(region_id, set()).add(node_id)
             seen_nodes.add(node_id)
     region_index = RegionIndex(
@@ -441,7 +593,11 @@ def load_precomputed_regions_and_stations(
             if region_id in seen_station_regions:
                 raise ValueError(f"duplicate Station Region: {region_id}")
             node_id = row["node_id"]
-            _validate_csv_coordinate(row)
+            _validate_csv_coordinate(
+                row=row,
+                node_id=node_id,
+                road_network=road_network,
+            )
             if region_index.region_id_for_node(node_id) != region_id:
                 raise ValueError(
                     f"Station node {node_id} is outside declared Region {region_id}"
@@ -452,10 +608,7 @@ def load_precomputed_regions_and_stations(
                     station_id=f"S{station_suffix}",
                     region_id=region_id,
                     road_node_id=node_id,
-                    location=GeoPoint(
-                        longitude_deg=float(row["lng"]),
-                        latitude_deg=float(row["lat"]),
-                    ),
+                    location=road_network.location(node_id),
                 )
             )
             seen_station_regions.add(region_id)
@@ -481,11 +634,32 @@ def _canonical_region_id(raw_region_id: str) -> str:
     return value if value.startswith("R") else f"R{value}"
 
 
-def _validate_csv_coordinate(row: Mapping[str, str]) -> None:
-    GeoPoint(
+def _validate_csv_coordinate(
+    *,
+    row: Mapping[str, str],
+    node_id: str,
+    road_network: RoadNetwork,
+) -> None:
+    declared = GeoPoint(
         longitude_deg=float(row["lng"]),
         latitude_deg=float(row["lat"]),
     )
+    actual = road_network.location(node_id)
+    if not (
+        isclose(
+            declared.longitude_deg,
+            actual.longitude_deg,
+            rel_tol=0.0,
+            abs_tol=1e-9,
+        )
+        and isclose(
+            declared.latitude_deg,
+            actual.latitude_deg,
+            rel_tol=0.0,
+            abs_tol=1e-9,
+        )
+    ):
+        raise ValueError(f"coordinate mismatch for road node {node_id}")
 
 
 def _identifier_key(identifier: str) -> tuple[str, int, str]:

@@ -128,6 +128,51 @@ def test_road_network_shortest_paths_are_directed_cached_and_unreachable(
     assert road.shortest_path("dead_end", "station_east") is None
 
 
+def test_road_network_collapses_parallel_edges_and_exposes_graph_truth(
+    directed_road_graph: nx.MultiDiGraph,
+) -> None:
+    directed_road_graph.add_edge(
+        "station_west",
+        "dropoff",
+        length_m=450.0,
+    )
+    road = RoadNetwork(directed_road_graph, source_cache_size=2)
+
+    assert road.edge_length_m("station_west", "dropoff") == 100.0
+    assert math.isinf(road.edge_length_m("dropoff", "station_west"))
+    assert road.location("pickup") == GeoPoint(
+        longitude_deg=2.0,
+        latitude_deg=0.0,
+    )
+
+
+def test_road_network_uses_one_bounded_lru_for_distance_and_path(
+    directed_road_graph: nx.MultiDiGraph,
+) -> None:
+    road = RoadNetwork(directed_road_graph, source_cache_size=2)
+
+    road.shortest_distance_m("station_west", "pickup")
+    road.shortest_path("dropoff", "station_east")
+    road.shortest_path("station_west", "station_east")
+    road.shortest_distance_m("pickup", "station_east")
+    assert road.cache_info() == road.cache_info().__class__(
+        hits=1,
+        misses=3,
+        current_size=2,
+        max_size=2,
+    )
+
+    road.shortest_distance_m("dropoff", "pickup")
+    assert road.cache_info().misses == 4
+    road.clear_cache()
+    assert road.cache_info() == road.cache_info().__class__(
+        hits=0,
+        misses=0,
+        current_size=0,
+        max_size=2,
+    )
+
+
 def test_region_index_requires_exact_nonoverlapping_graph_coverage(
     directed_road_graph: nx.MultiDiGraph,
 ) -> None:
@@ -148,6 +193,7 @@ def test_region_index_requires_exact_nonoverlapping_graph_coverage(
 
     assert index.region_id_for_node("pickup") == "R1"
     assert index.region_id_for_node("station_east") == "R2"
+    assert index.nodes_for_region("R1") == regions[0].node_ids
     assert len(index.regions) == 2
     with pytest.raises(ValueError):
         RegionIndex(
@@ -179,11 +225,14 @@ def test_nearest_station_uses_reachable_road_distance_not_inventory(
     )
     index = StationIndex(stations=stations, road_network=road)
 
+    assert road.cache_info().current_size == 0
     nearest = index.nearest_reachable_station("pickup")
 
     assert nearest is not None
     assert nearest.station_id == "S-east"
     assert index.nearest_reachable_station("dead_end") is None
+    assert index.station_for_region("R1").station_id == "S-west"
+    assert road.cache_info().current_size == 0
 
 
 def test_precomputed_region_and_station_files_build_stable_indexes(
@@ -222,6 +271,38 @@ def test_precomputed_region_and_station_files_build_stable_indexes(
         "S2",
     )
     assert stations.nearest_reachable_station("pickup").station_id == "S2"
+
+
+def test_precomputed_coordinates_must_match_graph_truth(
+    tmp_path: Path,
+    directed_road_graph: nx.MultiDiGraph,
+) -> None:
+    region_nodes = tmp_path / "region_nodes.data"
+    station_centers = tmp_path / "region_centers.data"
+    region_nodes.write_text(
+        "region_id,node_id,lng,lat\n"
+        "1,station_west,0,0\n"
+        "1,dropoff,1,0\n"
+        "1,pickup,2.1,0\n"
+        "1,dead_end,2,1\n"
+        "2,station_east,3,0\n"
+        "2,isolated,4,4\n",
+        encoding="utf-8",
+    )
+    station_centers.write_text(
+        "region_id,node_id,lng,lat\n"
+        "1,station_west,0,0\n"
+        "2,station_east,3,0\n",
+        encoding="utf-8",
+    )
+    road = RoadNetwork(directed_road_graph, source_cache_size=4)
+
+    with pytest.raises(ValueError, match="coordinate mismatch"):
+        load_precomputed_regions_and_stations(
+            region_nodes_path=region_nodes,
+            station_centers_path=station_centers,
+            road_network=road,
+        )
 
 
 def test_domain_actions_and_core_records_are_frozen() -> None:
