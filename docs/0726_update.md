@@ -515,6 +515,16 @@ class ParcelDecisionPolicy(Protocol):
     def decide(self, context: PolicyDecisionContext) -> PlatformActionBatch: ...
 
 
+class RoutePlanningService(Protocol):
+    platform_id: str
+
+    def feasible_insertions(
+        self,
+        parcel: ParcelDecisionObservation,
+        own_planning_state: PlatformPlanningSnapshot,
+    ) -> tuple[RouteInsertionOption, ...]: ...
+
+
 class LocalMatcher(Protocol):
     def plan(
         self,
@@ -912,8 +922,9 @@ def paper_private_bid(
     basic_fare_amount: float,
     revenue_sharing_ratio: float,
     parcel_fare_amount: float,
-    potential_component: float,
-    historical_component: float,
+    true_potential_component: float,
+    true_beta: float,
+    public_historical_quality_score: float,
     valid_candidate_count: int,
 ) -> float: ...
 
@@ -1016,10 +1027,13 @@ delta_platform_utility
 + origin cross utility
 + serving cross utility
 + drop-off operational utility（若配置启用）
-- expiry penalty
-- local resource-conflict penalty
-- terminal-unserved penalty
++ expiry_penalty_amount
++ local_conflict_penalty_amount
++ terminal_unserved_penalty_amount
 ```
+
+三个 `*_penalty_amount` 字段保存已经带符号的非正数；ledger 直接相加，
+禁止再次取负而把 penalty 变成正奖励。
 
 每个 pickup 决策产生一条 transition。首版 reward 分解：
 
@@ -1757,6 +1771,10 @@ python -m pytest tests/env/test_domain_and_graph.py -q
 
 ### Phase B：配置、公式和领域契约
 
+实现依赖例外：保留任务编号用于追踪，但先执行 Task 6 的 Domain enum/契约，
+再执行 Task 5。原因是 reward 纯函数必须直接使用唯一的
+`DecisionOutcomeCode`，不能在 `utility.py` 中复制字符串状态。
+
 #### Task 4：建立唯一 `config.py`
 
 **Files**
@@ -1822,7 +1840,7 @@ python -m pytest tests/env/test_domain_and_graph.py -q
 - 核心跨模块对象禁止裸 dict。
 - 所有时间/距离/速度/金额字段采用统一后缀。
 - 冻结 owner/serving 身份和 lifecycle transition。
-- 实现第 3.1 节五类 Protocol 的方法签名、platform 基数和 opaque payload。
+- 实现第 3.1 节六类 Protocol 的方法签名、platform 基数和 opaque payload。
 
 **Tests**
 
