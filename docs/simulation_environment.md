@@ -265,7 +265,7 @@ tensorboard --logdir output/smoke/tensorboard --port 6006
 
 # 从上述 smoke checkpoint 评估
 python run_experiment.py --mode eval --method flta --smoke \
-  --output-root output/smoke
+  --tensorboard --output-root output/smoke
 
 # 显式 checkpoint
 python run_experiment.py --mode eval --method flta \

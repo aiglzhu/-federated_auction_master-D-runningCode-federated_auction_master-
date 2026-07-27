@@ -503,11 +503,14 @@ python run_experiment.py \
   --mode eval \
   --method flta \
   --master-seed 20260717 \
+  --tensorboard \
   --output-root output/experiment-01 \
   --checkpoint output/experiment-01/checkpoints/flta-train/trainer-episode-001000.pt
 ```
 
-恢复时配置 fingerprint 必须一致，包括数据、平台数、网络结构、seed 和路径。
+恢复时配置 fingerprint 必须一致，包括数据、平台数、网络结构、seed、路径和
+监控开关。因此训练命令使用了 `--tensorboard` 时，恢复/评估也要重复该标志；
+eval 不会因此追加训练 scalar。
 Checkpoint 包含环境、各平台 DDQN/replay、release history 和联邦数值状态，
 但不持久化 runtime 私钥。
 
