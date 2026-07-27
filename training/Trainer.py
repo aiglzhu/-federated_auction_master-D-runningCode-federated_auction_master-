@@ -576,6 +576,72 @@ class OwnReleaseHistoryLedger:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class TrainingAuditSnapshot:
+    """Bounded run audit for action, settlement, clock, and lifecycle coverage."""
+
+    episode_count: int
+    joint_step_count: int
+    clock_advance_count: int
+    federation_attempt_count: int
+    federation_commit_count: int
+    action_counts: Mapping[str, int]
+    outcome_counts: Mapping[str, int]
+    lifecycle_counts: Mapping[str, int]
+
+    def __post_init__(self) -> None:
+        for name in (
+            "episode_count",
+            "joint_step_count",
+            "clock_advance_count",
+            "federation_attempt_count",
+            "federation_commit_count",
+        ):
+            _require_nonnegative_int(name, getattr(self, name))
+        if self.clock_advance_count != self.joint_step_count:
+            raise ValueError(
+                "audit requires exactly one clock advance per joint step"
+            )
+        if self.federation_commit_count > self.federation_attempt_count:
+            raise ValueError(
+                "federation commits exceed attempts"
+            )
+        for name in (
+            "action_counts",
+            "outcome_counts",
+            "lifecycle_counts",
+        ):
+            counts = dict(sorted(getattr(self, name).items()))
+            if any(
+                not isinstance(key, str)
+                or not key
+                or not isinstance(value, int)
+                or isinstance(value, bool)
+                or value < 0
+                for key, value in counts.items()
+            ):
+                raise ValueError(f"{name} contains an invalid count")
+            object.__setattr__(
+                self,
+                name,
+                MappingProxyType(counts),
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "episode_count": self.episode_count,
+            "joint_step_count": self.joint_step_count,
+            "clock_advance_count": self.clock_advance_count,
+            "federation_attempt_count": (
+                self.federation_attempt_count
+            ),
+            "federation_commit_count": self.federation_commit_count,
+            "action_counts": dict(self.action_counts),
+            "outcome_counts": dict(self.outcome_counts),
+            "lifecycle_counts": dict(self.lifecycle_counts),
+        }
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class TrainingStepResult:
     """One globally synchronized decision/settlement/update result."""
 
@@ -859,6 +925,14 @@ class MultiPlatformTrainer:
         "_active_histories",
         "_active_learning",
         "_agents",
+        "_audit_action_counts",
+        "_audit_clock_advance_count",
+        "_audit_episode_count",
+        "_audit_federation_attempt_count",
+        "_audit_federation_commit_count",
+        "_audit_joint_step_count",
+        "_audit_lifecycle_counts",
+        "_audit_outcome_counts",
         "_completed_training_episodes",
         "_config",
         "_cross_samples",
@@ -952,6 +1026,26 @@ class MultiPlatformTrainer:
         }
         self._completed_training_episodes = 0
         self._global_training_steps = 0
+        self._audit_episode_count = 0
+        self._audit_joint_step_count = 0
+        self._audit_clock_advance_count = 0
+        self._audit_federation_attempt_count = 0
+        self._audit_federation_commit_count = 0
+        self._audit_action_counts = {
+            action.name: 0 for action in ParcelAction
+        }
+        self._audit_outcome_counts = {
+            outcome.value: 0 for outcome in DecisionOutcomeCode
+        }
+        self._audit_lifecycle_counts = {
+            "pickup_collected": 0,
+            "pickup_unloaded": 0,
+            "dropoff_delivered": 0,
+            "station_return_started": 0,
+            "expired_pickup": 0,
+            "local_assignment": 0,
+            "cross_assignment": 0,
+        }
         self._active_episode_id: str | None = None
         self._active_learning = False
         self._active_histories: Mapping[
@@ -971,6 +1065,23 @@ class MultiPlatformTrainer:
     @property
     def global_training_steps(self) -> int:
         return self._global_training_steps
+
+    @property
+    def audit_snapshot(self) -> TrainingAuditSnapshot:
+        return TrainingAuditSnapshot(
+            episode_count=self._audit_episode_count,
+            joint_step_count=self._audit_joint_step_count,
+            clock_advance_count=self._audit_clock_advance_count,
+            federation_attempt_count=(
+                self._audit_federation_attempt_count
+            ),
+            federation_commit_count=(
+                self._audit_federation_commit_count
+            ),
+            action_counts=self._audit_action_counts,
+            outcome_counts=self._audit_outcome_counts,
+            lifecycle_counts=self._audit_lifecycle_counts,
+        )
 
     @property
     def episode_active(self) -> bool:
@@ -1413,12 +1524,27 @@ class MultiPlatformTrainer:
             raise RuntimeError(
                 "terminal next observation changed episode identity"
             )
-        return TrainingStepResult(
+        step_result = TrainingStepResult(
             joint_result=joint_result,
             action_batches=action_batches,
             transitions_by_platform=transitions,
             update_stats_by_platform=update_stats,
         )
+        for batch in step_result.action_batches.values():
+            for decision in batch.decisions:
+                self._audit_action_counts[
+                    decision.action.name
+                ] += 1
+        for platform_result in (
+            step_result.joint_result.platform_results.values()
+        ):
+            for outcome in platform_result.decision_outcomes:
+                self._audit_outcome_counts[
+                    outcome.outcome_code.value
+                ] += 1
+        self._audit_joint_step_count += 1
+        self._audit_clock_advance_count += 1
+        return step_result
 
     def run_episode(
         self,
@@ -1496,6 +1622,21 @@ class MultiPlatformTrainer:
             ),
             federation_result=federation_result,
         )
+        metrics = self._environment.metrics
+        self._audit_episode_count += 1
+        for name, value in (
+            ("pickup_collected", metrics.pickup_collected_count),
+            ("pickup_unloaded", metrics.pickup_unloaded_count),
+            ("dropoff_delivered", metrics.dropoff_delivered_count),
+            (
+                "station_return_started",
+                metrics.station_return_started_count,
+            ),
+            ("expired_pickup", metrics.expired_pickup_count),
+            ("local_assignment", metrics.local_assignment_count),
+            ("cross_assignment", metrics.cross_assignment_count),
+        ):
+            self._audit_lifecycle_counts[name] += value
         return result
 
     def run_federation_round(self) -> FederationRoundResult:
@@ -1512,6 +1653,7 @@ class MultiPlatformTrainer:
         spec = server.begin_round()
         if spec is None:
             raise RuntimeError("enabled server did not begin a round")
+        self._audit_federation_attempt_count += 1
         sample_snapshots = {
             platform_id: tuple(self._cross_samples[platform_id])
             for platform_id in self._platform_ids
@@ -1598,6 +1740,7 @@ class MultiPlatformTrainer:
             )
         for platform_id in self._platform_ids:
             self._cross_samples[platform_id].clear()
+        self._audit_federation_commit_count += 1
         return FederationRoundResult(
             round_id=spec.round_id,
             committed=True,
@@ -1640,6 +1783,7 @@ class MultiPlatformTrainer:
                 if self._federated_server is not None
                 else 0
             ),
+            "process_audit": self.audit_snapshot.to_dict(),
         }
         serialized = json.dumps(
             payload,

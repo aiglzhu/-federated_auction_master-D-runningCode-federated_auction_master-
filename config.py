@@ -7,7 +7,7 @@ material or pairwise shared secrets.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date
 from enum import Enum
 from hashlib import blake2b, sha256
@@ -930,6 +930,99 @@ class ExperimentConfig:
             raise ValueError(f"unknown configuration fields: {sorted(payload)}")
         config.validate()
         return config
+
+
+def smoke_experiment_config(
+    *,
+    output_root: Path | None = None,
+) -> ExperimentConfig:
+    """Return the explicit real-data profile used by CLI smoke verification.
+
+    The profile keeps all four platforms and the production privacy/FL mode,
+    while bounding the source file, time horizon, fleet, replay, and episode
+    counts so the complete pipeline remains quick enough for a quality gate.
+    """
+
+    base = ExperimentConfig()
+    resolved_output_root = (
+        base.paths.output_root / "smoke"
+        if output_root is None
+        else Path(output_root).resolve()
+    )
+    config = replace(
+        base,
+        paths=replace(
+            base.paths,
+            output_root=resolved_output_root,
+            checkpoint_dir=resolved_output_root / "checkpoints",
+            manifest_dir=resolved_output_root / "manifests",
+            training_log_path=(
+                resolved_output_root / "logs" / "training.jsonl"
+            ),
+        ),
+        dataset=replace(
+            base.dataset,
+            source_glob="order_20161118",
+            reference_date="2016-11-18",
+            max_source_records=2_000,
+            pickup_count_per_platform=12,
+            dropoff_count_per_platform=12,
+            active_regions_per_platform=5,
+            pickup_window_start_s=7 * 60 * 60,
+            pickup_window_duration_s=5 * 60,
+            dropoff_window_start_s=7 * 60 * 60,
+            dropoff_window_duration_s=5 * 60,
+        ),
+        parcel=replace(
+            base.parcel,
+            pickup_deadline_policy="fixed",
+            pickup_deadline_min_s=10 * 60,
+            pickup_deadline_max_s=10 * 60,
+        ),
+        ev=replace(
+            base.ev,
+            vehicles_per_platform=5,
+            vehicle_capacity=2,
+            dropoff_load_target=1,
+        ),
+        routing=replace(
+            base.routing,
+            candidate_ev_limit=5,
+            top_k_ev=3,
+            insertion_candidate_limit=32,
+        ),
+        simulation=replace(
+            base.simulation,
+            start_time_s=7 * 60 * 60,
+            end_time_s=7 * 60 * 60 + 15 * 60,
+            step_size_s=30,
+        ),
+        ddqn=replace(
+            base.ddqn,
+            batch_size=8,
+            replay_capacity=512,
+            warmup_transitions=8,
+            epsilon_start=1.0,
+            epsilon_end=1.0,
+            epsilon_decay_steps=1,
+            target_sync_interval_steps=10,
+        ),
+        federated=replace(
+            base.federated,
+            round_interval_episodes=2,
+            local_epochs=1,
+            secure_min_contributors=2,
+        ),
+        training=replace(
+            base.training,
+            total_episodes=2,
+            max_steps_per_episode=30,
+            checkpoint_interval_episodes=2,
+            evaluation_interval_episodes=2,
+        ),
+    )
+    config.validate()
+    return config
 
 
 def _nearest_existing_ancestor(path: Path) -> Path:

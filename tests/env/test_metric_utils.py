@@ -90,6 +90,10 @@ def test_event_aggregator_counts_domain_events_assignments_and_ledger() -> None:
             parcel_id="D1",
         ),
         _dynamics_event(
+            DynamicsEventType.STATION_RETURN_STARTED,
+            station_id="S1",
+        ),
+        _dynamics_event(
             DynamicsEventType.STATION_DEPARTED,
             station_id="S1",
         ),
@@ -132,6 +136,7 @@ def test_event_aggregator_counts_domain_events_assignments_and_ledger() -> None:
     assert snapshot.pickup_collected_count == 1
     assert snapshot.pickup_unloaded_count == 1
     assert snapshot.dropoff_delivered_count == 1
+    assert snapshot.station_return_started_count == 1
     assert snapshot.expired_pickup_count == 1
     assert snapshot.local_assignment_count == 1
     assert snapshot.cross_assignment_count == 1

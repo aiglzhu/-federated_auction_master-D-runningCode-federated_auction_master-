@@ -30,6 +30,7 @@ from env.Domain import (
     JointStepResult,
 )
 from env.Environment import Environment, EnvironmentCheckpoint
+from env.utils.MetricUtils import MetricSnapshot
 from flta.FLTA import (
     AuthorizedFederatedFeatures,
     FLTA,
@@ -640,6 +641,19 @@ class _OneStepEnvironment:
     def observe(self) -> Mapping[str, PlatformObservation]:
         return self._observations
 
+    @property
+    def metrics(self) -> MetricSnapshot:
+        return MetricSnapshot(
+            pickup_collected_count=0,
+            pickup_unloaded_count=0,
+            dropoff_delivered_count=0,
+            station_return_started_count=0,
+            expired_pickup_count=0,
+            local_assignment_count=0,
+            cross_assignment_count=0,
+            ledger_totals_by_platform={},
+        )
+
     def quiescent_checkpoint_state(self) -> EnvironmentCheckpoint:
         if self._observations and not self.done:
             raise RuntimeError(
@@ -886,6 +900,30 @@ def test_trainer_collects_all_actions_then_steps_once_and_enqueues_all() -> None
         and agent.parameter_revision == 1
         for agent in agents.values()
     )
+
+
+def test_trainer_exposes_bounded_action_clock_and_outcome_audit() -> None:
+    trainer, _, _, _ = _trainer_stack()
+
+    trainer.run_episode(
+        seed=7,
+        explore=True,
+        learning=True,
+    )
+    audit = trainer.audit_snapshot
+
+    assert audit.episode_count == 1
+    assert audit.joint_step_count == 1
+    assert audit.clock_advance_count == 1
+    assert audit.action_counts == {
+        "LOCAL": 0,
+        "RELEASE": 0,
+        "WAIT": 2,
+    }
+    assert audit.outcome_counts["terminal_unserved"] == 2
+    assert audit.federation_attempt_count == 0
+    assert audit.federation_commit_count == 0
+    assert trainer.manifest()["process_audit"] == audit.to_dict()
 
 
 def test_environment_has_no_federated_knowledge_or_model_state() -> None:

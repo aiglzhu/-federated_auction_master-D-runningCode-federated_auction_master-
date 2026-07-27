@@ -10,6 +10,7 @@ from training.Trainer import (
     OwnReleaseOutcomeRecord,
     ReleaseDecisionEvidence,
     TrainerCheckpoint,
+    TrainingAuditSnapshot,
     TrainingRunResult,
     TrainingStepResult,
 )
@@ -32,6 +33,7 @@ __all__ = [
     "OwnReleaseOutcomeRecord",
     "ReleaseDecisionEvidence",
     "TrainerCheckpoint",
+    "TrainingAuditSnapshot",
     "TrainingRunResult",
     "TrainingStepResult",
     "ExperimentMethod",

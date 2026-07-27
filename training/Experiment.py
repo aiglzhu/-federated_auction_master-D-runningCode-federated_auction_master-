@@ -19,7 +19,11 @@ from baseline.Greedy import (
     build_neutral_greedy_context,
 )
 from config import ExperimentConfig, SeedDomain
-from env.Domain import PlatformObservation
+from env.Domain import (
+    DecisionOutcomeCode,
+    ParcelAction,
+    PlatformObservation,
+)
 from env.Environment import Environment, PreparedEnvironment
 from flta.Auction import PaperAuctioneer, ServingQualityLedger
 from flta.DDQN import PrivateDDQNAgent
@@ -169,6 +173,7 @@ class ExperimentRunSummary:
     partition_manifest_path: Path
     experiment_manifest_path: Path
     platform_reward_totals: Mapping[str, float]
+    process_audit: Mapping[str, Any]
 
     def __post_init__(self) -> None:
         for name in (
@@ -207,6 +212,18 @@ class ExperimentRunSummary:
             "experiment_manifest_path",
             Path(self.experiment_manifest_path),
         )
+        audit_copy = json.loads(
+            json.dumps(
+                dict(self.process_audit),
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+        object.__setattr__(
+            self,
+            "process_audit",
+            MappingProxyType(audit_copy),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -231,6 +248,7 @@ class ExperimentRunSummary:
             "platform_reward_totals": dict(
                 self.platform_reward_totals
             ),
+            "process_audit": dict(self.process_audit),
         }
 
 
@@ -240,16 +258,25 @@ class _ExecutionTotals:
     evaluation_episode_count: int
     global_step_count: int
     platform_reward_totals: Mapping[str, float]
+    process_audit: Mapping[str, Any]
 
 
 def build_experiment_runtime(
     *,
     config: ExperimentConfig,
     method: ExperimentMethod | str,
+    checkpoint_path: Path | None = None,
 ) -> ExperimentRuntime:
     """Build a complete runtime without reading legacy JSON settings."""
     resolved_method = ExperimentMethod(method)
     config.validate()
+    if (
+        resolved_method is ExperimentMethod.GREEDY
+        and checkpoint_path is not None
+    ):
+        raise ValueError(
+            "greedy runtime does not accept a DDQN checkpoint"
+        )
     config.prepare_output_directories()
     prepared = Environment.prepare_from_config(config)
     services = _build_environment_services(
@@ -296,7 +323,29 @@ def build_experiment_runtime(
         )
         for platform_id in config.platform_ids
     }
-    server, clients = _build_federated_components(config)
+    checkpoint = (
+        None
+        if checkpoint_path is None
+        else MultiPlatformTrainer.load_checkpoint_file(
+            Path(checkpoint_path)
+        )
+    )
+    if (
+        checkpoint is not None
+        and config.flta_mode.federation_enabled
+    ):
+        server, clients = (
+            MultiPlatformTrainer.resume_federation_components(
+                config=config,
+                checkpoint=checkpoint,
+                pairwise_key_providers=(
+                    _build_pairwise_providers(config)
+                ),
+                device=config.training.device,
+            )
+        )
+    else:
+        server, clients = _build_federated_components(config)
     flta = FLTA(
         config=config,
         ddqn_agents=agents,
@@ -330,6 +379,13 @@ def build_experiment_runtime(
         federated_server=server,
         federated_clients=clients,
     )
+    if checkpoint is not None:
+        trainer.load_checkpoint_state(
+            checkpoint,
+            federation_already_resumed=(
+                config.flta_mode.federation_enabled
+            ),
+        )
     return ExperimentRuntime(
         config=config,
         method=resolved_method,
@@ -396,6 +452,7 @@ def execute_experiment(
         partition_manifest_path=partition_path,
         experiment_manifest_path=manifest_path,
         platform_reward_totals=totals.platform_reward_totals,
+        process_audit=totals.process_audit,
     )
     _write_json_atomic(
         manifest_path,
@@ -616,6 +673,7 @@ def _execute_flta(
                 if last is None
                 else last.platform_reward_totals
             ),
+            process_audit=trainer.audit_snapshot.to_dict(),
         )
 
     with JsonlEventLogger(event_log_path) as event_log:
@@ -654,6 +712,7 @@ def _execute_flta(
         evaluation_episode_count=1,
         global_step_count=result.global_step_count,
         platform_reward_totals=result.platform_reward_totals,
+        process_audit=trainer.audit_snapshot.to_dict(),
     )
 
 
@@ -676,6 +735,19 @@ def _execute_greedy(
     )
     total_steps = 0
     rewards = _zero_rewards(config)
+    action_counts = {action.name: 0 for action in ParcelAction}
+    outcome_counts = {
+        outcome.value: 0 for outcome in DecisionOutcomeCode
+    }
+    lifecycle_counts = {
+        "pickup_collected": 0,
+        "pickup_unloaded": 0,
+        "dropoff_delivered": 0,
+        "station_return_started": 0,
+        "expired_pickup": 0,
+        "local_assignment": 0,
+        "cross_assignment": 0,
+    }
     with JsonlEventLogger(event_log_path) as event_log:
         with TerminalProgress(
             total=episode_count,
@@ -692,7 +764,13 @@ def _execute_greedy(
                     if mode is RunMode.TRAIN
                     else SeedDomain.EVALUATION
                 )
-                steps, episode_rewards = _run_greedy_episode(
+                (
+                    steps,
+                    episode_rewards,
+                    episode_actions,
+                    episode_outcomes,
+                    episode_lifecycle,
+                ) = _run_greedy_episode(
                     runtime=runtime,
                     seed=config.derive_seed(
                         domain,
@@ -700,6 +778,12 @@ def _execute_greedy(
                     ),
                 )
                 total_steps += steps
+                for name, count in episode_actions.items():
+                    action_counts[name] += count
+                for name, count in episode_outcomes.items():
+                    outcome_counts[name] += count
+                for name, count in episode_lifecycle.items():
+                    lifecycle_counts[name] += count
                 rewards = {
                     platform_id: fsum(
                         (
@@ -730,6 +814,16 @@ def _execute_greedy(
         ),
         global_step_count=total_steps,
         platform_reward_totals=rewards,
+        process_audit={
+            "episode_count": episode_count,
+            "joint_step_count": total_steps,
+            "clock_advance_count": total_steps,
+            "federation_attempt_count": 0,
+            "federation_commit_count": 0,
+            "action_counts": action_counts,
+            "outcome_counts": outcome_counts,
+            "lifecycle_counts": lifecycle_counts,
+        },
     )
 
 
@@ -737,10 +831,20 @@ def _run_greedy_episode(
     *,
     runtime: ExperimentRuntime,
     seed: int,
-) -> tuple[int, Mapping[str, float]]:
+) -> tuple[
+    int,
+    Mapping[str, float],
+    Mapping[str, int],
+    Mapping[str, int],
+    Mapping[str, int],
+]:
     config = runtime.config
     observations = runtime.environment.reset(seed)
     rewards = _zero_rewards(config)
+    action_counts = {action.name: 0 for action in ParcelAction}
+    outcome_counts = {
+        outcome.value: 0 for outcome in DecisionOutcomeCode
+    }
     step_count = 0
     while not runtime.environment.done:
         if (
@@ -761,7 +865,13 @@ def _run_greedy_episode(
             )
             for platform_id in config.platform_ids
         }
+        for batch in actions.values():
+            for decision in batch.decisions:
+                action_counts[decision.action.name] += 1
         joint_result = runtime.environment.step(actions)
+        for platform_result in joint_result.platform_results.values():
+            for outcome in platform_result.decision_outcomes:
+                outcome_counts[outcome.outcome_code.value] += 1
         rewards = {
             platform_id: fsum(
                 (
@@ -784,7 +894,25 @@ def _run_greedy_episode(
         }
         observations = joint_result.next_platform_observations
         step_count += 1
-    return step_count, MappingProxyType(rewards)
+    metrics = runtime.environment.metrics
+    lifecycle_counts = {
+        "pickup_collected": metrics.pickup_collected_count,
+        "pickup_unloaded": metrics.pickup_unloaded_count,
+        "dropoff_delivered": metrics.dropoff_delivered_count,
+        "station_return_started": (
+            metrics.station_return_started_count
+        ),
+        "expired_pickup": metrics.expired_pickup_count,
+        "local_assignment": metrics.local_assignment_count,
+        "cross_assignment": metrics.cross_assignment_count,
+    }
+    return (
+        step_count,
+        MappingProxyType(rewards),
+        MappingProxyType(action_counts),
+        MappingProxyType(outcome_counts),
+        MappingProxyType(lifecycle_counts),
+    )
 
 
 def _experiment_manifest(

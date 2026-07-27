@@ -27,6 +27,7 @@ from config import (
     SimulationConfig,
     StationConfig,
     TrainingConfig,
+    smoke_experiment_config,
 )
 
 
@@ -61,6 +62,23 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
 
     assert "dropoff_deadline_s" not in {item.name for item in fields(ParcelConfig)}
     assert not hasattr(config.privacy, "max_travel_speed_km_per_s")
+
+
+def test_smoke_profile_is_bounded_and_keeps_four_platforms(
+    tmp_path: Path,
+) -> None:
+    config = smoke_experiment_config(output_root=tmp_path / "smoke")
+
+    assert config.platform_ids == ("P1", "P2", "P3", "P4")
+    assert config.dataset.source_glob == "order_20161118"
+    assert config.dataset.pickup_count_per_platform == 12
+    assert config.dataset.dropoff_count_per_platform == 12
+    assert config.ev.vehicles_per_platform == 5
+    assert config.training.total_episodes == 2
+    assert config.federated.round_interval_episodes == 2
+    assert config.ddqn.epsilon_start == 1.0
+    assert config.ddqn.epsilon_end == 1.0
+    assert config.paths.output_root == (tmp_path / "smoke").resolve()
 
 
 @pytest.mark.parametrize(

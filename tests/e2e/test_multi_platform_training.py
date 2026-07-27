@@ -9,7 +9,11 @@ from zoneinfo import ZoneInfo
 import networkx as nx
 import pytest
 
-from config import ExperimentConfig, FLTAMode
+from config import (
+    ExperimentConfig,
+    FLTAMode,
+    smoke_experiment_config,
+)
 from env.Environment import Environment
 from env.utils.TaskUtils import PartitionManifest
 from training.Experiment import (
@@ -301,3 +305,128 @@ def test_new_entry_has_no_legacy_json_configuration_dependency() -> None:
     assert "rl_settings.json" not in sources
     assert "config/experiment.json" not in sources
     assert "config/rl_settings.json" not in sources
+
+
+def test_real_chengdu_smoke_closes_four_platform_ddqn_auction_fl_loop(
+    tmp_path: Path,
+) -> None:
+    config = smoke_experiment_config(
+        output_root=tmp_path / "real-smoke"
+    )
+    runtime = build_experiment_runtime(
+        config=config,
+        method=ExperimentMethod.FLTA,
+    )
+    partition = runtime.prepared.task_partition
+
+    assert tuple(partition.datasets) == config.platform_ids
+    assert all(
+        len(dataset.pickup_parcels) == 12
+        and len(dataset.dropoff_parcels) == 12
+        and len(dataset.active_region_ids) == 5
+        for dataset in partition.datasets.values()
+    )
+    assert len(
+        {
+            dataset.active_region_ids
+            for dataset in partition.datasets.values()
+        }
+    ) > 1
+    source_ids = tuple(
+        entry.canonical_order_id
+        for entry in partition.manifest.entries
+    )
+    assert len(source_ids) == len(set(source_ids)) == 96
+    assert observations_are_platform_private(
+        runtime.environment.reset(config.master_seed)
+    )
+
+    summary = execute_experiment(
+        runtime=runtime,
+        mode=RunMode.TRAIN,
+    )
+    audit = summary.process_audit
+    action_counts = audit["action_counts"]
+    outcome_counts = audit["outcome_counts"]
+    lifecycle_counts = audit["lifecycle_counts"]
+
+    assert summary.episode_count == 2
+    assert summary.evaluation_episode_count == 1
+    assert audit["episode_count"] == 3
+    assert audit["joint_step_count"] == audit["clock_advance_count"]
+    assert all(
+        action_counts[action_name] > 0
+        for action_name in ("LOCAL", "WAIT", "RELEASE")
+    )
+    assert outcome_counts["cross_committed"] > 0
+    assert (
+        outcome_counts["no_valid_bidder"]
+        + outcome_counts["privacy_encoding_failed"]
+        > 0
+    )
+    assert lifecycle_counts["local_assignment"] > 0
+    assert lifecycle_counts["cross_assignment"] > 0
+    assert lifecycle_counts["station_return_started"] > 0
+    assert lifecycle_counts["pickup_unloaded"] > 0
+    assert audit["federation_attempt_count"] == 1
+    assert audit["federation_commit_count"] == 1
+    assert summary.federated_round_id == 1
+    assert summary.federated_model_version == 1
+
+    assert len(
+        {
+            id(agent.online_network)
+            for agent in runtime.ddqn_agents.values()
+        }
+    ) == 4
+    assert len(
+        {id(agent.replay) for agent in runtime.ddqn_agents.values()}
+    ) == 4
+    assert all(
+        len(agent.replay) > 0
+        for agent in runtime.ddqn_agents.values()
+    )
+    assert all(
+        client.active_model_version == 1
+        for client in runtime.federated_clients.values()
+    )
+    assert all(
+        agent.active_federated_model_version == 1
+        for agent in runtime.ddqn_agents.values()
+    )
+    assert observations_are_platform_private(
+        runtime.environment.observe()
+    )
+
+    checkpoint_path = (
+        config.paths.checkpoint_dir
+        / "flta-train"
+        / "trainer-episode-000002.pt"
+    )
+    assert checkpoint_path.is_file()
+    resumed_runtime = build_experiment_runtime(
+        config=config,
+        method=ExperimentMethod.FLTA,
+        checkpoint_path=checkpoint_path,
+    )
+    assert resumed_runtime.federated_round_id == 1
+    assert resumed_runtime.federated_model_version == 1
+    assert resumed_runtime.trainer is not None
+    assert resumed_runtime.trainer.completed_training_episodes == 2
+    evaluation = execute_experiment(
+        runtime=resumed_runtime,
+        mode=RunMode.EVAL,
+    )
+    assert evaluation.evaluation_episode_count == 1
+    assert evaluation.federated_model_version == 1
+
+    manifest = json.loads(
+        summary.experiment_manifest_path.read_text(
+            encoding="utf-8"
+        )
+    )
+    serialized = json.dumps(manifest, sort_keys=True)
+    assert manifest["execution"]["process_audit"] == dict(audit)
+    assert "shared_secrets_by_peer_id" not in serialized
+    assert "private_rng_key" not in serialized
+    assert "secret_key" not in serialized

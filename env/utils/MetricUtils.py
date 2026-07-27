@@ -24,6 +24,7 @@ class MetricSnapshot:
     pickup_collected_count: int
     pickup_unloaded_count: int
     dropoff_delivered_count: int
+    station_return_started_count: int
     expired_pickup_count: int
     local_assignment_count: int
     cross_assignment_count: int
@@ -34,6 +35,7 @@ class MetricSnapshot:
             "pickup_collected_count",
             "pickup_unloaded_count",
             "dropoff_delivered_count",
+            "station_return_started_count",
             "expired_pickup_count",
             "local_assignment_count",
             "cross_assignment_count",
@@ -65,12 +67,14 @@ class EventMetricAggregator:
         "_local_assignment_count",
         "_pickup_collected_count",
         "_pickup_unloaded_count",
+        "_station_return_started_count",
     )
 
     def __init__(self) -> None:
         self._pickup_collected_count = 0
         self._pickup_unloaded_count = 0
         self._dropoff_delivered_count = 0
+        self._station_return_started_count = 0
         self._expired_pickup_count = 0
         self._local_assignment_count = 0
         self._cross_assignment_count = 0
@@ -91,6 +95,11 @@ class EventMetricAggregator:
                 self._pickup_unloaded_count += 1
             elif event.event_type is DynamicsEventType.DROPOFF_DELIVERED:
                 self._dropoff_delivered_count += 1
+            elif (
+                event.event_type
+                is DynamicsEventType.STATION_RETURN_STARTED
+            ):
+                self._station_return_started_count += 1
 
         self._expired_pickup_count += sum(
             event.parcel_type is ParcelType.PICKUP
@@ -118,6 +127,9 @@ class EventMetricAggregator:
             pickup_collected_count=self._pickup_collected_count,
             pickup_unloaded_count=self._pickup_unloaded_count,
             dropoff_delivered_count=self._dropoff_delivered_count,
+            station_return_started_count=(
+                self._station_return_started_count
+            ),
             expired_pickup_count=self._expired_pickup_count,
             local_assignment_count=self._local_assignment_count,
             cross_assignment_count=self._cross_assignment_count,
