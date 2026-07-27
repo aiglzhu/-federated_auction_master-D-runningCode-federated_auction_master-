@@ -965,17 +965,33 @@ class Environment:
                 f"environment:{fingerprint[:20]}"
                 for fingerprint in compatible_fingerprints
             )
-            if (
-                checkpoint.schema_version >= 2
-                and checkpoint_generated_identity
-                and checkpoint.config_fingerprint
+            behavioral_fingerprint_matches = (
+                checkpoint.config_fingerprint
                 == self._config.checkpoint_fingerprint()
-                and _is_generated_environment_id(
+            )
+            generated_id_format_matches = (
+                _is_generated_environment_id(
                     checkpoint.environment_id
                 )
+            )
+            schema_one_generated_fallback = (
+                checkpoint.schema_version == 1
+                and behavioral_fingerprint_matches
+                and generated_id_format_matches
+            )
+            provenanced_generated_identity = (
+                checkpoint.schema_version >= 2
+                and checkpoint_generated_identity
+                and behavioral_fingerprint_matches
+                and generated_id_format_matches
+            )
+            if (
+                schema_one_generated_fallback
+                or provenanced_generated_identity
             ):
                 # A migrated checkpoint carries the behavioral hash but
-                # deliberately retains its legacy frame identity.
+                # deliberately retains its legacy frame identity. Schema 1
+                # has no marker, so its fallback is format-restricted.
                 compatible_environment_ids.add(
                     checkpoint.environment_id
                 )

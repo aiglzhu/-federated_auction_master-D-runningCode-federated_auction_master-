@@ -243,7 +243,9 @@ episode scalar，`PathConfig.tensorboard_log_dir` 控制输出根目录。JSONL 
 fingerprint；schema 7 full-snapshot fingerprint 以及 schema 8 旧格式的
 TensorBoard 开关保留显式迁移兼容。旧格式恢复后沿用原 `environment_id`，
 避免改变依赖 frame identity 的隐私随机上下文；schema 2 环境 checkpoint
-同时记录 generated-identity provenance，拒绝无关的显式环境 lineage。
+同时记录 generated-identity provenance，拒绝无关的显式环境 lineage。早期
+schema 1 重存产物没有 marker，只允许规范的 `environment:<20 hex>` 自动 ID
+进入兼容回退。
 
 `utility.py` 是公式唯一来源，包含 local/cross utility、论文 bid/DP bid、
 reverse-Vickrey payment、adaptive fusion、DDQN target 和 ledger 合计。调用

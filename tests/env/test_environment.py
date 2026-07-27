@@ -1072,6 +1072,53 @@ def test_environment_checkpoint_allows_monitoring_toggle(
         observation.frame.environment_id
         for observation in remigrated_observations.values()
     } == {prebehavioral_checkpoint.environment_id}
+    schema_one_migrated_checkpoint = replace(
+        migrated_checkpoint,
+        schema_version=1,
+        generated_environment_identity=False,
+    )
+    schema_one_target, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        end_time_s=20,
+        tensorboard_enabled=True,
+        tensorboard_flush_secs=3,
+        environment_id=(
+            "environment:"
+            f"{monitored_config.checkpoint_fingerprint()[:20]}"
+        ),
+        generated_environment_identity=True,
+    )
+
+    schema_one_target.load_quiescent_checkpoint_state(
+        schema_one_migrated_checkpoint
+    )
+
+    schema_one_observations = schema_one_target.reset(seed=11)
+    assert {
+        observation.frame.environment_id
+        for observation in schema_one_observations.values()
+    } == {prebehavioral_checkpoint.environment_id}
+    unrelated_schema_one_checkpoint = replace(
+        schema_one_migrated_checkpoint,
+        environment_id="explicit-unrelated-run",
+    )
+    unrelated_schema_one_target, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        end_time_s=20,
+        tensorboard_enabled=True,
+        tensorboard_flush_secs=3,
+        environment_id=(
+            "environment:"
+            f"{monitored_config.checkpoint_fingerprint()[:20]}"
+        ),
+        generated_environment_identity=True,
+    )
+    with pytest.raises(ValueError, match="identity or configuration"):
+        unrelated_schema_one_target.load_quiescent_checkpoint_state(
+            unrelated_schema_one_checkpoint
+        )
     unrelated_checkpoint = replace(
         migrated_checkpoint,
         environment_id="environment:0123456789abcdef0123",
