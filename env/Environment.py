@@ -98,7 +98,10 @@ from env.utils.TaskUtils import (
 
 
 _TIME_TOLERANCE_S = 1e-9
-_ENVIRONMENT_CHECKPOINT_SCHEMA_VERSION = 1
+_ENVIRONMENT_CHECKPOINT_SCHEMA_VERSION = 2
+_SUPPORTED_ENVIRONMENT_CHECKPOINT_SCHEMA_VERSIONS = frozenset((1, 2))
+_GENERATED_ENVIRONMENT_ID_PREFIX = "environment:"
+_GENERATED_ENVIRONMENT_ID_HEX_LENGTH = 20
 _LEDGER_FIELDS = (
     "local_utility_amount",
     "origin_cross_utility_amount",
@@ -110,6 +113,18 @@ _LEDGER_FIELDS = (
 )
 
 
+def _is_generated_environment_id(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    if not value.startswith(_GENERATED_ENVIRONMENT_ID_PREFIX):
+        return False
+    suffix = value.removeprefix(_GENERATED_ENVIRONMENT_ID_PREFIX)
+    return (
+        len(suffix) == _GENERATED_ENVIRONMENT_ID_HEX_LENGTH
+        and all(character in "0123456789abcdef" for character in suffix)
+    )
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class EnvironmentCheckpoint:
     """Minimal state needed to reproduce the next episode reset."""
@@ -118,12 +133,13 @@ class EnvironmentCheckpoint:
     environment_id: str
     config_fingerprint: str
     episode_counter: int
+    generated_environment_identity: bool = False
 
     def __post_init__(self) -> None:
         if (
             type(self.schema_version) is not int
             or self.schema_version
-            != _ENVIRONMENT_CHECKPOINT_SCHEMA_VERSION
+            not in _SUPPORTED_ENVIRONMENT_CHECKPOINT_SCHEMA_VERSIONS
         ):
             raise ValueError(
                 "unsupported environment checkpoint schema"
@@ -150,6 +166,18 @@ class EnvironmentCheckpoint:
         ):
             raise ValueError(
                 "environment episode counter must be non-negative"
+            )
+        if type(self.generated_environment_identity) is not bool:
+            raise ValueError(
+                "generated environment identity marker must be bool"
+            )
+        if (
+            self.schema_version == 1
+            and self.generated_environment_identity
+        ):
+            raise ValueError(
+                "schema-1 environment checkpoints have no "
+                "identity provenance"
             )
 
 
@@ -466,6 +494,7 @@ class Environment:
         "_done",
         "_dynamics",
         "_environment_id",
+        "_generated_environment_identity",
         "_episode_counter",
         "_episode_id",
         "_frame_sequence",
@@ -502,9 +531,21 @@ class Environment:
         auctioneer: Auctioneer,
         serving_quality_tracker: ServingQualityTracker,
         environment_id: str,
+        generated_environment_identity: bool = False,
     ) -> None:
         if not environment_id:
             raise ValueError("environment_id must be non-empty")
+        if type(generated_environment_identity) is not bool:
+            raise ValueError(
+                "generated_environment_identity must be bool"
+            )
+        if (
+            generated_environment_identity
+            and not _is_generated_environment_id(environment_id)
+        ):
+            raise ValueError(
+                "generated environment identity has invalid format"
+            )
         for section in (
             config.simulation,
             config.ev,
@@ -600,6 +641,9 @@ class Environment:
             platform_ids=platform_ids,
         )
         self._environment_id = environment_id
+        self._generated_environment_identity = (
+            generated_environment_identity
+        )
         self._parcels = parcels
         self._parcels_by_id = MappingProxyType(
             {parcel.parcel_id: parcel for parcel in parcels}
@@ -659,6 +703,7 @@ class Environment:
         auctioneer: Auctioneer,
         serving_quality_tracker: ServingQualityTracker,
         environment_id: str = "environment",
+        generated_environment_identity: bool = False,
     ) -> Environment:
         platform_ids = tuple(config.platform_ids)
         cls._validate_platform_mapping(
@@ -703,6 +748,9 @@ class Environment:
             cross_bidders=cross_bidders,
             auctioneer=auctioneer,
             environment_id=environment_id,
+            generated_environment_identity=(
+                generated_environment_identity
+            ),
             serving_quality_tracker=serving_quality_tracker,
         )
 
@@ -800,6 +848,7 @@ class Environment:
             environment_id=(
                 f"environment:{config.checkpoint_fingerprint()[:20]}"
             ),
+            generated_environment_identity=True,
         )
 
     @classmethod
@@ -880,6 +929,9 @@ class Environment:
             environment_id=self._environment_id,
             config_fingerprint=self._config.checkpoint_fingerprint(),
             episode_counter=self._episode_counter,
+            generated_environment_identity=(
+                self._generated_environment_identity
+            ),
         )
 
     def load_quiescent_checkpoint_state(
@@ -899,29 +951,45 @@ class Environment:
             self._config.checkpoint_compatible_fingerprints()
         )
         compatible_environment_ids = {self._environment_id}
-        generated_environment_id = (
-            "environment:"
-            f"{self._config.checkpoint_fingerprint()[:20]}"
+        checkpoint_generated_identity = getattr(
+            checkpoint,
+            "generated_environment_identity",
+            False,
         )
-        if self._environment_id == generated_environment_id:
+        if type(checkpoint_generated_identity) is not bool:
+            raise ValueError(
+                "environment checkpoint identity provenance is invalid"
+            )
+        if self._generated_environment_identity:
             compatible_environment_ids.update(
                 f"environment:{fingerprint[:20]}"
                 for fingerprint in compatible_fingerprints
             )
             if (
-                checkpoint.config_fingerprint
+                checkpoint.schema_version >= 2
+                and checkpoint_generated_identity
+                and checkpoint.config_fingerprint
                 == self._config.checkpoint_fingerprint()
+                and _is_generated_environment_id(
+                    checkpoint.environment_id
+                )
             ):
                 # A migrated checkpoint carries the behavioral hash but
                 # deliberately retains its legacy frame identity.
                 compatible_environment_ids.add(
                     checkpoint.environment_id
                 )
+        provenance_compatible = (
+            checkpoint.schema_version == 1
+            or checkpoint_generated_identity
+            == self._generated_environment_identity
+        )
         if (
             checkpoint.environment_id
             not in compatible_environment_ids
             or checkpoint.config_fingerprint
             not in compatible_fingerprints
+            or not provenance_compatible
         ):
             raise ValueError(
                 "environment checkpoint identity or configuration differs"

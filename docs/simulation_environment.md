@@ -242,7 +242,8 @@ episode scalar，`PathConfig.tensorboard_log_dir` 控制输出根目录。JSONL 
 完整结构化审计日志。Checkpoint 使用排除输出/监控字段的 behavioral
 fingerprint；schema 7 full-snapshot fingerprint 以及 schema 8 旧格式的
 TensorBoard 开关保留显式迁移兼容。旧格式恢复后沿用原 `environment_id`，
-避免改变依赖 frame identity 的隐私随机上下文。
+避免改变依赖 frame identity 的隐私随机上下文；schema 2 环境 checkpoint
+同时记录 generated-identity provenance，拒绝无关的显式环境 lineage。
 
 `utility.py` 是公式唯一来源，包含 local/cross utility、论文 bid/DP bid、
 reverse-Vickrey payment、adaptive fusion、DDQN target 和 ledger 合计。调用

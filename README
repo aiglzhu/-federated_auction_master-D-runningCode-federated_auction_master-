@@ -531,7 +531,8 @@ python run_experiment.py \
 schema 8 checkpoint 时，可在路径、进度条和 flush 间隔不变的前提下切换
 TensorBoard 开关；schema 7 checkpoint 在其他完整配置一致时也有显式兼容
 fingerprint。加载旧格式后保留原 `environment_id`，确保依赖 frame identity
-的隐私随机上下文可复现。
+的隐私随机上下文可复现；重存后的环境 checkpoint 会记录 generated-identity
+provenance，避免把无关的显式环境 ID 当作迁移 lineage 接受。
 Checkpoint 包含环境、各平台 DDQN/replay、release history 和联邦数值状态，
 但不持久化 runtime 私钥。
 
