@@ -1464,6 +1464,18 @@ P1 的本地梯度更新在 federation 前不得改变 P2 的任何参数。
 平台可以知道自己的 release 结果，但看不到具体由哪家平台的哪辆 EV、哪条路线造成结果。
 绝对 Q value 和 raw policy vector 不上传；标准化 value/policy-change 只作为本地辅助 target，server 仍只接收 masked model update。
 
+首版 cross-value target 固定为 6 个命名量：`matched`、normalized
+`origin_utility / clearing_payment / waiting_delay / cross_return /
+policy_change`。共享 backbone 产生 latent，平台私有 calibration head 输出
+上述 6 项；本地 loss 使用 matched logit 的 BCE 与其余 5 项的 SmoothL1
+之和。该 loss 是项目操作化定义，不冒充论文公式。
+
+客户端模型状态明确分成 active behavior、round working 与 staged
+personalized 三份物理独立对象。round 内训练和收到 broadcast 都不得改写
+active behavior；只有下一 episode/reset boundary 才激活 staged model。
+all-zero sample round 只消费 round ID，不生成 staged model，也不递增 model
+version。
+
 ### 8.2 一个 federation round
 
 ```text
