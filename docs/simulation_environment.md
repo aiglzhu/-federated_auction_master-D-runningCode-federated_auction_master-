@@ -245,7 +245,8 @@ TensorBoard 开关保留显式迁移兼容。旧格式恢复后沿用原 `enviro
 避免改变依赖 frame identity 的隐私随机上下文；schema 2 环境 checkpoint
 同时记录 generated-identity provenance，拒绝无关的显式环境 lineage。早期
 schema 1 重存产物没有 marker，只允许规范的 `environment:<20 hex>` 自动 ID
-进入兼容回退。
+进入兼容回退。反序列化后必须重新校验 schema allowlist、ID、fingerprint、
+episode counter 和 marker。
 
 `utility.py` 是公式唯一来源，包含 local/cross utility、论文 bid/DP bid、
 reverse-Vickrey payment、adaptive fusion、DDQN target 和 ledger 合计。调用

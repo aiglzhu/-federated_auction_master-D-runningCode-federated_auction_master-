@@ -534,7 +534,9 @@ fingerprint。加载旧格式后保留原 `environment_id`，确保依赖 frame 
 的隐私随机上下文可复现；重存后的环境 checkpoint 会记录 generated-identity
 provenance，避免把无关的显式环境 ID 当作迁移 lineage 接受。对本分支早期
 无 provenance 的 schema 1 重存产物，只兼容规范的
-`environment:<20 位小写十六进制>` 自动 ID。
+`environment:<20 位小写十六进制>` 自动 ID。每次加载都会重新校验 schema、
+ID、fingerprint、episode counter 和 provenance marker，不能依赖 pickle
+绕过构造期验证。
 Checkpoint 包含环境、各平台 DDQN/replay、release history 和联邦数值状态，
 但不持久化 runtime 私钥。
 

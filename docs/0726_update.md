@@ -2760,7 +2760,7 @@ python run_experiment.py --mode eval --method flta --smoke
   full-snapshot fingerprint 和 schema 8 旧格式的 TensorBoard 开关；迁移时
   保留原 `environment_id`，维持隐私随机上下文可复现，并在 schema 2 环境
   checkpoint 中记录 generated-identity provenance；早期 schema 1 重存产物
-  仅对规范的自动 ID 使用兼容回退。
+  仅对规范的自动 ID 使用兼容回退，并在反序列化后重验全部持久化字段。
 - JSONL、manifest、checkpoint 仍是审计和恢复来源；TensorBoard 只承担实时
   可视化。
 - 根 `README` 已补齐 step、数据、全部配置字段、训练/评估/恢复、TensorBoard

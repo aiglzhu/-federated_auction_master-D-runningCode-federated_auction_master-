@@ -136,6 +136,11 @@ class EnvironmentCheckpoint:
     generated_environment_identity: bool = False
 
     def __post_init__(self) -> None:
+        self._validate_persisted_fields()
+
+    def _validate_persisted_fields(self) -> None:
+        """Validate constructors and deserialized checkpoints identically."""
+
         if (
             type(self.schema_version) is not int
             or self.schema_version
@@ -160,20 +165,34 @@ class EnvironmentCheckpoint:
                 "environment checkpoint fingerprint is invalid"
             )
         if (
-            not isinstance(self.episode_counter, int)
-            or isinstance(self.episode_counter, bool)
+            type(self.episode_counter) is not int
             or self.episode_counter < 0
         ):
             raise ValueError(
                 "environment episode counter must be non-negative"
             )
-        if type(self.generated_environment_identity) is not bool:
+        missing_marker = object()
+        generated_identity = getattr(
+            self,
+            "generated_environment_identity",
+            missing_marker,
+        )
+        if (
+            generated_identity is missing_marker
+            and self.schema_version >= 2
+        ):
+            raise ValueError(
+                "generated environment identity marker is missing"
+            )
+        if generated_identity is missing_marker:
+            generated_identity = False
+        if type(generated_identity) is not bool:
             raise ValueError(
                 "generated environment identity marker must be bool"
             )
         if (
             self.schema_version == 1
-            and self.generated_environment_identity
+            and generated_identity
         ):
             raise ValueError(
                 "schema-1 environment checkpoints have no "
@@ -943,6 +962,7 @@ class Environment:
             raise TypeError(
                 "checkpoint must be EnvironmentCheckpoint"
             )
+        checkpoint._validate_persisted_fields()
         if self._world is not None:
             raise RuntimeError(
                 "environment checkpoint must load before the first reset"
@@ -956,10 +976,6 @@ class Environment:
             "generated_environment_identity",
             False,
         )
-        if type(checkpoint_generated_identity) is not bool:
-            raise ValueError(
-                "environment checkpoint identity provenance is invalid"
-            )
         if self._generated_environment_identity:
             compatible_environment_ids.update(
                 f"environment:{fingerprint[:20]}"

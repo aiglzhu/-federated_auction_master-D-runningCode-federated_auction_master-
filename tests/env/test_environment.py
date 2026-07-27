@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import pickle
 from typing import Mapping
 
 import networkx as nx
@@ -937,6 +938,50 @@ def test_environment_checkpoint_requires_an_episode_boundary(
     terminal = environment.step(_actions(environment, p1=()))
     assert terminal.done
     assert environment.quiescent_checkpoint_state().episode_counter == 1
+
+
+@pytest.mark.parametrize(
+    ("updates", "message"),
+    (
+        ({"schema_version": 3}, "unsupported.*schema"),
+        ({"episode_counter": -1}, "counter must be non-negative"),
+        ({"episode_counter": True}, "counter must be non-negative"),
+        (
+            {"generated_environment_identity": "yes"},
+            "marker must be bool",
+        ),
+        (
+            {
+                "schema_version": 1,
+                "generated_environment_identity": True,
+            },
+            "no identity provenance",
+        ),
+    ),
+)
+def test_environment_checkpoint_revalidates_deserialized_fields(
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+    updates: Mapping[str, object],
+    message: str,
+) -> None:
+    source, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        end_time_s=20,
+    )
+    checkpoint = source.quiescent_checkpoint_state()
+    for field_name, value in updates.items():
+        object.__setattr__(checkpoint, field_name, value)
+    deserialized = pickle.loads(pickle.dumps(checkpoint))
+    target, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        end_time_s=20,
+    )
+
+    with pytest.raises(ValueError, match=message):
+        target.load_quiescent_checkpoint_state(deserialized)
 
 
 def test_environment_checkpoint_restores_next_episode_identity_and_state(
