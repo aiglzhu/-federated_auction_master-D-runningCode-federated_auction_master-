@@ -20,7 +20,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-CONFIG_SCHEMA_VERSION = 7
+CONFIG_SCHEMA_VERSION = 8
+CHECKPOINT_CONFIG_SCHEMA_VERSION = 1
 
 
 class SeedDomain(str, Enum):
@@ -99,6 +100,7 @@ class PathConfig:
     checkpoint_dir: Path = PROJECT_ROOT / "output/checkpoints"
     manifest_dir: Path = PROJECT_ROOT / "output/manifests"
     training_log_path: Path = PROJECT_ROOT / "output/logs/training.jsonl"
+    tensorboard_log_dir: Path = PROJECT_ROOT / "output/tensorboard"
 
     def validate(self) -> None:
         if not self.dataset_root.is_dir():
@@ -118,6 +120,7 @@ class PathConfig:
             self.checkpoint_dir,
             self.manifest_dir,
             self.training_log_path,
+            self.tensorboard_log_dir,
         ):
             ancestor = _nearest_existing_ancestor(path)
             if not ancestor.is_dir() or not os.access(ancestor, os.W_OK):
@@ -633,6 +636,8 @@ class TrainingConfig:
     checkpoint_interval_episodes: int = 50
     evaluation_interval_episodes: int = 50
     device: str = "cpu"
+    tensorboard_enabled: bool = False
+    tensorboard_flush_secs: int = 10
 
     def validate(self) -> None:
         _require_positive("training.total_episodes", self.total_episodes)
@@ -650,6 +655,18 @@ class TrainingConfig:
         )
         if not self.device:
             raise ValueError("training.device must be non-empty")
+        if not isinstance(self.tensorboard_enabled, bool):
+            raise ValueError(
+                "training.tensorboard_enabled must be bool"
+            )
+        if (
+            type(self.tensorboard_flush_secs) is not int
+            or self.tensorboard_flush_secs <= 0
+        ):
+            raise ValueError(
+                "training.tensorboard_flush_secs must be "
+                "a positive integer"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -831,6 +848,78 @@ class ExperimentConfig:
     def snapshot_fingerprint(self) -> str:
         return sha256(self.to_json().encode("utf-8")).hexdigest()
 
+    def checkpoint_fingerprint(self) -> str:
+        """Hash only state that affects resumed simulation or learning."""
+
+        snapshot = self.to_snapshot_dict()
+        snapshot.pop("schema_version")
+        paths = snapshot["paths"]
+        for field_name in (
+            "output_root",
+            "checkpoint_dir",
+            "manifest_dir",
+            "training_log_path",
+            "tensorboard_log_dir",
+        ):
+            paths.pop(field_name)
+        training = snapshot["training"]
+        training.pop("tensorboard_enabled")
+        training.pop("tensorboard_flush_secs")
+        snapshot.pop("progress")
+        payload = {
+            "checkpoint_schema_version": (
+                CHECKPOINT_CONFIG_SCHEMA_VERSION
+            ),
+            **snapshot,
+        }
+        serialized = json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return sha256(serialized.encode("utf-8")).hexdigest()
+
+    def checkpoint_compatible_fingerprints(
+        self,
+    ) -> frozenset[str]:
+        """Return current and explicitly migrated checkpoint identities."""
+
+        def fingerprint(snapshot: Mapping[str, Any]) -> str:
+            serialized = json.dumps(
+                snapshot,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            return sha256(serialized.encode("utf-8")).hexdigest()
+
+        prebehavioral_fingerprints = set()
+        # Early schema-8 checkpoints used the full snapshot hash. The CLI
+        # monitoring toggle changed only this boolean, so accept both forms
+        # while retaining every behavioral and path field exactly.
+        for tensorboard_enabled in (False, True):
+            prebehavioral_snapshot = self.to_snapshot_dict()
+            prebehavioral_snapshot["training"][
+                "tensorboard_enabled"
+            ] = tensorboard_enabled
+            prebehavioral_fingerprints.add(
+                fingerprint(prebehavioral_snapshot)
+            )
+
+        legacy_snapshot = self.to_snapshot_dict()
+        legacy_snapshot["schema_version"] = 7
+        legacy_snapshot["paths"].pop("tensorboard_log_dir")
+        legacy_snapshot["training"].pop("tensorboard_enabled")
+        legacy_snapshot["training"].pop("tensorboard_flush_secs")
+        return frozenset(
+            (
+                self.checkpoint_fingerprint(),
+                fingerprint(legacy_snapshot),
+                *prebehavioral_fingerprints,
+            )
+        )
+
     @classmethod
     def from_json(cls, serialized: str) -> ExperimentConfig:
         payload = json.loads(serialized)
@@ -861,6 +950,7 @@ class ExperimentConfig:
             "checkpoint_dir",
             "manifest_dir",
             "training_log_path",
+            "tensorboard_log_dir",
         ):
             paths[key] = Path(paths[key])
 
@@ -959,6 +1049,7 @@ def smoke_experiment_config(
             training_log_path=(
                 resolved_output_root / "logs" / "training.jsonl"
             ),
+            tensorboard_log_dir=resolved_output_root / "tensorboard",
         ),
         dataset=replace(
             base.dataset,

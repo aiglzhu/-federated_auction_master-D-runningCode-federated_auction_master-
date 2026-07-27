@@ -2743,6 +2743,41 @@ python run_experiment.py --mode eval --method flta --smoke
 旧配置清单仅包含 `config/experiment.json` 与 `config/rl_settings.json`；道路数据
 目录中的 cache/summary JSON 是数据产物，不得随旧配置归档误删。
 
+#### Task 27：核心路径瘦身与 TensorBoard（2026-07-27）
+
+**状态：已实施**
+
+- 旧 root 入口、旧 JSON、小写 FA2C `flta` 模块及其专属测试/benchmark 已从
+  Git 跟踪树移除；本地恢复副本位于受忽略的 `legacy/`。
+- `flta/__init__.py` 不再导出旧 engine 或 mutable models。
+- 当前入口保持为 `run_experiment.py`，当前性能基准保持为
+  `benchmarks/benchmark_environment.py`。
+- 新 DDQN/FLTA trainer 可按 `TrainingConfig.tensorboard_enabled` 或 CLI
+  `--tensorboard` 写入 episode 级 reward、step 和联邦版本。
+- TensorBoard resume 以 checkpoint 后下一 episode 作为 `purge_step`，清理
+  崩溃后重跑产生的陈旧同-step scalar。
+- Checkpoint behavioral fingerprint 排除输出/监控字段，并兼容 schema 7
+  full-snapshot fingerprint 和 schema 8 旧格式的 TensorBoard 开关；迁移时
+  保留原 `environment_id`，维持隐私随机上下文可复现，并在 schema 2 环境
+  checkpoint 中记录 generated-identity provenance；早期 schema 1 重存产物
+  仅对规范的自动 ID 使用兼容回退，并在反序列化后重验全部持久化字段。
+- JSONL、manifest、checkpoint 仍是审计和恢复来源；TensorBoard 只承担实时
+  可视化。
+- 根 `README` 已补齐 step、数据、全部配置字段、训练/评估/恢复、TensorBoard
+  和最简/正式命令。
+
+**新增验收**
+
+```bash
+python -m pytest tests/test_core_layout.py -q --capture=no
+python -m pytest tests/test_installation_smoke.py -q --capture=no
+python -m pytest tests/training/test_trainer_and_progress.py -q --capture=no
+python run_experiment.py --mode train --method flta --smoke \
+  --tensorboard --output-root output/tensorboard-smoke
+tensorboard --inspect \
+  --logdir output/tensorboard-smoke/tensorboard
+```
+
 ---
 
 ## 12. 验收矩阵

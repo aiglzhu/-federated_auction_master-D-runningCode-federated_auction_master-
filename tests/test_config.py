@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError, fields, replace
+from hashlib import sha256
 import json
 from pathlib import Path
 
@@ -50,6 +51,9 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
     assert config.dataset.coordinate_transform == "gcj02_to_wgs84"
     assert config.dataset.sparse_sampling_concentration > 0
     assert config.paths.training_log_path.name == "training.jsonl"
+    assert config.paths.tensorboard_log_dir.name == "tensorboard"
+    assert config.training.tensorboard_enabled is False
+    assert config.training.tensorboard_flush_secs == 10
     assert SeedDomain.DATASET_DEADLINE.value == "dataset-deadline"
     assert (
         config.simulation.end_time_s
@@ -79,6 +83,9 @@ def test_smoke_profile_is_bounded_and_keeps_four_platforms(
     assert config.ddqn.epsilon_start == 1.0
     assert config.ddqn.epsilon_end == 1.0
     assert config.paths.output_root == (tmp_path / "smoke").resolve()
+    assert config.paths.tensorboard_log_dir == (
+        tmp_path / "smoke" / "tensorboard"
+    ).resolve()
 
 
 @pytest.mark.parametrize(
@@ -207,6 +214,37 @@ def test_sparse_sampling_concentration_is_positive_not_a_probability() -> None:
     config.validate()
 
 
+def test_tensorboard_config_requires_boolean_enable() -> None:
+    default = ExperimentConfig()
+    assert hasattr(default.training, "tensorboard_enabled")
+    assert hasattr(default.training, "tensorboard_flush_secs")
+
+    with pytest.raises(ValueError, match="tensorboard_enabled"):
+        replace(
+            default,
+            training=replace(
+                default.training,
+                tensorboard_enabled=1,
+            ),
+        ).validate()
+
+
+@pytest.mark.parametrize("invalid_flush_secs", (0, 1.5, True))
+def test_tensorboard_config_requires_positive_integer_flush(
+    invalid_flush_secs: object,
+) -> None:
+    default = ExperimentConfig()
+
+    with pytest.raises(ValueError, match="tensorboard_flush_secs"):
+        replace(
+            default,
+            training=replace(
+                default.training,
+                tensorboard_flush_secs=invalid_flush_secs,
+            ),
+        ).validate()
+
+
 def test_missing_input_paths_are_rejected(tmp_path: Path) -> None:
     config = replace(
         ExperimentConfig(),
@@ -280,10 +318,11 @@ def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
 
     assert restored == config
     assert restored.greedy == config.greedy
-    assert snapshot["schema_version"] == 7
+    assert snapshot["schema_version"] == 8
     assert restored.flta_mode is FLTAMode.PRIVATE_DP_FL_MASKED
     assert isinstance(restored.paths.dataset_root, Path)
     assert isinstance(restored.paths.training_log_path, Path)
+    assert isinstance(restored.paths.tensorboard_log_dir, Path)
     assert isinstance(restored.ddqn.hidden_dims, tuple)
     assert isinstance(restored.federated.participant_platform_ids, tuple)
     assert ExperimentConfig.from_json(config.to_json()) == config
@@ -291,6 +330,103 @@ def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
     assert len(config.snapshot_fingerprint()) == 64
     for forbidden in ("private_key", "shared_secret", "rng_key", "key_material"):
         assert forbidden not in serialized.lower()
+
+
+def test_checkpoint_fingerprint_excludes_output_and_monitoring(
+    tmp_path: Path,
+) -> None:
+    checkpoint_fingerprint = getattr(
+        ExperimentConfig,
+        "checkpoint_fingerprint",
+        None,
+    )
+    compatible_fingerprints = getattr(
+        ExperimentConfig,
+        "checkpoint_compatible_fingerprints",
+        None,
+    )
+    assert callable(checkpoint_fingerprint)
+    assert callable(compatible_fingerprints)
+    base = ExperimentConfig()
+    output_root = tmp_path / "other-output"
+    monitored = replace(
+        base,
+        paths=replace(
+            base.paths,
+            output_root=output_root,
+            checkpoint_dir=output_root / "checkpoints",
+            manifest_dir=output_root / "manifests",
+            training_log_path=output_root / "logs/events.jsonl",
+            tensorboard_log_dir=output_root / "tensorboard",
+        ),
+        training=replace(
+            base.training,
+            tensorboard_enabled=True,
+            tensorboard_flush_secs=3,
+        ),
+        progress=replace(
+            base.progress,
+            enabled=False,
+            min_interval_s=1.0,
+        ),
+    )
+
+    assert base.snapshot_fingerprint() != (
+        monitored.snapshot_fingerprint()
+    )
+    assert base.checkpoint_fingerprint() == (
+        monitored.checkpoint_fingerprint()
+    )
+    assert base.checkpoint_fingerprint() != replace(
+        base,
+        ev=replace(base.ev, vehicle_capacity=19),
+    ).checkpoint_fingerprint()
+    assert base.checkpoint_fingerprint() in (
+        base.checkpoint_compatible_fingerprints()
+    )
+
+
+def test_checkpoint_compatibility_includes_schema_seven_snapshot() -> None:
+    compatible_fingerprints = getattr(
+        ExperimentConfig,
+        "checkpoint_compatible_fingerprints",
+        None,
+    )
+    assert callable(compatible_fingerprints)
+    config = ExperimentConfig()
+    legacy_snapshot = config.to_snapshot_dict()
+    legacy_snapshot["schema_version"] = 7
+    legacy_snapshot["paths"].pop("tensorboard_log_dir")
+    legacy_snapshot["training"].pop("tensorboard_enabled")
+    legacy_snapshot["training"].pop("tensorboard_flush_secs")
+    legacy_serialized = json.dumps(
+        legacy_snapshot,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    legacy_fingerprint = sha256(
+        legacy_serialized.encode("utf-8")
+    ).hexdigest()
+
+    assert legacy_fingerprint in (
+        config.checkpoint_compatible_fingerprints()
+    )
+
+
+def test_checkpoint_compatibility_includes_prebehavioral_monitoring_toggle() -> None:
+    base = ExperimentConfig()
+    monitored = replace(
+        base,
+        training=replace(
+            base.training,
+            tensorboard_enabled=True,
+        ),
+    )
+
+    assert base.snapshot_fingerprint() in (
+        monitored.checkpoint_compatible_fingerprints()
+    )
 
 
 @pytest.mark.parametrize("invalid_schema_version", (4.0, True))

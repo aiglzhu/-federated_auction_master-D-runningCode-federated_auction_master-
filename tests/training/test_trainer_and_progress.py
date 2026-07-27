@@ -584,6 +584,7 @@ class _OneStepEnvironment:
         *,
         terminal_after_steps: int = 1,
         config_fingerprint: str = "0" * 64,
+        compatible_config_fingerprints: frozenset[str] | None = None,
     ) -> None:
         self._platform_ids = platform_ids
         self._events = events
@@ -595,6 +596,11 @@ class _OneStepEnvironment:
         self.step_calls = 0
         self._terminal_after_steps = terminal_after_steps
         self._config_fingerprint = config_fingerprint
+        self._compatible_config_fingerprints = (
+            compatible_config_fingerprints
+            if compatible_config_fingerprints is not None
+            else frozenset((config_fingerprint,))
+        )
 
     def reset(
         self,
@@ -675,7 +681,7 @@ class _OneStepEnvironment:
         assert checkpoint.environment_id == "trainer-env"
         assert (
             checkpoint.config_fingerprint
-            == self._config_fingerprint
+            in self._compatible_config_fingerprints
         )
         self._episode_counter = checkpoint.episode_counter
 
@@ -759,6 +765,7 @@ def _trainer_stack(
     total_episodes: int = 1,
     checkpoint_interval_episodes: int = 50,
     evaluation_interval_episodes: int = 50,
+    tensorboard_enabled: bool = False,
 ) -> tuple[
     MultiPlatformTrainer,
     _OneStepEnvironment,
@@ -799,6 +806,7 @@ def _trainer_stack(
             evaluation_interval_episodes=(
                 evaluation_interval_episodes
             ),
+            tensorboard_enabled=tensorboard_enabled,
         ),
     )
     config.validate()
@@ -851,7 +859,10 @@ def _trainer_stack(
         config.platform_ids,
         events,
         terminal_after_steps=terminal_after_steps,
-        config_fingerprint=config.snapshot_fingerprint(),
+        config_fingerprint=config.checkpoint_fingerprint(),
+        compatible_config_fingerprints=(
+            config.checkpoint_compatible_fingerprints()
+        ),
     )
     trainer = MultiPlatformTrainer(
         config=config,
@@ -1194,7 +1205,7 @@ def _federated_trainer_stack(
     environment = _OneStepEnvironment(
         config.platform_ids,
         events,
-        config_fingerprint=config.snapshot_fingerprint(),
+        config_fingerprint=config.checkpoint_fingerprint(),
     )
     trainer = MultiPlatformTrainer(
         config=config,
@@ -1362,6 +1373,43 @@ def test_trainer_checkpoint_round_trip_restores_next_episode_sequence(
         platform_id: len(agent.remembered)
         for platform_id, agent in agents.items()
     }
+
+
+def test_trainer_checkpoint_allows_monitoring_toggle() -> None:
+    source, _, _, _ = _trainer_stack(
+        tensorboard_enabled=False,
+    )
+    source.run_episode(seed=19, learning=True, explore=False)
+    checkpoint = source.checkpoint_state()
+    resumed, _, _, _ = _trainer_stack(
+        tensorboard_enabled=True,
+    )
+
+    resumed.load_checkpoint_state(checkpoint)
+
+    assert resumed.completed_training_episodes == 1
+    assert resumed.global_training_steps == 1
+
+    source_config = ExperimentConfig.from_snapshot_dict(
+        source.manifest()["config"]
+    )
+    legacy_fingerprint = source_config.snapshot_fingerprint()
+    legacy_checkpoint = replace(
+        checkpoint,
+        config_fingerprint=legacy_fingerprint,
+        environment=replace(
+            checkpoint.environment,
+            config_fingerprint=legacy_fingerprint,
+        ),
+    )
+    legacy_resumed, _, _, _ = _trainer_stack(
+        tensorboard_enabled=True,
+    )
+
+    legacy_resumed.load_checkpoint_state(legacy_checkpoint)
+
+    assert legacy_resumed.completed_training_episodes == 1
+    assert legacy_resumed.global_training_steps == 1
 
 
 def test_trainer_checkpoint_is_rejected_during_an_episode() -> None:
@@ -1717,3 +1765,198 @@ def test_jsonl_event_logger_writes_details_without_console_handler(
             "path": "checkpoint.pt",
         },
     )
+
+
+class _FakeSummaryWriter:
+    def __init__(self) -> None:
+        self.scalars: list[tuple[str, float, int]] = []
+        self.flush_count = 0
+        self.closed = False
+
+    def add_scalar(
+        self,
+        tag: str,
+        scalar_value: float,
+        global_step: int,
+    ) -> None:
+        self.scalars.append(
+            (tag, float(scalar_value), global_step)
+        )
+
+    def flush(self) -> None:
+        self.flush_count += 1
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_tensorboard_logger_is_lazy_when_disabled(
+    tmp_path: Path,
+) -> None:
+    import training.utils.ProgressUtils as progress_module
+
+    logger_type = getattr(
+        progress_module,
+        "TensorBoardMetricLogger",
+        None,
+    )
+    assert logger_type is not None
+
+    def forbidden_writer_factory(**_: object) -> object:
+        raise AssertionError(
+            "disabled TensorBoard must not construct a writer"
+        )
+
+    with logger_type(
+        log_dir=tmp_path / "tensorboard",
+        enabled=False,
+        flush_secs=10,
+        purge_step=1,
+        writer_factory=forbidden_writer_factory,
+    ) as logger:
+        logger.log_training_episode(
+            episode=1,
+            global_steps=3,
+            platform_rewards={"P1": 1.0, "P2": 2.0},
+            federated_model_version=4,
+        )
+
+    assert not (tmp_path / "tensorboard").exists()
+
+
+def test_tensorboard_logger_writes_stable_episode_tags(
+    tmp_path: Path,
+) -> None:
+    import training.utils.ProgressUtils as progress_module
+
+    logger_type = getattr(
+        progress_module,
+        "TensorBoardMetricLogger",
+        None,
+    )
+    assert logger_type is not None
+    writer = _FakeSummaryWriter()
+    factory_calls: list[dict[str, object]] = []
+
+    def writer_factory(**kwargs: object) -> _FakeSummaryWriter:
+        factory_calls.append(dict(kwargs))
+        return writer
+
+    with logger_type(
+        log_dir=tmp_path / "tensorboard",
+        enabled=True,
+        flush_secs=7,
+        purge_step=2,
+        writer_factory=writer_factory,
+    ) as logger:
+        logger.log_training_episode(
+            episode=2,
+            global_steps=11,
+            platform_rewards={"P2": -1.0, "P1": 3.5},
+            federated_model_version=5,
+        )
+        logger.log_evaluation_episode(
+            after_episode=2,
+            platform_rewards={"P2": 2.0, "P1": 4.0},
+        )
+
+    assert factory_calls == [
+        {
+            "log_dir": str(tmp_path / "tensorboard"),
+            "flush_secs": 7,
+            "purge_step": 2,
+        }
+    ]
+    assert writer.scalars == [
+        ("train/reward_total", 2.5, 2),
+        ("train/reward/P1", 3.5, 2),
+        ("train/reward/P2", -1.0, 2),
+        ("train/global_steps", 11.0, 2),
+        ("train/federated_model_version", 5.0, 2),
+        ("eval/reward_total", 6.0, 2),
+        ("eval/reward/P1", 4.0, 2),
+        ("eval/reward/P2", 2.0, 2),
+    ]
+    assert writer.flush_count == 1
+    assert writer.closed is True
+
+
+def test_trainer_writes_real_tensorboard_event_file(
+    tmp_path: Path,
+) -> None:
+    from tensorboard.backend.event_processing.event_accumulator import (
+        EventAccumulator,
+    )
+
+    trainer, _, _, _ = _trainer_stack(
+        total_episodes=1,
+        evaluation_interval_episodes=1,
+        tensorboard_enabled=True,
+    )
+    log_dir = tmp_path / "tensorboard"
+
+    trainer.train(
+        progress_stream=_NonTTYBuffer(),
+        event_log_path=tmp_path / "training.jsonl",
+        manifest_path=tmp_path / "manifest.json",
+        tensorboard_log_dir=log_dir,
+    )
+
+    event_files = tuple(log_dir.glob("events.out.tfevents.*"))
+    assert len(event_files) == 1
+    accumulator = EventAccumulator(str(log_dir))
+    accumulator.Reload()
+    assert set(accumulator.Tags()["scalars"]) == {
+        "eval/reward/P1",
+        "eval/reward/P2",
+        "eval/reward_total",
+        "train/federated_model_version",
+        "train/global_steps",
+        "train/reward/P1",
+        "train/reward/P2",
+        "train/reward_total",
+    }
+
+
+def test_tensorboard_resume_purges_metrics_after_checkpoint(
+    tmp_path: Path,
+) -> None:
+    from tensorboard.backend.event_processing.event_accumulator import (
+        EventAccumulator,
+    )
+
+    log_dir = tmp_path / "tensorboard"
+    trainer, _, _, _ = _trainer_stack(
+        total_episodes=2,
+        checkpoint_interval_episodes=1,
+        tensorboard_enabled=True,
+    )
+    first = trainer.train(
+        progress_stream=_NonTTYBuffer(),
+        event_log_path=tmp_path / "first.jsonl",
+        manifest_path=tmp_path / "first-manifest.json",
+        checkpoint_dir=tmp_path / "first-checkpoints",
+        tensorboard_log_dir=log_dir,
+    )
+    checkpoint = trainer.load_checkpoint_file(
+        first.checkpoint_paths[0]
+    )
+    resumed, _, _, _ = _trainer_stack(
+        total_episodes=2,
+        checkpoint_interval_episodes=1,
+        tensorboard_enabled=True,
+    )
+    resumed.load_checkpoint_state(checkpoint)
+
+    resumed.train(
+        progress_stream=_NonTTYBuffer(),
+        event_log_path=tmp_path / "resumed.jsonl",
+        manifest_path=tmp_path / "resumed-manifest.json",
+        checkpoint_dir=tmp_path / "resumed-checkpoints",
+        tensorboard_log_dir=log_dir,
+    )
+
+    accumulator = EventAccumulator(str(log_dir))
+    accumulator.Reload()
+    reward_points = accumulator.Scalars("train/reward_total")
+    assert [point.step for point in reward_points] == [1, 2]

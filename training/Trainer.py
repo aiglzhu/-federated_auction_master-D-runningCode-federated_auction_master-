@@ -50,7 +50,11 @@ from flta.FederatedLearning import (
     FederatedServerCheckpoint,
     LocalCrossValueTrainingStats,
 )
-from training.utils.ProgressUtils import JsonlEventLogger, TerminalProgress
+from training.utils.ProgressUtils import (
+    JsonlEventLogger,
+    TensorBoardMetricLogger,
+    TerminalProgress,
+)
 from utility import (
     normalize_decision_reward,
     normalize_elapsed_delay,
@@ -1108,6 +1112,7 @@ class MultiPlatformTrainer:
         event_log_path: Path | None = None,
         manifest_path: Path | None = None,
         checkpoint_dir: Path | None = None,
+        tensorboard_log_dir: Path | None = None,
     ) -> TrainingRunResult:
         """Run the configured schedule behind one terminal progress line."""
 
@@ -1138,6 +1143,11 @@ class MultiPlatformTrainer:
             if checkpoint_dir is None
             else Path(checkpoint_dir)
         )
+        tensorboard_target = (
+            self._config.paths.tensorboard_log_dir
+            if tensorboard_log_dir is None
+            else Path(tensorboard_log_dir)
+        )
         training_episodes_run = 0
         evaluation_episodes_run = 0
         last_training: EpisodeTrainingResult | None = None
@@ -1145,15 +1155,29 @@ class MultiPlatformTrainer:
         checkpoint_paths: list[Path] = []
 
         with JsonlEventLogger(log_target) as event_log:
-            with TerminalProgress(
-                total=remaining,
-                enabled=self._config.progress.enabled,
-                min_interval_s=(
-                    self._config.progress.min_interval_s
-                ),
-                description="training",
-                stream=progress_stream,
-            ) as progress:
+            with (
+                TensorBoardMetricLogger(
+                    log_dir=tensorboard_target,
+                    enabled=(
+                        self._config.training.tensorboard_enabled
+                    ),
+                    flush_secs=(
+                        self._config.training.tensorboard_flush_secs
+                    ),
+                    purge_step=(
+                        self._completed_training_episodes + 1
+                    ),
+                ) as tensorboard,
+                TerminalProgress(
+                    total=remaining,
+                    enabled=self._config.progress.enabled,
+                    min_interval_s=(
+                        self._config.progress.min_interval_s
+                    ),
+                    description="training",
+                    stream=progress_stream,
+                ) as progress,
+            ):
                 event_log.emit(
                     "training_started",
                     completed_episodes=(
@@ -1198,6 +1222,20 @@ class MultiPlatformTrainer:
                                 .final_federated_model_version
                             ),
                         )
+                        tensorboard.log_training_episode(
+                            episode=(
+                                self._completed_training_episodes
+                            ),
+                            global_steps=self._global_training_steps,
+                            platform_rewards=(
+                                last_training
+                                .platform_reward_totals
+                            ),
+                            federated_model_version=(
+                                last_training
+                                .final_federated_model_version
+                            ),
+                        )
 
                         if (
                             self._completed_training_episodes
@@ -1227,6 +1265,16 @@ class MultiPlatformTrainer:
                                     last_evaluation.episode_id
                                 ),
                                 platform_rewards=dict(
+                                    last_evaluation
+                                    .platform_reward_totals
+                                ),
+                            )
+                            tensorboard.log_evaluation_episode(
+                                after_episode=(
+                                    self
+                                    ._completed_training_episodes
+                                ),
+                                platform_rewards=(
                                     last_evaluation
                                     .platform_reward_totals
                                 ),
@@ -1766,6 +1814,9 @@ class MultiPlatformTrainer:
             "config_fingerprint": (
                 self._config.snapshot_fingerprint()
             ),
+            "checkpoint_config_fingerprint": (
+                self._config.checkpoint_fingerprint()
+            ),
             "config": self._config.to_snapshot_dict(),
             "platform_ids": list(self._platform_ids),
             "seed_audit": dict(sorted(seed_audit.items())),
@@ -1851,7 +1902,7 @@ class MultiPlatformTrainer:
         return TrainerCheckpoint(
             schema_version=_TRAINER_CHECKPOINT_SCHEMA_VERSION,
             config_fingerprint=(
-                self._config.snapshot_fingerprint()
+                self._config.checkpoint_fingerprint()
             ),
             completed_training_episodes=(
                 self._completed_training_episodes
@@ -1915,9 +1966,8 @@ class MultiPlatformTrainer:
             )
         if type(checkpoint) is not TrainerCheckpoint:
             raise TypeError("checkpoint must be TrainerCheckpoint")
-        if (
-            checkpoint.config_fingerprint
-            != self._config.snapshot_fingerprint()
+        if checkpoint.config_fingerprint not in (
+            self._config.checkpoint_compatible_fingerprints()
         ):
             raise ValueError("trainer checkpoint config differs")
         if frozenset(

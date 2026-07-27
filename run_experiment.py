@@ -56,6 +56,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Resume FLTA numeric state from a trainer checkpoint.",
     )
+    parser.add_argument(
+        "--tensorboard",
+        action="store_true",
+        help=(
+            "Enable episode metrics below the configured TensorBoard "
+            "log directory."
+        ),
+    )
     return parser
 
 
@@ -80,6 +88,15 @@ def build_cli_config(args: argparse.Namespace) -> ExperimentConfig:
                 training_log_path=(
                     output_root / "logs" / "training.jsonl"
                 ),
+                tensorboard_log_dir=output_root / "tensorboard",
+            ),
+        )
+    if args.tensorboard:
+        config = replace(
+            config,
+            training=replace(
+                config.training,
+                tensorboard_enabled=True,
             ),
         )
     config.validate()
