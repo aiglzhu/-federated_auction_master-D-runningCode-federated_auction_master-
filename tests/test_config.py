@@ -130,6 +130,10 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
             ExperimentConfig(),
             privacy=PrivacyConfig(potential_component_sensitivity=0.5),
         ),
+        replace(
+            ExperimentConfig(),
+            privacy=PrivacyConfig(location_landmark_count=8),
+        ),
         replace(ExperimentConfig(), ddqn=DDQNConfig(gamma=1.1)),
         replace(ExperimentConfig(), ddqn=DDQNConfig(gamma=1.0)),
         replace(
@@ -241,7 +245,7 @@ def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
 
     assert restored == config
     assert restored.greedy == config.greedy
-    assert snapshot["schema_version"] == 2
+    assert snapshot["schema_version"] == 3
     assert isinstance(restored.paths.dataset_root, Path)
     assert isinstance(restored.ddqn.hidden_dims, tuple)
     assert isinstance(restored.federated.participant_platform_ids, tuple)

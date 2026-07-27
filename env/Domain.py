@@ -786,31 +786,100 @@ class SealedBidIntent:
         _require_finite("noisy_beta", self.noisy_beta)
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
 class CandidatePrivateReceipt:
-    intent_token: str
-    bidder_platform_id: str
-    true_potential_component: float = field(repr=False)
-    true_beta: float = field(repr=False)
-    private_candidate_vehicle_ids: tuple[str, ...] = field(repr=False)
+    """Immutable, non-serializable candidate truth held by its owner."""
 
-    def __post_init__(self) -> None:
+    __slots__ = (
+        "_bidder_platform_id",
+        "_intent_token",
+        "_private_candidate_vehicle_ids",
+        "_true_beta",
+        "_true_potential_component",
+    )
+
+    def __init__(
+        self,
+        *,
+        intent_token: str,
+        bidder_platform_id: str,
+        true_potential_component: float,
+        true_beta: float,
+        private_candidate_vehicle_ids: tuple[str, ...],
+    ) -> None:
         _require_ids(
-            intent_token=self.intent_token,
-            bidder_platform_id=self.bidder_platform_id,
+            intent_token=intent_token,
+            bidder_platform_id=bidder_platform_id,
         )
         _require_probability(
-            "true_potential_component", self.true_potential_component
+            "true_potential_component",
+            true_potential_component,
         )
-        _require_probability("true_beta", self.true_beta)
-        _freeze_tuple_field(self, "private_candidate_vehicle_ids")
-        if not self.private_candidate_vehicle_ids:
+        _require_probability("true_beta", true_beta)
+        vehicle_ids = tuple(private_candidate_vehicle_ids)
+        if not vehicle_ids:
             raise ValueError("private receipt requires at least one candidate EV")
-        for vehicle_id in self.private_candidate_vehicle_ids:
+        for vehicle_id in vehicle_ids:
             _require_id("private candidate vehicle ID", vehicle_id)
         _require_unique(
-            "private candidate vehicle", self.private_candidate_vehicle_ids
+            "private candidate vehicle",
+            vehicle_ids,
         )
+        object.__setattr__(self, "_intent_token", intent_token)
+        object.__setattr__(
+            self,
+            "_bidder_platform_id",
+            bidder_platform_id,
+        )
+        object.__setattr__(
+            self,
+            "_true_potential_component",
+            float(true_potential_component),
+        )
+        object.__setattr__(self, "_true_beta", float(true_beta))
+        object.__setattr__(
+            self,
+            "_private_candidate_vehicle_ids",
+            vehicle_ids,
+        )
+
+    @property
+    def intent_token(self) -> str:
+        return self._intent_token
+
+    @property
+    def bidder_platform_id(self) -> str:
+        return self._bidder_platform_id
+
+    @property
+    def true_potential_component(self) -> float:
+        return self._true_potential_component
+
+    @property
+    def true_beta(self) -> float:
+        return self._true_beta
+
+    @property
+    def private_candidate_vehicle_ids(self) -> tuple[str, ...]:
+        return self._private_candidate_vehicle_ids
+
+    def __repr__(self) -> str:
+        return (
+            "CandidatePrivateReceipt("
+            f"intent_token={self.intent_token!r}, "
+            f"bidder_platform_id={self.bidder_platform_id!r}, "
+            "<private>)"
+        )
+
+    def __reduce_ex__(self, protocol: int) -> object:
+        del protocol
+        raise TypeError("candidate private receipts cannot be serialized")
+
+    def __getstate__(self) -> object:
+        raise TypeError("candidate private receipts cannot be serialized")
+
+    def __setattr__(self, name: str, value: object) -> None:
+        del name, value
+        raise AttributeError("candidate private receipt is immutable")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

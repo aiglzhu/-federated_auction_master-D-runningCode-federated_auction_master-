@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-CONFIG_SCHEMA_VERSION = 2
+CONFIG_SCHEMA_VERSION = 3
 
 
 class SeedDomain(str, Enum):
@@ -403,7 +403,8 @@ class PrivacyConfig:
     paper_reproduction_mode: bool = True
     lsh_hash_count: int = 8
     lsh_bucket_width: float = 0.02
-    location_landmark_count: int = 8
+    # Algorithm 1 requires one public landmark for every global Region.
+    location_landmark_count: int = 50
     location_obfuscation_time_threshold_s: int = 120
     dp_rng_provider_name: str = "runtime-private"
 
@@ -621,6 +622,13 @@ class ExperimentConfig:
             section.validate()
         if self.dataset.active_regions_per_platform > self.regions.region_count:
             raise ValueError("active regions per platform exceeds Region count")
+        if (
+            self.privacy.location_landmark_count
+            != self.regions.region_count
+        ):
+            raise ValueError(
+                "privacy landmark count must equal the global Region count"
+            )
         if self.routing.top_k_ev > self.routing.candidate_ev_limit:
             raise ValueError("routing top_k_ev exceeds candidate EV limit")
         if self.routing.candidate_ev_limit > self.ev.vehicles_per_platform:

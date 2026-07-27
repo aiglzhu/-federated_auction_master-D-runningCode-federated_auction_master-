@@ -1571,6 +1571,10 @@ class PairwiseKeyProvider(Protocol):
    b_j ~ Uniform(0, bucket_width)
    ```
 
+   `location_landmark_count` 必须等于全局 `region_count`，即每个
+   Region 恰好使用一个全局 station/预计算中心作为 landmark；不得只抽取部分
+   Region 造成无法编码。
+
 4. 得到 signature collision Region 集合。
 5. 使用带 query nonce 的 privacy RNG 从 collision 集合均匀抽取混淆 Region。
 6. 对抽中的 Region landmark 使用论文 Eq. (15) 的 MD5 signature。
