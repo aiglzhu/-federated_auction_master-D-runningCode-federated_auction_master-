@@ -44,10 +44,10 @@ flta/
 training/
 ├── Experiment.py                 生产服务装配、train/eval 与产物管理
 ├── Trainer.py                    同步多平台训练和 episode-boundary federation
-└── utils/ProgressUtils.py        唯一 tqdm/JSONL 日志入口
+└── utils/ProgressUtils.py        唯一 tqdm/JSONL/TensorBoard 输出入口
 ```
 
-大写 `flta/*.py` 是当前实现；同目录小写模块属于旧 FA2C 路径，见第 12 节。
+大写 `flta/*.py` 是当前实现；旧小写 FA2C 模块已从跟踪树归档，见第 13 节。
 
 ## 3. 构建和推进
 
@@ -237,6 +237,10 @@ Manifest 和 JSONL 日志不得保存 pairwise shared secret、DP private RNG ke
 | `FederatedConfig` | shared model、轮次、adaptive fusion、安全聚合 |
 | `TrainingConfig` / `ProgressConfig` | episode、评估、checkpoint、单行进度 |
 
+TensorBoard 默认关闭；`TrainingConfig.tensorboard_enabled` 控制是否写入
+episode scalar，`PathConfig.tensorboard_log_dir` 控制输出根目录。JSONL 仍是
+完整结构化审计日志。
+
 `utility.py` 是公式唯一来源，包含 local/cross utility、论文 bid/DP bid、
 reverse-Vickrey payment、adaptive fusion、DDQN target 和 ledger 合计。调用
 模块不应复制这些公式。
@@ -254,7 +258,10 @@ python run_experiment.py --mode train --method greedy --smoke \
 
 # 私有 DDQN + DP auction + masked FL
 python run_experiment.py --mode train --method flta --smoke \
-  --output-root output/smoke
+  --tensorboard --output-root output/smoke
+
+# 另一终端启动实时面板
+tensorboard --logdir output/smoke/tensorboard --port 6006
 
 # 从上述 smoke checkpoint 评估
 python run_experiment.py --mode eval --method flta --smoke \
@@ -272,6 +279,8 @@ python run_experiment.py --mode eval --method flta \
 - `manifests/*-trainer.json`：训练 seed、版本和 barrier audit；
 - `logs/*.jsonl`：结构化事件；
 - `checkpoints/*/trainer-episode-*.pt`：环境、DDQN、历史和 FL 数值状态。
+- `tensorboard/flta-train/events.out.tfevents.*`：episode 级 reward、step 和
+  联邦版本 scalar。
 
 运行中只显示一条自动覆盖的 tqdm 进度行；最终 JSON 摘要由
 `run_experiment.py` 打印。
@@ -309,9 +318,10 @@ truthfulness、individual rationality 或 profitability 结论不能自动迁移
 MD5 仅用于论文兼容 signature，不宣称现代密码学安全性。Pairwise masking 只
 按当前威胁模型描述，不宣称抵抗任意串谋。
 
-## 13. 旧实现审计与后续归档
+## 13. 旧实现归档结果
 
-本次只列清单，不删除旧文件。
+旧实现已从 Git 跟踪树移除，并在当前工作副本的受忽略 `legacy/` 下保留本地
+恢复副本。长期恢复来源是 Git 历史。
 
 | 旧对象 | 当前用途/问题 | 迁移目标 |
 |---|---|---|
@@ -325,23 +335,15 @@ MD5 仅用于论文兼容 signature，不宣称现代密码学安全性。Pairwi
 | `flta/federated.py` | 旧 FA2C/Actor 聚合 | `DDQN.py` + `FederatedLearning.py` |
 | `flta/matching.py` | 旧 schedule 插入和 home-station 返站 | `RouteUtils.py` + `DynamicsUtils.py` |
 | `flta/models.py` | 旧可变实体 | `env/Domain.py` |
-| `flta/monitoring.py` | 旧 dashboard | `ProgressUtils.py` + JSONL |
+| `flta/monitoring.py` | 旧 dashboard | `ProgressUtils.py` + JSONL/TensorBoard |
 | `flta/privacy.py` | 旧简化混淆 | `flta/Privacy.py` |
 | `flta/router.py` | 旧无向 router | `env/utils/GraphUtils.py` |
 | `benchmarks/benchmark_simulation_hotpaths.py` | 旧 FA2C 热路径基准 | `benchmarks/benchmark_environment.py` |
 | `tests/test_flta.py`、`tests/test_performance_regressions.py` | 旧路径回归保护 | 归档旧实现时同步迁移/删除 |
 
+`flta/__init__.py` 不再导出旧 `FLTAEngine` 或旧 mutable models。当前唯一
+入口是 `run_experiment.py`，当前性能基准是
+`benchmarks/benchmark_environment.py`。
+
 数据目录下的 cache/summary JSON 是道路数据产物，不属于旧配置 JSON，不能随
-上述清单误删。
-
-建议后续单独执行以下可审计步骤：
-
-1. 冻结当前旧入口输出样例并确认没有外部调用者；
-2. 将所有运行脚本、文档和 CI 指向 `run_experiment.py`；
-3. 调整 `flta/__init__.py`，停止公开旧 `FLTAEngine`/旧 mutable models；
-4. 在独立分支归档 root 旧入口、小写模块、旧 JSON、旧测试和旧 benchmark；
-5. 重跑全量测试、真实 smoke 和 requirements import smoke；
-6. 最后移除只被旧入口需要的可选依赖。
-
-归档前不要把小写旧模块和大写新模块混合修改；删除必须是单独提交，便于比较和
-恢复。
+上述归档误删。不要把本地 `legacy/` 重新加入 import path 或 Git 跟踪树。
