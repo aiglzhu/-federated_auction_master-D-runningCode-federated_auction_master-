@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import fields, replace
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, fields, replace
+import json
 
 import networkx as nx
 import pytest
@@ -389,6 +391,68 @@ def test_public_and_result_schemas_exclude_truth_and_capabilities() -> None:
     }
 
 
+def test_recursive_public_auction_serialization_excludes_truth_fields() -> None:
+    descriptor = PublicParcelDescriptor(
+        parcel_token="opaque-parcel",
+        obfuscated_region_id="R-obfuscated",
+        fare_amount=10.0,
+        decision_frame_id="frame-1",
+    )
+    verified = VerifiedSealedIntent(
+        server_payload=SealedBidIntent(
+            intent_token="intent-1",
+            parcel_token=descriptor.parcel_token,
+            bidder_platform_id="P2",
+            noisy_potential_component=0.25,
+            noisy_beta=0.5,
+            privacy_query_id="query-1",
+            decision_frame_id=descriptor.decision_frame_id,
+        ),
+        opaque_eligibility_token="eligibility-1",
+    )
+    award = OpaqueAuctionAward(
+        parcel_token=descriptor.parcel_token,
+        winner_intent_token="intent-1",
+        winner_platform_id="P2",
+        noisy_payment_amount=2.0,
+        valid_bidder_count=2,
+        decision_frame_id=descriptor.decision_frame_id,
+    )
+    forbidden_keys = {
+        "parcel_id",
+        "origin_platform_id",
+        "road_node_id",
+        "location",
+        "longitude_deg",
+        "latitude_deg",
+        "deadline_s",
+        "route",
+        "route_stops",
+        "vehicle_id",
+        "true_beta",
+        "true_potential_component",
+        "private_receipt",
+    }
+
+    for record in (descriptor, verified, award):
+        payload = asdict(record)
+        assert forbidden_keys.isdisjoint(
+            _recursive_mapping_keys(payload)
+        )
+        serialized = json.dumps(payload, sort_keys=True)
+        assert "secret-road-node" not in serialized
+        assert "private-parcel-id" not in serialized
+
+    assert tuple(field.name for field in fields(OpaqueAuctionAward)) == (
+        "parcel_token",
+        "winner_intent_token",
+        "winner_platform_id",
+        "noisy_payment_amount",
+        "valid_bidder_count",
+        "decision_frame_id",
+    )
+
+
 def test_all_candidates_receive_same_sanitized_snapshot_and_only_roles_get_receipts(
     directed_road_graph: nx.MultiDiGraph,
 ) -> None:
@@ -546,3 +610,24 @@ def test_all_intents_are_collected_then_each_lot_revalidates_latest_world(
     assert len(
         result.platform_results["P3"].serving_assignment_receipts
     ) == 1
+
+
+def _recursive_mapping_keys(value: object) -> frozenset[str]:
+    if isinstance(value, Mapping):
+        return frozenset(
+            str(key)
+            for key in value
+        ).union(
+            *(
+                _recursive_mapping_keys(item)
+                for item in value.values()
+            )
+        )
+    if isinstance(value, Sequence) and not isinstance(
+        value,
+        (str, bytes, bytearray),
+    ):
+        return frozenset().union(
+            *(_recursive_mapping_keys(item) for item in value)
+        )
+    return frozenset()

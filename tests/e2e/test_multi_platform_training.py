@@ -427,6 +427,10 @@ def test_real_chengdu_smoke_closes_four_platform_ddqn_auction_fl_loop(
     )
     serialized = json.dumps(manifest, sort_keys=True)
     assert manifest["execution"]["process_audit"] == dict(audit)
-    assert "shared_secrets_by_peer_id" not in serialized
-    assert "private_rng_key" not in serialized
-    assert "secret_key" not in serialized
+    log_text = (
+        config.paths.training_log_path.parent / "flta-train.jsonl"
+    ).read_text(encoding="utf-8")
+    for persisted_text in (serialized, log_text):
+        assert "shared_secrets_by_peer_id" not in persisted_text
+        assert "private_rng_key" not in persisted_text
+        assert "secret_key" not in persisted_text

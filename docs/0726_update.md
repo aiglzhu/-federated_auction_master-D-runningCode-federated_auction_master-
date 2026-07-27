@@ -2660,7 +2660,8 @@ python -m pytest tests/e2e/test_multi_platform_training.py -q
 ```bash
 test "$(rg -l 'from tqdm|import tqdm' env flta baseline training | sort)" \
   = "training/utils/ProgressUtils.py"
-! rg -n "print\\(|tqdm\\.write|StreamHandler" env flta baseline training
+! rg -n "(^|[^[:alnum:]_])print\\(|tqdm\\.write|StreamHandler" \
+  env flta baseline training
 ! rg -n "rl_settings\\.json|config/.*\\.json" \
   env flta baseline training run_experiment.py
 ```
