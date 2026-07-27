@@ -36,6 +36,7 @@ from env.Domain import (
 from env.Environment import Environment
 from env.utils.GraphUtils import RoadNetwork, StationIndex
 from env.utils.TaskUtils import PlatformTaskDataset
+from flta.Auction import ServingQualityLedger
 
 
 class _NoLocalMatcher:
@@ -310,6 +311,10 @@ def _environment(
         release_sanitizers=sanitizers,
         cross_bidders=bidders,
         auctioneer=auctioneer,
+        serving_quality_tracker=ServingQualityLedger.from_config(
+            platform_ids=config.platform_ids,
+            config=config.auction,
+        ),
         environment_id="privacy-environment",
     )
     return environment, sanitizers, bidders, auctioneer

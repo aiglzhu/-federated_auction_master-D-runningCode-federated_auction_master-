@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 import networkx as nx
+import numpy as np
 import pytest
 
 from baseline.Greedy import (
@@ -40,7 +41,22 @@ from env.Domain import (
 )
 from env.Environment import Environment
 from env.utils.GraphUtils import RoadNetwork, StationIndex
+from env.utils.GraphUtils import Region, RegionIndex
 from env.utils.TaskUtils import PlatformTaskDataset
+from flta.Auction import PaperAuctioneer, ServingQualityLedger
+from flta.Privacy import (
+    DeadlineAwareLocationObfuscator,
+    HMACPrivateRandomProvider,
+    L2LSH,
+    LaplaceBidMechanism,
+    PaperCrossBidder,
+    PaperReleaseSanitizer,
+    PrivacyAccountant,
+    PrivateParcelTokenRegistry,
+    RegionLandmark,
+    RegionSignatureIndex,
+    RegionSignatureVerifier,
+)
 
 
 @pytest.fixture
@@ -555,6 +571,10 @@ def test_greedy_policy_and_matcher_run_through_common_environment(
             for platform_id in config.platform_ids
         },
         auctioneer=_NoAuction(),
+        serving_quality_tracker=ServingQualityLedger.from_config(
+            platform_ids=config.platform_ids,
+            config=config.auction,
+        ),
         environment_id="greedy-integration",
     )
     observations = environment.reset(seed=1)
@@ -576,3 +596,220 @@ def test_greedy_policy_and_matcher_run_through_common_environment(
         DecisionOutcomeCode.LOCAL_COMMITTED
     )
     assert result.platform_results["P2"].decision_outcomes == ()
+
+
+def test_greedy_cross_loop_uses_production_paper_privacy_and_auction(
+    road_network: RoadNetwork,
+) -> None:
+    config = replace(
+        ExperimentConfig(),
+        simulation=SimulationConfig(
+            platform_num=2,
+            start_time_s=0,
+            end_time_s=60,
+            step_size_s=20,
+        ),
+        greedy=replace(
+            ExperimentConfig().greedy,
+            release_deadline_slack_threshold_s=100,
+        ),
+        ev=EVConfig(
+            vehicles_per_platform=1,
+            speed_km_per_s=0.01,
+            vehicle_capacity=2,
+            service_radius_km=10.0,
+            dropoff_load_target=1,
+        ),
+        routing=replace(
+            ExperimentConfig().routing,
+            candidate_ev_limit=1,
+            top_k_ev=1,
+        ),
+    )
+    pickup = Parcel(
+        parcel_id="cross-pickup",
+        parcel_type=ParcelType.PICKUP,
+        origin_platform_id="P1",
+        road_node_id="pickup",
+        location=_point("pickup"),
+        region_id="R1",
+        arrival_time_s=0,
+        deadline_s=100,
+        fare_amount=10.0,
+        dispatch_station_id=None,
+    )
+    station_index = StationIndex(
+        stations=(
+            Station(
+                station_id="S1",
+                region_id="R1",
+                road_node_id="station_west",
+                location=_point("station_west"),
+            ),
+        ),
+        road_network=road_network,
+    )
+    region_index = RegionIndex(
+        regions=(
+            Region(
+                region_id="R1",
+                node_ids=frozenset(road_network.node_ids),
+            ),
+        ),
+        graph_node_ids=road_network.node_ids,
+    )
+    signature_index = RegionSignatureIndex(
+        lsh=L2LSH(
+            projections=np.asarray(
+                ((1.0, 0.0),),
+                dtype=np.float64,
+            ),
+            offsets=np.asarray((0.0,), dtype=np.float64),
+            bucket_width=100.0,
+        ),
+        landmarks=(
+            RegionLandmark(
+                region_id="R1",
+                location=_point("station_west"),
+            ),
+        ),
+    )
+    registries: dict[str, PrivateParcelTokenRegistry] = {}
+    sanitizers: dict[str, PaperReleaseSanitizer] = {}
+    bidders: dict[str, PaperCrossBidder] = {}
+    accountants: dict[str, PrivacyAccountant] = {}
+    for index, platform_id in enumerate(config.platform_ids, start=1):
+        provider = HMACPrivateRandomProvider(
+            bytes((index,)) * 32
+        )
+        registry = PrivateParcelTokenRegistry(
+            platform_id=platform_id
+        )
+        accountant = PrivacyAccountant(platform_id=platform_id)
+        registries[platform_id] = registry
+        accountants[platform_id] = accountant
+        sanitizers[platform_id] = PaperReleaseSanitizer(
+            platform_id=platform_id,
+            obfuscator=DeadlineAwareLocationObfuscator(
+                signature_index=signature_index,
+                random_provider=provider,
+                time_threshold_s=120,
+                max_travel_speed_km_per_s=3.0,
+            ),
+            submission_verifier=RegionSignatureVerifier(
+                signature_index
+            ),
+            token_registry=registry,
+            random_provider=provider,
+        )
+        bidders[platform_id] = PaperCrossBidder(
+            platform_id=platform_id,
+            supported_region_ids=frozenset(("R1",)),
+            region_index=region_index,
+            auction_config=config.auction,
+            laplace_mechanism=LaplaceBidMechanism(
+                platform_id=platform_id,
+                config=config.privacy,
+                random_provider=provider,
+                accountant=accountant,
+            ),
+            own_token_registry=registry,
+        )
+    policies = {
+        platform_id: GreedyParcelPolicy(
+            platform_id=platform_id,
+            road_network=road_network,
+            greedy_config=config.greedy,
+            routing_config=config.routing,
+            travel_cost_per_km=config.reward.travel_cost_per_km,
+        )
+        for platform_id in config.platform_ids
+    }
+    environment = Environment.from_components(
+        config=config,
+        road_network=road_network,
+        station_index=station_index,
+        platform_datasets={
+            "P1": PlatformTaskDataset(
+                platform_id="P1",
+                pickup_parcels=(pickup,),
+                dropoff_parcels=(),
+                active_region_ids=frozenset(("R1",)),
+            ),
+            "P2": PlatformTaskDataset(
+                platform_id="P2",
+                pickup_parcels=(),
+                dropoff_parcels=(),
+                active_region_ids=frozenset(("R1",)),
+            ),
+        },
+        initial_vehicles={
+            "P1": (
+                replace(
+                    _vehicle("P1"),
+                    current_road_node_id="isolated",
+                    current_location=_point("isolated"),
+                ),
+            ),
+            "P2": (_vehicle("P2"),),
+        },
+        local_matchers={
+            platform_id: GreedyLocalMatcher(
+                platform_id=platform_id
+            )
+            for platform_id in config.platform_ids
+        },
+        release_sanitizers=sanitizers,
+        cross_bidders=bidders,
+        auctioneer=PaperAuctioneer(config=config.auction),
+        serving_quality_tracker=ServingQualityLedger.from_config(
+            platform_ids=config.platform_ids,
+            config=config.auction,
+        ),
+        environment_id="paper-greedy-cross-loop",
+    )
+    observations = environment.reset(seed=7)
+
+    first = environment.step(
+        {
+            platform_id: policies[platform_id].decide(
+                build_neutral_greedy_context(
+                    observation=observations[platform_id],
+                    config=config,
+                )
+            )
+            for platform_id in config.platform_ids
+        }
+    )
+
+    assert first.platform_results[
+        "P1"
+    ].decision_outcomes[0].outcome_code is (
+        DecisionOutcomeCode.CROSS_COMMITTED
+    )
+    assert len(
+        first.platform_results["P2"].serving_assignment_receipts
+    ) == 1
+    assert accountants["P1"].snapshot().intent_count == 0
+    assert accountants["P2"].snapshot().intent_count == 1
+    assert environment.serving_quality.scores_by_platform_id["P2"] == 0.0
+
+    second = environment.step(
+        {
+            platform_id: policies[platform_id].decide(
+                build_neutral_greedy_context(
+                    observation=(
+                        first.platform_results[
+                            platform_id
+                        ].next_observation
+                    ),
+                    config=config,
+                )
+            )
+            for platform_id in config.platform_ids
+        }
+    )
+
+    assert second.platform_results["P1"].decision_outcomes == ()
+    assert environment.serving_quality.scores_by_platform_id["P2"] == 1.0
+    assert environment.serving_quality.ledger_version == 2

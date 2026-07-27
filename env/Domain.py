@@ -888,6 +888,12 @@ class CandidateIntentBundle:
     private_receipt: CandidatePrivateReceipt = field(repr=False)
 
     def __post_init__(self) -> None:
+        if type(self.server_payload) is not SealedBidIntent:
+            raise TypeError("server_payload must be exactly SealedBidIntent")
+        if type(self.private_receipt) is not CandidatePrivateReceipt:
+            raise TypeError(
+                "private_receipt must be exactly CandidatePrivateReceipt"
+            )
         if (
             self.server_payload.intent_token != self.private_receipt.intent_token
             or self.server_payload.bidder_platform_id
@@ -902,6 +908,8 @@ class VerifiedSealedIntent:
     opaque_eligibility_token: str
 
     def __post_init__(self) -> None:
+        if type(self.server_payload) is not SealedBidIntent:
+            raise TypeError("server_payload must be exactly SealedBidIntent")
         _require_id("opaque_eligibility_token", self.opaque_eligibility_token)
 
 
@@ -1338,6 +1346,21 @@ class Auctioneer(Protocol):
         verified_opaque_intents: tuple[VerifiedSealedIntent, ...],
         serving_quality: ServingQualitySnapshot,
     ) -> tuple[OpaqueAuctionAward, ...]: ...
+
+
+class ServingQualityTracker(Protocol):
+    """Immutable server-ledger state advanced only after a joint step."""
+
+    def reset(self) -> ServingQualityTracker: ...
+
+    def snapshot(self) -> ServingQualitySnapshot: ...
+
+    def advance(
+        self,
+        *,
+        assignments: tuple[Assignment, ...],
+        lifecycle_events: tuple[ParcelLifecycleEvent, ...],
+    ) -> ServingQualityTracker: ...
 
 
 def _freeze_tuple_field(instance: object, field_name: str) -> None:

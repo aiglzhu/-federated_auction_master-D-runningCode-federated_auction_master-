@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 import json
 import pickle
+from types import SimpleNamespace
 
 import networkx as nx
 import numpy as np
@@ -16,20 +17,25 @@ from config import (
     StationConfig,
 )
 from env.Domain import (
+    Assignment,
     CandidateIntentBundle,
     CandidatePrivateReceipt,
     DecisionFrameRef,
     GeoPoint,
     OwnReleaseTruthView,
+    OpaqueAuctionLot,
     Parcel,
+    ParcelLifecycleEvent,
     ParcelStatus,
     ParcelType,
     PlatformPlanningSnapshot,
     SanitizedPublicSnapshot,
     SealedBidIntent,
+    ServingQualitySnapshot,
     Station,
     VehicleSnapshot,
     VehicleStatus,
+    VerifiedSealedIntent,
 )
 from env.utils.GraphUtils import (
     Region,
@@ -53,6 +59,7 @@ from flta.Privacy import (
     RegionSignatureVerifier,
     secure_region_signature,
 )
+from flta.Auction import PaperAuctioneer, ServingQualityLedger
 
 
 def _frame(
@@ -972,3 +979,418 @@ def test_privacy_payloads_contain_no_status_or_other_platform_state() -> None:
             "origin_platform_id",
         )
     )
+
+
+def _verified_intent(
+    *,
+    parcel_token: str = "lot-1",
+    platform_id: str = "P2",
+    noisy_potential: float = 0.2,
+    noisy_beta: float = 0.1,
+    suffix: str = "",
+) -> VerifiedSealedIntent:
+    intent_token = f"intent-{platform_id}-{parcel_token}{suffix}"
+    return VerifiedSealedIntent(
+        server_payload=SealedBidIntent(
+            intent_token=intent_token,
+            parcel_token=parcel_token,
+            bidder_platform_id=platform_id,
+            noisy_potential_component=noisy_potential,
+            noisy_beta=noisy_beta,
+            privacy_query_id=(
+                f"query-{platform_id}-{parcel_token}{suffix}"
+            ),
+            decision_frame_id="frame-1",
+        ),
+        opaque_eligibility_token=f"eligible-{intent_token}",
+    )
+
+
+def _auction(
+    **config_changes: object,
+) -> PaperAuctioneer:
+    return PaperAuctioneer(
+        config=replace(AuctionConfig(), **config_changes)
+    )
+
+
+def _lot(
+    *,
+    parcel_token: str = "lot-1",
+    fare_amount: float = 10.0,
+) -> OpaqueAuctionLot:
+    return OpaqueAuctionLot(
+        parcel_token=parcel_token,
+        fare_amount=fare_amount,
+        decision_frame_id="frame-1",
+    )
+
+
+def _quality(**scores: float) -> ServingQualitySnapshot:
+    return ServingQualitySnapshot(
+        ledger_version=3,
+        scores_by_platform_id=scores or {"P2": 0.5, "P3": 0.5},
+    )
+
+
+def test_paper_auction_zero_and_single_bidder_rules() -> None:
+    auction = _auction()
+    lot = _lot()
+
+    assert auction.settle((lot,), (), _quality()) == ()
+
+    (award,) = auction.settle(
+        (lot,),
+        (
+            _verified_intent(
+                noisy_potential=0.2,
+                noisy_beta=0.1,
+            ),
+        ),
+        _quality(P2=0.5),
+    )
+
+    # Eq. (17): 2 + (0.2 + 0.1 * 0.5) * 0.7 * 10 = 3.75.
+    assert award.winner_platform_id == "P2"
+    assert award.noisy_payment_amount == pytest.approx(3.75)
+    assert award.valid_bidder_count == 1
+
+
+def test_paper_auction_three_five_eight_has_second_price_five() -> None:
+    auction = _auction(
+        basic_fare_amount=0.0,
+        revenue_sharing_ratio=1.0,
+    )
+    intents = (
+        _verified_intent(platform_id="P4", noisy_potential=8.0),
+        _verified_intent(platform_id="P2", noisy_potential=3.0),
+        _verified_intent(platform_id="P3", noisy_potential=5.0),
+    )
+
+    (award,) = auction.settle(
+        (_lot(fare_amount=1.0),),
+        intents,
+        _quality(P2=0.0, P3=0.0, P4=0.0),
+    )
+
+    assert award.winner_platform_id == "P2"
+    assert award.noisy_payment_amount == pytest.approx(5.0)
+    assert award.valid_bidder_count == 3
+
+
+def test_paper_auction_ties_break_by_platform_then_intent_token() -> None:
+    auction = _auction(
+        basic_fare_amount=0.0,
+        revenue_sharing_ratio=1.0,
+    )
+    p3 = _verified_intent(
+        platform_id="P3",
+        noisy_potential=2.0,
+    )
+    p2 = _verified_intent(
+        platform_id="P2",
+        noisy_potential=2.0,
+    )
+
+    first = auction.settle(
+        (_lot(fare_amount=1.0),),
+        (p3, p2),
+        _quality(P2=0.0, P3=0.0),
+    )
+    reversed_input = auction.settle(
+        (_lot(fare_amount=1.0),),
+        (p2, p3),
+        _quality(P2=0.0, P3=0.0),
+    )
+
+    assert first == reversed_input
+    assert first[0].winner_platform_id == "P2"
+    assert first[0].noisy_payment_amount == pytest.approx(2.0)
+
+
+def test_auction_uses_only_trusted_lot_and_server_quality() -> None:
+    auction = _auction(
+        basic_fare_amount=0.0,
+        revenue_sharing_ratio=1.0,
+    )
+    intent = _verified_intent(
+        platform_id="P2",
+        noisy_potential=1.0,
+        noisy_beta=2.0,
+    )
+
+    (low_quality,) = auction.settle(
+        (_lot(fare_amount=4.0),),
+        (intent,),
+        _quality(P2=0.0),
+    )
+    (high_quality,) = auction.settle(
+        (_lot(fare_amount=4.0),),
+        (intent,),
+        _quality(P2=1.0),
+    )
+
+    assert low_quality.noisy_payment_amount == pytest.approx(4.0)
+    assert high_quality.noisy_payment_amount == pytest.approx(12.0)
+    assert not hasattr(intent.server_payload, "fare_amount")
+    assert not hasattr(
+        intent.server_payload,
+        "public_historical_quality_score",
+    )
+
+
+@pytest.mark.parametrize(
+    "intents",
+    (
+        (
+            _verified_intent(
+                parcel_token="unknown-lot",
+            ),
+        ),
+        (
+            _verified_intent(platform_id="P2"),
+            _verified_intent(platform_id="P2", suffix="-duplicate"),
+        ),
+    ),
+)
+def test_auction_rejects_unknown_lots_and_duplicate_platform_bids(
+    intents: tuple[VerifiedSealedIntent, ...],
+) -> None:
+    with pytest.raises(ValueError, match="lot|duplicate"):
+        _auction().settle(
+            (_lot(),),
+            intents,
+            _quality(P2=0.5),
+        )
+
+
+def test_auction_rejects_private_bundle_at_server_boundary() -> None:
+    verified = _verified_intent()
+    bundle = CandidateIntentBundle(
+        server_payload=verified.server_payload,
+        private_receipt=CandidatePrivateReceipt(
+            intent_token=verified.server_payload.intent_token,
+            bidder_platform_id="P2",
+            true_potential_component=0.2,
+            true_beta=0.1,
+            private_candidate_vehicle_ids=("P2-EV1",),
+        ),
+    )
+
+    with pytest.raises(TypeError, match="VerifiedSealedIntent"):
+        _auction().settle(
+            (_lot(),),
+            (bundle,),  # type: ignore[arg-type]
+            _quality(P2=0.5),
+        )
+
+
+def test_intent_wrappers_reject_noncanonical_nested_payloads() -> None:
+    canonical = _verified_intent().server_payload
+
+    class LeakySealedBidIntent(SealedBidIntent):
+        pass
+
+    leaky_subclass = LeakySealedBidIntent(
+        intent_token=canonical.intent_token,
+        parcel_token=canonical.parcel_token,
+        bidder_platform_id=canonical.bidder_platform_id,
+        noisy_potential_component=canonical.noisy_potential_component,
+        noisy_beta=canonical.noisy_beta,
+        privacy_query_id=canonical.privacy_query_id,
+        decision_frame_id=canonical.decision_frame_id,
+    )
+    object.__setattr__(
+        leaky_subclass,
+        "exact_location",
+        GeoPoint(latitude_deg=30.0, longitude_deg=104.0),
+    )
+    duck_payload = SimpleNamespace(
+        intent_token=canonical.intent_token,
+        bidder_platform_id=canonical.bidder_platform_id,
+        exact_location=GeoPoint(
+            latitude_deg=30.0,
+            longitude_deg=104.0,
+        ),
+    )
+    receipt = CandidatePrivateReceipt(
+        intent_token=canonical.intent_token,
+        bidder_platform_id=canonical.bidder_platform_id,
+        true_potential_component=0.2,
+        true_beta=0.1,
+        private_candidate_vehicle_ids=("P2-EV1",),
+    )
+
+    for payload in (duck_payload, leaky_subclass):
+        with pytest.raises(TypeError, match="exactly SealedBidIntent"):
+            CandidateIntentBundle(
+                server_payload=payload,  # type: ignore[arg-type]
+                private_receipt=receipt,
+            )
+        with pytest.raises(TypeError, match="exactly SealedBidIntent"):
+            VerifiedSealedIntent(
+                server_payload=payload,  # type: ignore[arg-type]
+                opaque_eligibility_token="eligible-forged",
+            )
+
+
+def test_auction_defense_rejects_forged_verified_nested_payload() -> None:
+    forged = object.__new__(VerifiedSealedIntent)
+    object.__setattr__(
+        forged,
+        "server_payload",
+        SimpleNamespace(
+            intent_token="intent-forged",
+            parcel_token="lot-1",
+            bidder_platform_id="P2",
+            noisy_potential_component=0.1,
+            noisy_beta=0.1,
+            privacy_query_id="query-forged",
+            decision_frame_id="frame-1",
+            exact_location=GeoPoint(
+                latitude_deg=30.0,
+                longitude_deg=104.0,
+            ),
+        ),
+    )
+    object.__setattr__(
+        forged,
+        "opaque_eligibility_token",
+        "eligible-forged",
+    )
+
+    with pytest.raises(TypeError, match="exactly SealedBidIntent"):
+        _auction().settle(
+            (_lot(),),
+            (forged,),
+            _quality(P2=0.5),
+        )
+
+
+def test_auction_outputs_have_no_truth_vehicle_route_or_exact_location() -> None:
+    (award,) = _auction().settle(
+        (_lot(),),
+        (_verified_intent(),),
+        _quality(P2=0.5),
+    )
+    serialized = json.dumps(asdict(award), sort_keys=True)
+
+    for forbidden in (
+        "parcel_id",
+        "road_node",
+        "location",
+        "vehicle",
+        "route",
+        "true_beta",
+        "true_potential",
+        "private_receipt",
+    ):
+        assert forbidden not in serialized
+
+
+def _cross_assignment(
+    *,
+    assignment_id: str,
+    parcel_id: str,
+    serving_platform_id: str = "P2",
+) -> Assignment:
+    return Assignment(
+        assignment_id=assignment_id,
+        parcel_id=parcel_id,
+        origin_platform_id="P1",
+        serving_platform_id=serving_platform_id,
+        vehicle_id=f"{serving_platform_id}-EV1",
+        committed_time_s=100,
+    )
+
+
+def _cross_collection(
+    *,
+    parcel_id: str,
+    serving_platform_id: str = "P2",
+) -> ParcelLifecycleEvent:
+    return ParcelLifecycleEvent(
+        parcel_id=parcel_id,
+        parcel_type=ParcelType.PICKUP,
+        from_status=ParcelStatus.CROSS_ASSIGNED,
+        to_status=ParcelStatus.COLLECTED,
+        event_time_s=120,
+        origin_platform_id="P1",
+        serving_platform_id=serving_platform_id,
+        vehicle_id=f"{serving_platform_id}-EV1",
+    )
+
+
+def test_serving_quality_ledger_tracks_completed_awards_in_window() -> None:
+    initial = ServingQualityLedger(
+        platform_ids=("P1", "P2"),
+        window_size=2,
+        cold_start_score=0.4,
+    )
+    first_two = initial.advance(
+        assignments=(
+            _cross_assignment(
+                assignment_id="A1",
+                parcel_id="parcel-1",
+            ),
+            _cross_assignment(
+                assignment_id="A2",
+                parcel_id="parcel-2",
+            ),
+        ),
+        lifecycle_events=(),
+    )
+    one_complete = first_two.advance(
+        assignments=(),
+        lifecycle_events=(
+            _cross_collection(parcel_id="parcel-1"),
+        ),
+    )
+    evicted = one_complete.advance(
+        assignments=(
+            _cross_assignment(
+                assignment_id="A3",
+                parcel_id="parcel-3",
+            ),
+        ),
+        lifecycle_events=(),
+    )
+    newest_complete = evicted.advance(
+        assignments=(),
+        lifecycle_events=(
+            _cross_collection(parcel_id="parcel-3"),
+        ),
+    )
+
+    assert initial.snapshot().scores_by_platform_id == {
+        "P1": 0.4,
+        "P2": 0.4,
+    }
+    assert first_two.snapshot().scores_by_platform_id["P2"] == 0.0
+    assert one_complete.snapshot().scores_by_platform_id["P2"] == 0.5
+    assert evicted.snapshot().scores_by_platform_id["P2"] == 0.0
+    assert newest_complete.snapshot().scores_by_platform_id["P2"] == 0.5
+    assert newest_complete.snapshot().ledger_version == 4
+
+
+def test_serving_quality_ledger_is_immutable_and_ignores_local_assignments() -> None:
+    ledger = ServingQualityLedger(
+        platform_ids=("P1", "P2"),
+        window_size=3,
+        cold_start_score=0.5,
+    )
+    local = replace(
+        _cross_assignment(
+            assignment_id="local",
+            parcel_id="local-parcel",
+        ),
+        origin_platform_id="P2",
+    )
+
+    unchanged = ledger.advance(
+        assignments=(local,),
+        lifecycle_events=(),
+    )
+
+    assert unchanged is ledger
+    assert unchanged.snapshot().ledger_version == 0

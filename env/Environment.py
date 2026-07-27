@@ -55,6 +55,7 @@ from env.Domain import (
     RoutePlanningService,
     SanitizedPublicSnapshot,
     ServingAssignmentReceipt,
+    ServingQualityTracker,
     ServingQualitySnapshot,
     SettlementLedger,
     StationQueueSnapshot,
@@ -392,6 +393,8 @@ class Environment:
         "_road_network",
         "_runtime_by_vehicle_id",
         "_serving_quality",
+        "_serving_quality_tracker",
+        "_serving_quality_tracker_template",
         "_settlement",
         "_station_by_node_id",
         "_station_index",
@@ -409,6 +412,7 @@ class Environment:
         release_sanitizers: Mapping[str, ReleaseSanitizer],
         cross_bidders: Mapping[str, CrossBidder],
         auctioneer: Auctioneer,
+        serving_quality_tracker: ServingQualityTracker,
         environment_id: str,
     ) -> None:
         if not environment_id:
@@ -496,6 +500,17 @@ class Environment:
             dict(sorted(cross_bidders.items()))
         )
         self._auctioneer = auctioneer
+        tracker_template = serving_quality_tracker
+        self._validate_serving_quality_snapshot(
+            tracker_template.snapshot(),
+            platform_ids=platform_ids,
+        )
+        self._serving_quality_tracker_template = tracker_template
+        self._serving_quality_tracker = tracker_template.reset()
+        self._validate_serving_quality_snapshot(
+            self._serving_quality_tracker.snapshot(),
+            platform_ids=platform_ids,
+        )
         self._environment_id = environment_id
         self._parcels = parcels
         self._parcels_by_id = MappingProxyType(
@@ -526,12 +541,8 @@ class Environment:
         self._inventory = StationInventory()
         self._runtime_by_vehicle_id: dict[str, VehicleRuntimeState] = {}
         self._metric_aggregator = EventMetricAggregator()
-        self._serving_quality = ServingQualitySnapshot(
-            ledger_version=0,
-            scores_by_platform_id={
-                platform_id: config.auction.serving_quality_cold_start
-                for platform_id in platform_ids
-            },
+        self._serving_quality = (
+            self._serving_quality_tracker.snapshot()
         )
         self._world: SettlementWorldState | None = None
         self._current_observations: Mapping[
@@ -555,6 +566,7 @@ class Environment:
         release_sanitizers: Mapping[str, ReleaseSanitizer],
         cross_bidders: Mapping[str, CrossBidder],
         auctioneer: Auctioneer,
+        serving_quality_tracker: ServingQualityTracker,
         environment_id: str = "environment",
     ) -> Environment:
         platform_ids = tuple(config.platform_ids)
@@ -600,6 +612,7 @@ class Environment:
             cross_bidders=cross_bidders,
             auctioneer=auctioneer,
             environment_id=environment_id,
+            serving_quality_tracker=serving_quality_tracker,
         )
 
     @classmethod
@@ -610,6 +623,7 @@ class Environment:
         release_sanitizers: Mapping[str, ReleaseSanitizer],
         cross_bidders: Mapping[str, CrossBidder],
         auctioneer: Auctioneer,
+        serving_quality_tracker: ServingQualityTracker,
     ) -> Environment:
         """Load and partition the real dataset once, then construct the world."""
         config.validate()
@@ -661,6 +675,7 @@ class Environment:
             release_sanitizers=release_sanitizers,
             cross_bidders=cross_bidders,
             auctioneer=auctioneer,
+            serving_quality_tracker=serving_quality_tracker,
             environment_id=(
                 f"environment:{config.snapshot_fingerprint()[:20]}"
             ),
@@ -704,6 +719,10 @@ class Environment:
     def metrics(self) -> MetricSnapshot:
         return self._metric_aggregator.snapshot()
 
+    @property
+    def serving_quality(self) -> ServingQualitySnapshot:
+        return self._serving_quality
+
     def observe(self) -> Mapping[str, PlatformObservation]:
         """Return the already-frozen frame; never release tasks on read."""
         return self.current_observations
@@ -734,14 +753,15 @@ class Environment:
             self._initial_runtime_by_vehicle_id
         )
         self._metric_aggregator = EventMetricAggregator()
-        self._serving_quality = ServingQualitySnapshot(
-            ledger_version=0,
-            scores_by_platform_id={
-                platform_id: (
-                    self._config.auction.serving_quality_cold_start
-                )
-                for platform_id in self._platform_ids
-            },
+        self._serving_quality_tracker = (
+            self._serving_quality_tracker_template.reset()
+        )
+        self._validate_serving_quality_snapshot(
+            self._serving_quality_tracker.snapshot(),
+            platform_ids=self._platform_ids,
+        )
+        self._serving_quality = (
+            self._serving_quality_tracker.snapshot()
         )
 
         provisional_frame = self._new_frame(
@@ -1190,6 +1210,17 @@ class Environment:
             platform_results=platform_results,
             done=terminal,
         )
+        working_quality_tracker = (
+            self._serving_quality_tracker.advance(
+                assignments=tuple(all_assignments),
+                lifecycle_events=tuple(all_lifecycle_events),
+            )
+        )
+        working_serving_quality = working_quality_tracker.snapshot()
+        self._validate_serving_quality_snapshot(
+            working_serving_quality,
+            platform_ids=self._platform_ids,
+        )
 
         self._clock = working_clock
         self._world = working_world
@@ -1197,6 +1228,8 @@ class Environment:
         self._inventory = working_inventory
         self._arrival_stream = working_stream
         self._current_observations = next_observations
+        self._serving_quality_tracker = working_quality_tracker
+        self._serving_quality = working_serving_quality
         for platform_id in self._platform_ids:
             self._platform_environments[platform_id]._publish(
                 next_observations[platform_id]
@@ -1210,6 +1243,21 @@ class Environment:
             ledger=ledger_book.settlement_ledger(settled_frame),
         )
         return joint_result
+
+    @staticmethod
+    def _validate_serving_quality_snapshot(
+        snapshot: ServingQualitySnapshot,
+        *,
+        platform_ids: tuple[str, ...],
+    ) -> None:
+        if (
+            not isinstance(snapshot, ServingQualitySnapshot)
+            or set(snapshot.scores_by_platform_id)
+            != set(platform_ids)
+        ):
+            raise ValueError(
+                "serving-quality snapshot must cover every platform"
+            )
 
     def _validate_action_barrier(
         self,

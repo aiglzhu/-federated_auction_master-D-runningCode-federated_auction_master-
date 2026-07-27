@@ -15,6 +15,7 @@ from env.Domain import (
     GeoPoint,
     LocalAssignmentProposal,
     OpaqueAuctionAward,
+    OpaqueAuctionLot,
     Parcel,
     ParcelLifecycle,
     ParcelStatus,
@@ -34,6 +35,7 @@ from env.utils.SettlementUtils import (
     SettlementRejectionReason,
     SettlementWorldState,
 )
+from flta.Auction import PaperAuctioneer
 
 
 @pytest.fixture
@@ -566,6 +568,62 @@ def test_truth_eligibility_is_independent_of_noisy_values_and_input_order(
         item.server_payload.intent_token
         for item in first.verified_server_intents
     ) == ("intent-P2", "intent-P3")
+
+
+def test_paper_auction_reranks_after_truth_filter_removes_lowest_bidder(
+    road_network: RoadNetwork,
+    frame: DecisionFrameRef,
+) -> None:
+    world = _world(
+        frame,
+        parcel_specs=(
+            ("pickup-1", "P1", ParcelStatus.PUBLIC_THIS_STEP),
+        ),
+        vehicle_platform_ids=("P1", "P3"),
+    )
+    binding = CrossReleaseBinding(
+        parcel_token="public-token-1",
+        parcel_id="pickup-1",
+        decision_frame_id=frame.decision_frame_id,
+    )
+    quality = ServingQualitySnapshot(
+        ledger_version=0,
+        scores_by_platform_id={"P1": 0.5, "P2": 0.5, "P3": 0.5},
+    )
+    verification = _engine(road_network).verify_cross_intents(
+        world=world,
+        release_bindings=(binding,),
+        candidate_bundles=(
+            _candidate_bundle(
+                bidder_platform_id="P2",
+                noisy_potential=-100.0,
+            ),
+            _candidate_bundle(
+                bidder_platform_id="P3",
+                noisy_potential=1.0,
+            ),
+        ),
+        serving_quality=quality,
+    )
+
+    (award,) = PaperAuctioneer(config=AuctionConfig()).settle(
+        (
+            OpaqueAuctionLot(
+                parcel_token=binding.parcel_token,
+                fare_amount=10.0,
+                decision_frame_id=frame.decision_frame_id,
+            ),
+        ),
+        verification.verified_server_intents,
+        quality,
+    )
+
+    assert tuple(
+        intent.server_payload.bidder_platform_id
+        for intent in verification.verified_server_intents
+    ) == ("P3",)
+    assert award.winner_platform_id == "P3"
+    assert award.valid_bidder_count == 1
 
 
 @pytest.mark.parametrize(

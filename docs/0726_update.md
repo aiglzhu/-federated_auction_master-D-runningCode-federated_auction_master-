@@ -401,6 +401,9 @@ public_historical_quality_score
 - 数据只来自已提交的 settlement ledger，不接收平台 raw release history。
 - 该 score 只供 server 计算 Eq. (17)，不向其他平台广播。
 - origin 的 `own_release_success_rate` 与 serving platform 的该 score 是两个不同变量，禁止共用名称。
+- 同一 decision frame 的全部 lot 使用同一个冻结 score snapshot；只有整步成功后，
+  immutable `ServingQualityTracker` 才统一登记新 cross award 与实际
+  `CROSS_ASSIGNED -> COLLECTED` 事件并推进 ledger version。
 
 ### 2.5 位置混淆与精确可行性的协调
 

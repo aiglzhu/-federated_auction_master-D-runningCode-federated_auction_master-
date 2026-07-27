@@ -36,6 +36,7 @@ from env.Domain import (
 from env.Environment import Environment
 from env.utils.GraphUtils import RoadNetwork, StationIndex
 from env.utils.TaskUtils import PlatformTaskDataset
+from flta.Auction import ServingQualityLedger
 
 
 class RecordingMatcher:
@@ -413,8 +414,9 @@ def _environment(
         barrier_log=barrier_log,
         expected_bidder_count=2,
     )
+    config = _config(end_time_s=end_time_s)
     environment = Environment.from_components(
-        config=_config(end_time_s=end_time_s),
+        config=config,
         road_network=road_network,
         station_index=station_index,
         platform_datasets={
@@ -433,6 +435,10 @@ def _environment(
         release_sanitizers=sanitizers,
         cross_bidders=bidders,
         auctioneer=auctioneer,
+        serving_quality_tracker=ServingQualityLedger.from_config(
+            platform_ids=config.platform_ids,
+            config=config.auction,
+        ),
         environment_id="test-environment",
     )
     return (
