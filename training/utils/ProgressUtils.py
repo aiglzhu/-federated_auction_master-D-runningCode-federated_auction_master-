@@ -254,6 +254,7 @@ class TensorBoardMetricLogger:
         "_flush_secs",
         "_log_dir",
         "_opened",
+        "_purge_step",
         "_writer",
         "_writer_factory",
     )
@@ -264,6 +265,7 @@ class TensorBoardMetricLogger:
         log_dir: Path,
         enabled: bool,
         flush_secs: int,
+        purge_step: int,
         writer_factory: Callable[..., Any] | None = None,
     ) -> None:
         if not isinstance(enabled, bool):
@@ -278,9 +280,18 @@ class TensorBoardMetricLogger:
             )
         if writer_factory is not None and not callable(writer_factory):
             raise TypeError("TensorBoard writer_factory must be callable")
+        if (
+            type(purge_step) is not int
+            or purge_step < 0
+        ):
+            raise ValueError(
+                "TensorBoard purge_step must be a "
+                "non-negative integer"
+            )
         self._log_dir = Path(log_dir)
         self._enabled = enabled
         self._flush_secs = flush_secs
+        self._purge_step = purge_step
         self._writer_factory = (
             _create_summary_writer
             if writer_factory is None
@@ -297,6 +308,7 @@ class TensorBoardMetricLogger:
             self._writer = self._writer_factory(
                 log_dir=str(self._log_dir),
                 flush_secs=self._flush_secs,
+                purge_step=self._purge_step,
             )
         return self
 

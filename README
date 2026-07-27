@@ -57,12 +57,16 @@ Windows PowerShell 激活命令为：
 .\.venv\Scripts\Activate.ps1
 ```
 
+`requirements.txt` 会在 Windows 条件安装 `tzdata`，供
+`ZoneInfo("Asia/Shanghai")` 使用；Linux/macOS 通常使用系统 IANA 时区库。
+
 Chengdu 原始订单不会提交到 Git。默认目录必须为：
 
 ```text
 dataset/Didichuxing/Chengdu/dataset/
 ├── order_20161101
 ├── order_20161102
+├── order_20161118                 smoke profile 必需
 └── ...
 ```
 
@@ -79,6 +83,7 @@ dataset/Didichuxing/Chengdu/roadnetwork/regions/region_centers.data
 ```bash
 test -d dataset/Didichuxing/Chengdu/dataset
 test -f dataset/Didichuxing/Chengdu/roadnetwork/chengdu.graphml
+test -f dataset/Didichuxing/Chengdu/dataset/order_20161118
 ls dataset/Didichuxing/Chengdu/dataset/order_* | head
 ```
 
@@ -469,7 +474,9 @@ eval/reward/P1 ... eval/reward/Pn
 TensorBoard 只保存 episode 级可视化指标；JSONL、manifest 和 checkpoint 仍是
 完整审计/恢复来源。`--tensorboard` 只对 FLTA 训练路径产生 event；greedy 不
 创建 RL dashboard。若未安装依赖，仅在显式启用时给出安装错误，默认训练不会
-导入或创建 TensorBoard writer。
+导入或创建 TensorBoard writer。由 checkpoint 恢复到同一 log directory 时，
+writer 从下一个 episode 设置 `purge_step`，会隐藏 checkpoint 之后的陈旧点，
+避免崩溃重跑产生重复 step。
 
 ## 11. 正式训练、评估与恢复
 
@@ -503,14 +510,15 @@ python run_experiment.py \
   --mode eval \
   --method flta \
   --master-seed 20260717 \
-  --tensorboard \
   --output-root output/experiment-01 \
   --checkpoint output/experiment-01/checkpoints/flta-train/trainer-episode-001000.pt
 ```
 
-恢复时配置 fingerprint 必须一致，包括数据、平台数、网络结构、seed、路径和
-监控开关。因此训练命令使用了 `--tensorboard` 时，恢复/评估也要重复该标志；
-eval 不会因此追加训练 scalar。
+恢复使用独立的 behavioral checkpoint fingerprint。数据输入、平台数、网络
+结构、seed 和会改变仿真/学习的参数必须一致；输出目录、JSONL/TensorBoard
+路径、进度条和 TensorBoard 开关不影响兼容性。因此可以给旧训练恢复时新增
+`--tensorboard`，也可在 eval 中关闭它。Schema 7 checkpoint 在其他配置一致
+时有显式兼容 fingerprint。
 Checkpoint 包含环境、各平台 DDQN/replay、release history 和联邦数值状态，
 但不持久化 runtime 私钥。
 

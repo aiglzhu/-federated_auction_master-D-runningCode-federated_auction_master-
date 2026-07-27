@@ -2754,6 +2754,10 @@ python run_experiment.py --mode eval --method flta --smoke
   `benchmarks/benchmark_environment.py`。
 - 新 DDQN/FLTA trainer 可按 `TrainingConfig.tensorboard_enabled` 或 CLI
   `--tensorboard` 写入 episode 级 reward、step 和联邦版本。
+- TensorBoard resume 以 checkpoint 后下一 episode 作为 `purge_step`，清理
+  崩溃后重跑产生的陈旧同-step scalar。
+- Checkpoint behavioral fingerprint 排除输出/监控字段，并兼容 schema 7
+  full-snapshot fingerprint。
 - JSONL、manifest、checkpoint 仍是审计和恢复来源；TensorBoard 只承担实时
   可视化。
 - 根 `README` 已补齐 step、数据、全部配置字段、训练/评估/恢复、TensorBoard

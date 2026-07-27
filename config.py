@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 CONFIG_SCHEMA_VERSION = 8
+CHECKPOINT_CONFIG_SCHEMA_VERSION = 1
 
 
 class SeedDomain(str, Enum):
@@ -846,6 +847,65 @@ class ExperimentConfig:
 
     def snapshot_fingerprint(self) -> str:
         return sha256(self.to_json().encode("utf-8")).hexdigest()
+
+    def checkpoint_fingerprint(self) -> str:
+        """Hash only state that affects resumed simulation or learning."""
+
+        snapshot = self.to_snapshot_dict()
+        snapshot.pop("schema_version")
+        paths = snapshot["paths"]
+        for field_name in (
+            "output_root",
+            "checkpoint_dir",
+            "manifest_dir",
+            "training_log_path",
+            "tensorboard_log_dir",
+        ):
+            paths.pop(field_name)
+        training = snapshot["training"]
+        training.pop("tensorboard_enabled")
+        training.pop("tensorboard_flush_secs")
+        snapshot.pop("progress")
+        payload = {
+            "checkpoint_schema_version": (
+                CHECKPOINT_CONFIG_SCHEMA_VERSION
+            ),
+            **snapshot,
+        }
+        serialized = json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return sha256(serialized.encode("utf-8")).hexdigest()
+
+    def checkpoint_compatible_fingerprints(
+        self,
+    ) -> frozenset[str]:
+        """Return current and explicitly migrated checkpoint identities."""
+
+        legacy_snapshot = self.to_snapshot_dict()
+        legacy_snapshot["schema_version"] = 7
+        legacy_snapshot["paths"].pop("tensorboard_log_dir")
+        legacy_snapshot["training"].pop("tensorboard_enabled")
+        legacy_snapshot["training"].pop("tensorboard_flush_secs")
+        serialized_legacy = json.dumps(
+            legacy_snapshot,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        legacy_fingerprint = sha256(
+            serialized_legacy.encode("utf-8")
+        ).hexdigest()
+        return frozenset(
+            (
+                self.checkpoint_fingerprint(),
+                self.snapshot_fingerprint(),
+                legacy_fingerprint,
+            )
+        )
 
     @classmethod
     def from_json(cls, serialized: str) -> ExperimentConfig:

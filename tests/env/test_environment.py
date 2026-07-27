@@ -247,9 +247,14 @@ def station_index(road_network: RoadNetwork) -> StationIndex:
     )
 
 
-def _config(*, end_time_s: int = 60) -> ExperimentConfig:
+def _config(
+    *,
+    end_time_s: int = 60,
+    tensorboard_enabled: bool = False,
+) -> ExperimentConfig:
+    base = ExperimentConfig()
     return replace(
-        ExperimentConfig(),
+        base,
         simulation=SimulationConfig(
             platform_num=2,
             start_time_s=0,
@@ -262,6 +267,10 @@ def _config(*, end_time_s: int = 60) -> ExperimentConfig:
             vehicle_capacity=2,
             service_radius_km=10.0,
             dropoff_load_target=1,
+        ),
+        training=replace(
+            base.training,
+            tensorboard_enabled=tensorboard_enabled,
         ),
     )
 
@@ -370,6 +379,7 @@ def _environment(
     p2_bid: bool = True,
     p1_capacity: int = 2,
     end_time_s: int = 60,
+    tensorboard_enabled: bool = False,
 ) -> tuple[
     Environment,
     Mapping[str, RecordingMatcher],
@@ -414,7 +424,10 @@ def _environment(
         barrier_log=barrier_log,
         expected_bidder_count=2,
     )
-    config = _config(end_time_s=end_time_s)
+    config = _config(
+        end_time_s=end_time_s,
+        tensorboard_enabled=tensorboard_enabled,
+    )
     environment = Environment.from_components(
         config=config,
         road_network=road_network,
@@ -943,3 +956,55 @@ def test_environment_checkpoint_restores_next_episode_identity_and_state(
     )
     with pytest.raises(ValueError, match="identity or configuration"):
         fresh.load_quiescent_checkpoint_state(mismatched)
+
+
+def test_environment_checkpoint_allows_monitoring_toggle(
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+) -> None:
+    original, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        end_time_s=20,
+        tensorboard_enabled=False,
+    )
+    original.reset(seed=5)
+    assert original.step(_actions(original, p1=())).done
+    checkpoint = original.quiescent_checkpoint_state()
+    restored, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        end_time_s=20,
+        tensorboard_enabled=True,
+    )
+
+    restored.load_quiescent_checkpoint_state(checkpoint)
+
+    assert restored.reset(seed=9) == original.reset(seed=9)
+
+    monitored_config = _config(
+        end_time_s=20,
+        tensorboard_enabled=True,
+    )
+    legacy_fingerprints = (
+        monitored_config.checkpoint_compatible_fingerprints()
+        - {
+            monitored_config.checkpoint_fingerprint(),
+            monitored_config.snapshot_fingerprint(),
+        }
+    )
+    assert len(legacy_fingerprints) == 1
+    legacy_checkpoint = replace(
+        checkpoint,
+        config_fingerprint=next(iter(legacy_fingerprints)),
+    )
+    legacy_restored, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        end_time_s=20,
+        tensorboard_enabled=True,
+    )
+
+    legacy_restored.load_quiescent_checkpoint_state(
+        legacy_checkpoint
+    )

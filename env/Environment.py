@@ -798,7 +798,7 @@ class Environment:
             auctioneer=auctioneer,
             serving_quality_tracker=serving_quality_tracker,
             environment_id=(
-                f"environment:{config.snapshot_fingerprint()[:20]}"
+                f"environment:{config.checkpoint_fingerprint()[:20]}"
             ),
         )
 
@@ -878,7 +878,7 @@ class Environment:
         return EnvironmentCheckpoint(
             schema_version=_ENVIRONMENT_CHECKPOINT_SCHEMA_VERSION,
             environment_id=self._environment_id,
-            config_fingerprint=self._config.snapshot_fingerprint(),
+            config_fingerprint=self._config.checkpoint_fingerprint(),
             episode_counter=self._episode_counter,
         )
 
@@ -895,10 +895,24 @@ class Environment:
             raise RuntimeError(
                 "environment checkpoint must load before the first reset"
             )
+        compatible_fingerprints = (
+            self._config.checkpoint_compatible_fingerprints()
+        )
+        compatible_environment_ids = {self._environment_id}
+        generated_environment_id = (
+            "environment:"
+            f"{self._config.checkpoint_fingerprint()[:20]}"
+        )
+        if self._environment_id == generated_environment_id:
+            compatible_environment_ids.update(
+                f"environment:{fingerprint[:20]}"
+                for fingerprint in compatible_fingerprints
+            )
         if (
-            checkpoint.environment_id != self._environment_id
+            checkpoint.environment_id
+            not in compatible_environment_ids
             or checkpoint.config_fingerprint
-            != self._config.snapshot_fingerprint()
+            not in compatible_fingerprints
         ):
             raise ValueError(
                 "environment checkpoint identity or configuration differs"

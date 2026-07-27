@@ -239,7 +239,8 @@ Manifest 和 JSONL 日志不得保存 pairwise shared secret、DP private RNG ke
 
 TensorBoard 默认关闭；`TrainingConfig.tensorboard_enabled` 控制是否写入
 episode scalar，`PathConfig.tensorboard_log_dir` 控制输出根目录。JSONL 仍是
-完整结构化审计日志。
+完整结构化审计日志。Checkpoint 使用排除输出/监控字段的 behavioral
+fingerprint；schema 7 full-snapshot fingerprint 保留显式迁移兼容。
 
 `utility.py` 是公式唯一来源，包含 local/cross utility、论文 bid/DP bid、
 reverse-Vickrey payment、adaptive fusion、DDQN target 和 ledger 合计。调用
@@ -265,7 +266,7 @@ tensorboard --logdir output/smoke/tensorboard --port 6006
 
 # 从上述 smoke checkpoint 评估
 python run_experiment.py --mode eval --method flta --smoke \
-  --tensorboard --output-root output/smoke
+  --output-root output/smoke
 
 # 显式 checkpoint
 python run_experiment.py --mode eval --method flta \

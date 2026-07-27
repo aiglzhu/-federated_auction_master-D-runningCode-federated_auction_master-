@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError, fields, replace
+from hashlib import sha256
 import json
 from pathlib import Path
 
@@ -329,6 +330,88 @@ def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
     assert len(config.snapshot_fingerprint()) == 64
     for forbidden in ("private_key", "shared_secret", "rng_key", "key_material"):
         assert forbidden not in serialized.lower()
+
+
+def test_checkpoint_fingerprint_excludes_output_and_monitoring(
+    tmp_path: Path,
+) -> None:
+    checkpoint_fingerprint = getattr(
+        ExperimentConfig,
+        "checkpoint_fingerprint",
+        None,
+    )
+    compatible_fingerprints = getattr(
+        ExperimentConfig,
+        "checkpoint_compatible_fingerprints",
+        None,
+    )
+    assert callable(checkpoint_fingerprint)
+    assert callable(compatible_fingerprints)
+    base = ExperimentConfig()
+    output_root = tmp_path / "other-output"
+    monitored = replace(
+        base,
+        paths=replace(
+            base.paths,
+            output_root=output_root,
+            checkpoint_dir=output_root / "checkpoints",
+            manifest_dir=output_root / "manifests",
+            training_log_path=output_root / "logs/events.jsonl",
+            tensorboard_log_dir=output_root / "tensorboard",
+        ),
+        training=replace(
+            base.training,
+            tensorboard_enabled=True,
+            tensorboard_flush_secs=3,
+        ),
+        progress=replace(
+            base.progress,
+            enabled=False,
+            min_interval_s=1.0,
+        ),
+    )
+
+    assert base.snapshot_fingerprint() != (
+        monitored.snapshot_fingerprint()
+    )
+    assert base.checkpoint_fingerprint() == (
+        monitored.checkpoint_fingerprint()
+    )
+    assert base.checkpoint_fingerprint() != replace(
+        base,
+        ev=replace(base.ev, vehicle_capacity=19),
+    ).checkpoint_fingerprint()
+    assert base.checkpoint_fingerprint() in (
+        base.checkpoint_compatible_fingerprints()
+    )
+
+
+def test_checkpoint_compatibility_includes_schema_seven_snapshot() -> None:
+    compatible_fingerprints = getattr(
+        ExperimentConfig,
+        "checkpoint_compatible_fingerprints",
+        None,
+    )
+    assert callable(compatible_fingerprints)
+    config = ExperimentConfig()
+    legacy_snapshot = config.to_snapshot_dict()
+    legacy_snapshot["schema_version"] = 7
+    legacy_snapshot["paths"].pop("tensorboard_log_dir")
+    legacy_snapshot["training"].pop("tensorboard_enabled")
+    legacy_snapshot["training"].pop("tensorboard_flush_secs")
+    legacy_serialized = json.dumps(
+        legacy_snapshot,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    legacy_fingerprint = sha256(
+        legacy_serialized.encode("utf-8")
+    ).hexdigest()
+
+    assert legacy_fingerprint in (
+        config.checkpoint_compatible_fingerprints()
+    )
 
 
 @pytest.mark.parametrize("invalid_schema_version", (4.0, True))

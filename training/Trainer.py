@@ -1164,6 +1164,9 @@ class MultiPlatformTrainer:
                     flush_secs=(
                         self._config.training.tensorboard_flush_secs
                     ),
+                    purge_step=(
+                        self._completed_training_episodes + 1
+                    ),
                 ) as tensorboard,
                 TerminalProgress(
                     total=remaining,
@@ -1811,6 +1814,9 @@ class MultiPlatformTrainer:
             "config_fingerprint": (
                 self._config.snapshot_fingerprint()
             ),
+            "checkpoint_config_fingerprint": (
+                self._config.checkpoint_fingerprint()
+            ),
             "config": self._config.to_snapshot_dict(),
             "platform_ids": list(self._platform_ids),
             "seed_audit": dict(sorted(seed_audit.items())),
@@ -1896,7 +1902,7 @@ class MultiPlatformTrainer:
         return TrainerCheckpoint(
             schema_version=_TRAINER_CHECKPOINT_SCHEMA_VERSION,
             config_fingerprint=(
-                self._config.snapshot_fingerprint()
+                self._config.checkpoint_fingerprint()
             ),
             completed_training_episodes=(
                 self._completed_training_episodes
@@ -1960,9 +1966,8 @@ class MultiPlatformTrainer:
             )
         if type(checkpoint) is not TrainerCheckpoint:
             raise TypeError("checkpoint must be TrainerCheckpoint")
-        if (
-            checkpoint.config_fingerprint
-            != self._config.snapshot_fingerprint()
+        if checkpoint.config_fingerprint not in (
+            self._config.checkpoint_compatible_fingerprints()
         ):
             raise ValueError("trainer checkpoint config differs")
         if frozenset(

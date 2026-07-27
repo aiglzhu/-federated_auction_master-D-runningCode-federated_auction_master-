@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from zoneinfo import ZoneInfo
 
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +21,7 @@ _IMPORT_NAMES = {
     "tensorboard": "tensorboard",
     "torch": "torch",
     "tqdm": "tqdm",
+    "tzdata": "tzdata",
 }
 _RUNTIME_REQUIREMENTS = frozenset(
     {
@@ -46,6 +48,8 @@ def test_declared_requirements_and_production_entrypoints_import() -> None:
     assert _RUNTIME_REQUIREMENTS.issubset(declared)
     assert declared.issubset(_IMPORT_NAMES)
     for distribution_name in sorted(declared):
+        if distribution_name == "tzdata" and sys.platform != "win32":
+            continue
         importlib.import_module(_IMPORT_NAMES[distribution_name])
 
     cold_import = subprocess.run(
@@ -93,6 +97,21 @@ def test_tensorboard_version_avoids_the_protobuf_six_transition() -> None:
 
     assert ">=2.16" in tensorboard_requirement
     assert "<2.21" in tensorboard_requirement
+
+
+def test_windows_install_declares_iana_timezone_data() -> None:
+    requirement_lines = (
+        _PROJECT_ROOT / "requirements.txt"
+    ).read_text(encoding="utf-8").splitlines()
+    timezone_requirements = [
+        line.strip()
+        for line in requirement_lines
+        if line.strip().lower().startswith("tzdata")
+    ]
+
+    assert len(timezone_requirements) == 1
+    assert 'platform_system == "Windows"' in timezone_requirements[0]
+    assert ZoneInfo("Asia/Shanghai").key == "Asia/Shanghai"
 
 
 def test_cli_can_enable_tensorboard_and_rebase_its_output(
