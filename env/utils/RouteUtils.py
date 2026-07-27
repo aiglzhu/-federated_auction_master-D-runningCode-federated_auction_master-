@@ -314,13 +314,35 @@ class FeasibilityChecker:
 
 
 class InsertionPlanner:
-    """Enumerate every exact feasible insertion in stable index order."""
+    """Enumerate exact feasible insertions with an optional safe result cap.
 
-    __slots__ = ("_checker", "_projector")
+    Every insertion position is still projected and checked.  When a cap is
+    configured, only the exact best options are retained, so the limit bounds
+    downstream candidate volume without bypassing feasibility.
+    """
 
-    def __init__(self, road_network: RoadNetwork) -> None:
+    __slots__ = ("_checker", "_insertion_candidate_limit", "_projector")
+
+    def __init__(
+        self,
+        road_network: RoadNetwork,
+        *,
+        insertion_candidate_limit: int | None = None,
+    ) -> None:
+        if (
+            insertion_candidate_limit is not None
+            and (
+                not isinstance(insertion_candidate_limit, int)
+                or isinstance(insertion_candidate_limit, bool)
+                or insertion_candidate_limit <= 0
+            )
+        ):
+            raise ValueError(
+                "insertion candidate limit must be a positive integer"
+            )
         self._projector = RouteProjector(road_network)
         self._checker = FeasibilityChecker(road_network)
+        self._insertion_candidate_limit = insertion_candidate_limit
 
     def enumerate_feasible(
         self,
@@ -430,23 +452,39 @@ class InsertionPlanner:
                 current_time_s=current_time_s,
             ):
                 feasible.append(option)
-        return tuple(feasible)
+        if self._insertion_candidate_limit is None:
+            return tuple(feasible)
+        return tuple(
+            sorted(feasible, key=_insertion_priority)[
+                : self._insertion_candidate_limit
+            ]
+        )
 
 
 class RoutePlanningServiceImpl:
     """Platform boundary that aggregates exact options across own EVs."""
 
-    __slots__ = ("_planner", "platform_id")
+    __slots__ = (
+        "_insertion_candidate_limit",
+        "_planner",
+        "platform_id",
+    )
 
     def __init__(
         self,
         platform_id: str,
         road_network: RoadNetwork,
+        *,
+        insertion_candidate_limit: int | None = None,
     ) -> None:
         if not platform_id:
             raise ValueError("platform_id must be non-empty")
         self.platform_id = platform_id
-        self._planner = InsertionPlanner(road_network)
+        self._insertion_candidate_limit = insertion_candidate_limit
+        self._planner = InsertionPlanner(
+            road_network,
+            insertion_candidate_limit=insertion_candidate_limit,
+        )
 
     def feasible_insertions(
         self,
@@ -467,12 +505,26 @@ class RoutePlanningServiceImpl:
                 current_time_s=own_planning_state.frame.current_time_s,
             )
         ]
-        return tuple(
-            sorted(
-                options,
-                key=lambda item: (
-                    item.vehicle_id,
-                    item.insertion_index,
-                ),
+        ordered = tuple(sorted(options, key=_insertion_priority))
+        if self._insertion_candidate_limit is None:
+            return tuple(
+                sorted(
+                    options,
+                    key=lambda item: (
+                        item.vehicle_id,
+                        item.insertion_index,
+                    ),
+                )
             )
-        )
+        return ordered[: self._insertion_candidate_limit]
+
+
+def _insertion_priority(
+    option: RouteInsertionOption,
+) -> tuple[float, float, str, int]:
+    return (
+        option.extra_distance_km,
+        option.projected_pickup_time_s,
+        option.vehicle_id,
+        option.insertion_index,
+    )

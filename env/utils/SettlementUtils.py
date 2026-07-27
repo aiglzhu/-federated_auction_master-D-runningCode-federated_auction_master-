@@ -385,12 +385,16 @@ class SettlementEngine:
         road_network: RoadNetwork,
         reward_config: RewardConfig,
         auction_config: AuctionConfig,
+        insertion_candidate_limit: int | None = None,
     ) -> None:
         reward_config.validate()
         auction_config.validate()
         self._reward_config = reward_config
         self._auction_config = auction_config
-        self._planner = InsertionPlanner(road_network)
+        self._planner = InsertionPlanner(
+            road_network,
+            insertion_candidate_limit=insertion_candidate_limit,
+        )
         self._checker = FeasibilityChecker(road_network)
         self._projector = RouteProjector(road_network)
 

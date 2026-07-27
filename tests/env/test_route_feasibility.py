@@ -507,6 +507,65 @@ def test_planning_is_deterministic_and_does_not_mutate_canonical_route(
     )
 
 
+def test_insertion_candidate_limit_keeps_exact_best_options(
+    road_network: RoadNetwork,
+) -> None:
+    route = tuple(
+        _dropoff_stop(f"dropoff-{index}")
+        for index in range(3)
+    )
+    vehicle = _vehicle(
+        max_capacity=4,
+        load_count=3,
+        route_stops=route,
+        onboard_parcel_ids=tuple(
+            f"dropoff-{index}" for index in range(3)
+        ),
+        service_radius_km=10.0,
+    )
+    request = _request(deadline_s=1_000)
+    all_options = InsertionPlanner(road_network).enumerate_feasible(
+        parcel=request,
+        vehicle=vehicle,
+        current_time_s=0,
+    )
+
+    limited_options = InsertionPlanner(
+        road_network,
+        insertion_candidate_limit=2,
+    ).enumerate_feasible(
+        parcel=request,
+        vehicle=vehicle,
+        current_time_s=0,
+    )
+
+    def priority(
+        item: RouteInsertionOption,
+    ) -> tuple[float, float, str, int]:
+        return (
+            item.extra_distance_km,
+            item.projected_pickup_time_s,
+            item.vehicle_id,
+            item.insertion_index,
+        )
+    assert len(all_options) == 4
+    assert limited_options == tuple(
+        sorted(all_options, key=priority)[:2]
+    )
+
+
+@pytest.mark.parametrize("invalid_limit", (0, -1, True, 1.5))
+def test_insertion_candidate_limit_must_be_a_positive_integer(
+    road_network: RoadNetwork,
+    invalid_limit: object,
+) -> None:
+    with pytest.raises(ValueError, match="candidate limit"):
+        InsertionPlanner(
+            road_network,
+            insertion_candidate_limit=invalid_limit,  # type: ignore[arg-type]
+        )
+
+
 def test_stale_route_version_rejects_the_original_validated_option(
     road_network: RoadNetwork,
 ) -> None:
@@ -681,3 +740,55 @@ def test_route_planning_service_uses_frame_time_and_platform_state(
     assert len(options) == 1
     assert options[0].projected_pickup_time_s == pytest.approx(35.0)
     assert options[0].vehicle_id == vehicle.vehicle_id
+
+
+def test_route_planning_service_applies_one_global_candidate_limit(
+    road_network: RoadNetwork,
+) -> None:
+    route = tuple(
+        _dropoff_stop(f"dropoff-{index}")
+        for index in range(3)
+    )
+    first = _vehicle(
+        max_capacity=4,
+        load_count=3,
+        route_stops=route,
+        onboard_parcel_ids=tuple(
+            f"dropoff-{index}" for index in range(3)
+        ),
+    )
+    second = replace(first, vehicle_id="P1-EV2")
+    frame = DecisionFrameRef(
+        environment_id="env-1",
+        episode_id="episode-1",
+        decision_frame_id="frame-1",
+        current_time_s=0,
+    )
+    state = PlatformPlanningSnapshot(
+        frame=frame,
+        platform_id="P1",
+        vehicles=(second, first),
+    )
+    service = RoutePlanningServiceImpl(
+        "P1",
+        road_network,
+        insertion_candidate_limit=3,
+    )
+
+    options = service.feasible_insertions(
+        _request(deadline_s=1_000),
+        state,
+    )
+
+    assert len(options) == 3
+    assert options == tuple(
+        sorted(
+            options,
+            key=lambda item: (
+                item.extra_distance_km,
+                item.projected_pickup_time_s,
+                item.vehicle_id,
+                item.insertion_index,
+            ),
+        )
+    )

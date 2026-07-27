@@ -340,11 +340,15 @@ class _PlatformPlanningService(RoutePlanningService):
         frame: DecisionFrameRef,
         vehicles: tuple[VehicleSnapshot, ...],
         road_network: RoadNetwork,
+        insertion_candidate_limit: int,
     ) -> None:
         self.platform_id = platform_id
         self._frame = frame
         self._vehicles = tuple(vehicles)
-        self._planner = InsertionPlanner(road_network)
+        self._planner = InsertionPlanner(
+            road_network,
+            insertion_candidate_limit=insertion_candidate_limit,
+        )
 
     @property
     def current_vehicles(self) -> tuple[VehicleSnapshot, ...]:
@@ -612,6 +616,9 @@ class Environment:
             road_network=road_network,
             reward_config=config.reward,
             auction_config=config.auction,
+            insertion_candidate_limit=(
+                config.routing.insertion_candidate_limit
+            ),
         )
         self._dynamics = VehicleDynamics(
             road_network=road_network,
@@ -1522,6 +1529,9 @@ class Environment:
                 frame=world.frame,
                 vehicles=vehicles,
                 road_network=self._road_network,
+                insertion_candidate_limit=(
+                    self._config.routing.insertion_candidate_limit
+                ),
             )
             local_view = PlatformLocalActionView(
                 frame=world.frame,

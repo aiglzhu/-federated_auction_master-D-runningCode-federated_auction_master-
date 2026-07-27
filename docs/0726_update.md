@@ -2690,6 +2690,28 @@ test "$(rg -l 'from tqdm|import tqdm' env flta baseline training | sort)" \
 
 基准不得通过跳过 feasibility、privacy 或 barrier 改变语义。
 
+**Files**
+
+- `benchmarks/benchmark_environment.py`：真实四平台 smoke 性能报告；
+- `tests/test_performance_protection.py`：报告 schema、深层内存计量与基线比较；
+- `env/utils/RouteUtils.py`：接通
+  `routing.insertion_candidate_limit`，保留全量精确可行候选中的最优 N 个。
+
+**Verify**
+
+```bash
+python benchmarks/benchmark_environment.py \
+  --output-root /tmp/fa2c-benchmark \
+  --report /tmp/fa2c-benchmark/report.json
+python benchmarks/benchmark_environment.py \
+  --output-root /tmp/fa2c-benchmark-next \
+  --baseline /tmp/fa2c-benchmark/report.json
+```
+
+wall time 仅与同一机器、同一依赖环境生成的 baseline 比较；CI 的稳定门禁是候选
+上限、缓存统计有效、truth revalidation 非零、三类语义 guard 为真，以及
+`joint_step_count == clock_advance_count`，不得使用跨机器绝对耗时阈值。
+
 #### Task 26：文档和旧实现迁移
 
 **Files**

@@ -167,7 +167,12 @@ class ConfiguredLocalObservationEncoder:
             )
         self.platform_id = platform_id
         self._config = config
-        self._planner = InsertionPlanner(road_network)
+        self._planner = InsertionPlanner(
+            road_network,
+            insertion_candidate_limit=(
+                config.routing.insertion_candidate_limit
+            ),
+        )
         self._projector = RouteProjector(road_network)
         self._road_node_ids = road_network.node_id_set
 

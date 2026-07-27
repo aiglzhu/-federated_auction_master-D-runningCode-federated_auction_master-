@@ -69,7 +69,12 @@ class GreedyParcelPolicy:
         self._greedy_config = greedy_config
         self._candidate_ev_limit = routing_config.candidate_ev_limit
         self._travel_cost_per_km = travel_cost_per_km
-        self._planner = InsertionPlanner(road_network)
+        self._planner = InsertionPlanner(
+            road_network,
+            insertion_candidate_limit=(
+                routing_config.insertion_candidate_limit
+            ),
+        )
         self._projector = RouteProjector(road_network)
         self._road_node_ids = road_network.node_id_set
 
