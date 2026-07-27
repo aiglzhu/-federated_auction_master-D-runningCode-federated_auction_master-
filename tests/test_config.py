@@ -213,7 +213,7 @@ def test_sparse_sampling_concentration_is_positive_not_a_probability() -> None:
     config.validate()
 
 
-def test_tensorboard_config_requires_boolean_enable_and_positive_flush() -> None:
+def test_tensorboard_config_requires_boolean_enable() -> None:
     default = ExperimentConfig()
     assert hasattr(default.training, "tensorboard_enabled")
     assert hasattr(default.training, "tensorboard_flush_secs")
@@ -226,12 +226,20 @@ def test_tensorboard_config_requires_boolean_enable_and_positive_flush() -> None
                 tensorboard_enabled=1,
             ),
         ).validate()
+
+
+@pytest.mark.parametrize("invalid_flush_secs", (0, 1.5, True))
+def test_tensorboard_config_requires_positive_integer_flush(
+    invalid_flush_secs: object,
+) -> None:
+    default = ExperimentConfig()
+
     with pytest.raises(ValueError, match="tensorboard_flush_secs"):
         replace(
             default,
             training=replace(
                 default.training,
-                tensorboard_flush_secs=0,
+                tensorboard_flush_secs=invalid_flush_secs,
             ),
         ).validate()
 

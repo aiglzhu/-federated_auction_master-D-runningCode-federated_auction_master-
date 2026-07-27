@@ -658,10 +658,14 @@ class TrainingConfig:
             raise ValueError(
                 "training.tensorboard_enabled must be bool"
             )
-        _require_positive(
-            "training.tensorboard_flush_secs",
-            self.tensorboard_flush_secs,
-        )
+        if (
+            type(self.tensorboard_flush_secs) is not int
+            or self.tensorboard_flush_secs <= 0
+        ):
+            raise ValueError(
+                "training.tensorboard_flush_secs must be "
+                "a positive integer"
+            )
 
 
 @dataclass(frozen=True, slots=True)
