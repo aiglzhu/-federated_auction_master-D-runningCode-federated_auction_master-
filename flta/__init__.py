@@ -1,6 +1,7 @@
-"""Federated Learning to Auction (FLTA) simulation package."""
+"""Current DDQN, privacy-auction, and federated-learning components.
 
-from .engine import FLTAEngine, FLTAConfig
-from .models import ElectricVehicle, ExperimentMetrics, Parcel, Platform
+Import public types from their explicit modules, for example ``flta.DDQN`` or
+``flta.FLTA``. The obsolete lowercase FA2C modules are not compatibility APIs.
+"""
 
-__all__ = ["ElectricVehicle", "ExperimentMetrics", "FLTAConfig", "FLTAEngine", "Parcel", "Platform"]
+__all__: tuple[str, ...] = ()
