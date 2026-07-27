@@ -78,13 +78,23 @@ dataset/Didichuxing/Chengdu/roadnetwork/regions/region_nodes.data
 dataset/Didichuxing/Chengdu/roadnetwork/regions/region_centers.data
 ```
 
-先检查输入：
+在 Bash 中检查输入：
 
 ```bash
 test -d dataset/Didichuxing/Chengdu/dataset
 test -f dataset/Didichuxing/Chengdu/roadnetwork/chengdu.graphml
 test -f dataset/Didichuxing/Chengdu/dataset/order_20161118
 ls dataset/Didichuxing/Chengdu/dataset/order_* | head
+```
+
+PowerShell 等价检查为：
+
+```powershell
+Test-Path 'dataset/Didichuxing/Chengdu/dataset' -PathType Container
+Test-Path 'dataset/Didichuxing/Chengdu/roadnetwork/chengdu.graphml' -PathType Leaf
+Test-Path 'dataset/Didichuxing/Chengdu/dataset/order_20161118' -PathType Leaf
+Get-ChildItem 'dataset/Didichuxing/Chengdu/dataset/order_*' |
+    Select-Object -First 10
 ```
 
 ## 3. 最简运行命令
@@ -514,11 +524,14 @@ python run_experiment.py \
   --checkpoint output/experiment-01/checkpoints/flta-train/trainer-episode-001000.pt
 ```
 
-恢复使用独立的 behavioral checkpoint fingerprint。数据输入、平台数、网络
+新 checkpoint 使用独立的 behavioral fingerprint。数据输入、平台数、网络
 结构、seed 和会改变仿真/学习的参数必须一致；输出目录、JSONL/TensorBoard
-路径、进度条和 TensorBoard 开关不影响兼容性。因此可以给旧训练恢复时新增
-`--tensorboard`，也可在 eval 中关闭它。Schema 7 checkpoint 在其他配置一致
-时有显式兼容 fingerprint。
+路径、进度条和 TensorBoard 开关不影响兼容性。因此恢复时可以新增
+`--tensorboard`，也可在 eval 中关闭它。迁移瘦身分支早期的 full-fingerprint
+schema 8 checkpoint 时，可在路径、进度条和 flush 间隔不变的前提下切换
+TensorBoard 开关；schema 7 checkpoint 在其他完整配置一致时也有显式兼容
+fingerprint。加载旧格式后保留原 `environment_id`，确保依赖 frame identity
+的隐私随机上下文可复现。
 Checkpoint 包含环境、各平台 DDQN/replay、release history 和联邦数值状态，
 但不持久化 runtime 私钥。
 

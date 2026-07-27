@@ -885,25 +885,38 @@ class ExperimentConfig:
     ) -> frozenset[str]:
         """Return current and explicitly migrated checkpoint identities."""
 
+        def fingerprint(snapshot: Mapping[str, Any]) -> str:
+            serialized = json.dumps(
+                snapshot,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            return sha256(serialized.encode("utf-8")).hexdigest()
+
+        prebehavioral_fingerprints = set()
+        # Early schema-8 checkpoints used the full snapshot hash. The CLI
+        # monitoring toggle changed only this boolean, so accept both forms
+        # while retaining every behavioral and path field exactly.
+        for tensorboard_enabled in (False, True):
+            prebehavioral_snapshot = self.to_snapshot_dict()
+            prebehavioral_snapshot["training"][
+                "tensorboard_enabled"
+            ] = tensorboard_enabled
+            prebehavioral_fingerprints.add(
+                fingerprint(prebehavioral_snapshot)
+            )
+
         legacy_snapshot = self.to_snapshot_dict()
         legacy_snapshot["schema_version"] = 7
         legacy_snapshot["paths"].pop("tensorboard_log_dir")
         legacy_snapshot["training"].pop("tensorboard_enabled")
         legacy_snapshot["training"].pop("tensorboard_flush_secs")
-        serialized_legacy = json.dumps(
-            legacy_snapshot,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        legacy_fingerprint = sha256(
-            serialized_legacy.encode("utf-8")
-        ).hexdigest()
         return frozenset(
             (
                 self.checkpoint_fingerprint(),
-                self.snapshot_fingerprint(),
-                legacy_fingerprint,
+                fingerprint(legacy_snapshot),
+                *prebehavioral_fingerprints,
             )
         )
 

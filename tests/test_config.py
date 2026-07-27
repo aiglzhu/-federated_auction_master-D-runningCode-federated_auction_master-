@@ -414,6 +414,21 @@ def test_checkpoint_compatibility_includes_schema_seven_snapshot() -> None:
     )
 
 
+def test_checkpoint_compatibility_includes_prebehavioral_monitoring_toggle() -> None:
+    base = ExperimentConfig()
+    monitored = replace(
+        base,
+        training=replace(
+            base.training,
+            tensorboard_enabled=True,
+        ),
+    )
+
+    assert base.snapshot_fingerprint() in (
+        monitored.checkpoint_compatible_fingerprints()
+    )
+
+
 @pytest.mark.parametrize("invalid_schema_version", (4.0, True))
 def test_snapshot_schema_version_requires_exact_integer(
     invalid_schema_version: object,

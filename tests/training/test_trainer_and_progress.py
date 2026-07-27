@@ -584,6 +584,7 @@ class _OneStepEnvironment:
         *,
         terminal_after_steps: int = 1,
         config_fingerprint: str = "0" * 64,
+        compatible_config_fingerprints: frozenset[str] | None = None,
     ) -> None:
         self._platform_ids = platform_ids
         self._events = events
@@ -595,6 +596,11 @@ class _OneStepEnvironment:
         self.step_calls = 0
         self._terminal_after_steps = terminal_after_steps
         self._config_fingerprint = config_fingerprint
+        self._compatible_config_fingerprints = (
+            compatible_config_fingerprints
+            if compatible_config_fingerprints is not None
+            else frozenset((config_fingerprint,))
+        )
 
     def reset(
         self,
@@ -675,7 +681,7 @@ class _OneStepEnvironment:
         assert checkpoint.environment_id == "trainer-env"
         assert (
             checkpoint.config_fingerprint
-            == self._config_fingerprint
+            in self._compatible_config_fingerprints
         )
         self._episode_counter = checkpoint.episode_counter
 
@@ -854,6 +860,9 @@ def _trainer_stack(
         events,
         terminal_after_steps=terminal_after_steps,
         config_fingerprint=config.checkpoint_fingerprint(),
+        compatible_config_fingerprints=(
+            config.checkpoint_compatible_fingerprints()
+        ),
     )
     trainer = MultiPlatformTrainer(
         config=config,
@@ -1380,6 +1389,27 @@ def test_trainer_checkpoint_allows_monitoring_toggle() -> None:
 
     assert resumed.completed_training_episodes == 1
     assert resumed.global_training_steps == 1
+
+    source_config = ExperimentConfig.from_snapshot_dict(
+        source.manifest()["config"]
+    )
+    legacy_fingerprint = source_config.snapshot_fingerprint()
+    legacy_checkpoint = replace(
+        checkpoint,
+        config_fingerprint=legacy_fingerprint,
+        environment=replace(
+            checkpoint.environment,
+            config_fingerprint=legacy_fingerprint,
+        ),
+    )
+    legacy_resumed, _, _, _ = _trainer_stack(
+        tensorboard_enabled=True,
+    )
+
+    legacy_resumed.load_checkpoint_state(legacy_checkpoint)
+
+    assert legacy_resumed.completed_training_episodes == 1
+    assert legacy_resumed.global_training_steps == 1
 
 
 def test_trainer_checkpoint_is_rejected_during_an_episode() -> None:

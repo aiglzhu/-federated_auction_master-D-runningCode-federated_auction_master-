@@ -917,6 +917,9 @@ class Environment:
             raise ValueError(
                 "environment checkpoint identity or configuration differs"
             )
+        # Frame identity participates in privacy RNG contexts. Retaining the
+        # accepted legacy identity keeps resumed trajectories reproducible.
+        self._environment_id = checkpoint.environment_id
         self._episode_counter = checkpoint.episode_counter
 
     def reset(

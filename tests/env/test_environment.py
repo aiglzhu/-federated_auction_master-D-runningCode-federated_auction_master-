@@ -380,6 +380,7 @@ def _environment(
     p1_capacity: int = 2,
     end_time_s: int = 60,
     tensorboard_enabled: bool = False,
+    environment_id: str = "test-environment",
 ) -> tuple[
     Environment,
     Mapping[str, RecordingMatcher],
@@ -452,7 +453,7 @@ def _environment(
             platform_ids=config.platform_ids,
             config=config.auction,
         ),
-        environment_id="test-environment",
+        environment_id=environment_id,
     )
     return (
         environment,
@@ -986,25 +987,72 @@ def test_environment_checkpoint_allows_monitoring_toggle(
         end_time_s=20,
         tensorboard_enabled=True,
     )
+    source_config = _config(
+        end_time_s=20,
+        tensorboard_enabled=False,
+    )
+    prebehavioral_checkpoint = replace(
+        checkpoint,
+        environment_id=(
+            "environment:"
+            f"{source_config.snapshot_fingerprint()[:20]}"
+        ),
+        config_fingerprint=source_config.snapshot_fingerprint(),
+    )
+    prebehavioral_restored, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        end_time_s=20,
+        tensorboard_enabled=True,
+        environment_id=(
+            "environment:"
+            f"{monitored_config.checkpoint_fingerprint()[:20]}"
+        ),
+    )
+
+    prebehavioral_restored.load_quiescent_checkpoint_state(
+        prebehavioral_checkpoint
+    )
+    prebehavioral_observations = prebehavioral_restored.reset(seed=9)
+    assert {
+        observation.frame.environment_id
+        for observation in prebehavioral_observations.values()
+    } == {prebehavioral_checkpoint.environment_id}
+
     legacy_fingerprints = (
         monitored_config.checkpoint_compatible_fingerprints()
         - {
             monitored_config.checkpoint_fingerprint(),
             monitored_config.snapshot_fingerprint(),
+            source_config.snapshot_fingerprint(),
         }
     )
     assert len(legacy_fingerprints) == 1
+    legacy_fingerprint = next(iter(legacy_fingerprints))
     legacy_checkpoint = replace(
         checkpoint,
-        config_fingerprint=next(iter(legacy_fingerprints)),
+        environment_id=(
+            "environment:"
+            f"{legacy_fingerprint[:20]}"
+        ),
+        config_fingerprint=legacy_fingerprint,
     )
     legacy_restored, *_ = _environment(
         road_network=road_network,
         station_index=station_index,
         end_time_s=20,
         tensorboard_enabled=True,
+        environment_id=(
+            "environment:"
+            f"{monitored_config.checkpoint_fingerprint()[:20]}"
+        ),
     )
 
     legacy_restored.load_quiescent_checkpoint_state(
         legacy_checkpoint
     )
+    legacy_observations = legacy_restored.reset(seed=9)
+    assert {
+        observation.frame.environment_id
+        for observation in legacy_observations.values()
+    } == {legacy_checkpoint.environment_id}
