@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-CONFIG_SCHEMA_VERSION = 3
+CONFIG_SCHEMA_VERSION = 4
 
 
 class SeedDomain(str, Enum):
@@ -491,6 +491,7 @@ class FederatedConfig:
     """Cross-value federation; complete DDQN parameters remain private."""
 
     enabled: bool = True
+    secure_aggregation_enabled: bool = True
     participant_platform_ids: tuple[str, ...] = ("P1", "P2", "P3", "P4")
     round_interval_episodes: int = 10
     local_epochs: int = 1
@@ -500,9 +501,17 @@ class FederatedConfig:
     learning_rate: float = 1e-3
     fusion_beta: float = 1.0
     fusion_delta: float = 2.0
+    secure_min_contributors: int = 2
+    secure_quantization_scale: int = 1_000_000_000
     pairwise_mask_provider_name: str = "runtime-client-private"
 
     def validate(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ValueError("federated.enabled must be bool")
+        if not isinstance(self.secure_aggregation_enabled, bool):
+            raise ValueError(
+                "federated.secure_aggregation_enabled must be bool"
+            )
         if not self.participant_platform_ids:
             raise ValueError("federated participant set cannot be empty")
         if len(set(self.participant_platform_ids)) != len(
@@ -524,8 +533,42 @@ class FederatedConfig:
         _require_positive("federated.learning_rate", self.learning_rate)
         _require_positive("federated.fusion_beta", self.fusion_beta)
         _require_nonnegative("federated.fusion_delta", self.fusion_delta)
-        if not self.pairwise_mask_provider_name:
-            raise ValueError("a runtime pairwise mask provider name is required")
+        if (
+            not isinstance(self.secure_min_contributors, int)
+            or isinstance(self.secure_min_contributors, bool)
+            or self.secure_min_contributors <= 0
+        ):
+            raise ValueError(
+                "federated.secure_min_contributors must be positive"
+            )
+        if self.secure_min_contributors > len(
+            self.participant_platform_ids
+        ):
+            raise ValueError(
+                "secure minimum contributors exceed participant count"
+            )
+        if (
+            self.enabled
+            and self.secure_aggregation_enabled
+            and self.secure_min_contributors < 2
+        ):
+            raise ValueError(
+                "secure aggregation requires at least two contributors"
+            )
+        if (
+            type(self.secure_quantization_scale) is not int
+            or self.secure_quantization_scale <= 0
+        ):
+            raise ValueError(
+                "federated.secure_quantization_scale must be a positive integer"
+            )
+        if (
+            not isinstance(self.pairwise_mask_provider_name, str)
+            or not self.pairwise_mask_provider_name
+        ):
+            raise ValueError(
+                "a runtime pairwise mask provider name is required"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -733,7 +776,10 @@ class ExperimentConfig:
     ) -> ExperimentConfig:
         payload = dict(snapshot)
         schema_version = payload.pop("schema_version", None)
-        if schema_version != CONFIG_SCHEMA_VERSION:
+        if (
+            type(schema_version) is not int
+            or schema_version != CONFIG_SCHEMA_VERSION
+        ):
             raise ValueError(f"unsupported config schema version: {schema_version}")
 
         paths = dict(_require_mapping(payload.pop("paths"), "paths"))

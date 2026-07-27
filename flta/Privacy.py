@@ -14,9 +14,10 @@ import hmac
 from math import asin, cos, fsum, isfinite, radians, sin, sqrt
 import secrets
 from types import MappingProxyType
-from typing import Iterable, Protocol, Sequence
+from typing import Iterable, Mapping, Protocol, Sequence
 
 import numpy as np
+import torch
 
 from config import (
     AuctionConfig,
@@ -46,6 +47,7 @@ _EARTH_RADIUS_KM = 6_371.0088
 _DISTANCE_TOLERANCE_KM = 1e-12
 _SECURE_SIGNATURE_HEX_LENGTH = 32
 _RNG_CONTEXT_VERSION = "privacy-v1"
+_PAIRWISE_MASK_CONTEXT_VERSION = "fl-pairwise-mask-v1"
 
 
 class PrivateRandomProvider(Protocol):
@@ -68,6 +70,29 @@ class PrivateRandomProvider(Protocol):
         context: Sequence[str],
         byte_count: int = 16,
     ) -> str: ...
+
+
+class PairwiseKeyProvider(Protocol):
+    """Client-only full-ring PRG interface; raw shared keys never leave it."""
+
+    @property
+    def platform_id(self) -> str: ...
+
+    @property
+    def provider_name(self) -> str: ...
+
+    def derive_mask(
+        self,
+        *,
+        peer_platform_id: str,
+        round_id: int,
+        base_model_version: int,
+        round_nonce: str,
+        quantization_scale: int,
+        tensor_name: str,
+        shape: tuple[int, ...],
+        dtype: str,
+    ) -> torch.Tensor: ...
 
 
 class RegionSubmissionVerifier(Protocol):
@@ -149,6 +174,169 @@ class HMACPrivateRandomProvider:
     ) -> bytes:
         encoded = _encode_rng_context(domain=domain, context=context)
         return hmac.digest(self.__key, encoded, "sha256")
+
+
+class HMACPairwiseKeyProvider:
+    """Runtime-only HMAC-KDF/PRG over pre-established pairwise secrets."""
+
+    __slots__ = (
+        "__shared_secrets_by_peer_id",
+        "_platform_id",
+        "_provider_name",
+    )
+
+    def __init__(
+        self,
+        *,
+        platform_id: str,
+        shared_secrets_by_peer_id: Mapping[str, bytes],
+        provider_name: str = "runtime-client-private",
+    ) -> None:
+        _require_id("platform_id", platform_id)
+        _require_id("provider_name", provider_name)
+        copied: dict[str, bytes] = {}
+        for peer_platform_id, shared_secret in (
+            shared_secrets_by_peer_id.items()
+        ):
+            _require_id("peer_platform_id", peer_platform_id)
+            if peer_platform_id == platform_id:
+                raise ValueError(
+                    "pairwise provider cannot contain a self secret"
+                )
+            if (
+                not isinstance(shared_secret, bytes)
+                or len(shared_secret) < 32
+            ):
+                raise ValueError(
+                    "pairwise shared secrets must contain at least 32 bytes"
+                )
+            copied[peer_platform_id] = bytes(shared_secret)
+        if not copied:
+            raise ValueError(
+                "pairwise provider requires at least one peer secret"
+            )
+        self._platform_id = platform_id
+        self._provider_name = provider_name
+        self.__shared_secrets_by_peer_id = MappingProxyType(copied)
+
+    @property
+    def platform_id(self) -> str:
+        return self._platform_id
+
+    @property
+    def provider_name(self) -> str:
+        return self._provider_name
+
+    def derive_mask(
+        self,
+        *,
+        peer_platform_id: str,
+        round_id: int,
+        base_model_version: int,
+        round_nonce: str,
+        quantization_scale: int,
+        tensor_name: str,
+        shape: tuple[int, ...],
+        dtype: str,
+    ) -> torch.Tensor:
+        _require_id("peer_platform_id", peer_platform_id)
+        _require_id("round_nonce", round_nonce)
+        _require_id("tensor_name", tensor_name)
+        if (
+            not isinstance(round_id, int)
+            or isinstance(round_id, bool)
+            or round_id <= 0
+        ):
+            raise ValueError("pairwise mask round_id must be positive")
+        if (
+            not isinstance(base_model_version, int)
+            or isinstance(base_model_version, bool)
+            or base_model_version < 0
+        ):
+            raise ValueError(
+                "pairwise mask base_model_version must be non-negative"
+            )
+        if (
+            type(quantization_scale) is not int
+            or quantization_scale <= 0
+        ):
+            raise ValueError(
+                "pairwise mask quantization_scale must be positive"
+            )
+        copied_shape = tuple(shape)
+        if (
+            not copied_shape
+            or any(
+                not isinstance(size, int)
+                or isinstance(size, bool)
+                or size <= 0
+                for size in copied_shape
+            )
+        ):
+            raise ValueError(
+                "pairwise mask shape must contain positive dimensions"
+            )
+        _require_pairwise_ring_dtype(dtype)
+        try:
+            shared_secret = self.__shared_secrets_by_peer_id[
+                peer_platform_id
+            ]
+        except KeyError as error:
+            raise ValueError(
+                "pairwise provider has no secret for this peer"
+            ) from error
+        left, right = sorted(
+            (self.platform_id, peer_platform_id)
+        )
+        encoded_context = _encode_pairwise_mask_context(
+            left_platform_id=left,
+            right_platform_id=right,
+            round_id=round_id,
+            base_model_version=base_model_version,
+            round_nonce=round_nonce,
+            quantization_scale=quantization_scale,
+            tensor_name=tensor_name,
+            shape=copied_shape,
+            dtype=dtype,
+        )
+        element_count = int(np.prod(copied_shape))
+        block_count = (element_count + 3) // 4
+        stream = b"".join(
+            hmac.digest(
+                shared_secret,
+                encoded_context
+                + counter.to_bytes(8, "big"),
+                "sha256",
+            )
+            for counter in range(block_count)
+        )
+        words = np.frombuffer(
+            stream[: element_count * 8],
+            dtype=">u8",
+        ).astype(np.uint64)
+        signed_words = words.view(np.int64)
+        return torch.from_numpy(
+            signed_words.copy(),
+        ).reshape(copied_shape)
+
+    def __repr__(self) -> str:
+        return (
+            "HMACPairwiseKeyProvider("
+            f"platform_id={self.platform_id!r}, "
+            f"provider_name={self.provider_name!r}, "
+            "<runtime-pairwise-keys>)"
+        )
+
+    def __reduce_ex__(self, protocol: int) -> object:
+        del protocol
+        raise TypeError(
+            "runtime pairwise key providers cannot be serialized"
+        )
+
+    def __getstate__(self) -> object:
+        raise TypeError(
+            "runtime pairwise key providers cannot be serialized"
+        )
 
 
 class L2LSH:
@@ -1180,6 +1368,47 @@ def _encode_rng_context(
             len(encoded).to_bytes(4, "big") + encoded
         )
     return b"".join(encoded_parts)
+
+
+def _encode_pairwise_mask_context(
+    *,
+    left_platform_id: str,
+    right_platform_id: str,
+    round_id: int,
+    base_model_version: int,
+    round_nonce: str,
+    quantization_scale: int,
+    tensor_name: str,
+    shape: tuple[int, ...],
+    dtype: str,
+) -> bytes:
+    values = (
+        _PAIRWISE_MASK_CONTEXT_VERSION,
+        "pairwise-prg",
+        left_platform_id,
+        right_platform_id,
+        str(round_id),
+        str(base_model_version),
+        round_nonce,
+        str(quantization_scale),
+        tensor_name,
+        ",".join(str(size) for size in shape),
+        dtype,
+    )
+    encoded_parts: list[bytes] = []
+    for value in values:
+        encoded = value.encode("utf-8")
+        encoded_parts.append(
+            len(encoded).to_bytes(4, "big") + encoded
+        )
+    return b"".join(encoded_parts)
+
+
+def _require_pairwise_ring_dtype(dtype: str) -> None:
+    if dtype != "torch.int64":
+        raise ValueError(
+            "pairwise mask dtype must be torch.int64 finite-ring encoding"
+        )
 
 
 def _great_circle_distance_km(

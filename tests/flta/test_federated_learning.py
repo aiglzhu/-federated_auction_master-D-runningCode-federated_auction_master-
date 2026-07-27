@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import asdict, fields, replace
+import json
 from math import sqrt
+import pickle
 
 import pytest
 import torch
@@ -12,16 +14,27 @@ from flta.FederatedLearning import (
     CrossValueOutcomeSample,
     FederatedClient,
     FederatedClientUpdate,
+    FederatedContributionReadiness,
     FederatedServer,
+    FederatedUploadAuthorization,
+    MaskedFederatedClientUpdate,
     neutral_federated_embedding,
 )
+from flta.Privacy import HMACPairwiseKeyProvider
 from utility import adaptive_fusion_weight
 
 
-def _config(*, enabled: bool = True) -> FederatedConfig:
+def _config(
+    *,
+    enabled: bool = True,
+    secure_aggregation_enabled: bool = False,
+    participant_platform_ids: tuple[str, ...] = ("P1", "P2"),
+    secure_quantization_scale: int = 1_000_000_000,
+) -> FederatedConfig:
     return FederatedConfig(
         enabled=enabled,
-        participant_platform_ids=("P1", "P2"),
+        secure_aggregation_enabled=secure_aggregation_enabled,
+        participant_platform_ids=participant_platform_ids,
         round_interval_episodes=1,
         local_epochs=2,
         shared_input_dim=2,
@@ -30,6 +43,7 @@ def _config(*, enabled: bool = True) -> FederatedConfig:
         learning_rate=0.05,
         fusion_beta=2.0,
         fusion_delta=0.25,
+        secure_quantization_scale=secure_quantization_scale,
         pairwise_mask_provider_name="test-only",
     )
 
@@ -37,25 +51,65 @@ def _config(*, enabled: bool = True) -> FederatedConfig:
 def _federation(
     *,
     enabled: bool = True,
+    secure_aggregation_enabled: bool = False,
+    participant_platform_ids: tuple[str, ...] = ("P1", "P2"),
+    secure_quantization_scale: int = 1_000_000_000,
 ) -> tuple[FederatedServer, dict[str, FederatedClient]]:
-    config = _config(enabled=enabled)
+    config = _config(
+        enabled=enabled,
+        secure_aggregation_enabled=secure_aggregation_enabled,
+        participant_platform_ids=participant_platform_ids,
+        secure_quantization_scale=secure_quantization_scale,
+    )
     server = FederatedServer(
         config=config,
         initialization_seed=11,
     )
     initial = server.snapshot()
+    providers = (
+        _pairwise_providers(config.participant_platform_ids)
+        if secure_aggregation_enabled
+        else {}
+    )
     clients = {
         platform_id: FederatedClient(
             platform_id=platform_id,
             config=config,
             initial_broadcast=initial,
             initialization_seed=20 + index,
+            pairwise_key_provider=providers.get(platform_id),
         )
         for index, platform_id in enumerate(
             config.participant_platform_ids
         )
     }
     return server, clients
+
+
+def _pairwise_providers(
+    platform_ids: tuple[str, ...],
+) -> dict[str, HMACPairwiseKeyProvider]:
+    pair_secrets = {
+        (left, right): (
+            f"test-secret:{left}:{right}".encode("utf-8") * 8
+        )[:32]
+        for index, left in enumerate(platform_ids)
+        for right in platform_ids[index + 1 :]
+    }
+    return {
+        platform_id: HMACPairwiseKeyProvider(
+            platform_id=platform_id,
+            provider_name="test-only",
+            shared_secrets_by_peer_id={
+                peer_id: pair_secrets[
+                    tuple(sorted((platform_id, peer_id)))
+                ]
+                for peer_id in platform_ids
+                if peer_id != platform_id
+            },
+        )
+        for platform_id in platform_ids
+    }
 
 
 def _sample(
@@ -74,6 +128,18 @@ def _sample(
         normalized_waiting_delay=0.1,
         normalized_cross_return=0.5,
         normalized_policy_change=0.2,
+    )
+
+
+def _authorize_secure_uploads(
+    server: FederatedServer,
+    clients: dict[str, FederatedClient],
+) -> FederatedUploadAuthorization:
+    return server.authorize_upload(
+        tuple(
+            client.declare_readiness()
+            for client in clients.values()
+        )
     )
 
 
@@ -498,11 +564,12 @@ def test_server_rejects_nonshared_shape_dtype_and_subclass_payloads() -> None:
         platform_id=first.platform_id,
         round_id=first.round_id,
         base_model_version=first.base_model_version,
+        round_nonce=first.round_nonce,
         sample_count=first.sample_count,
         weighted_shared_delta=first.weighted_shared_delta,
     )
     object.__setattr__(leaky, "raw_transition", {"secret": "private"})
-    with pytest.raises(TypeError, match="only client update"):
+    with pytest.raises(TypeError, match="only .*client update"):
         server.aggregate((leaky, updates[1]))
 
     forged = object.__new__(FederatedClientUpdate)
@@ -513,6 +580,7 @@ def test_server_rejects_nonshared_shape_dtype_and_subclass_payloads() -> None:
         "base_model_version",
         first.base_model_version,
     )
+    object.__setattr__(forged, "round_nonce", first.round_nonce)
     object.__setattr__(forged, "sample_count", first.sample_count)
     object.__setattr__(
         forged,
@@ -726,3 +794,712 @@ def test_disabled_federation_keeps_version_zero_and_local_clients_isolated() -> 
         client_embedding = client.knowledge_embedding((0.1, 0.2))
         assert client_embedding.federated_model_version == 0
         assert client_embedding.values == neutral.values
+
+
+def test_pairwise_provider_derives_same_domain_separated_private_mask() -> None:
+    providers = _pairwise_providers(("P1", "P2"))
+
+    p1_mask = providers["P1"].derive_mask(
+        peer_platform_id="P2",
+        round_id=1,
+        base_model_version=0,
+        round_nonce="nonce-a",
+        quantization_scale=1_000_000_000,
+        tensor_name="0.weight",
+        shape=(3, 2),
+        dtype="torch.int64",
+    )
+    p2_mask = providers["P2"].derive_mask(
+        peer_platform_id="P1",
+        round_id=1,
+        base_model_version=0,
+        round_nonce="nonce-a",
+        quantization_scale=1_000_000_000,
+        tensor_name="0.weight",
+        shape=(3, 2),
+        dtype="torch.int64",
+    )
+    next_round = providers["P1"].derive_mask(
+        peer_platform_id="P2",
+        round_id=2,
+        base_model_version=0,
+        round_nonce="nonce-a",
+        quantization_scale=1_000_000_000,
+        tensor_name="0.weight",
+        shape=(3, 2),
+        dtype="torch.int64",
+    )
+    next_tensor = providers["P1"].derive_mask(
+        peer_platform_id="P2",
+        round_id=1,
+        base_model_version=0,
+        round_nonce="nonce-a",
+        quantization_scale=1_000_000_000,
+        tensor_name="2.weight",
+        shape=(3, 2),
+        dtype="torch.int64",
+    )
+    next_scale = providers["P1"].derive_mask(
+        peer_platform_id="P2",
+        round_id=1,
+        base_model_version=0,
+        round_nonce="nonce-a",
+        quantization_scale=100_000_000,
+        tensor_name="0.weight",
+        shape=(3, 2),
+        dtype="torch.int64",
+    )
+
+    assert torch.equal(p1_mask, p2_mask)
+    assert p1_mask.dtype == torch.int64
+    assert bool(torch.any(torch.abs(p1_mask) > 1_000_000))
+    assert not torch.equal(p1_mask, next_round)
+    assert not torch.equal(p1_mask, next_tensor)
+    assert not torch.equal(p1_mask, next_scale)
+    assert "secret" not in repr(providers["P1"]).lower()
+    with pytest.raises(TypeError, match="cannot be serialized"):
+        pickle.dumps(providers["P1"])
+
+
+def test_default_round_nonce_is_unique_across_server_runs() -> None:
+    config = _config(secure_aggregation_enabled=True)
+    first = FederatedServer(config=config, initialization_seed=11)
+    second = FederatedServer(config=config, initialization_seed=11)
+
+    first_spec = first.begin_round()
+    second_spec = second.begin_round()
+
+    assert first_spec is not None
+    assert second_spec is not None
+    assert first_spec.round_nonce != second_spec.round_nonce
+
+
+def test_client_rejects_forged_round_spec_and_scale_mismatch() -> None:
+    server, clients = _federation(secure_aggregation_enabled=True)
+    round_spec = server.begin_round()
+    assert round_spec is not None
+    forged = replace(
+        round_spec,
+        upload_authorization_commitment="0" * 64,
+    )
+
+    with pytest.raises(ValueError, match="server signature"):
+        clients["P1"].prepare_round(forged)
+
+    server_config = _config(secure_aggregation_enabled=True)
+    initial = server.snapshot()
+    mismatched_config = replace(
+        server_config,
+        secure_quantization_scale=100_000_000,
+    )
+    mismatched_client = FederatedClient(
+        platform_id="P1",
+        config=mismatched_config,
+        initial_broadcast=initial,
+        initialization_seed=91,
+        pairwise_key_provider=_pairwise_providers(
+            server_config.participant_platform_ids
+        )["P1"],
+    )
+    with pytest.raises(ValueError, match="quantization scale"):
+        mismatched_client.prepare_round(round_spec)
+
+
+def test_masked_weighted_updates_cancel_and_match_cleartext_aggregate() -> None:
+    server, clients = _federation(secure_aggregation_enabled=True)
+    base = server.snapshot()
+    round_spec = server.begin_round()
+    assert round_spec is not None
+    samples = {
+        "P1": (_sample("P1", origin_utility=0.8),),
+        "P2": (
+            _sample("P2", origin_utility=-0.2),
+            _sample(
+                "P2",
+                features=(0.8, 0.2),
+                matched=False,
+            ),
+        ),
+    }
+    raw_weighted = {}
+    updates = {}
+    for platform_id, client in clients.items():
+        client.prepare_round(round_spec)
+        client.train_local(samples[platform_id])
+        assert client._working_network is not None
+        raw_weighted[platform_id] = {
+            name: (
+                client._working_network.shared_state_dict()[name]
+                - base.shared_state[name]
+            )
+            * len(samples[platform_id])
+            for name in base.shared_state
+        }
+    authorization = _authorize_secure_uploads(server, clients)
+    scale = _config(
+        secure_aggregation_enabled=True
+    ).secure_quantization_scale
+    encoded_weighted = {
+        platform_id: {
+            name: torch.round(tensor.double() * scale).to(torch.int64)
+            for name, tensor in payload.items()
+        }
+        for platform_id, payload in raw_weighted.items()
+    }
+    for platform_id, client in clients.items():
+        update = client.build_update(authorization)
+        assert isinstance(update, MaskedFederatedClientUpdate)
+        updates[platform_id] = update
+
+    for name in base.shared_state:
+        aggregate_encoded = (
+            updates["P1"].masked_weighted_shared_delta[name]
+            + updates["P2"].masked_weighted_shared_delta[name]
+        )
+        expected_encoded = (
+            encoded_weighted["P1"][name]
+            + encoded_weighted["P2"][name]
+        )
+        assert torch.equal(aggregate_encoded, expected_encoded)
+    assert any(
+        not torch.equal(
+            updates["P1"].masked_weighted_shared_delta[name],
+            encoded_weighted["P1"][name],
+        )
+        for name in base.shared_state
+    )
+
+    broadcast = server.aggregate(tuple(updates.values()))
+    total_samples = sum(len(items) for items in samples.values())
+    for name in base.shared_state:
+        expected = base.shared_state[name] + sum(
+            (
+                raw_weighted[platform_id][name]
+                for platform_id in ("P1", "P2")
+            ),
+            torch.zeros_like(base.shared_state[name]),
+        ) / total_samples
+        assert torch.allclose(
+            broadcast.shared_state[name],
+            expected,
+            atol=2e-6,
+        )
+
+
+def test_zero_sample_participants_still_mask_and_global_is_noop() -> None:
+    server, clients = _federation(secure_aggregation_enabled=True)
+    before = server.snapshot()
+    round_spec = server.begin_round()
+    assert round_spec is not None
+    updates = []
+    for client in clients.values():
+        client.prepare_round(round_spec)
+        client.train_local(())
+    authorization = _authorize_secure_uploads(server, clients)
+    for client in clients.values():
+        update = client.build_update(authorization)
+        assert isinstance(update, MaskedFederatedClientUpdate)
+        updates.append(update)
+
+    assert any(
+        bool(
+            torch.count_nonzero(
+                updates[0].masked_weighted_shared_delta[name]
+            )
+        )
+        for name in before.shared_state
+    )
+    for name in before.shared_state:
+        assert torch.allclose(
+            sum(
+                (
+                    update.masked_weighted_shared_delta[name]
+                    for update in updates
+                ),
+                torch.zeros_like(before.shared_state[name]),
+            ),
+            torch.zeros_like(before.shared_state[name]),
+            atol=0,
+        )
+
+    broadcast = server.aggregate(tuple(updates))
+    assert broadcast.model_updated is False
+    assert broadcast.model_version == before.model_version
+    _assert_state_equal(broadcast.shared_state, before.shared_state)
+
+
+def test_three_client_canonical_signs_cancel_every_pairwise_mask() -> None:
+    platform_ids = ("P1", "P2", "P3")
+    server, clients = _federation(
+        secure_aggregation_enabled=True,
+        participant_platform_ids=platform_ids,
+    )
+    providers = _pairwise_providers(platform_ids)
+    round_spec = server.begin_round()
+    assert round_spec is not None
+    updates = {}
+    for platform_id, client in clients.items():
+        client.prepare_round(round_spec)
+        client.train_local(())
+    authorization = _authorize_secure_uploads(server, clients)
+    for platform_id, client in clients.items():
+        update = client.build_update(authorization)
+        assert isinstance(update, MaskedFederatedClientUpdate)
+        updates[platform_id] = update
+
+    first_name = next(iter(server.snapshot().shared_state))
+    reference = server.snapshot().shared_state[first_name]
+    for platform_id in platform_ids:
+        expected = torch.zeros_like(reference, dtype=torch.int64)
+        for peer_platform_id in platform_ids:
+            if peer_platform_id == platform_id:
+                continue
+            pairwise_mask = providers[platform_id].derive_mask(
+                peer_platform_id=peer_platform_id,
+                round_id=round_spec.round_id,
+                    base_model_version=round_spec.base_model_version,
+                    round_nonce=round_spec.round_nonce,
+                    quantization_scale=round_spec.quantization_scale,
+                tensor_name=first_name,
+                shape=tuple(reference.shape),
+                dtype="torch.int64",
+            )
+            expected = (
+                expected + pairwise_mask
+                if peer_platform_id < platform_id
+                else expected - pairwise_mask
+            )
+        assert torch.equal(
+            updates[platform_id].masked_weighted_shared_delta[
+                first_name
+            ],
+            expected,
+        )
+    assert torch.equal(
+        sum(
+            (
+                updates[platform_id].masked_weighted_shared_delta[
+                    first_name
+                ]
+                for platform_id in platform_ids
+            ),
+            torch.zeros_like(reference, dtype=torch.int64),
+        ),
+        torch.zeros_like(reference, dtype=torch.int64),
+    )
+
+
+def test_secure_round_rejects_single_nonzero_contributor() -> None:
+    server, clients = _federation(secure_aggregation_enabled=True)
+    round_spec = server.begin_round()
+    assert round_spec is not None
+    for platform_id, client in clients.items():
+        client.prepare_round(round_spec)
+        client.train_local(
+            (_sample(platform_id),)
+            if platform_id == "P1"
+            else ()
+        )
+
+    with pytest.raises(ValueError, match="too few nonzero"):
+        _authorize_secure_uploads(server, clients)
+
+    assert server.current_round_id == 0
+    assert server.model_version == 0
+    for client in clients.values():
+        with pytest.raises(RuntimeError, match="authorization"):
+            client.build_update()
+        client.abort_round(round_spec)
+
+
+def test_secure_upload_requires_complete_preflight_before_mask_derivation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mask_calls: list[tuple[str, str]] = []
+    original_derive_mask = HMACPairwiseKeyProvider.derive_mask
+
+    def derive_mask_spy(
+        provider: HMACPairwiseKeyProvider,
+        **kwargs: object,
+    ) -> torch.Tensor:
+        mask_calls.append(
+            (
+                provider.platform_id,
+                str(kwargs["peer_platform_id"]),
+            )
+        )
+        return original_derive_mask(provider, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        HMACPairwiseKeyProvider,
+        "derive_mask",
+        derive_mask_spy,
+    )
+    server, clients = _federation(secure_aggregation_enabled=True)
+    round_spec = server.begin_round()
+    assert round_spec is not None
+    for platform_id, client in clients.items():
+        client.prepare_round(round_spec)
+        client.train_local((_sample(platform_id),))
+
+    with pytest.raises(RuntimeError, match="preflight"):
+        clients["P1"].build_update()
+    assert mask_calls == []
+
+    readiness = clients["P1"].declare_readiness()
+    assert isinstance(readiness, FederatedContributionReadiness)
+    forged_authorization = FederatedUploadAuthorization(
+        schema_version=1,
+        round_id=round_spec.round_id,
+        base_model_version=round_spec.base_model_version,
+        round_nonce=round_spec.round_nonce,
+        quantization_scale=round_spec.quantization_scale,
+        participant_platform_ids=round_spec.participant_platform_ids,
+        upload_token=b"forged-upload-token".ljust(32, b"!"),
+    )
+    with pytest.raises(ValueError, match="not issued"):
+        clients["P1"].build_update(forged_authorization)
+    assert mask_calls == []
+    with pytest.raises(ValueError, match="participant"):
+        server.authorize_upload((readiness,))
+    assert mask_calls == []
+    for client in clients.values():
+        client.abort_round(round_spec)
+
+
+def test_secure_preflight_schema_and_sample_counts_bind_the_upload() -> None:
+    server, clients = _federation(secure_aggregation_enabled=True)
+    round_spec = server.begin_round()
+    assert round_spec is not None
+    for platform_id, client in clients.items():
+        client.prepare_round(round_spec)
+        client.train_local((_sample(platform_id),))
+    readiness = tuple(
+        client.declare_readiness() for client in clients.values()
+    )
+    with pytest.raises(ValueError, match="schema version"):
+        replace(readiness[0], schema_version=True)
+    with pytest.raises(ValueError, match="non-negative integer"):
+        replace(readiness[0], sample_count=True)
+
+    authorization = server.authorize_upload(readiness)
+    with pytest.raises(ValueError, match="authorization"):
+        clients["P1"].build_update(
+            replace(
+                authorization,
+                round_nonce=f"{round_spec.round_nonce}-forged",
+            )
+        )
+    updates = tuple(
+        client.build_update(authorization)
+        for client in clients.values()
+    )
+    forged = replace(
+        updates[0],
+        sample_count=updates[0].sample_count + 1,
+    )
+
+    with pytest.raises(ValueError, match="sample counts"):
+        server.aggregate((forged, updates[1]))
+    assert server.current_round_id == 0
+    assert server.model_version == 0
+
+
+def test_secure_encoding_overflow_fails_before_pairwise_prg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def forbidden_mask_derivation(
+        provider: HMACPairwiseKeyProvider,
+        **kwargs: object,
+    ) -> torch.Tensor:
+        del provider, kwargs
+        pytest.fail("pairwise PRG ran before secure encoding succeeded")
+
+    monkeypatch.setattr(
+        HMACPairwiseKeyProvider,
+        "derive_mask",
+        forbidden_mask_derivation,
+    )
+    server, clients = _federation(
+        secure_aggregation_enabled=True,
+        secure_quantization_scale=10**30,
+    )
+    round_spec = server.begin_round()
+    assert round_spec is not None
+    for platform_id, client in clients.items():
+        client.prepare_round(round_spec)
+        client.train_local((_sample(platform_id),))
+    authorization = _authorize_secure_uploads(server, clients)
+
+    with pytest.raises(OverflowError, match="int64 ring bound"):
+        clients["P1"].build_update(authorization)
+
+    server.abort_round(round_spec)
+    for client in clients.values():
+        client.abort_round(round_spec)
+
+
+def test_mismatched_pairwise_provisioning_aborts_zero_sample_round() -> None:
+    config = _config(secure_aggregation_enabled=True)
+    server = FederatedServer(config=config, initialization_seed=11)
+    initial = server.snapshot()
+    providers = _pairwise_providers(config.participant_platform_ids)
+    providers["P2"] = HMACPairwiseKeyProvider(
+        platform_id="P2",
+        provider_name="test-only",
+        shared_secrets_by_peer_id={"P1": b"wrong-secret" * 4},
+    )
+    clients = {
+        platform_id: FederatedClient(
+            platform_id=platform_id,
+            config=config,
+            initial_broadcast=initial,
+            initialization_seed=20 + index,
+            pairwise_key_provider=providers[platform_id],
+        )
+        for index, platform_id in enumerate(
+            config.participant_platform_ids
+        )
+    }
+    round_spec = server.begin_round()
+    assert round_spec is not None
+    updates = []
+    for client in clients.values():
+        client.prepare_round(round_spec)
+        client.train_local(())
+    authorization = _authorize_secure_uploads(server, clients)
+    for client in clients.values():
+        updates.append(client.build_update(authorization))
+
+    with pytest.raises(ValueError, match="masks did not cancel"):
+        server.aggregate(tuple(updates))
+
+    assert server.current_round_id == 0
+    assert server.model_version == 0
+
+
+def test_missing_masked_participant_aborts_and_retry_uses_new_masks() -> None:
+    server, clients = _federation(secure_aggregation_enabled=True)
+    first_spec = server.begin_round()
+    assert first_spec is not None
+    first_updates = []
+    for client in clients.values():
+        client.prepare_round(first_spec)
+        client.train_local(())
+    first_authorization = _authorize_secure_uploads(server, clients)
+    for client in clients.values():
+        first_updates.append(client.build_update(first_authorization))
+    first_name = next(
+        iter(first_updates[0].masked_weighted_shared_delta)
+    )
+    first_mask = first_updates[0].masked_weighted_shared_delta[
+        first_name
+    ]
+
+    with pytest.raises(ValueError, match="participant"):
+        server.aggregate((first_updates[0],))
+    assert server.current_round_id == 0
+    assert server.model_version == 0
+    for client in clients.values():
+        client.abort_round(first_spec)
+        behavior_parameters = tuple(
+            client.behavior_network.parameters()
+        )
+        optimizer_parameters = tuple(
+            parameter
+            for group in client.optimizer.param_groups
+            for parameter in group["params"]
+        )
+        assert all(
+            optimizer_parameter is behavior_parameter
+            for optimizer_parameter, behavior_parameter in zip(
+                optimizer_parameters,
+                behavior_parameters,
+                strict=True,
+            )
+        )
+
+    second_spec = server.begin_round()
+    assert second_spec is not None
+    assert second_spec.round_id == first_spec.round_id
+    assert second_spec.round_nonce != first_spec.round_nonce
+    second_updates = []
+    for client in clients.values():
+        client.prepare_round(second_spec)
+        client.train_local(())
+    clients["P1"].declare_readiness()
+    with pytest.raises(ValueError, match="authorization"):
+        clients["P1"].build_update(first_authorization)
+    second_authorization = _authorize_secure_uploads(server, clients)
+    for client in clients.values():
+        second_updates.append(client.build_update(second_authorization))
+
+    assert not torch.equal(
+        first_mask,
+        second_updates[0].masked_weighted_shared_delta[first_name],
+    )
+    with pytest.raises(ValueError, match="round nonce"):
+        server.aggregate(tuple(first_updates))
+    for client in clients.values():
+        client.abort_round(second_spec)
+
+    third_spec = server.begin_round()
+    assert third_spec is not None
+    assert third_spec.round_id == first_spec.round_id
+    assert third_spec.round_nonce not in {
+        first_spec.round_nonce,
+        second_spec.round_nonce,
+    }
+    third_updates = []
+    for client in clients.values():
+        client.prepare_round(third_spec)
+        client.train_local(())
+    third_authorization = _authorize_secure_uploads(server, clients)
+    for client in clients.values():
+        third_updates.append(client.build_update(third_authorization))
+    assert server.aggregate(tuple(third_updates)).model_updated is False
+
+
+@pytest.mark.parametrize(
+    "invalid_kind",
+    ("shape", "dtype", "version", "scale"),
+)
+def test_invalid_masked_payload_aborts_entire_attempt(
+    invalid_kind: str,
+) -> None:
+    server, clients = _federation(secure_aggregation_enabled=True)
+    round_spec = server.begin_round()
+    assert round_spec is not None
+    updates = []
+    for platform_id, client in clients.items():
+        client.prepare_round(round_spec)
+        client.train_local((_sample(platform_id),))
+    authorization = _authorize_secure_uploads(server, clients)
+    for client in clients.values():
+        updates.append(client.build_update(authorization))
+    first = updates[0]
+    assert isinstance(first, MaskedFederatedClientUpdate)
+    if invalid_kind == "version":
+        invalid = replace(
+            first,
+            base_model_version=first.base_model_version + 1,
+        )
+        expected_error = "base model version"
+    elif invalid_kind == "scale":
+        invalid = replace(
+            first,
+            quantization_scale=first.quantization_scale + 1,
+        )
+        expected_error = "quantization scale"
+    else:
+        payload = dict(first.masked_weighted_shared_delta)
+        first_name = next(iter(payload))
+        if invalid_kind == "shape":
+            payload[first_name] = torch.zeros(
+                payload[first_name].numel() + 1,
+                dtype=payload[first_name].dtype,
+            )
+            expected_error = "shape"
+        else:
+            payload[first_name] = payload[first_name].double()
+            expected_error = "FrozenIntegerTensorMap"
+        if invalid_kind == "dtype":
+            invalid = replace(first)
+            object.__setattr__(
+                invalid,
+                "masked_weighted_shared_delta",
+                payload,
+            )
+        else:
+            invalid = replace(
+                first,
+                masked_weighted_shared_delta=payload,
+            )
+
+    with pytest.raises((TypeError, ValueError), match=expected_error):
+        server.aggregate((invalid, updates[1]))
+
+    assert server.current_round_id == 0
+    assert server.model_version == 0
+    with pytest.raises(RuntimeError, match="active round"):
+        server.aggregate(tuple(updates))
+
+
+def test_masked_server_schema_and_runtime_objects_expose_no_keys() -> None:
+    config = _config(secure_aggregation_enabled=True)
+    providers = _pairwise_providers(config.participant_platform_ids)
+    server, clients = _federation(secure_aggregation_enabled=True)
+    round_spec = server.begin_round()
+    assert round_spec is not None
+    client = clients["P1"]
+    for platform_id, participant in clients.items():
+        participant.prepare_round(round_spec)
+        participant.train_local((_sample(platform_id),))
+    authorization = _authorize_secure_uploads(server, clients)
+    update = client.build_update(authorization)
+    assert isinstance(update, MaskedFederatedClientUpdate)
+    with pytest.raises(ValueError, match="schema version"):
+        replace(update, schema_version=True)
+    with pytest.raises(ValueError, match="at least two"):
+        replace(
+            config,
+            secure_min_contributors=1,
+        ).validate()
+
+    serialized_config = json.dumps(asdict(config), sort_keys=True)
+    server_text = repr(vars(server))
+    update_text = repr(update)
+    forbidden = (
+        "shared_secret",
+        "pair_secret",
+        "key_material",
+        "raw_delta",
+        "raw_transition",
+    )
+    assert tuple(
+        field.name for field in fields(MaskedFederatedClientUpdate)
+    ) == (
+        "schema_version",
+        "platform_id",
+        "round_id",
+        "base_model_version",
+        "round_nonce",
+        "quantization_scale",
+        "sample_count",
+        "masked_weighted_shared_delta",
+    )
+    assert tuple(
+        field.name for field in fields(FederatedContributionReadiness)
+    ) == (
+        "schema_version",
+        "platform_id",
+        "round_id",
+        "base_model_version",
+        "round_nonce",
+        "quantization_scale",
+        "sample_count",
+    )
+    assert tuple(
+        field.name for field in fields(FederatedUploadAuthorization)
+    ) == (
+        "schema_version",
+        "round_id",
+        "base_model_version",
+        "round_nonce",
+        "quantization_scale",
+        "participant_platform_ids",
+        "upload_token",
+    )
+    assert "upload_token" not in repr(authorization)
+    with pytest.raises(TypeError, match="cannot be serialized"):
+        pickle.dumps(authorization)
+    with pytest.raises(TypeError, match="explicit quiescent checkpoints"):
+        pickle.dumps(server)
+    for text in (serialized_config, server_text, update_text):
+        assert all(item not in text.lower() for item in forbidden)
+    assert not hasattr(server, "derive_mask")
+    assert all(
+        not hasattr(server, name)
+        for name in ("pairwise_key_provider", "_pairwise_key_provider")
+    )
+    assert "test-secret" not in repr(providers["P1"])

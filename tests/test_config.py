@@ -245,7 +245,7 @@ def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
 
     assert restored == config
     assert restored.greedy == config.greedy
-    assert snapshot["schema_version"] == 3
+    assert snapshot["schema_version"] == 4
     assert isinstance(restored.paths.dataset_root, Path)
     assert isinstance(restored.ddqn.hidden_dims, tuple)
     assert isinstance(restored.federated.participant_platform_ids, tuple)
@@ -254,6 +254,52 @@ def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
     assert len(config.snapshot_fingerprint()) == 64
     for forbidden in ("private_key", "shared_secret", "rng_key", "key_material"):
         assert forbidden not in serialized.lower()
+
+
+@pytest.mark.parametrize("invalid_schema_version", (4.0, True))
+def test_snapshot_schema_version_requires_exact_integer(
+    invalid_schema_version: object,
+) -> None:
+    snapshot = ExperimentConfig().to_snapshot_dict()
+    snapshot["schema_version"] = invalid_schema_version
+
+    with pytest.raises(ValueError, match="schema version"):
+        ExperimentConfig.from_snapshot_dict(snapshot)
+
+
+@pytest.mark.parametrize(
+    "invalid_scale",
+    (0, -1, 1.0, True),
+)
+def test_secure_quantization_scale_requires_positive_integer(
+    invalid_scale: object,
+) -> None:
+    config = replace(
+        ExperimentConfig(),
+        federated=replace(
+            ExperimentConfig().federated,
+            secure_quantization_scale=invalid_scale,  # type: ignore[arg-type]
+        ),
+    )
+
+    with pytest.raises(ValueError, match="quantization_scale"):
+        config.validate()
+
+
+@pytest.mark.parametrize("invalid_provider_name", ("", 1, object()))
+def test_pairwise_provider_name_requires_nonempty_string(
+    invalid_provider_name: object,
+) -> None:
+    config = replace(
+        ExperimentConfig(),
+        federated=replace(
+            ExperimentConfig().federated,
+            pairwise_mask_provider_name=invalid_provider_name,  # type: ignore[arg-type]
+        ),
+    )
+
+    with pytest.raises(ValueError, match="provider name"):
+        config.validate()
 
 
 def test_default_input_paths_are_project_relative_and_complete() -> None:

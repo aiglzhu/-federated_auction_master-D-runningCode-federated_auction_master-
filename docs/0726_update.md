@@ -931,7 +931,9 @@ class ExperimentConfig:
 - DP `epsilon_a / sensitivity / private RNG key reference / query nonce schema`；
 - LSH `hash_count / bucket_width / landmark_count / location_obfuscation_time_threshold_s`；
 - DDQN hidden dims、gamma、learning rate、batch size、buffer size、epsilon schedule、target sync；
-- FL local episodes、round interval（首版按 episode boundary）、shared dimension、fusion beta/delta、participant set、pairwise-key provider；
+- FL local episodes、round interval（首版按 episode boundary）、shared dimension、fusion beta/delta、
+  participant set、secure-aggregation toggle、minimum nonzero contributors、
+  int64 finite-ring quantization scale、pairwise-key provider；
 - reward 的 `local_conflict / expiry / terminal_unserved` penalty 和归一化尺度；
 - tqdm enable/mininterval；`dynamic_ncols=True` 是固定 UX 规则，不作为实验变量；
 - master seed、checkpoint/evaluation interval。
@@ -1479,29 +1481,59 @@ version。
 ### 8.2 一个 federation round
 
 ```text
-1. 固定 participant_set、round_id、base_model_version。
+1. 固定 participant_set、logical round_id、base_model_version 与本次唯一
+   public `round_nonce`。nonce 由本次进程执行期新生成的 OS-random execution
+   nonce 与单调递增 attempt counter 共同构成；每次 checkpoint restore 必须
+   轮换新的 execution nonce，不得恢复旧前缀用于派生 mask。
 2. 每个平台持久保存上一轮 personalized behavior backbone theta_i^r，
    并从 theta_i^r 创建本轮 federation working copy。
 3. 使用本轮自己的有效 cross sample 训练 working shared backbone + private head，
    得到 theta_i^(local,end)。
-4. 为使 server 端更新有共同参考点，平台形成
+4. 每个平台先只提交 exact-schema readiness：
+   `platform_id / round_id / base_model_version / round_nonce /
+   quantization_scale / sample_count`；
+   此阶段不得派生 mask，也不得创建或发送 tensor payload。
+5. server 在 upload 前验证完整固定 cohort、逐平台 metadata/sample count 与
+   `secure_min_contributors`。若 `0 < nonzero_contributors < threshold`，
+   attempt 立即 abort，客户端恢复训练前 optimizer/model binding，Trainer 保留
+   cross samples 供后续 round 重试；server 从未收到本次 masked tensor。
+6. 初始 broadcast 携带 server 的 Ed25519 public verification key；每个
+   `FederatedRoundSpec` 对 round/base/nonce/quantization scale/cohort 与 upload
+   commitment 做签名，客户端在创建 working copy 前验证 provenance。
+   `begin_round` 时 server 已公开本 attempt 随机 upload token 的
+   domain-separated SHA-256 commitment。preflight 通过后 server 才返回不携带
+   各平台 count/raw value 的 count-free bearer authorization/token；客户端在
+   PRG 调用前验证 token、commitment 与 signed active spec 完整匹配。
+   authorization 禁止序列化和明文 repr。
+7. 为使 server 端更新有共同参考点，平台形成
    delta_i = theta_i^(local,end) - theta_g^r。
-5. 先计算 u_i = sample_count_i * delta_i。
-6. 对 u_i 加 Eq. (14) pairwise masks。
-7. server 只收 masked payload、sample_count 和 round metadata。
-8. participant 缺失、重复、stale/future version、shape/dtype 不一致则整轮失败。
-9. 若 total_sample_count == 0，本轮 no-op，不除零、不递增 version。
-10. 否则 masks 抵消并计算：
+8. 先计算 u_i = sample_count_i * delta_i，再用配置的统一 scale 执行
+   round-to-nearest 定点量化 `q_i = Q_scale(u_i)`；越过按 participant count
+   推导的安全 int64 bound 时 fail closed，禁止 clip/wrap raw update。
+9. 获得 authorization 后才在 `Z/(2^64 Z)` 上对 q_i 加 Eq. (14) pairwise
+   full-ring masks。
+10. server 只收 masked payload、sample_count 和 round metadata；每个平台
+    sample_count 必须逐项等于已通过 preflight 的 snapshot。
+11. participant 缺失、重复、stale/future version/nonce、shape/dtype 不一致则
+   本次 attempt 原子失败；不推进 committed round/model version。retry 使用同一
+   logical round/base version，但必须使用全新的 `round_nonce`，旧 nonce 永久拒绝。
+12. 若 total_sample_count == 0，preflight 允许完整 cohort 上传纯 mask；server
+    仍先验证所有纯 mask 逐 tensor 抵消，再执行
+   no-op；不除零、不递增 model version。
+13. aggregate 内的 contributor 阈值复查仅是 defense-in-depth；真正避免
+    honest-but-curious server 先观察到单方 payload 的边界是步骤 4–6 的
+    upload-before preflight。
+14. 否则先在有限环内令 masks 精确抵消，再安全解码并计算：
 
-    delta_g = sum(u_i) / sum(sample_count_i)
+    delta_g ~= Q_scale^-1(sum(q_i)) / sum(sample_count_i)
     theta_g^(r+1) = theta_g^r + delta_g
 
-11. server 广播新 shared backbone/version。
-12. distance_i 固定使用训练前的
+15. server 广播绑定 accepted `round_nonce` 的新 shared backbone/version。
+16. distance_i 固定使用训练前的
     ||theta_i^r - theta_g^r||_2；
     客户端按 Eq. (13) 将 theta_i^(local,end) 与 theta_g^(r+1) 自适应融合，
     得到并持久化 theta_i^(r+1)。
-13. 新 personalized behavior backbone 在下一 episode reset 才生效。
+17. 新 personalized behavior backbone 在下一 episode reset 才生效。
 ```
 
 无本地样本的平台：
@@ -1514,10 +1546,14 @@ version。
 论文 Eq. (14) 的 mask：
 
 ```text
-masked_delta_i
-= weighted_delta_i
-+ sum(PRG(K_ij, round/version/tensor/domain), j < i)
-- sum(PRG(K_ij, round/version/tensor/domain), j > i)
+u_i = sample_count_i * delta_i
+q_i = Q_scale(u_i)
+
+masked_q_i
+= q_i
++ sum(PRG_full_ring(K_ij, round/version/nonce/scale/tensor/domain), j < i)
+- sum(PRG_full_ring(K_ij, round/version/nonce/scale/tensor/domain), j > i)
+  mod 2^64
 ```
 
 每个 `FederatedClient` 注入 client-only `PairwiseKeyProvider`：
@@ -1529,6 +1565,8 @@ class PairwiseKeyProvider(Protocol):
         peer_platform_id: str,
         round_id: int,
         base_model_version: int,
+        round_nonce: str,
+        quantization_scale: int,
         tensor_name: str,
         shape: tuple[int, ...],
         dtype: str,
@@ -1540,15 +1578,41 @@ class PairwiseKeyProvider(Protocol):
 要求：
 
 - `K_ij == K_ji` 是客户端 i/j 之间的私密共享密钥，server、manifest 和日志均不得持有。
-- mask seed 使用 KDF/PRG，以 `K_ij` 为秘密根，并域分离 `round_id / base_model_version / tensor_name / seed_domain`。
+- mask stream 使用 HMAC-SHA256 counter-mode PRG，以 `K_ij` 为秘密根，输出
+  全 `int64` ring 均匀 word，并域分离
+  `round_id / base_model_version / round_nonce / quantization_scale /
+  tensor_name / shape / dtype / seed_domain`；不得从 master seed 或 auction DP
+  RNG 派生。
+- quantization scale 必须逐项绑定 signed RoundSpec、readiness、authorization、
+  MaskedUpdate 与 PRG domain；任一 client/server scale 不一致均原子拒绝，不得
+  用各自本地默认值静默编码/解码。
+- production `round_nonce` 必须包含 OS-random execution nonce 与单调 attempt
+  counter；每次新进程/restore 均生成新 execution nonce。旧 checkpoint 只能保存
+  旧 nonce 作审计，绝不能恢复旧前缀继续派生；counter-only nonce 禁止用于生产。
+- 浮点 update 不直接加 bounded float mask；必须先量化到有限环。server-facing
+  masked payload 只允许 `torch.int64`，aggregate 后才按统一 scale 解码。
 - canonical sorted platform ID 决定正负号，两端必须生成逐元素相同 mask。
 - 固定普通 seed 仅允许在显式测试模式使用。
 - FL mask RNG 与 auction DP RNG 完全分域；
 - server 不接收任一 raw delta；
 - server 仅凭公开 metadata 无法重建单方 mask；
-- aggregate 数值必须等于明文 weighted-delta aggregate；
+- ring aggregate 必须精确等于量化后的明文 aggregate；解码结果与原始浮点
+  weighted-delta aggregate 的误差不得超过可计算的 round-to-nearest 量化界；
 - 首版没有 dropout recovery，缺一参与者必须 abort；
 - 该机制只能表述为论文兼容 secure-aggregation masking，不能宣称抵抗任意串谋。
+
+安全口径限定为 fixed cohort、诚实客户端、honest-but-curious server：
+server 仅凭公开 metadata 不能重建单方 PRG mask。`sample_count` 与最终
+aggregate 仍公开；首版不抵抗 malicious update、server 与客户端串谋、dropout、
+错误 key provisioning，也不实现 key agreement/authentication。同进程仿真依赖
+接口隔离而非进程级内存隔离。Ed25519-signed RoundSpec 与 upload
+commit-reveal capability 防止普通调用者用伪造公开字段绕过 API 顺序，但不认证
+malicious client readiness/sample count，也不把 honest-but-curious server
+提升为 Byzantine-safe 协议。
+`secure_min_contributors >= 2` 必须在 tensor
+upload 前通过 readiness barrier 执行；它避免 honest server 收到可直接还原的
+单一贡献者 payload，但不构成任意串谋安全证明。aggregate 内复查阈值只用于
+发现协议违规，不能替代 upload 前门控。
 
 ### 8.4 两时间尺度
 
@@ -2364,8 +2428,15 @@ python -m pytest \
 
 - weighted delta 后加 mask；
 - 固定 participant set；
-- client-only `PairwiseKeyProvider` + shared key + KDF/PRG derivation；
-- abort/retry；
+- 增加 readiness → count-free authorization → masked upload 两阶段门控；
+- 增加 per-attempt upload-token commitment/reveal capability，伪造公开字段
+  不得绕过 preflight；
+- 初始 broadcast 固定 Ed25519 verifier，客户端验证 signed RoundSpec provenance；
+- 阈值不足时在任何 mask 派生/上传前 abort，并保留未消费的 cross samples；
+- client-only `PairwiseKeyProvider` + shared key + full-int64-ring KDF/PRG；
+- fixed-point quantize → modulo `2^64` mask/sum → safe decode；
+- OS-random execution nonce + monotonic attempt counter，abort/retry/restore 永不
+  复用 mask 域；
 - payload schema 审计。
 
 **Tests**
@@ -2376,9 +2447,17 @@ python -m pytest \
 - server-facing object/config snapshot/checkpoint/manifest/log 无 pairwise key 或 seed；
 - server 仅凭公开 metadata 不能重建 individual mask；
 - 不同 round/tensor 的 mask 不同；
-- aggregate 等于明文 weighted-delta aggregate；
+- ring aggregate 精确等于量化后的明文 aggregate，解码值在量化误差界内逼近
+  原始浮点 aggregate；
+- full-ring mask 不泄漏 bounded-magnitude interval，server payload 强制 int64；
+- readiness/auth exact schema，authorization 不泄露各平台 count/raw value；
+- matching 公开字段但 token/commitment 不合法的 authorization 在 PRG 前拒绝；
+- forged RoundSpec/signature 与 client/server quantization scale mismatch 原子拒绝；
+- 单一有效 contributor 在 mask derive/upload 前被拒绝；
+- update 的逐平台 sample count 必须等于 readiness snapshot；
 - missing participant abort；
 - all-zero samples no-op；
+- 跨 server run 与 retry 的 nonce 均不同；
 - wrong shape/dtype/version abort；
 - FL payload 不含 raw transition/individual delta。
 
@@ -2432,9 +2511,18 @@ python -m pytest \
 - 一次 environment step；
 - 全部 transition enqueue 后再各自 optimize；
 - 只在配置的 episode boundary 执行 federation；
+- federation 先收齐 readiness/sample count；通过 contributor barrier 后才允许
+  `build_update`，阈值不足时保留各平台 cross sample buffer 并原子 abort；
 - episode/reset；
 - checkpoint/evaluation；
 - manifest 和 seed audit。
+- checkpoint 持久化旧 execution nonce、attempt counter、last committed nonce
+  与已消费 nonce 信息只作审计；active federation
+  attempt/readiness/authorization 存在时禁止创建 checkpoint。resume 必须构造
+  新 server 执行期并生成全新的 OS-random execution nonce 与 Ed25519 signing
+  key，绝不能恢复旧 nonce 前缀或序列化 server/private key；客户端从新 server
+  的 initial broadcast 绑定新 public verifier。因此即使回滚到更旧的 quiescent
+  checkpoint，下一个 PRG 域也从未使用。
 
 **Tests**
 
@@ -2446,8 +2534,12 @@ python -m pytest \
 - replay enqueue barrier；
 - local updates 独立；
 - federation 不推进 clock；
+- contributor 阈值不足时未调用 pairwise PRG、未产生 masked payload，且样本未丢；
 - nonterminal transition 的 `s'` 与下一实际 action state 使用同一 behavior version；
 - 新 knowledge version 只在下一 episode reset 激活；
+- checkpoint/resume 后 round nonce 不复用；
+- 模拟“masked upload 后、下一 checkpoint 前崩溃”，从旧 checkpoint resume
+  仍轮换 execution nonce，不能复用已暴露 mask；
 - checkpoint resume 数值一致。
 
 #### Task 21：实现唯一单行 progress
@@ -2574,12 +2666,15 @@ test "$(rg -l 'from tqdm|import tqdm' env flta baseline training | sort)" \
 **Files**
 
 - Create: `docs/simulation_environment.md`
+- Create: `requirements.txt`（或等价可复现依赖清单）
 - Update: `README`
 - Audit: legacy `Platform.py`、`TrainBidPolicy.py`、旧 `flta/*.py`、旧 JSON。
 
 **Actions**
 
 - 文档化环境 API、三动作、隐私矩阵、训练时序和配置。
+- 显式声明运行依赖及最低兼容版本；至少覆盖 `torch`、`numpy`、图/数据依赖、
+  `tqdm` 与 Ed25519 所需 `cryptography`，并在干净环境执行 import smoke test。
 - 明确论文复现部分与项目扩展部分。
 - 新入口稳定后再列出旧文件的删除/归档清单。
 - 删除旧文件属于单独、可审计任务，不在重构中顺手执行。

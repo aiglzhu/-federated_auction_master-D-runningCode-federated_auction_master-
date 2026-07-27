@@ -4,21 +4,60 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from hashlib import sha256
 from math import isfinite, sqrt
+import secrets
 from types import MappingProxyType
 from typing import Iterable
 
 import torch
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 from torch import nn
 from torch.nn import functional
 
 from config import FederatedConfig
 from env.Domain import FrozenFederatedEmbedding
+from flta.Privacy import PairwiseKeyProvider
 from utility import adaptive_fusion_weight, federated_sample_weight
 
 
 _CROSS_VALUE_OUTPUT_DIM = 6
+_MASKED_UPDATE_SCHEMA_VERSION = 1
+_READINESS_SCHEMA_VERSION = 1
+_UPLOAD_AUTHORIZATION_SCHEMA_VERSION = 1
+_UPLOAD_AUTHORIZATION_DOMAIN = "fl-upload-auth-v1"
+_ROUND_SPEC_SIGNATURE_DOMAIN = "fl-round-spec-v1"
+_UPLOAD_TOKEN_BYTES = 32
+_ED25519_PUBLIC_KEY_BYTES = 32
+_ED25519_SIGNATURE_BYTES = 64
+_RING_DTYPE = torch.int64
+
+
+class _RuntimeUploadToken:
+    """Redacted, non-serializable preflight capability held by the server."""
+
+    __slots__ = ("__value",)
+
+    def __init__(self, value: bytes) -> None:
+        if type(value) is not bytes or len(value) != _UPLOAD_TOKEN_BYTES:
+            raise ValueError("runtime upload token has an invalid size")
+        self.__value = bytes(value)
+
+    def reveal(self) -> bytes:
+        return bytes(self.__value)
+
+    def __repr__(self) -> str:
+        return "<runtime-upload-token>"
+
+    def __reduce_ex__(self, protocol: int) -> object:
+        del protocol
+        raise TypeError("runtime upload tokens cannot be serialized")
 
 
 class FrozenTensorMap(Mapping[str, torch.Tensor]):
@@ -58,6 +97,45 @@ class FrozenTensorMap(Mapping[str, torch.Tensor]):
             for name, tensor in self._values.items()
         }
         return f"FrozenTensorMap(schema={schema!r})"
+
+
+class FrozenIntegerTensorMap(Mapping[str, torch.Tensor]):
+    """Read-only int64 ring payload whose reads return detached copies."""
+
+    __slots__ = ("_values",)
+
+    def __init__(self, values: Mapping[str, torch.Tensor]) -> None:
+        copied: dict[str, torch.Tensor] = {}
+        for name, tensor in values.items():
+            if not isinstance(name, str) or not name:
+                raise ValueError("federated tensor names must be non-empty")
+            if not isinstance(tensor, torch.Tensor):
+                raise TypeError("federated payload values must be tensors")
+            detached = tensor.detach().cpu().clone().contiguous()
+            if detached.dtype != _RING_DTYPE:
+                raise TypeError(
+                    "secure federated payload tensors must use torch.int64"
+                )
+            copied[name] = detached
+        if not copied:
+            raise ValueError("federated tensor mapping cannot be empty")
+        self._values = MappingProxyType(dict(sorted(copied.items())))
+
+    def __getitem__(self, name: str) -> torch.Tensor:
+        return self._values[name].clone()
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._values)
+
+    def __len__(self) -> int:
+        return len(self._values)
+
+    def __repr__(self) -> str:
+        schema = {
+            name: (tuple(tensor.shape), str(tensor.dtype))
+            for name, tensor in self._values.items()
+        }
+        return f"FrozenIntegerTensorMap(schema={schema!r})"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -129,13 +207,26 @@ class LocalCrossValueTrainingStats:
 class FederatedRoundSpec:
     round_id: int
     base_model_version: int
+    round_nonce: str
+    quantization_scale: int
+    upload_authorization_commitment: str
     participant_platform_ids: tuple[str, ...]
+    server_signature: bytes = field(repr=False)
 
     def __post_init__(self) -> None:
         _require_positive_int("round_id", self.round_id)
         _require_nonnegative_int(
             "base_model_version",
             self.base_model_version,
+        )
+        _require_id("round_nonce", self.round_nonce)
+        _require_positive_int(
+            "quantization_scale",
+            self.quantization_scale,
+        )
+        _require_sha256_hex(
+            "upload_authorization_commitment",
+            self.upload_authorization_commitment,
         )
         participants = _validated_participants(
             self.participant_platform_ids
@@ -145,6 +236,99 @@ class FederatedRoundSpec:
             "participant_platform_ids",
             participants,
         )
+        _require_fixed_bytes(
+            "server_signature",
+            self.server_signature,
+            size=_ED25519_SIGNATURE_BYTES,
+        )
+        object.__setattr__(
+            self,
+            "server_signature",
+            bytes(self.server_signature),
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FederatedContributionReadiness:
+    """Public preflight metadata sent before any masked tensor is created."""
+
+    schema_version: int
+    platform_id: str
+    round_id: int
+    base_model_version: int
+    round_nonce: str
+    quantization_scale: int
+    sample_count: int
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.schema_version) is not int
+            or self.schema_version != _READINESS_SCHEMA_VERSION
+        ):
+            raise ValueError("unsupported readiness schema version")
+        _require_id("platform_id", self.platform_id)
+        _require_positive_int("round_id", self.round_id)
+        _require_nonnegative_int(
+            "base_model_version",
+            self.base_model_version,
+        )
+        _require_id("round_nonce", self.round_nonce)
+        _require_positive_int(
+            "quantization_scale",
+            self.quantization_scale,
+        )
+        _require_nonnegative_int("sample_count", self.sample_count)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FederatedUploadAuthorization:
+    """Count-free authorization proving that secure preflight passed."""
+
+    schema_version: int
+    round_id: int
+    base_model_version: int
+    round_nonce: str
+    quantization_scale: int
+    participant_platform_ids: tuple[str, ...]
+    upload_token: bytes = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.schema_version) is not int
+            or self.schema_version
+            != _UPLOAD_AUTHORIZATION_SCHEMA_VERSION
+        ):
+            raise ValueError(
+                "unsupported upload authorization schema version"
+            )
+        _require_positive_int("round_id", self.round_id)
+        _require_nonnegative_int(
+            "base_model_version",
+            self.base_model_version,
+        )
+        _require_id("round_nonce", self.round_nonce)
+        _require_positive_int(
+            "quantization_scale",
+            self.quantization_scale,
+        )
+        participants = _validated_participants(
+            self.participant_platform_ids
+        )
+        object.__setattr__(
+            self,
+            "participant_platform_ids",
+            participants,
+        )
+        if (
+            type(self.upload_token) is not bytes
+            or len(self.upload_token) != _UPLOAD_TOKEN_BYTES
+        ):
+            raise ValueError("upload authorization token has an invalid size")
+        object.__setattr__(self, "upload_token", bytes(self.upload_token))
+
+    def __reduce_ex__(self, protocol: int) -> object:
+        del protocol
+        raise TypeError("upload authorizations cannot be serialized")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -154,6 +338,7 @@ class FederatedClientUpdate:
     platform_id: str
     round_id: int
     base_model_version: int
+    round_nonce: str
     sample_count: int
     weighted_shared_delta: Mapping[str, torch.Tensor]
 
@@ -164,6 +349,7 @@ class FederatedClientUpdate:
             "base_model_version",
             self.base_model_version,
         )
+        _require_id("round_nonce", self.round_nonce)
         _require_nonnegative_int("sample_count", self.sample_count)
         object.__setattr__(
             self,
@@ -173,10 +359,50 @@ class FederatedClientUpdate:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class MaskedFederatedClientUpdate:
+    """Server-facing int64-ring update protected by pairwise PRG masks."""
+
+    schema_version: int
+    platform_id: str
+    round_id: int
+    base_model_version: int
+    round_nonce: str
+    quantization_scale: int
+    sample_count: int
+    masked_weighted_shared_delta: Mapping[str, torch.Tensor]
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.schema_version) is not int
+            or self.schema_version != _MASKED_UPDATE_SCHEMA_VERSION
+        ):
+            raise ValueError("unsupported masked update schema version")
+        _require_id("platform_id", self.platform_id)
+        _require_positive_int("round_id", self.round_id)
+        _require_nonnegative_int(
+            "base_model_version",
+            self.base_model_version,
+        )
+        _require_id("round_nonce", self.round_nonce)
+        _require_positive_int(
+            "quantization_scale",
+            self.quantization_scale,
+        )
+        _require_nonnegative_int("sample_count", self.sample_count)
+        object.__setattr__(
+            self,
+            "masked_weighted_shared_delta",
+            FrozenIntegerTensorMap(self.masked_weighted_shared_delta),
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class FederatedBroadcast:
     round_id: int
     base_model_version: int
     model_version: int
+    round_nonce: str
+    round_authorization_public_key: bytes = field(repr=False)
     participant_platform_ids: tuple[str, ...]
     total_sample_count: int
     model_updated: bool
@@ -189,6 +415,17 @@ class FederatedBroadcast:
             self.base_model_version,
         )
         _require_nonnegative_int("model_version", self.model_version)
+        _require_id("round_nonce", self.round_nonce)
+        _require_fixed_bytes(
+            "round_authorization_public_key",
+            self.round_authorization_public_key,
+            size=_ED25519_PUBLIC_KEY_BYTES,
+        )
+        object.__setattr__(
+            self,
+            "round_authorization_public_key",
+            bytes(self.round_authorization_public_key),
+        )
         _require_nonnegative_int(
             "total_sample_count",
             self.total_sample_count,
@@ -333,9 +570,23 @@ class FederatedServer:
             config=config,
             seed=initialization_seed,
         )
+        self._round_signing_key = Ed25519PrivateKey.generate()
+        self._round_authorization_public_key = (
+            self._round_signing_key.public_key().public_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PublicFormat.Raw,
+            )
+        )
+        self._execution_nonce = secrets.token_hex(32)
+        self._attempt_counter = 0
         self._current_round_id = 0
+        self._last_committed_round_nonce = "initial"
         self._model_version = 0
         self._active_round: FederatedRoundSpec | None = None
+        self._active_upload_token: _RuntimeUploadToken | None = None
+        self._authorized_sample_counts: (
+            tuple[tuple[str, int], ...] | None
+        ) = None
 
     @property
     def current_round_id(self) -> int:
@@ -350,6 +601,10 @@ class FederatedServer:
             round_id=self._current_round_id,
             base_model_version=self._model_version,
             model_version=self._model_version,
+            round_nonce=self._last_committed_round_nonce,
+            round_authorization_public_key=(
+                self._round_authorization_public_key
+            ),
             participant_platform_ids=self._participant_platform_ids,
             total_sample_count=0,
             model_updated=False,
@@ -361,33 +616,224 @@ class FederatedServer:
             return None
         if self._active_round is not None:
             raise RuntimeError("federated server already has an active round")
+        self._attempt_counter += 1
+        round_nonce = (
+            f"{self._execution_nonce}:{self._attempt_counter:016x}"
+        )
+        upload_token = _RuntimeUploadToken(
+            secrets.token_bytes(_UPLOAD_TOKEN_BYTES)
+        )
+        upload_commitment = _upload_authorization_commitment(
+            upload_token=upload_token.reveal(),
+            round_id=self._current_round_id + 1,
+            base_model_version=self._model_version,
+            round_nonce=round_nonce,
+            quantization_scale=(
+                self._config.secure_quantization_scale
+            ),
+            participant_platform_ids=self._participant_platform_ids,
+        )
+        signature = self._round_signing_key.sign(
+            _round_spec_signature_payload(
+                round_id=self._current_round_id + 1,
+                base_model_version=self._model_version,
+                round_nonce=round_nonce,
+                quantization_scale=(
+                    self._config.secure_quantization_scale
+                ),
+                upload_authorization_commitment=upload_commitment,
+                participant_platform_ids=self._participant_platform_ids,
+            )
+        )
         spec = FederatedRoundSpec(
             round_id=self._current_round_id + 1,
             base_model_version=self._model_version,
+            round_nonce=round_nonce,
+            quantization_scale=self._config.secure_quantization_scale,
+            upload_authorization_commitment=upload_commitment,
             participant_platform_ids=self._participant_platform_ids,
+            server_signature=signature,
         )
         self._active_round = spec
+        self._active_upload_token = upload_token
         return spec
+
+    def authorize_upload(
+        self,
+        readiness: tuple[FederatedContributionReadiness, ...],
+    ) -> FederatedUploadAuthorization:
+        """Authorize mask creation only after a complete public preflight."""
+        if not self._config.secure_aggregation_enabled:
+            raise RuntimeError(
+                "secure upload preflight is disabled in cleartext mode"
+            )
+        spec = self._active_round
+        if spec is None:
+            raise RuntimeError("federated server has no active round")
+        if self._authorized_sample_counts is not None:
+            raise RuntimeError("secure upload was already authorized")
+        copied = tuple(readiness)
+        try:
+            return self._authorize_active_round(
+                spec=spec,
+                readiness=copied,
+            )
+        except Exception:
+            if self._active_round is spec:
+                self._active_round = None
+            self._active_upload_token = None
+            self._authorized_sample_counts = None
+            raise
 
     def aggregate(
         self,
-        updates: tuple[FederatedClientUpdate, ...],
+        updates: tuple[
+            FederatedClientUpdate | MaskedFederatedClientUpdate,
+            ...,
+        ],
     ) -> FederatedBroadcast:
         spec = self._active_round
         if spec is None:
             raise RuntimeError("federated server has no active round")
         copied = tuple(updates)
+        try:
+            return self._aggregate_active_round(
+                spec=spec,
+                updates=copied,
+            )
+        except Exception:
+            if (
+                self._config.secure_aggregation_enabled
+                and self._active_round is spec
+            ):
+                self._active_round = None
+            self._active_upload_token = None
+            self._authorized_sample_counts = None
+            raise
+
+    def abort_round(self, spec: FederatedRoundSpec) -> None:
+        """Consume the active attempt so its future mask domain is unique."""
+        active_spec = self._active_round
+        if active_spec is None:
+            raise RuntimeError("federated server has no active round")
+        if type(spec) is not FederatedRoundSpec or spec != active_spec:
+            raise ValueError("server abort spec differs from active attempt")
+        self._active_round = None
+        self._active_upload_token = None
+        self._authorized_sample_counts = None
+
+    def _authorize_active_round(
+        self,
+        *,
+        spec: FederatedRoundSpec,
+        readiness: tuple[FederatedContributionReadiness, ...],
+    ) -> FederatedUploadAuthorization:
         if any(
-            type(update) is not FederatedClientUpdate
-            for update in copied
+            type(item) is not FederatedContributionReadiness
+            for item in readiness
         ):
             raise TypeError(
-                "federated server accepts only client update records"
+                "secure preflight accepts only readiness records"
             )
-        for update in copied:
-            _validate_client_update_boundary(update)
+        for item in readiness:
+            _validate_readiness_boundary(item)
+        platform_ids = tuple(item.platform_id for item in readiness)
+        if len(set(platform_ids)) != len(platform_ids):
+            raise ValueError(
+                "secure preflight contains a duplicate participant"
+            )
+        if set(platform_ids) != set(spec.participant_platform_ids):
+            raise ValueError(
+                "secure preflight participant set is incomplete or extra"
+            )
+        ordered = tuple(
+            sorted(readiness, key=lambda item: item.platform_id)
+        )
+        for item in ordered:
+            if item.round_id != spec.round_id:
+                raise ValueError(
+                    "secure preflight has a stale or future round"
+                )
+            if item.base_model_version != spec.base_model_version:
+                raise ValueError(
+                    "secure preflight has a stale or future base model version"
+                )
+            if item.round_nonce != spec.round_nonce:
+                raise ValueError(
+                    "secure preflight has a stale or future round nonce"
+                )
+            if item.quantization_scale != spec.quantization_scale:
+                raise ValueError(
+                    "secure preflight quantization scale differs"
+                )
+        total_sample_count = sum(item.sample_count for item in ordered)
+        nonzero_contributor_count = sum(
+            item.sample_count > 0 for item in ordered
+        )
+        if (
+            total_sample_count > 0
+            and nonzero_contributor_count
+            < self._config.secure_min_contributors
+        ):
+            raise ValueError(
+                "secure preflight has too few nonzero contributors"
+            )
+        self._authorized_sample_counts = tuple(
+            (item.platform_id, item.sample_count)
+            for item in ordered
+        )
+        upload_token = self._active_upload_token
+        if upload_token is None:
+            raise AssertionError("server lost its upload authorization token")
+        authorization = FederatedUploadAuthorization(
+            schema_version=_UPLOAD_AUTHORIZATION_SCHEMA_VERSION,
+            round_id=spec.round_id,
+            base_model_version=spec.base_model_version,
+            round_nonce=spec.round_nonce,
+            quantization_scale=spec.quantization_scale,
+            participant_platform_ids=spec.participant_platform_ids,
+            upload_token=upload_token.reveal(),
+        )
+        self._active_upload_token = None
+        return authorization
+
+    def _aggregate_active_round(
+        self,
+        *,
+        spec: FederatedRoundSpec,
+        updates: tuple[
+            FederatedClientUpdate | MaskedFederatedClientUpdate,
+            ...,
+        ],
+    ) -> FederatedBroadcast:
+        if (
+            self._config.secure_aggregation_enabled
+            and self._authorized_sample_counts is None
+        ):
+            raise RuntimeError(
+                "secure upload preflight authorization is required"
+            )
+        expected_type = (
+            MaskedFederatedClientUpdate
+            if self._config.secure_aggregation_enabled
+            else FederatedClientUpdate
+        )
+        if any(type(update) is not expected_type for update in updates):
+            mode = (
+                "masked"
+                if self._config.secure_aggregation_enabled
+                else "cleartext"
+            )
+            raise TypeError(
+                f"federated server accepts only {mode} client updates"
+            )
+        for update in updates:
+            if type(update) is MaskedFederatedClientUpdate:
+                _validate_masked_update_boundary(update)
+            else:
+                _validate_client_update_boundary(update)
         platform_ids = tuple(
-            update.platform_id for update in copied
+            update.platform_id for update in updates
         )
         if len(set(platform_ids)) != len(platform_ids):
             raise ValueError("federated round contains a duplicate update")
@@ -396,8 +842,19 @@ class FederatedServer:
                 "federated update participant set is incomplete or extra"
             )
         ordered = tuple(
-            sorted(copied, key=lambda update: update.platform_id)
+            sorted(updates, key=lambda update: update.platform_id)
         )
+        if (
+            self._config.secure_aggregation_enabled
+            and tuple(
+                (update.platform_id, update.sample_count)
+                for update in ordered
+            )
+            != self._authorized_sample_counts
+        ):
+            raise ValueError(
+                "secure update sample counts differ from preflight"
+            )
         for update in ordered:
             if update.round_id != spec.round_id:
                 raise ValueError(
@@ -407,62 +864,149 @@ class FederatedServer:
                 raise ValueError(
                     "federated update has a stale or future base model version"
                 )
-            _validate_tensor_schema(
-                update.weighted_shared_delta,
-                self._global_shared_state,
-                context="client update",
-            )
+            if update.round_nonce != spec.round_nonce:
+                raise ValueError(
+                    "federated update has a stale or future round nonce"
+                )
+            if (
+                type(update) is MaskedFederatedClientUpdate
+                and update.quantization_scale != spec.quantization_scale
+            ):
+                raise ValueError(
+                    "masked update quantization scale differs"
+                )
+            payload = _update_tensor_payload(update)
+            if type(update) is MaskedFederatedClientUpdate:
+                _validate_masked_tensor_schema(
+                    payload,
+                    self._global_shared_state,
+                    context="masked client update",
+                )
+            else:
+                _validate_tensor_schema(
+                    payload,
+                    self._global_shared_state,
+                    context="client update",
+                )
         total_sample_count = sum(
             update.sample_count for update in ordered
         )
+        nonzero_contributor_count = sum(
+            update.sample_count > 0 for update in ordered
+        )
         if total_sample_count == 0:
+            for name in self._global_shared_state:
+                aggregate_mask = sum(
+                    (
+                        _update_tensor_payload(update)[name]
+                        for update in ordered
+                    ),
+                    torch.zeros_like(
+                        self._global_shared_state[name],
+                        dtype=(
+                            _RING_DTYPE
+                            if self._config.secure_aggregation_enabled
+                            else self._global_shared_state[name].dtype
+                        ),
+                    ),
+                )
+                if self._config.secure_aggregation_enabled:
+                    masks_cancel = torch.equal(
+                        aggregate_mask,
+                        torch.zeros_like(aggregate_mask),
+                    )
+                else:
+                    masks_cancel = torch.allclose(
+                        aggregate_mask,
+                        torch.zeros_like(aggregate_mask),
+                        rtol=0.0,
+                        atol=1e-6,
+                    )
+                if not masks_cancel:
+                    raise ValueError(
+                        "zero-sample pairwise masks did not cancel"
+                    )
             self._current_round_id = spec.round_id
+            self._last_committed_round_nonce = spec.round_nonce
             self._active_round = None
+            self._active_upload_token = None
+            self._authorized_sample_counts = None
             return FederatedBroadcast(
                 round_id=spec.round_id,
                 base_model_version=spec.base_model_version,
                 model_version=spec.base_model_version,
+                round_nonce=spec.round_nonce,
+                round_authorization_public_key=(
+                    self._round_authorization_public_key
+                ),
                 participant_platform_ids=spec.participant_platform_ids,
                 total_sample_count=0,
                 model_updated=False,
                 shared_state=self._global_shared_state,
             )
+        if (
+            self._config.secure_aggregation_enabled
+            and nonzero_contributor_count
+            < self._config.secure_min_contributors
+        ):
+            raise ValueError(
+                "secure aggregation has too few nonzero contributors"
+            )
 
         new_state: dict[str, torch.Tensor] = {}
         for name in self._global_shared_state:
-            aggregate_delta = torch.zeros_like(
-                self._global_shared_state[name]
+            reference = self._global_shared_state[name]
+            aggregate_payload = torch.zeros_like(
+                reference,
+                dtype=(
+                    _RING_DTYPE
+                    if self._config.secure_aggregation_enabled
+                    else reference.dtype
+                ),
             )
             for update in ordered:
-                if update.sample_count == 0:
-                    continue
-                normalized_weight = federated_sample_weight(
-                    update.sample_count,
-                    total_sample_count,
+                aggregate_payload.add_(
+                    _update_tensor_payload(update)[name]
                 )
-                aggregate_delta.add_(
-                    update.weighted_shared_delta[name]
-                    * (
-                        normalized_weight
-                        / update.sample_count
-                    )
+            if self._config.secure_aggregation_enabled:
+                aggregate_delta = (
+                    aggregate_payload.to(torch.float64)
+                    / self._config.secure_quantization_scale
+                    * federated_sample_weight(1, total_sample_count)
+                ).to(reference.dtype)
+            else:
+                aggregate_delta = aggregate_payload * (
+                    federated_sample_weight(1, total_sample_count)
                 )
             new_state[name] = (
-                self._global_shared_state[name] + aggregate_delta
+                reference + aggregate_delta
             )
 
         self._global_shared_state = FrozenTensorMap(new_state)
         self._current_round_id = spec.round_id
+        self._last_committed_round_nonce = spec.round_nonce
         self._model_version += 1
         self._active_round = None
+        self._active_upload_token = None
+        self._authorized_sample_counts = None
         return FederatedBroadcast(
             round_id=spec.round_id,
             base_model_version=spec.base_model_version,
             model_version=self._model_version,
+            round_nonce=spec.round_nonce,
+            round_authorization_public_key=(
+                self._round_authorization_public_key
+            ),
             participant_platform_ids=spec.participant_platform_ids,
             total_sample_count=total_sample_count,
             model_updated=True,
             shared_state=self._global_shared_state,
+        )
+
+    def __reduce_ex__(self, protocol: int) -> object:
+        del protocol
+        raise TypeError(
+            "federated servers require explicit quiescent checkpoints"
         )
 
 
@@ -476,6 +1020,7 @@ class FederatedClient:
         config: FederatedConfig,
         initial_broadcast: FederatedBroadcast,
         initialization_seed: int,
+        pairwise_key_provider: PairwiseKeyProvider | None = None,
         device: str | torch.device = "cpu",
     ) -> None:
         _require_id("platform_id", platform_id)
@@ -498,8 +1043,31 @@ class FederatedClient:
             raise ValueError(
                 "client identity or initial broadcast participant set differs"
             )
+        if config.enabled and config.secure_aggregation_enabled:
+            if pairwise_key_provider is None:
+                raise ValueError(
+                    "secure aggregation requires a pairwise key provider"
+                )
+            if (
+                getattr(pairwise_key_provider, "platform_id", None)
+                != platform_id
+                or getattr(
+                    pairwise_key_provider,
+                    "provider_name",
+                    None,
+                )
+                != config.pairwise_mask_provider_name
+            ):
+                raise ValueError(
+                    "pairwise key provider identity or name differs"
+                )
+        elif pairwise_key_provider is not None:
+            raise ValueError(
+                "pairwise key provider is only allowed in secure mode"
+            )
         self.platform_id = platform_id
         self._config = config
+        self._pairwise_key_provider = pairwise_key_provider
         self._device = torch.device(device)
         self._behavior_network = _initialized_network(
             config=config,
@@ -511,15 +1079,26 @@ class FederatedClient:
         )
         self._optimizer = self._new_optimizer(self._behavior_network)
         self._global_reference = _clone_broadcast(initial_broadcast)
+        self._round_authorization_public_key = bytes(
+            initial_broadcast.round_authorization_public_key
+        )
+        self._round_verification_key = Ed25519PublicKey.from_public_bytes(
+            self._round_authorization_public_key
+        )
         self._active_round_id = initial_broadcast.round_id
         self._active_model_version = initial_broadcast.model_version
+        self._consumed_round_nonces = {
+            initial_broadcast.round_nonce
+        }
         self._active_spec: FederatedRoundSpec | None = None
         self._working_network: CrossValueNetwork | None = None
         self._pretraining_personalized_state: FrozenTensorMap | None = None
         self._base_global_state: FrozenTensorMap | None = None
         self._round_trained = False
+        self._readiness_declared = False
         self._update_built = False
         self._local_sample_count = 0
+        self._pre_round_optimizer_state: dict[str, object] | None = None
         self._pending_network: CrossValueNetwork | None = None
         self._pending_round_id: int | None = None
         self._pending_model_version: int | None = None
@@ -555,14 +1134,43 @@ class FederatedClient:
             )
         if type(spec) is not FederatedRoundSpec:
             raise TypeError("spec must be a FederatedRoundSpec")
+        try:
+            self._round_verification_key.verify(
+                spec.server_signature,
+                _round_spec_signature_payload(
+                    round_id=spec.round_id,
+                    base_model_version=spec.base_model_version,
+                    round_nonce=spec.round_nonce,
+                    quantization_scale=spec.quantization_scale,
+                    upload_authorization_commitment=(
+                        spec.upload_authorization_commitment
+                    ),
+                    participant_platform_ids=(
+                        spec.participant_platform_ids
+                    ),
+                ),
+            )
+        except InvalidSignature as error:
+            raise ValueError(
+                "federated round spec has an invalid server signature"
+            ) from error
         if (
             spec.participant_platform_ids
             != tuple(self._config.participant_platform_ids)
             or self.platform_id not in spec.participant_platform_ids
         ):
             raise ValueError("federated round participant set differs")
+        if (
+            spec.quantization_scale
+            != self._config.secure_quantization_scale
+        ):
+            raise ValueError(
+                "federated round quantization scale differs"
+            )
         if spec.round_id != self._global_reference.round_id + 1:
             raise ValueError("client received a stale or future round")
+        if spec.round_nonce in self._consumed_round_nonces:
+            raise ValueError("client received a reused round nonce")
         if (
             spec.base_model_version
             != self._global_reference.model_version
@@ -573,6 +1181,7 @@ class FederatedClient:
 
         working = deepcopy(self._behavior_network).to(self._device)
         optimizer_state = deepcopy(self._optimizer.state_dict())
+        self._pre_round_optimizer_state = deepcopy(optimizer_state)
         self._optimizer = self._new_optimizer(working)
         self._optimizer.load_state_dict(optimizer_state)
         self._active_spec = spec
@@ -584,6 +1193,7 @@ class FederatedClient:
             self._global_reference.shared_state
         )
         self._round_trained = False
+        self._readiness_declared = False
         self._update_built = False
         self._local_sample_count = 0
 
@@ -673,12 +1283,83 @@ class FederatedClient:
         self._local_sample_count = len(copied)
         return stats
 
-    def build_update(self) -> FederatedClientUpdate:
+    def declare_readiness(self) -> FederatedContributionReadiness:
+        """Expose only round metadata and sample count for upload preflight."""
+        spec, _ = self._require_open_round()
+        if not self._config.secure_aggregation_enabled:
+            raise RuntimeError(
+                "secure readiness is unavailable in cleartext mode"
+            )
+        if not self._round_trained:
+            raise RuntimeError("client must finish local training first")
+        if self._update_built:
+            raise RuntimeError(
+                "client cannot declare readiness after building an update"
+            )
+        self._readiness_declared = True
+        return FederatedContributionReadiness(
+            schema_version=_READINESS_SCHEMA_VERSION,
+            platform_id=self.platform_id,
+            round_id=spec.round_id,
+            base_model_version=spec.base_model_version,
+            round_nonce=spec.round_nonce,
+            quantization_scale=spec.quantization_scale,
+            sample_count=self._local_sample_count,
+        )
+
+    def build_update(
+        self,
+        authorization: FederatedUploadAuthorization | None = None,
+    ) -> FederatedClientUpdate | MaskedFederatedClientUpdate:
         spec, working = self._require_open_round()
         if not self._round_trained:
             raise RuntimeError("client must finish local training first")
         if self._update_built:
             raise RuntimeError("client already built its round update")
+        if self._config.secure_aggregation_enabled:
+            if not self._readiness_declared:
+                raise RuntimeError(
+                    "secure upload preflight readiness is required"
+                )
+            if type(authorization) is not FederatedUploadAuthorization:
+                raise RuntimeError(
+                    "secure upload preflight authorization is required"
+                )
+            _validate_upload_authorization_boundary(authorization)
+            if (
+                authorization.round_id != spec.round_id
+                or authorization.base_model_version
+                != spec.base_model_version
+                or authorization.round_nonce != spec.round_nonce
+                or authorization.quantization_scale
+                != spec.quantization_scale
+                or authorization.participant_platform_ids
+                != spec.participant_platform_ids
+            ):
+                raise ValueError(
+                    "upload authorization differs from active round"
+                )
+            expected_commitment = _upload_authorization_commitment(
+                upload_token=authorization.upload_token,
+                round_id=authorization.round_id,
+                base_model_version=authorization.base_model_version,
+                round_nonce=authorization.round_nonce,
+                quantization_scale=authorization.quantization_scale,
+                participant_platform_ids=(
+                    authorization.participant_platform_ids
+                ),
+            )
+            if not secrets.compare_digest(
+                expected_commitment,
+                spec.upload_authorization_commitment,
+            ):
+                raise ValueError(
+                    "upload authorization was not issued for this round"
+                )
+        elif authorization is not None:
+            raise ValueError(
+                "upload authorization is only valid in secure mode"
+            )
         if self._base_global_state is None:
             raise AssertionError("client lost its global round reference")
         local_end = working.shared_state_dict()
@@ -688,13 +1369,37 @@ class FederatedClient:
             ) * self._local_sample_count
             for name in self._base_global_state
         }
-        update = FederatedClientUpdate(
-            platform_id=self.platform_id,
-            round_id=spec.round_id,
-            base_model_version=spec.base_model_version,
-            sample_count=self._local_sample_count,
-            weighted_shared_delta=weighted_delta,
-        )
+        if self._config.secure_aggregation_enabled:
+            encoded_weighted_delta = _encode_weighted_delta(
+                weighted_delta,
+                quantization_scale=spec.quantization_scale,
+                participant_count=len(spec.participant_platform_ids),
+            )
+            update: (
+                FederatedClientUpdate
+                | MaskedFederatedClientUpdate
+            ) = MaskedFederatedClientUpdate(
+                schema_version=_MASKED_UPDATE_SCHEMA_VERSION,
+                platform_id=self.platform_id,
+                round_id=spec.round_id,
+                base_model_version=spec.base_model_version,
+                round_nonce=spec.round_nonce,
+                quantization_scale=spec.quantization_scale,
+                sample_count=self._local_sample_count,
+                masked_weighted_shared_delta=self._mask_weighted_delta(
+                    encoded_weighted_delta=encoded_weighted_delta,
+                    spec=spec,
+                ),
+            )
+        else:
+            update = FederatedClientUpdate(
+                platform_id=self.platform_id,
+                round_id=spec.round_id,
+                base_model_version=spec.base_model_version,
+                round_nonce=spec.round_nonce,
+                sample_count=self._local_sample_count,
+                weighted_shared_delta=weighted_delta,
+            )
         self._update_built = True
         return update
 
@@ -718,6 +1423,17 @@ class FederatedClient:
         if broadcast.base_model_version != spec.base_model_version:
             raise ValueError(
                 "broadcast has a stale or future base model version"
+            )
+        if broadcast.round_nonce != spec.round_nonce:
+            raise ValueError(
+                "broadcast has a stale or future round nonce"
+            )
+        if (
+            broadcast.round_authorization_public_key
+            != self._round_authorization_public_key
+        ):
+            raise ValueError(
+                "broadcast round authorization public key differs"
             )
         if self._base_global_state is None:
             raise AssertionError("client lost its global round reference")
@@ -755,6 +1471,7 @@ class FederatedClient:
             canonical_broadcast = _clone_broadcast(broadcast)
             self._global_reference = canonical_broadcast
             self._active_round_id = broadcast.round_id
+            self._consumed_round_nonces.add(broadcast.round_nonce)
             optimizer_state = deepcopy(self._optimizer.state_dict())
             self._optimizer = self._new_optimizer(
                 self._behavior_network
@@ -789,6 +1506,7 @@ class FederatedClient:
         self._pending_round_id = broadcast.round_id
         self._pending_model_version = broadcast.model_version
         self._global_reference = _clone_broadcast(broadcast)
+        self._consumed_round_nonces.add(broadcast.round_nonce)
         self._clear_open_round()
         return FederatedFusionStats(
             round_id=broadcast.round_id,
@@ -813,6 +1531,22 @@ class FederatedClient:
         self._pending_network = None
         self._pending_round_id = None
         self._pending_model_version = None
+
+    def abort_round(self, spec: FederatedRoundSpec) -> None:
+        """Discard an aborted attempt and permanently consume its mask domain."""
+        active_spec, _ = self._require_open_round()
+        if type(spec) is not FederatedRoundSpec or spec != active_spec:
+            raise ValueError("client abort spec differs from active attempt")
+        if self._pre_round_optimizer_state is None:
+            raise AssertionError("client lost its pre-round optimizer state")
+        self._optimizer = self._new_optimizer(
+            self._behavior_network
+        )
+        self._optimizer.load_state_dict(
+            deepcopy(self._pre_round_optimizer_state)
+        )
+        self._consumed_round_nonces.add(spec.round_nonce)
+        self._clear_open_round()
 
     def knowledge_embedding(
         self,
@@ -866,6 +1600,50 @@ class FederatedClient:
             lr=self._config.learning_rate,
         )
 
+    def _mask_weighted_delta(
+        self,
+        *,
+        encoded_weighted_delta: Mapping[str, torch.Tensor],
+        spec: FederatedRoundSpec,
+    ) -> FrozenIntegerTensorMap:
+        provider = self._pairwise_key_provider
+        if provider is None:
+            raise AssertionError(
+                "secure client lost its pairwise key provider"
+        )
+        masked_payload: dict[str, torch.Tensor] = {}
+        for tensor_name in sorted(encoded_weighted_delta):
+            encoded_tensor = encoded_weighted_delta[tensor_name]
+            masked_tensor = encoded_tensor.clone()
+            for peer_platform_id in spec.participant_platform_ids:
+                if peer_platform_id == self.platform_id:
+                    continue
+                pairwise_mask = provider.derive_mask(
+                    peer_platform_id=peer_platform_id,
+                    round_id=spec.round_id,
+                    base_model_version=spec.base_model_version,
+                    round_nonce=spec.round_nonce,
+                    quantization_scale=spec.quantization_scale,
+                    tensor_name=tensor_name,
+                    shape=tuple(encoded_tensor.shape),
+                    dtype=str(encoded_tensor.dtype),
+                )
+                if (
+                    not isinstance(pairwise_mask, torch.Tensor)
+                    or pairwise_mask.device.type != "cpu"
+                    or pairwise_mask.shape != encoded_tensor.shape
+                    or pairwise_mask.dtype != _RING_DTYPE
+                ):
+                    raise ValueError(
+                        "pairwise provider returned an invalid mask"
+                    )
+                if peer_platform_id < self.platform_id:
+                    masked_tensor = masked_tensor + pairwise_mask
+                else:
+                    masked_tensor = masked_tensor - pairwise_mask
+            masked_payload[tensor_name] = masked_tensor
+        return FrozenIntegerTensorMap(masked_payload)
+
     def _require_open_round(
         self,
     ) -> tuple[FederatedRoundSpec, CrossValueNetwork]:
@@ -879,7 +1657,9 @@ class FederatedClient:
         self._pretraining_personalized_state = None
         self._base_global_state = None
         self._round_trained = False
+        self._readiness_declared = False
         self._update_built = False
+        self._pre_round_optimizer_state = None
 
 
 def neutral_federated_embedding(
@@ -971,6 +1751,56 @@ def _validate_tensor_schema(
             raise ValueError(f"{context} tensors must be finite")
 
 
+def _validate_masked_tensor_schema(
+    received: Mapping[str, torch.Tensor],
+    expected: Mapping[str, torch.Tensor],
+    *,
+    context: str,
+) -> None:
+    if set(received) != set(expected):
+        raise ValueError(f"{context} tensor keys differ")
+    for name in expected:
+        tensor = received[name]
+        if tensor.shape != expected[name].shape:
+            raise ValueError(f"{context} tensor shape differs")
+        if tensor.dtype != _RING_DTYPE:
+            raise ValueError(f"{context} tensor dtype differs")
+
+
+def _encode_weighted_delta(
+    weighted_delta: Mapping[str, torch.Tensor],
+    *,
+    quantization_scale: int,
+    participant_count: int,
+) -> FrozenIntegerTensorMap:
+    _require_positive_int("quantization_scale", quantization_scale)
+    _require_positive_int("participant_count", participant_count)
+    per_client_abs_limit = ((1 << 62) - 1) // participant_count
+    try:
+        scale_amount = float(quantization_scale)
+    except OverflowError as error:
+        raise OverflowError(
+            "quantization scale exceeds the secure int64 ring bound"
+        ) from error
+    encoded: dict[str, torch.Tensor] = {}
+    for name, tensor in weighted_delta.items():
+        scaled = (
+            tensor.detach().cpu().to(torch.float64)
+            * scale_amount
+        )
+        if not bool(torch.isfinite(scaled).all()):
+            raise FloatingPointError(
+                "weighted delta cannot be represented for secure encoding"
+            )
+        rounded = torch.round(scaled)
+        if bool(torch.any(torch.abs(rounded) > per_client_abs_limit)):
+            raise OverflowError(
+                "weighted delta exceeds the secure int64 ring bound"
+            )
+        encoded[name] = rounded.to(_RING_DTYPE)
+    return FrozenIntegerTensorMap(encoded)
+
+
 def _validate_client_update_boundary(
     update: FederatedClientUpdate,
 ) -> None:
@@ -981,6 +1811,7 @@ def _validate_client_update_boundary(
             "update base_model_version",
             update.base_model_version,
         )
+        _require_id("update round_nonce", update.round_nonce)
         _require_nonnegative_int(
             "update sample_count",
             update.sample_count,
@@ -992,6 +1823,124 @@ def _validate_client_update_boundary(
         raise TypeError(
             "client update tensor payload must be FrozenTensorMap"
         )
+
+
+def _validate_readiness_boundary(
+    readiness: FederatedContributionReadiness,
+) -> None:
+    try:
+        if (
+            type(readiness.schema_version) is not int
+            or readiness.schema_version != _READINESS_SCHEMA_VERSION
+        ):
+            raise ValueError("unsupported readiness schema version")
+        _require_id("readiness platform_id", readiness.platform_id)
+        _require_positive_int("readiness round_id", readiness.round_id)
+        _require_nonnegative_int(
+            "readiness base_model_version",
+            readiness.base_model_version,
+        )
+        _require_id("readiness round_nonce", readiness.round_nonce)
+        _require_positive_int(
+            "readiness quantization_scale",
+            readiness.quantization_scale,
+        )
+        _require_nonnegative_int(
+            "readiness sample_count",
+            readiness.sample_count,
+        )
+    except AttributeError as error:
+        raise TypeError("readiness record is incomplete") from error
+
+
+def _validate_upload_authorization_boundary(
+    authorization: FederatedUploadAuthorization,
+) -> None:
+    try:
+        if (
+            type(authorization.schema_version) is not int
+            or authorization.schema_version
+            != _UPLOAD_AUTHORIZATION_SCHEMA_VERSION
+        ):
+            raise ValueError(
+                "unsupported upload authorization schema version"
+            )
+        _require_positive_int(
+            "authorization round_id",
+            authorization.round_id,
+        )
+        _require_nonnegative_int(
+            "authorization base_model_version",
+            authorization.base_model_version,
+        )
+        _require_id(
+            "authorization round_nonce",
+            authorization.round_nonce,
+        )
+        _require_positive_int(
+            "authorization quantization_scale",
+            authorization.quantization_scale,
+        )
+        participants = authorization.participant_platform_ids
+        upload_token = authorization.upload_token
+    except AttributeError as error:
+        raise TypeError(
+            "upload authorization record is incomplete"
+        ) from error
+    if participants != _validated_participants(participants):
+        raise ValueError(
+            "upload authorization participant schema is not canonical"
+        )
+    if (
+        type(upload_token) is not bytes
+        or len(upload_token) != _UPLOAD_TOKEN_BYTES
+    ):
+        raise ValueError("upload authorization token has an invalid size")
+
+
+def _validate_masked_update_boundary(
+    update: MaskedFederatedClientUpdate,
+) -> None:
+    try:
+        if (
+            type(update.schema_version) is not int
+            or update.schema_version != _MASKED_UPDATE_SCHEMA_VERSION
+        ):
+            raise ValueError(
+                "unsupported masked update schema version"
+            )
+        _require_id("update platform_id", update.platform_id)
+        _require_positive_int("update round_id", update.round_id)
+        _require_nonnegative_int(
+            "update base_model_version",
+            update.base_model_version,
+        )
+        _require_id("update round_nonce", update.round_nonce)
+        _require_positive_int(
+            "update quantization_scale",
+            update.quantization_scale,
+        )
+        _require_nonnegative_int(
+            "update sample_count",
+            update.sample_count,
+        )
+        masked_payload = update.masked_weighted_shared_delta
+    except AttributeError as error:
+        raise TypeError("masked client update record is incomplete") from error
+    if type(masked_payload) is not FrozenIntegerTensorMap:
+        raise TypeError(
+            "masked client tensor payload must be FrozenIntegerTensorMap"
+        )
+
+
+def _update_tensor_payload(
+    update: FederatedClientUpdate | MaskedFederatedClientUpdate,
+) -> Mapping[str, torch.Tensor]:
+    if type(update) is FederatedClientUpdate:
+        return update.weighted_shared_delta
+    if type(update) is MaskedFederatedClientUpdate:
+        return update.masked_weighted_shared_delta
+    raise TypeError("unsupported federated client update type")
 
 
 def _validate_broadcast_boundary(
@@ -1009,6 +1958,12 @@ def _validate_broadcast_boundary(
         _require_nonnegative_int(
             "broadcast model_version",
             broadcast.model_version,
+        )
+        _require_id("broadcast round_nonce", broadcast.round_nonce)
+        _require_fixed_bytes(
+            "broadcast round_authorization_public_key",
+            broadcast.round_authorization_public_key,
+            size=_ED25519_PUBLIC_KEY_BYTES,
         )
         _require_nonnegative_int(
             "broadcast total_sample_count",
@@ -1053,6 +2008,10 @@ def _clone_broadcast(
         round_id=broadcast.round_id,
         base_model_version=broadcast.base_model_version,
         model_version=broadcast.model_version,
+        round_nonce=broadcast.round_nonce,
+        round_authorization_public_key=(
+            broadcast.round_authorization_public_key
+        ),
         participant_platform_ids=broadcast.participant_platform_ids,
         total_sample_count=broadcast.total_sample_count,
         model_updated=broadcast.model_updated,
@@ -1070,6 +2029,80 @@ def _validated_float32_values(
     if not bool(torch.isfinite(tensor).all()):
         raise ValueError(f"{name} must be representable as float32")
     return copied
+
+
+def _upload_authorization_commitment(
+    *,
+    upload_token: bytes,
+    round_id: int,
+    base_model_version: int,
+    round_nonce: str,
+    quantization_scale: int,
+    participant_platform_ids: tuple[str, ...],
+) -> str:
+    if (
+        type(upload_token) is not bytes
+        or len(upload_token) != _UPLOAD_TOKEN_BYTES
+    ):
+        raise ValueError("upload token has an invalid size")
+    _require_positive_int("round_id", round_id)
+    _require_nonnegative_int("base_model_version", base_model_version)
+    _require_id("round_nonce", round_nonce)
+    _require_positive_int("quantization_scale", quantization_scale)
+    participants = _validated_participants(participant_platform_ids)
+    parts = (
+        _UPLOAD_AUTHORIZATION_DOMAIN.encode("utf-8"),
+        upload_token,
+        str(round_id).encode("utf-8"),
+        str(base_model_version).encode("utf-8"),
+        round_nonce.encode("utf-8"),
+        str(quantization_scale).encode("utf-8"),
+        *(
+            platform_id.encode("utf-8")
+            for platform_id in participants
+        ),
+    )
+    encoded = b"".join(
+        len(part).to_bytes(4, "big") + part
+        for part in parts
+    )
+    return sha256(encoded).hexdigest()
+
+
+def _round_spec_signature_payload(
+    *,
+    round_id: int,
+    base_model_version: int,
+    round_nonce: str,
+    quantization_scale: int,
+    upload_authorization_commitment: str,
+    participant_platform_ids: tuple[str, ...],
+) -> bytes:
+    _require_positive_int("round_id", round_id)
+    _require_nonnegative_int("base_model_version", base_model_version)
+    _require_id("round_nonce", round_nonce)
+    _require_positive_int("quantization_scale", quantization_scale)
+    _require_sha256_hex(
+        "upload_authorization_commitment",
+        upload_authorization_commitment,
+    )
+    participants = _validated_participants(participant_platform_ids)
+    parts = (
+        _ROUND_SPEC_SIGNATURE_DOMAIN.encode("utf-8"),
+        str(round_id).encode("utf-8"),
+        str(base_model_version).encode("utf-8"),
+        round_nonce.encode("utf-8"),
+        str(quantization_scale).encode("utf-8"),
+        upload_authorization_commitment.encode("utf-8"),
+        *(
+            platform_id.encode("utf-8")
+            for platform_id in participants
+        ),
+    )
+    return b"".join(
+        len(part).to_bytes(4, "big") + part
+        for part in parts
+    )
 
 
 def _validate_network_finite(network: nn.Module) -> None:
@@ -1114,6 +2147,21 @@ def _validated_participants(
 def _require_id(name: str, value: str) -> None:
     if not isinstance(value, str) or not value:
         raise ValueError(f"{name} must be a non-empty string")
+
+
+def _require_sha256_hex(name: str, value: str) -> None:
+    if (
+        not isinstance(value, str)
+        or len(value) != 64
+        or value.lower() != value
+        or any(character not in "0123456789abcdef" for character in value)
+    ):
+        raise ValueError(f"{name} must be a lowercase SHA-256 digest")
+
+
+def _require_fixed_bytes(name: str, value: bytes, *, size: int) -> None:
+    if type(value) is not bytes or len(value) != size:
+        raise ValueError(f"{name} must contain exactly {size} bytes")
 
 
 def _require_nonnegative_int(name: str, value: int) -> None:
