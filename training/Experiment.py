@@ -658,6 +658,9 @@ def _execute_flta(
             checkpoint_dir=(
                 config.paths.checkpoint_dir / artifact_stem
             ),
+            tensorboard_log_dir=(
+                config.paths.tensorboard_log_dir / artifact_stem
+            ),
         )
         last = result.last_training_episode
         return _ExecutionTotals(

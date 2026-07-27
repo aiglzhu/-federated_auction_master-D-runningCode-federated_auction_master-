@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 import json
-from math import isfinite
+from math import fsum, isfinite
 from pathlib import Path
 import sys
 from time import monotonic
@@ -244,6 +244,162 @@ class JsonlEventLogger:
             self._stream.close()
             self._stream = None
         return False
+
+
+class TensorBoardMetricLogger:
+    """Optional episode-level TensorBoard scalar sink."""
+
+    __slots__ = (
+        "_enabled",
+        "_flush_secs",
+        "_log_dir",
+        "_opened",
+        "_writer",
+        "_writer_factory",
+    )
+
+    def __init__(
+        self,
+        *,
+        log_dir: Path,
+        enabled: bool,
+        flush_secs: int,
+        writer_factory: Callable[..., Any] | None = None,
+    ) -> None:
+        if not isinstance(enabled, bool):
+            raise ValueError("TensorBoard enabled must be bool")
+        if (
+            not isinstance(flush_secs, int)
+            or isinstance(flush_secs, bool)
+            or flush_secs <= 0
+        ):
+            raise ValueError(
+                "TensorBoard flush_secs must be a positive integer"
+            )
+        if writer_factory is not None and not callable(writer_factory):
+            raise TypeError("TensorBoard writer_factory must be callable")
+        self._log_dir = Path(log_dir)
+        self._enabled = enabled
+        self._flush_secs = flush_secs
+        self._writer_factory = (
+            _create_summary_writer
+            if writer_factory is None
+            else writer_factory
+        )
+        self._writer: Any | None = None
+        self._opened = False
+
+    def __enter__(self) -> TensorBoardMetricLogger:
+        if self._opened:
+            raise RuntimeError("TensorBoard logger is already open")
+        self._opened = True
+        if self._enabled:
+            self._writer = self._writer_factory(
+                log_dir=str(self._log_dir),
+                flush_secs=self._flush_secs,
+            )
+        return self
+
+    def log_training_episode(
+        self,
+        *,
+        episode: int,
+        global_steps: int,
+        platform_rewards: Mapping[str, float],
+        federated_model_version: int,
+    ) -> None:
+        writer = self._log_rewards(
+            prefix="train",
+            step=episode,
+            platform_rewards=platform_rewards,
+        )
+        if writer is None:
+            return
+        writer.add_scalar(
+            "train/global_steps",
+            global_steps,
+            episode,
+        )
+        writer.add_scalar(
+            "train/federated_model_version",
+            federated_model_version,
+            episode,
+        )
+
+    def log_evaluation_episode(
+        self,
+        *,
+        after_episode: int,
+        platform_rewards: Mapping[str, float],
+    ) -> None:
+        self._log_rewards(
+            prefix="eval",
+            step=after_episode,
+            platform_rewards=platform_rewards,
+        )
+
+    def _log_rewards(
+        self,
+        *,
+        prefix: str,
+        step: int,
+        platform_rewards: Mapping[str, float],
+    ) -> Any | None:
+        writer = self._active_writer()
+        if writer is None:
+            return None
+        rewards = {
+            str(platform_id): float(reward)
+            for platform_id, reward in sorted(
+                platform_rewards.items()
+            )
+        }
+        writer.add_scalar(
+            f"{prefix}/reward_total",
+            fsum(rewards.values()),
+            step,
+        )
+        for platform_id, reward in rewards.items():
+            writer.add_scalar(
+                f"{prefix}/reward/{platform_id}",
+                reward,
+                step,
+            )
+        return writer
+
+    def __exit__(
+        self,
+        exception_type: type[BaseException] | None,
+        exception: BaseException | None,
+        traceback: object,
+    ) -> bool:
+        del exception_type, exception, traceback
+        writer = self._writer
+        try:
+            if writer is not None:
+                writer.flush()
+        finally:
+            if writer is not None:
+                writer.close()
+            self._writer = None
+            self._opened = False
+        return False
+
+    def _active_writer(self) -> Any | None:
+        if not self._opened:
+            raise RuntimeError("TensorBoard logger is not open")
+        return self._writer
+
+
+def _create_summary_writer(**kwargs: object) -> Any:
+    try:
+        from torch.utils.tensorboard import SummaryWriter
+    except ImportError as error:
+        raise RuntimeError(
+            "TensorBoard monitoring is enabled but unavailable; "
+            "install requirements.txt before training"
+        ) from error
+    return SummaryWriter(**kwargs)
 
 
 def _is_tty(stream: TextIO) -> bool:

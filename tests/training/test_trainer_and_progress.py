@@ -759,6 +759,7 @@ def _trainer_stack(
     total_episodes: int = 1,
     checkpoint_interval_episodes: int = 50,
     evaluation_interval_episodes: int = 50,
+    tensorboard_enabled: bool = False,
 ) -> tuple[
     MultiPlatformTrainer,
     _OneStepEnvironment,
@@ -799,6 +800,7 @@ def _trainer_stack(
             evaluation_interval_episodes=(
                 evaluation_interval_episodes
             ),
+            tensorboard_enabled=tensorboard_enabled,
         ),
     )
     config.validate()
@@ -1717,3 +1719,151 @@ def test_jsonl_event_logger_writes_details_without_console_handler(
             "path": "checkpoint.pt",
         },
     )
+
+
+class _FakeSummaryWriter:
+    def __init__(self) -> None:
+        self.scalars: list[tuple[str, float, int]] = []
+        self.flush_count = 0
+        self.closed = False
+
+    def add_scalar(
+        self,
+        tag: str,
+        scalar_value: float,
+        global_step: int,
+    ) -> None:
+        self.scalars.append(
+            (tag, float(scalar_value), global_step)
+        )
+
+    def flush(self) -> None:
+        self.flush_count += 1
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_tensorboard_logger_is_lazy_when_disabled(
+    tmp_path: Path,
+) -> None:
+    import training.utils.ProgressUtils as progress_module
+
+    logger_type = getattr(
+        progress_module,
+        "TensorBoardMetricLogger",
+        None,
+    )
+    assert logger_type is not None
+
+    def forbidden_writer_factory(**_: object) -> object:
+        raise AssertionError(
+            "disabled TensorBoard must not construct a writer"
+        )
+
+    with logger_type(
+        log_dir=tmp_path / "tensorboard",
+        enabled=False,
+        flush_secs=10,
+        writer_factory=forbidden_writer_factory,
+    ) as logger:
+        logger.log_training_episode(
+            episode=1,
+            global_steps=3,
+            platform_rewards={"P1": 1.0, "P2": 2.0},
+            federated_model_version=4,
+        )
+
+    assert not (tmp_path / "tensorboard").exists()
+
+
+def test_tensorboard_logger_writes_stable_episode_tags(
+    tmp_path: Path,
+) -> None:
+    import training.utils.ProgressUtils as progress_module
+
+    logger_type = getattr(
+        progress_module,
+        "TensorBoardMetricLogger",
+        None,
+    )
+    assert logger_type is not None
+    writer = _FakeSummaryWriter()
+    factory_calls: list[dict[str, object]] = []
+
+    def writer_factory(**kwargs: object) -> _FakeSummaryWriter:
+        factory_calls.append(dict(kwargs))
+        return writer
+
+    with logger_type(
+        log_dir=tmp_path / "tensorboard",
+        enabled=True,
+        flush_secs=7,
+        writer_factory=writer_factory,
+    ) as logger:
+        logger.log_training_episode(
+            episode=2,
+            global_steps=11,
+            platform_rewards={"P2": -1.0, "P1": 3.5},
+            federated_model_version=5,
+        )
+        logger.log_evaluation_episode(
+            after_episode=2,
+            platform_rewards={"P2": 2.0, "P1": 4.0},
+        )
+
+    assert factory_calls == [
+        {
+            "log_dir": str(tmp_path / "tensorboard"),
+            "flush_secs": 7,
+        }
+    ]
+    assert writer.scalars == [
+        ("train/reward_total", 2.5, 2),
+        ("train/reward/P1", 3.5, 2),
+        ("train/reward/P2", -1.0, 2),
+        ("train/global_steps", 11.0, 2),
+        ("train/federated_model_version", 5.0, 2),
+        ("eval/reward_total", 6.0, 2),
+        ("eval/reward/P1", 4.0, 2),
+        ("eval/reward/P2", 2.0, 2),
+    ]
+    assert writer.flush_count == 1
+    assert writer.closed is True
+
+
+def test_trainer_writes_real_tensorboard_event_file(
+    tmp_path: Path,
+) -> None:
+    from tensorboard.backend.event_processing.event_accumulator import (
+        EventAccumulator,
+    )
+
+    trainer, _, _, _ = _trainer_stack(
+        total_episodes=1,
+        evaluation_interval_episodes=1,
+        tensorboard_enabled=True,
+    )
+    log_dir = tmp_path / "tensorboard"
+
+    trainer.train(
+        progress_stream=_NonTTYBuffer(),
+        event_log_path=tmp_path / "training.jsonl",
+        manifest_path=tmp_path / "manifest.json",
+        tensorboard_log_dir=log_dir,
+    )
+
+    event_files = tuple(log_dir.glob("events.out.tfevents.*"))
+    assert len(event_files) == 1
+    accumulator = EventAccumulator(str(log_dir))
+    accumulator.Reload()
+    assert set(accumulator.Tags()["scalars"]) == {
+        "eval/reward/P1",
+        "eval/reward/P2",
+        "eval/reward_total",
+        "train/federated_model_version",
+        "train/global_steps",
+        "train/reward/P1",
+        "train/reward/P2",
+        "train/reward_total",
+    }
