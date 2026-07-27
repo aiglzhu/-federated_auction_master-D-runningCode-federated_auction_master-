@@ -908,6 +908,15 @@ class Environment:
                 f"environment:{fingerprint[:20]}"
                 for fingerprint in compatible_fingerprints
             )
+            if (
+                checkpoint.config_fingerprint
+                == self._config.checkpoint_fingerprint()
+            ):
+                # A migrated checkpoint carries the behavioral hash but
+                # deliberately retains its legacy frame identity.
+                compatible_environment_ids.add(
+                    checkpoint.environment_id
+                )
         if (
             checkpoint.environment_id
             not in compatible_environment_ids

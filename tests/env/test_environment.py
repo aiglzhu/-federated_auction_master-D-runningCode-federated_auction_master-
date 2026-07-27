@@ -251,6 +251,7 @@ def _config(
     *,
     end_time_s: int = 60,
     tensorboard_enabled: bool = False,
+    tensorboard_flush_secs: int = 10,
 ) -> ExperimentConfig:
     base = ExperimentConfig()
     return replace(
@@ -271,6 +272,7 @@ def _config(
         training=replace(
             base.training,
             tensorboard_enabled=tensorboard_enabled,
+            tensorboard_flush_secs=tensorboard_flush_secs,
         ),
     )
 
@@ -380,6 +382,7 @@ def _environment(
     p1_capacity: int = 2,
     end_time_s: int = 60,
     tensorboard_enabled: bool = False,
+    tensorboard_flush_secs: int = 10,
     environment_id: str = "test-environment",
 ) -> tuple[
     Environment,
@@ -428,6 +431,7 @@ def _environment(
     config = _config(
         end_time_s=end_time_s,
         tensorboard_enabled=tensorboard_enabled,
+        tensorboard_flush_secs=tensorboard_flush_secs,
     )
     environment = Environment.from_components(
         config=config,
@@ -1017,6 +1021,37 @@ def test_environment_checkpoint_allows_monitoring_toggle(
     assert {
         observation.frame.environment_id
         for observation in prebehavioral_observations.values()
+    } == {prebehavioral_checkpoint.environment_id}
+    assert prebehavioral_restored.step(
+        _actions(prebehavioral_restored, p1=())
+    ).done
+    migrated_checkpoint = (
+        prebehavioral_restored.quiescent_checkpoint_state()
+    )
+    assert migrated_checkpoint.config_fingerprint == (
+        monitored_config.checkpoint_fingerprint()
+    )
+    assert migrated_checkpoint.environment_id == (
+        prebehavioral_checkpoint.environment_id
+    )
+    remigrated, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        end_time_s=20,
+        tensorboard_enabled=True,
+        tensorboard_flush_secs=3,
+        environment_id=(
+            "environment:"
+            f"{monitored_config.checkpoint_fingerprint()[:20]}"
+        ),
+    )
+
+    remigrated.load_quiescent_checkpoint_state(migrated_checkpoint)
+
+    remigrated_observations = remigrated.reset(seed=11)
+    assert {
+        observation.frame.environment_id
+        for observation in remigrated_observations.values()
     } == {prebehavioral_checkpoint.environment_id}
 
     legacy_fingerprints = (
