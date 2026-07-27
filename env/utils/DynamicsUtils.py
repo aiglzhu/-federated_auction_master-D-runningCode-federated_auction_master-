@@ -8,6 +8,7 @@ wake-up API.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass, replace
 from enum import Enum
 from math import isfinite
@@ -174,8 +175,14 @@ class StationInventory:
             raise ValueError(f"drop-off already queued: {parcel.parcel_id}")
         key = (parcel.dispatch_station_id, parcel.origin_platform_id)
         queue = self._queues.setdefault(key, [])
-        queue.append(parcel)
-        queue.sort(key=_parcel_fcfs_key)
+        queue.insert(
+            bisect_right(
+                queue,
+                _parcel_fcfs_key(parcel),
+                key=_parcel_fcfs_key,
+            ),
+            parcel,
+        )
         self._parcel_ids.add(parcel.parcel_id)
 
     def queued_parcel_ids(
@@ -198,6 +205,30 @@ class StationInventory:
                 self._parcel_ids,
             )
         )
+
+    def queued_count(
+        self,
+        *,
+        station_id: str,
+        origin_platform_id: str,
+    ) -> int:
+        """Return one platform's queue length at one physical Station."""
+        return len(
+            self._queues.get(
+                (station_id, origin_platform_id),
+                (),
+            )
+        )
+
+    def clone(self) -> StationInventory:
+        """Create an independent working copy for an atomic environment step."""
+        copied = StationInventory()
+        copied._queues = {
+            key: list(queue)
+            for key, queue in self._queues.items()
+        }
+        copied._parcel_ids = set(self._parcel_ids)
+        return copied
 
     def _preview_load(
         self,

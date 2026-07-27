@@ -569,6 +569,8 @@ class ParcelDecision:
 
     def __post_init__(self) -> None:
         _require_id("parcel_id", self.parcel_id)
+        if not isinstance(self.action, ParcelAction):
+            raise ValueError("action must be a ParcelAction")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

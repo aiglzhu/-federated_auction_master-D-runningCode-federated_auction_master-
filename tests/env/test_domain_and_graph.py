@@ -640,6 +640,11 @@ def test_observation_context_and_action_batch_are_platform_private() -> None:
                 ParcelDecision(parcel_id="pickup-1", action=ParcelAction.RELEASE),
             ),
         )
+    with pytest.raises(ValueError, match="ParcelAction"):
+        ParcelDecision(
+            parcel_id="pickup-1",
+            action=7,  # type: ignore[arg-type]
+        )
 
 
 def test_observation_rejects_another_platform_station_queue() -> None:

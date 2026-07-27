@@ -720,6 +720,19 @@ class ArrivalStream:
         self._cursor = 0
         self._last_time_s = None
 
+    @property
+    def cursor(self) -> int:
+        return self._cursor
+
+    def clone(self) -> ArrivalStream:
+        """Copy the episode cursor without copying immutable parcel records."""
+        copied = object.__new__(ArrivalStream)
+        copied._parcels = self._parcels
+        copied._arrival_times_s = self._arrival_times_s
+        copied._cursor = self._cursor
+        copied._last_time_s = self._last_time_s
+        return copied
+
     def release_through(self, current_time_s: int) -> tuple[Parcel, ...]:
         if current_time_s < 0:
             raise ValueError("current_time_s must be non-negative")
