@@ -17,6 +17,7 @@ _IMPORT_NAMES = {
     "pytest": "pytest",
     "ruff": "ruff",
     "scipy": "scipy",
+    "tensorboard": "tensorboard",
     "torch": "torch",
     "tqdm": "tqdm",
 }
@@ -26,6 +27,7 @@ _RUNTIME_REQUIREMENTS = frozenset(
         "networkx",
         "numpy",
         "scipy",
+        "tensorboard",
         "torch",
         "tqdm",
     }
@@ -77,3 +79,43 @@ def test_declared_requirements_and_production_entrypoints_import() -> None:
         "run_experiment",
     ):
         importlib.import_module(module_name)
+
+
+def test_tensorboard_version_avoids_the_protobuf_six_transition() -> None:
+    requirement_lines = (
+        _PROJECT_ROOT / "requirements.txt"
+    ).read_text(encoding="utf-8").splitlines()
+    tensorboard_requirement = next(
+        line.strip()
+        for line in requirement_lines
+        if line.strip().lower().startswith("tensorboard")
+    )
+
+    assert ">=2.16" in tensorboard_requirement
+    assert "<2.21" in tensorboard_requirement
+
+
+def test_cli_can_enable_tensorboard_and_rebase_its_output(
+    tmp_path: Path,
+) -> None:
+    from run_experiment import build_cli_config, build_parser
+
+    args = build_parser().parse_args(
+        (
+            "--mode",
+            "train",
+            "--method",
+            "flta",
+            "--smoke",
+            "--tensorboard",
+            "--output-root",
+            str(tmp_path / "run"),
+        )
+    )
+
+    config = build_cli_config(args)
+
+    assert config.training.tensorboard_enabled is True
+    assert config.paths.tensorboard_log_dir == (
+        tmp_path / "run" / "tensorboard"
+    ).resolve()

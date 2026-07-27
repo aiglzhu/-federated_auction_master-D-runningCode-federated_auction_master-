@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-CONFIG_SCHEMA_VERSION = 7
+CONFIG_SCHEMA_VERSION = 8
 
 
 class SeedDomain(str, Enum):
@@ -99,6 +99,7 @@ class PathConfig:
     checkpoint_dir: Path = PROJECT_ROOT / "output/checkpoints"
     manifest_dir: Path = PROJECT_ROOT / "output/manifests"
     training_log_path: Path = PROJECT_ROOT / "output/logs/training.jsonl"
+    tensorboard_log_dir: Path = PROJECT_ROOT / "output/tensorboard"
 
     def validate(self) -> None:
         if not self.dataset_root.is_dir():
@@ -118,6 +119,7 @@ class PathConfig:
             self.checkpoint_dir,
             self.manifest_dir,
             self.training_log_path,
+            self.tensorboard_log_dir,
         ):
             ancestor = _nearest_existing_ancestor(path)
             if not ancestor.is_dir() or not os.access(ancestor, os.W_OK):
@@ -633,6 +635,8 @@ class TrainingConfig:
     checkpoint_interval_episodes: int = 50
     evaluation_interval_episodes: int = 50
     device: str = "cpu"
+    tensorboard_enabled: bool = False
+    tensorboard_flush_secs: int = 10
 
     def validate(self) -> None:
         _require_positive("training.total_episodes", self.total_episodes)
@@ -650,6 +654,14 @@ class TrainingConfig:
         )
         if not self.device:
             raise ValueError("training.device must be non-empty")
+        if not isinstance(self.tensorboard_enabled, bool):
+            raise ValueError(
+                "training.tensorboard_enabled must be bool"
+            )
+        _require_positive(
+            "training.tensorboard_flush_secs",
+            self.tensorboard_flush_secs,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -861,6 +873,7 @@ class ExperimentConfig:
             "checkpoint_dir",
             "manifest_dir",
             "training_log_path",
+            "tensorboard_log_dir",
         ):
             paths[key] = Path(paths[key])
 
@@ -959,6 +972,7 @@ def smoke_experiment_config(
             training_log_path=(
                 resolved_output_root / "logs" / "training.jsonl"
             ),
+            tensorboard_log_dir=resolved_output_root / "tensorboard",
         ),
         dataset=replace(
             base.dataset,

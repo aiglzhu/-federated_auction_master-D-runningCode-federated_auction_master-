@@ -50,6 +50,9 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
     assert config.dataset.coordinate_transform == "gcj02_to_wgs84"
     assert config.dataset.sparse_sampling_concentration > 0
     assert config.paths.training_log_path.name == "training.jsonl"
+    assert config.paths.tensorboard_log_dir.name == "tensorboard"
+    assert config.training.tensorboard_enabled is False
+    assert config.training.tensorboard_flush_secs == 10
     assert SeedDomain.DATASET_DEADLINE.value == "dataset-deadline"
     assert (
         config.simulation.end_time_s
@@ -79,6 +82,9 @@ def test_smoke_profile_is_bounded_and_keeps_four_platforms(
     assert config.ddqn.epsilon_start == 1.0
     assert config.ddqn.epsilon_end == 1.0
     assert config.paths.output_root == (tmp_path / "smoke").resolve()
+    assert config.paths.tensorboard_log_dir == (
+        tmp_path / "smoke" / "tensorboard"
+    ).resolve()
 
 
 @pytest.mark.parametrize(
@@ -207,6 +213,29 @@ def test_sparse_sampling_concentration_is_positive_not_a_probability() -> None:
     config.validate()
 
 
+def test_tensorboard_config_requires_boolean_enable_and_positive_flush() -> None:
+    default = ExperimentConfig()
+    assert hasattr(default.training, "tensorboard_enabled")
+    assert hasattr(default.training, "tensorboard_flush_secs")
+
+    with pytest.raises(ValueError, match="tensorboard_enabled"):
+        replace(
+            default,
+            training=replace(
+                default.training,
+                tensorboard_enabled=1,
+            ),
+        ).validate()
+    with pytest.raises(ValueError, match="tensorboard_flush_secs"):
+        replace(
+            default,
+            training=replace(
+                default.training,
+                tensorboard_flush_secs=0,
+            ),
+        ).validate()
+
+
 def test_missing_input_paths_are_rejected(tmp_path: Path) -> None:
     config = replace(
         ExperimentConfig(),
@@ -280,10 +309,11 @@ def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
 
     assert restored == config
     assert restored.greedy == config.greedy
-    assert snapshot["schema_version"] == 7
+    assert snapshot["schema_version"] == 8
     assert restored.flta_mode is FLTAMode.PRIVATE_DP_FL_MASKED
     assert isinstance(restored.paths.dataset_root, Path)
     assert isinstance(restored.paths.training_log_path, Path)
+    assert isinstance(restored.paths.tensorboard_log_dir, Path)
     assert isinstance(restored.ddqn.hidden_dims, tuple)
     assert isinstance(restored.federated.participant_platform_ids, tuple)
     assert ExperimentConfig.from_json(config.to_json()) == config
