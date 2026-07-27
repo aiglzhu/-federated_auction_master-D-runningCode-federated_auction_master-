@@ -16,7 +16,7 @@ from math import fsum, isclose, isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Mapping, TextIO
 
 import torch
 
@@ -50,6 +50,7 @@ from flta.FederatedLearning import (
     FederatedServerCheckpoint,
     LocalCrossValueTrainingStats,
 )
+from training.utils.ProgressUtils import JsonlEventLogger, TerminalProgress
 from utility import (
     normalize_decision_reward,
     normalize_elapsed_delay,
@@ -702,6 +703,57 @@ class EpisodeTrainingResult:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class TrainingRunResult:
+    """O(1)-memory summary for a complete configured training run."""
+
+    training_episodes_run: int
+    evaluation_episodes_run: int
+    completed_training_episodes: int
+    last_training_episode: EpisodeTrainingResult | None
+    last_evaluation_episode: EpisodeTrainingResult | None
+    checkpoint_paths: tuple[Path, ...]
+    manifest_path: Path
+
+    def __post_init__(self) -> None:
+        _require_nonnegative_int(
+            "training_episodes_run",
+            self.training_episodes_run,
+        )
+        _require_nonnegative_int(
+            "evaluation_episodes_run",
+            self.evaluation_episodes_run,
+        )
+        _require_nonnegative_int(
+            "completed_training_episodes",
+            self.completed_training_episodes,
+        )
+        if (
+            self.last_training_episode is not None
+            and not self.last_training_episode.learning
+        ):
+            raise ValueError(
+                "last training episode is not a learning episode"
+            )
+        if (
+            self.last_evaluation_episode is not None
+            and self.last_evaluation_episode.learning
+        ):
+            raise ValueError(
+                "last evaluation episode is a learning episode"
+            )
+        object.__setattr__(
+            self,
+            "checkpoint_paths",
+            tuple(Path(path) for path in self.checkpoint_paths),
+        )
+        object.__setattr__(
+            self,
+            "manifest_path",
+            Path(self.manifest_path),
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class TrainerCheckpoint:
     """Quiescent, private trainer state saved between episodes."""
 
@@ -937,6 +989,206 @@ class MultiPlatformTrainer:
             raise KeyError(
                 f"unknown platform {platform_id!r}"
             ) from error
+
+    def train(
+        self,
+        *,
+        progress_stream: TextIO | None = None,
+        event_log_path: Path | None = None,
+        manifest_path: Path | None = None,
+        checkpoint_dir: Path | None = None,
+    ) -> TrainingRunResult:
+        """Run the configured schedule behind one terminal progress line."""
+
+        if self.episode_active or self._flta.episode_active:
+            raise RuntimeError(
+                "cannot start training during an active episode"
+            )
+        target_episodes = self._config.training.total_episodes
+        if self._completed_training_episodes > target_episodes:
+            raise ValueError(
+                "checkpoint already exceeds configured total episodes"
+            )
+        remaining = (
+            target_episodes - self._completed_training_episodes
+        )
+        log_target = (
+            self._config.paths.training_log_path
+            if event_log_path is None
+            else Path(event_log_path)
+        )
+        manifest_target = (
+            self._config.paths.manifest_dir / "training_manifest.json"
+            if manifest_path is None
+            else Path(manifest_path)
+        )
+        checkpoint_root = (
+            self._config.paths.checkpoint_dir
+            if checkpoint_dir is None
+            else Path(checkpoint_dir)
+        )
+        training_episodes_run = 0
+        evaluation_episodes_run = 0
+        last_training: EpisodeTrainingResult | None = None
+        last_evaluation: EpisodeTrainingResult | None = None
+        checkpoint_paths: list[Path] = []
+
+        with JsonlEventLogger(log_target) as event_log:
+            with TerminalProgress(
+                total=remaining,
+                enabled=self._config.progress.enabled,
+                min_interval_s=(
+                    self._config.progress.min_interval_s
+                ),
+                description="training",
+                stream=progress_stream,
+            ) as progress:
+                event_log.emit(
+                    "training_started",
+                    completed_episodes=(
+                        self._completed_training_episodes
+                    ),
+                    target_episodes=target_episodes,
+                )
+                try:
+                    while (
+                        self._completed_training_episodes
+                        < target_episodes
+                    ):
+                        stream_index = (
+                            self._completed_training_episodes
+                        )
+                        last_training = self.run_episode(
+                            seed=self._config.derive_seed(
+                                SeedDomain.TRAIN_SHUFFLE,
+                                stream_index=stream_index,
+                            ),
+                            explore=True,
+                            learning=True,
+                        )
+                        training_episodes_run += 1
+                        event_log.emit(
+                            "episode_completed",
+                            episode=(
+                                self._completed_training_episodes
+                            ),
+                            episode_id=last_training.episode_id,
+                            global_steps=(
+                                last_training.global_step_count
+                            ),
+                            platform_rewards=dict(
+                                last_training.platform_reward_totals
+                            ),
+                            federated_round_id=(
+                                last_training.final_federated_round_id
+                            ),
+                            federated_model_version=(
+                                last_training
+                                .final_federated_model_version
+                            ),
+                        )
+
+                        if (
+                            self._completed_training_episodes
+                            % (
+                                self._config.training
+                                .evaluation_interval_episodes
+                            )
+                            == 0
+                        ):
+                            last_evaluation = self.run_episode(
+                                seed=self._config.derive_seed(
+                                    SeedDomain.EVALUATION,
+                                    stream_index=(
+                                        self._completed_training_episodes
+                                    ),
+                                ),
+                                explore=False,
+                                learning=False,
+                            )
+                            evaluation_episodes_run += 1
+                            event_log.emit(
+                                "evaluation_completed",
+                                after_episode=(
+                                    self._completed_training_episodes
+                                ),
+                                episode_id=(
+                                    last_evaluation.episode_id
+                                ),
+                                platform_rewards=dict(
+                                    last_evaluation
+                                    .platform_reward_totals
+                                ),
+                            )
+
+                        if (
+                            self._completed_training_episodes
+                            % (
+                                self._config.training
+                                .checkpoint_interval_episodes
+                            )
+                            == 0
+                        ):
+                            checkpoint_path = checkpoint_root / (
+                                "trainer-episode-"
+                                f"{self._completed_training_episodes:06d}.pt"
+                            )
+                            self.save_checkpoint(checkpoint_path)
+                            checkpoint_paths.append(checkpoint_path)
+                            event_log.emit(
+                                "checkpoint_saved",
+                                episode=(
+                                    self._completed_training_episodes
+                                ),
+                                path=str(checkpoint_path),
+                            )
+
+                        progress.advance(
+                            postfix={
+                                "episode": (
+                                    self._completed_training_episodes
+                                ),
+                                "fl_version": (
+                                    last_training
+                                    .final_federated_model_version
+                                ),
+                                "reward": round(
+                                    fsum(
+                                        last_training
+                                        .platform_reward_totals.values()
+                                    ),
+                                    4,
+                                ),
+                            }
+                        )
+                except Exception as error:
+                    event_log.emit(
+                        "training_failed",
+                        completed_episodes=(
+                            self._completed_training_episodes
+                        ),
+                        error_type=type(error).__name__,
+                    )
+                    raise
+                self.write_manifest(manifest_target)
+                event_log.emit(
+                    "training_completed",
+                    completed_episodes=(
+                        self._completed_training_episodes
+                    ),
+                    manifest_path=str(manifest_target),
+                )
+        return TrainingRunResult(
+            training_episodes_run=training_episodes_run,
+            evaluation_episodes_run=evaluation_episodes_run,
+            completed_training_episodes=(
+                self._completed_training_episodes
+            ),
+            last_training_episode=last_training,
+            last_evaluation_episode=last_evaluation,
+            checkpoint_paths=tuple(checkpoint_paths),
+            manifest_path=manifest_target,
+        )
 
     def start_episode(
         self,

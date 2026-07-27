@@ -61,7 +61,3 @@ class ReverseVickreyAuction:
                 for platform in bidders}
         ranked = sorted(bids.items(), key=lambda item: item[1])
         return AuctionOutcome(ranked[0][0], ranked[1][1] if len(ranked) > 1 else ranked[0][1], bids)
-
-
-if __name__ == "__main__":
-    print("Auction module ready. Run simulation with: python Platform.py")

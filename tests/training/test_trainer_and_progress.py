@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import ast
 from dataclasses import replace
+import io
+import json
 from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping
@@ -53,6 +56,7 @@ from training.Trainer import (
     ReleaseDecisionEvidence,
     TrainerCheckpoint,
 )
+from training.utils.ProgressUtils import JsonlEventLogger, TerminalProgress
 
 
 def test_release_history_preview_is_immutable_until_commit() -> None:
@@ -738,6 +742,9 @@ class _OneStepEnvironment:
 def _trainer_stack(
     *,
     terminal_after_steps: int = 1,
+    total_episodes: int = 1,
+    checkpoint_interval_episodes: int = 50,
+    evaluation_interval_episodes: int = 50,
 ) -> tuple[
     MultiPlatformTrainer,
     _OneStepEnvironment,
@@ -768,6 +775,16 @@ def _trainer_stack(
             secure_aggregation_enabled=False,
             participant_platform_ids=("P1", "P2"),
             shared_embedding_dim=2,
+        ),
+        training=replace(
+            base.training,
+            total_episodes=total_episodes,
+            checkpoint_interval_episodes=(
+                checkpoint_interval_episodes
+            ),
+            evaluation_interval_episodes=(
+                evaluation_interval_episodes
+            ),
         ),
     )
     config.validate()
@@ -1408,3 +1425,257 @@ def test_trainer_federation_resume_rotates_security_epoch(
     assert exposed is not None and retried is not None
     assert exposed.round_id == retried.round_id
     assert exposed.round_nonce != retried.round_nonce
+
+
+class _TTYBuffer(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+class _NonTTYBuffer(io.StringIO):
+    def isatty(self) -> bool:
+        return False
+
+
+class _FakeBar:
+    created = 0
+    instances: list[_FakeBar] = []
+
+    def __init__(self, **_: object) -> None:
+        type(self).created += 1
+        type(self).instances.append(self)
+        self.updates: list[int] = []
+        self.refresh_count = 0
+        self.closed = False
+        self.postfixes: list[dict[str, object]] = []
+
+    def update(self, amount: int) -> None:
+        self.updates.append(amount)
+
+    def set_postfix(
+        self,
+        values: Mapping[str, object],
+        *,
+        refresh: bool,
+    ) -> None:
+        assert refresh is False
+        self.postfixes.append(dict(values))
+
+    def refresh(self) -> None:
+        self.refresh_count += 1
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_one_training_run_constructs_exactly_one_tqdm(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import training.utils.ProgressUtils as progress_module
+
+    _FakeBar.created = 0
+    _FakeBar.instances = []
+    monkeypatch.setattr(progress_module, "tqdm", _FakeBar)
+    trainer, environment, _, _ = _trainer_stack(
+        total_episodes=3,
+    )
+
+    run = trainer.train(
+        progress_stream=_TTYBuffer(),
+        event_log_path=tmp_path / "training.jsonl",
+        manifest_path=tmp_path / "manifest.json",
+    )
+
+    assert _FakeBar.created == 1
+    assert sum(_FakeBar.instances[0].updates) == 3
+    assert run.training_episodes_run == 3
+    assert environment.step_calls == 3
+
+
+def test_training_schedule_reuses_bar_for_eval_and_checkpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import training.utils.ProgressUtils as progress_module
+
+    _FakeBar.created = 0
+    _FakeBar.instances = []
+    monkeypatch.setattr(progress_module, "tqdm", _FakeBar)
+    trainer, environment, _, _ = _trainer_stack(
+        total_episodes=2,
+        checkpoint_interval_episodes=1,
+        evaluation_interval_episodes=1,
+    )
+    log_path = tmp_path / "events.jsonl"
+
+    run = trainer.train(
+        progress_stream=_TTYBuffer(),
+        event_log_path=log_path,
+        manifest_path=tmp_path / "manifest.json",
+        checkpoint_dir=tmp_path / "checkpoints",
+    )
+
+    assert _FakeBar.created == 1
+    assert environment.step_calls == 4
+    assert run.training_episodes_run == 2
+    assert run.evaluation_episodes_run == 2
+    assert len(run.checkpoint_paths) == 2
+    events = tuple(
+        json.loads(line)["event"]
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+    )
+    assert events.count("episode_completed") == 2
+    assert events.count("evaluation_completed") == 2
+    assert events.count("checkpoint_saved") == 2
+
+
+def test_only_progress_utils_imports_tqdm_and_components_do_not_print() -> None:
+    project_root = Path(__file__).resolve().parents[2]
+    imported_tqdm: list[Path] = []
+    forbidden_calls: list[tuple[Path, int, str]] = []
+    for package in ("env", "flta", "baseline", "training"):
+        for path in (project_root / package).rglob("*.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    if any(alias.name == "tqdm" for alias in node.names):
+                        imported_tqdm.append(path)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.module == "tqdm":
+                        imported_tqdm.append(path)
+                elif isinstance(node, ast.Call):
+                    if isinstance(node.func, ast.Name) and node.func.id == "print":
+                        forbidden_calls.append((path, node.lineno, "print"))
+                    if (
+                        isinstance(node.func, ast.Attribute)
+                        and node.func.attr in {"write", "StreamHandler"}
+                        and (
+                            isinstance(node.func.value, ast.Name)
+                            and node.func.value.id in {"tqdm", "logging"}
+                        )
+                    ):
+                        forbidden_calls.append(
+                            (path, node.lineno, node.func.attr)
+                        )
+
+    assert set(imported_tqdm) == {
+        project_root / "training/utils/ProgressUtils.py"
+    }
+    assert forbidden_calls == []
+
+
+def test_tty_updates_use_carriage_return_without_per_update_newline() -> None:
+    stream = _TTYBuffer()
+    progress = TerminalProgress(
+        total=2,
+        enabled=True,
+        min_interval_s=0.0,
+        stream=stream,
+    )
+
+    progress.advance(postfix={"episode": 1})
+    progress.advance(postfix={"episode": 2})
+    before_close = stream.getvalue()
+    progress.close()
+
+    assert "\r" in before_close
+    assert "\n" not in before_close
+
+
+def test_non_tty_disables_live_bar(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import training.utils.ProgressUtils as progress_module
+
+    def forbidden_tqdm(**_: object) -> object:
+        raise AssertionError("non-TTY output must not construct tqdm")
+
+    monkeypatch.setattr(progress_module, "tqdm", forbidden_tqdm)
+
+    with TerminalProgress(
+        total=2,
+        enabled=True,
+        min_interval_s=0.0,
+        stream=_NonTTYBuffer(),
+    ) as progress:
+        progress.advance()
+        progress.advance()
+
+    assert progress.current == 2
+
+
+def test_exception_path_final_refreshes_and_closes_bar(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import training.utils.ProgressUtils as progress_module
+
+    _FakeBar.created = 0
+    _FakeBar.instances = []
+    monkeypatch.setattr(progress_module, "tqdm", _FakeBar)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with TerminalProgress(
+            total=2,
+            enabled=True,
+            min_interval_s=10.0,
+            stream=_TTYBuffer(),
+        ) as progress:
+            progress.advance()
+            raise RuntimeError("boom")
+
+    bar = _FakeBar.instances[0]
+    assert bar.refresh_count >= 1
+    assert bar.closed is True
+    assert bar.postfixes[-1]["status"] == "failed"
+
+
+def test_progress_min_interval_uses_monotonic_throttling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import training.utils.ProgressUtils as progress_module
+
+    _FakeBar.created = 0
+    _FakeBar.instances = []
+    monkeypatch.setattr(progress_module, "tqdm", _FakeBar)
+    times = iter((0.0, 0.1, 0.3, 0.3))
+
+    progress = TerminalProgress(
+        total=3,
+        enabled=True,
+        min_interval_s=0.2,
+        stream=_TTYBuffer(),
+        clock=lambda: next(times),
+    )
+    progress.advance()
+    progress.advance()
+    progress.advance()
+    progress.close()
+
+    assert _FakeBar.instances[0].updates == [1, 2]
+
+
+def test_jsonl_event_logger_writes_details_without_console_handler(
+    tmp_path: Path,
+) -> None:
+    log_path = tmp_path / "events.jsonl"
+
+    with JsonlEventLogger(log_path) as logger:
+        logger.emit("episode_completed", episode=1, reward=2.5)
+        logger.emit("checkpoint_saved", path="checkpoint.pt")
+
+    records = tuple(
+        json.loads(line)
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+    )
+    assert records == (
+        {
+            "episode": 1,
+            "event": "episode_completed",
+            "reward": 2.5,
+        },
+        {
+            "event": "checkpoint_saved",
+            "path": "checkpoint.pt",
+        },
+    )

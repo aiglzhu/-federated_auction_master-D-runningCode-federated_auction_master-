@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-CONFIG_SCHEMA_VERSION = 6
+CONFIG_SCHEMA_VERSION = 7
 
 
 class SeedDomain(str, Enum):
@@ -98,6 +98,7 @@ class PathConfig:
     output_root: Path = PROJECT_ROOT / "output"
     checkpoint_dir: Path = PROJECT_ROOT / "output/checkpoints"
     manifest_dir: Path = PROJECT_ROOT / "output/manifests"
+    training_log_path: Path = PROJECT_ROOT / "output/logs/training.jsonl"
 
     def validate(self) -> None:
         if not self.dataset_root.is_dir():
@@ -112,7 +113,12 @@ class PathConfig:
             raise FileNotFoundError(
                 f"station_centers_path is not a file: {self.station_centers_path}"
             )
-        for path in (self.output_root, self.checkpoint_dir, self.manifest_dir):
+        for path in (
+            self.output_root,
+            self.checkpoint_dir,
+            self.manifest_dir,
+            self.training_log_path,
+        ):
             ancestor = _nearest_existing_ancestor(path)
             if not ancestor.is_dir() or not os.access(ancestor, os.W_OK):
                 raise PermissionError(f"output path is not creatable: {path}")
@@ -801,6 +807,10 @@ class ExperimentConfig:
         )
         for directory in directories:
             directory.mkdir(parents=True, exist_ok=True)
+        self.paths.training_log_path.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
         return directories
 
     def to_snapshot_dict(self) -> dict[str, Any]:
@@ -850,6 +860,7 @@ class ExperimentConfig:
             "output_root",
             "checkpoint_dir",
             "manifest_dir",
+            "training_log_path",
         ):
             paths[key] = Path(paths[key])
 

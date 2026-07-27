@@ -48,6 +48,7 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
     assert config.dataset.graph_crs == "EPSG:4326"
     assert config.dataset.coordinate_transform == "gcj02_to_wgs84"
     assert config.dataset.sparse_sampling_concentration > 0
+    assert config.paths.training_log_path.name == "training.jsonl"
     assert SeedDomain.DATASET_DEADLINE.value == "dataset-deadline"
     assert (
         config.simulation.end_time_s
@@ -261,9 +262,10 @@ def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
 
     assert restored == config
     assert restored.greedy == config.greedy
-    assert snapshot["schema_version"] == 6
+    assert snapshot["schema_version"] == 7
     assert restored.flta_mode is FLTAMode.PRIVATE_DP_FL_MASKED
     assert isinstance(restored.paths.dataset_root, Path)
+    assert isinstance(restored.paths.training_log_path, Path)
     assert isinstance(restored.ddqn.hidden_dims, tuple)
     assert isinstance(restored.federated.participant_platform_ids, tuple)
     assert ExperimentConfig.from_json(config.to_json()) == config
