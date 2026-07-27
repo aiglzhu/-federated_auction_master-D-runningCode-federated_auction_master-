@@ -17,6 +17,8 @@ from utility import (
     local_net_utility,
     nondecision_ledger_total,
     normalize_decision_reward,
+    normalize_elapsed_delay,
+    release_policy_change,
     origin_platform_utility,
     paper_dp_bid,
     paper_private_bid,
@@ -238,6 +240,29 @@ def test_decision_and_nondecision_ledgers_reconcile_exactly() -> None:
     assert sum(normalized_rewards) * 20.0 == pytest.approx(
         decision_attributable_ledger_total(ledger)
     )
+
+
+def test_release_target_normalization_is_explicit_and_finite() -> None:
+    assert normalize_elapsed_delay(
+        arrival_time_s=100,
+        observation_time_s=160,
+        normalization_window_s=300,
+    ) == pytest.approx(0.2)
+    assert normalize_elapsed_delay(
+        arrival_time_s=100,
+        observation_time_s=80,
+        normalization_window_s=300,
+    ) == 0.0
+    assert release_policy_change(
+        normalized_cross_return=0.4,
+        previous_normalized_cross_return=0.1,
+    ) == pytest.approx(0.3)
+    with pytest.raises(ValueError):
+        normalize_elapsed_delay(
+            arrival_time_s=0,
+            observation_time_s=1,
+            normalization_window_s=0,
+        )
 
 
 def test_ledger_rejects_positive_penalty_amounts() -> None:

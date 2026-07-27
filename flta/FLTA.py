@@ -511,6 +511,48 @@ class AuthorizedFederatedFeatures:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class FLTAContextBuild:
+    """Policy context plus exact client-local FL training evidence."""
+
+    context: PolicyDecisionContext
+    authorized_features_by_parcel_id: Mapping[
+        str,
+        AuthorizedFederatedFeatures,
+    ]
+
+    def __post_init__(self) -> None:
+        observation = self.context.raw_environment_observation
+        copied: dict[str, AuthorizedFederatedFeatures] = {}
+        for parcel_id, evidence in sorted(
+            self.authorized_features_by_parcel_id.items()
+        ):
+            _require_id("parcel_id", parcel_id)
+            if (
+                not isinstance(evidence, AuthorizedFederatedFeatures)
+                or evidence.parcel_id != parcel_id
+                or evidence.platform_id != observation.platform_id
+                or evidence.frame != observation.frame
+            ):
+                raise ValueError(
+                    "authorized evidence contradicts policy context"
+                )
+            copied[parcel_id] = evidence
+        waiting_ids = frozenset(
+            pickup.parcel_id
+            for pickup in observation.waiting_pickups
+        )
+        if copied and frozenset(copied) != waiting_ids:
+            raise ValueError(
+                "authorized evidence must cover every waiting pickup"
+            )
+        object.__setattr__(
+            self,
+            "authorized_features_by_parcel_id",
+            MappingProxyType(copied),
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class FLTABehaviorLock:
     """Behavior model version frozen for one complete episode."""
 
@@ -740,8 +782,44 @@ class FLTAPlatformPolicy:
     ) -> PlatformActionBatch:
         lock = self._require_context_lock(context)
         observation = context.raw_environment_observation
-        states: dict[str, EncodedDecisionState] = {}
+        states = self.encode_states(context)
         decisions: list[ParcelDecision] = []
+        for parcel_id, state in states.items():
+            action = self._agent.select_action(
+                local_observation=state.local_observation,
+                own_release_history=state.own_release_history,
+                federated_embedding=state.federated_embedding,
+                action_mask=state.action_mask,
+                explore=lock.explore,
+            )
+            if not isinstance(action, ParcelAction):
+                raise TypeError("DDQN agent returned an invalid action")
+            decisions.append(
+                ParcelDecision(
+                    parcel_id=parcel_id,
+                    action=action,
+                )
+            )
+        self._last_decision_frame_id = (
+            observation.frame.decision_frame_id
+        )
+        self._last_states_by_parcel_id = MappingProxyType(
+            dict(states)
+        )
+        return PlatformActionBatch(
+            frame=observation.frame,
+            platform_id=self.platform_id,
+            decisions=tuple(decisions),
+        )
+
+    def encode_states(
+        self,
+        context: PolicyDecisionContext,
+    ) -> Mapping[str, EncodedDecisionState]:
+        """Purely encode a frame without selecting actions or consuming RNG."""
+        lock = self._require_context_lock(context)
+        observation = context.raw_environment_observation
+        states: dict[str, EncodedDecisionState] = {}
         for pickup in sorted(
             observation.waiting_pickups,
             key=lambda item: (
@@ -762,7 +840,7 @@ class FLTAPlatformPolicy:
                     pickup.parcel_id
                 )
             )
-            state = EncodedDecisionState(
+            states[pickup.parcel_id] = EncodedDecisionState(
                 platform_id=self.platform_id,
                 local_observation=local_observation,
                 own_release_history=(
@@ -781,31 +859,7 @@ class FLTAPlatformPolicy:
                     lock.federated_model_version
                 ),
             )
-            action = self._agent.select_action(
-                local_observation=state.local_observation,
-                own_release_history=state.own_release_history,
-                federated_embedding=state.federated_embedding,
-                action_mask=state.action_mask,
-                explore=lock.explore,
-            )
-            if not isinstance(action, ParcelAction):
-                raise TypeError("DDQN agent returned an invalid action")
-            states[pickup.parcel_id] = state
-            decisions.append(
-                ParcelDecision(
-                    parcel_id=pickup.parcel_id,
-                    action=action,
-                )
-            )
-        self._last_decision_frame_id = (
-            observation.frame.decision_frame_id
-        )
-        self._last_states_by_parcel_id = MappingProxyType(states)
-        return PlatformActionBatch(
-            frame=observation.frame,
-            platform_id=self.platform_id,
-            decisions=tuple(decisions),
-        )
+        return MappingProxyType(states)
 
     def encoded_state_for(
         self,
@@ -978,6 +1032,10 @@ class FLTA:
         return self._environment_services
 
     @property
+    def episode_active(self) -> bool:
+        return self._active_lock is not None
+
+    @property
     def behavior_lock(self) -> FLTABehaviorLock:
         if self._active_lock is None:
             raise RuntimeError("FLTA has no active episode")
@@ -1026,6 +1084,18 @@ class FLTA:
         observation: PlatformObservation,
         own_release_history: OwnReleaseHistorySnapshot,
     ) -> PolicyDecisionContext:
+        return self.build_context_with_evidence(
+            observation=observation,
+            own_release_history=own_release_history,
+        ).context
+
+    def build_context_with_evidence(
+        self,
+        *,
+        observation: PlatformObservation,
+        own_release_history: OwnReleaseHistorySnapshot,
+    ) -> FLTAContextBuild:
+        """Build a context and retain its exact authorized FL inputs."""
         lock = self.behavior_lock
         if (
             observation.platform_id not in self._policies
@@ -1048,6 +1118,7 @@ class FLTA:
             pickup.parcel_id for pickup in observation.waiting_pickups
         )
         embeddings: dict[str, FrozenFederatedEmbedding] = {}
+        feature_records: dict[str, AuthorizedFederatedFeatures] = {}
         if self._config.flta_mode.federation_enabled:
             encoder = self._authorized_feature_encoders[
                 observation.platform_id
@@ -1115,10 +1186,13 @@ class FLTA:
             federated_model_version=lock.federated_model_version,
             embeddings_by_parcel_id=embeddings,
         )
-        return PolicyDecisionContext(
-            raw_environment_observation=observation,
-            own_release_history=own_release_history,
-            federated_knowledge=knowledge,
+        return FLTAContextBuild(
+            context=PolicyDecisionContext(
+                raw_environment_observation=observation,
+                own_release_history=own_release_history,
+                federated_knowledge=knowledge,
+            ),
+            authorized_features_by_parcel_id=feature_records,
         )
 
     def end_episode(self, *, episode_id: str) -> None:

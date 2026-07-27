@@ -31,6 +31,7 @@ _CROSS_VALUE_OUTPUT_DIM = 6
 _MASKED_UPDATE_SCHEMA_VERSION = 1
 _READINESS_SCHEMA_VERSION = 1
 _UPLOAD_AUTHORIZATION_SCHEMA_VERSION = 1
+_QUIESCENT_CHECKPOINT_SCHEMA_VERSION = 1
 _UPLOAD_AUTHORIZATION_DOMAIN = "fl-upload-auth-v1"
 _ROUND_SPEC_SIGNATURE_DOMAIN = "fl-round-spec-v1"
 _UPLOAD_TOKEN_BYTES = 32
@@ -499,6 +500,263 @@ class FederatedFusionStats:
             raise ValueError("model_updated must be bool")
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FederatedExecutionAudit:
+    """Public nonce history from one retired server execution."""
+
+    execution_nonce: str
+    attempt_counter: int
+    consumed_round_nonces: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        _require_id("execution_nonce", self.execution_nonce)
+        _require_nonnegative_int(
+            "attempt_counter",
+            self.attempt_counter,
+        )
+        consumed = tuple(self.consumed_round_nonces)
+        if len(set(consumed)) != len(consumed):
+            raise ValueError("execution audit reuses a round nonce")
+        expected = tuple(
+            f"{self.execution_nonce}:{attempt:016x}"
+            for attempt in range(1, self.attempt_counter + 1)
+        )
+        if consumed != expected:
+            raise ValueError(
+                "execution audit does not match its attempt counter"
+            )
+        object.__setattr__(
+            self,
+            "consumed_round_nonces",
+            consumed,
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FederatedServerCheckpoint:
+    """Serializable numeric state from a quiescent federated server."""
+
+    schema_version: int
+    config: FederatedConfig
+    global_shared_state: dict[str, torch.Tensor] = field(repr=False)
+    current_round_id: int
+    model_version: int
+    last_committed_round_nonce: str
+    execution_audits: tuple[FederatedExecutionAudit, ...]
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.schema_version) is not int
+            or self.schema_version
+            != _QUIESCENT_CHECKPOINT_SCHEMA_VERSION
+        ):
+            raise ValueError(
+                "unsupported federated server checkpoint schema"
+            )
+        if not isinstance(self.config, FederatedConfig):
+            raise TypeError(
+                "federated server checkpoint config is invalid"
+            )
+        self.config.validate()
+        _require_nonnegative_int(
+            "current_round_id",
+            self.current_round_id,
+        )
+        _require_nonnegative_int(
+            "model_version",
+            self.model_version,
+        )
+        if self.model_version > self.current_round_id:
+            raise ValueError(
+                "federated checkpoint model version exceeds round"
+            )
+        _require_id(
+            "last_committed_round_nonce",
+            self.last_committed_round_nonce,
+        )
+        object.__setattr__(
+            self,
+            "global_shared_state",
+            _checkpoint_tensor_state(self.global_shared_state),
+        )
+        audits = tuple(self.execution_audits)
+        if any(
+            not isinstance(audit, FederatedExecutionAudit)
+            for audit in audits
+        ):
+            raise TypeError(
+                "federated execution audit has an invalid type"
+            )
+        execution_nonces = tuple(
+            audit.execution_nonce for audit in audits
+        )
+        if len(set(execution_nonces)) != len(execution_nonces):
+            raise ValueError(
+                "federated checkpoint reuses an execution nonce"
+            )
+        consumed = tuple(
+            nonce
+            for audit in audits
+            for nonce in audit.consumed_round_nonces
+        )
+        if len(set(consumed)) != len(consumed):
+            raise ValueError(
+                "federated checkpoint reuses a consumed round nonce"
+            )
+        if (
+            self.current_round_id > 0
+            and self.last_committed_round_nonce not in consumed
+        ):
+            raise ValueError(
+                "last committed nonce is absent from execution audit"
+            )
+        object.__setattr__(self, "execution_audits", audits)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FederatedClientCheckpoint:
+    """Serializable personalized client state at an episode boundary."""
+
+    schema_version: int
+    config: FederatedConfig
+    platform_id: str
+    behavior_network_state: dict[str, torch.Tensor] = field(
+        repr=False
+    )
+    optimizer_state: dict[str, object] = field(repr=False)
+    active_round_id: int
+    active_model_version: int
+    pending_network_state: dict[str, torch.Tensor] | None = field(
+        repr=False
+    )
+    pending_round_id: int | None
+    pending_model_version: int | None
+    global_round_id: int
+    global_model_version: int
+    global_round_nonce: str
+    global_shared_state: dict[str, torch.Tensor] = field(repr=False)
+    retired_round_authorization_public_key: bytes = field(repr=False)
+    consumed_round_nonces: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.schema_version) is not int
+            or self.schema_version
+            != _QUIESCENT_CHECKPOINT_SCHEMA_VERSION
+        ):
+            raise ValueError(
+                "unsupported federated client checkpoint schema"
+            )
+        if not isinstance(self.config, FederatedConfig):
+            raise TypeError(
+                "federated client checkpoint config is invalid"
+            )
+        self.config.validate()
+        _require_id("platform_id", self.platform_id)
+        if self.platform_id not in self.config.participant_platform_ids:
+            raise ValueError(
+                "checkpoint client is not a configured participant"
+            )
+        for name in (
+            "active_round_id",
+            "active_model_version",
+            "global_round_id",
+            "global_model_version",
+        ):
+            _require_nonnegative_int(name, getattr(self, name))
+        if (
+            self.active_round_id > self.global_round_id
+            or self.active_model_version > self.global_model_version
+        ):
+            raise ValueError(
+                "client behavior version exceeds its global reference"
+            )
+        _require_id("global_round_nonce", self.global_round_nonce)
+        _require_fixed_bytes(
+            "retired_round_authorization_public_key",
+            self.retired_round_authorization_public_key,
+            size=_ED25519_PUBLIC_KEY_BYTES,
+        )
+        object.__setattr__(
+            self,
+            "retired_round_authorization_public_key",
+            bytes(self.retired_round_authorization_public_key),
+        )
+        object.__setattr__(
+            self,
+            "behavior_network_state",
+            _checkpoint_tensor_state(self.behavior_network_state),
+        )
+        object.__setattr__(
+            self,
+            "global_shared_state",
+            _checkpoint_tensor_state(self.global_shared_state),
+        )
+        object.__setattr__(
+            self,
+            "optimizer_state",
+            deepcopy(dict(self.optimizer_state)),
+        )
+        pending_values = (
+            self.pending_network_state,
+            self.pending_round_id,
+            self.pending_model_version,
+        )
+        if all(value is None for value in pending_values):
+            if (
+                self.active_round_id != self.global_round_id
+                or self.active_model_version
+                != self.global_model_version
+            ):
+                raise ValueError(
+                    "client without pending state lags global reference"
+                )
+        elif any(value is None for value in pending_values):
+            raise ValueError(
+                "pending client checkpoint state is incomplete"
+            )
+        else:
+            assert self.pending_network_state is not None
+            assert self.pending_round_id is not None
+            assert self.pending_model_version is not None
+            if (
+                self.pending_round_id != self.global_round_id
+                or self.pending_model_version
+                != self.global_model_version
+            ):
+                raise ValueError(
+                    "pending client version differs from global reference"
+                )
+            object.__setattr__(
+                self,
+                "pending_network_state",
+                _checkpoint_tensor_state(
+                    self.pending_network_state
+                ),
+            )
+        consumed = tuple(self.consumed_round_nonces)
+        if (
+            not consumed
+            or len(set(consumed)) != len(consumed)
+            or any(
+                not isinstance(nonce, str) or not nonce
+                for nonce in consumed
+            )
+        ):
+            raise ValueError(
+                "client consumed nonce audit is invalid"
+            )
+        if self.global_round_nonce not in consumed:
+            raise ValueError(
+                "global reference nonce is absent from client audit"
+            )
+        object.__setattr__(
+            self,
+            "consumed_round_nonces",
+            consumed,
+        )
+
+
 class CrossValueNetwork(nn.Module):
     """Shared latent encoder with a platform-private outcome head."""
 
@@ -577,8 +835,13 @@ class FederatedServer:
                 format=serialization.PublicFormat.Raw,
             )
         )
+        self._retired_execution_audits: tuple[
+            FederatedExecutionAudit,
+            ...,
+        ] = ()
         self._execution_nonce = secrets.token_hex(32)
         self._attempt_counter = 0
+        self._consumed_round_nonces: list[str] = []
         self._current_round_id = 0
         self._last_committed_round_nonce = "initial"
         self._model_version = 0
@@ -610,6 +873,81 @@ class FederatedServer:
             model_updated=False,
             shared_state=self._global_shared_state,
         )
+
+    def quiescent_checkpoint_state(
+        self,
+    ) -> FederatedServerCheckpoint:
+        """Copy numeric state without serializing runtime capabilities."""
+        if (
+            self._active_round is not None
+            or self._active_upload_token is not None
+            or self._authorized_sample_counts is not None
+        ):
+            raise RuntimeError(
+                "cannot checkpoint an active federated round"
+            )
+        current_audit = FederatedExecutionAudit(
+            execution_nonce=self._execution_nonce,
+            attempt_counter=self._attempt_counter,
+            consumed_round_nonces=tuple(
+                self._consumed_round_nonces
+            ),
+        )
+        return FederatedServerCheckpoint(
+            schema_version=_QUIESCENT_CHECKPOINT_SCHEMA_VERSION,
+            config=self._config,
+            global_shared_state=_checkpoint_tensor_state(
+                self._global_shared_state
+            ),
+            current_round_id=self._current_round_id,
+            model_version=self._model_version,
+            last_committed_round_nonce=(
+                self._last_committed_round_nonce
+            ),
+            execution_audits=(
+                *self._retired_execution_audits,
+                current_audit,
+            ),
+        )
+
+    @classmethod
+    def resume_from_quiescent_checkpoint(
+        cls,
+        *,
+        config: FederatedConfig,
+        initialization_seed: int,
+        checkpoint: FederatedServerCheckpoint,
+    ) -> FederatedServer:
+        """Restore numeric state into a fresh server security epoch."""
+        if type(checkpoint) is not FederatedServerCheckpoint:
+            raise TypeError(
+                "checkpoint must be FederatedServerCheckpoint"
+            )
+        if checkpoint.config != config:
+            raise ValueError(
+                "federated server checkpoint config differs"
+            )
+        resumed = cls(
+            config=config,
+            initialization_seed=initialization_seed,
+        )
+        _validate_tensor_schema(
+            checkpoint.global_shared_state,
+            resumed._global_shared_state,
+            context="federated server checkpoint",
+        )
+        resumed._global_shared_state = FrozenTensorMap(
+            checkpoint.global_shared_state
+        )
+        resumed._current_round_id = checkpoint.current_round_id
+        resumed._model_version = checkpoint.model_version
+        resumed._last_committed_round_nonce = (
+            checkpoint.last_committed_round_nonce
+        )
+        resumed._retired_execution_audits = tuple(
+            checkpoint.execution_audits
+        )
+        return resumed
 
     def begin_round(self) -> FederatedRoundSpec | None:
         if not self._config.enabled:
@@ -656,6 +994,7 @@ class FederatedServer:
         )
         self._active_round = spec
         self._active_upload_token = upload_token
+        self._consumed_round_nonces.append(round_nonce)
         return spec
 
     def authorize_upload(
@@ -1139,6 +1478,186 @@ class FederatedClient:
     def pending_model_version(self) -> int | None:
         return self._pending_model_version
 
+    def quiescent_checkpoint_state(
+        self,
+    ) -> FederatedClientCheckpoint:
+        """Copy personalized numeric state outside a federated attempt."""
+        if (
+            self._active_spec is not None
+            or self._working_network is not None
+            or self._pretraining_personalized_state is not None
+            or self._base_global_state is not None
+            or self._pre_round_optimizer_state is not None
+        ):
+            raise RuntimeError(
+                "cannot checkpoint an active federated round"
+            )
+        pending_state = (
+            None
+            if self._pending_network is None
+            else _checkpoint_tensor_state(
+                self._pending_network.state_dict()
+            )
+        )
+        return FederatedClientCheckpoint(
+            schema_version=_QUIESCENT_CHECKPOINT_SCHEMA_VERSION,
+            config=self._config,
+            platform_id=self.platform_id,
+            behavior_network_state=_checkpoint_tensor_state(
+                self._behavior_network.state_dict()
+            ),
+            optimizer_state=deepcopy(self._optimizer.state_dict()),
+            active_round_id=self._active_round_id,
+            active_model_version=self._active_model_version,
+            pending_network_state=pending_state,
+            pending_round_id=self._pending_round_id,
+            pending_model_version=self._pending_model_version,
+            global_round_id=self._global_reference.round_id,
+            global_model_version=self._global_reference.model_version,
+            global_round_nonce=self._global_reference.round_nonce,
+            global_shared_state=_checkpoint_tensor_state(
+                self._global_reference.shared_state
+            ),
+            retired_round_authorization_public_key=(
+                self._round_authorization_public_key
+            ),
+            consumed_round_nonces=tuple(
+                sorted(self._consumed_round_nonces)
+            ),
+        )
+
+    @classmethod
+    def resume_from_quiescent_checkpoint(
+        cls,
+        *,
+        config: FederatedConfig,
+        initial_broadcast: FederatedBroadcast,
+        initialization_seed: int,
+        checkpoint: FederatedClientCheckpoint,
+        pairwise_key_provider: PairwiseKeyProvider | None = None,
+        device: str | torch.device = "cpu",
+    ) -> FederatedClient:
+        """Load client numerics while binding a fresh server verifier."""
+        if type(checkpoint) is not FederatedClientCheckpoint:
+            raise TypeError(
+                "checkpoint must be FederatedClientCheckpoint"
+            )
+        if checkpoint.config != config:
+            raise ValueError(
+                "federated client checkpoint config differs"
+            )
+        if type(initial_broadcast) is not FederatedBroadcast:
+            raise TypeError(
+                "initial_broadcast must be a FederatedBroadcast"
+            )
+        _validate_broadcast_boundary(initial_broadcast)
+        if (
+            initial_broadcast.model_updated
+            or initial_broadcast.total_sample_count != 0
+            or initial_broadcast.base_model_version
+            != initial_broadcast.model_version
+        ):
+            raise ValueError(
+                "client resume requires a quiescent server snapshot"
+            )
+        if (
+            initial_broadcast.round_id
+            != checkpoint.global_round_id
+            or initial_broadcast.model_version
+            != checkpoint.global_model_version
+            or initial_broadcast.round_nonce
+            != checkpoint.global_round_nonce
+        ):
+            raise ValueError(
+                "resumed server snapshot differs from client checkpoint"
+            )
+        if (
+            initial_broadcast.round_authorization_public_key
+            == checkpoint.retired_round_authorization_public_key
+        ):
+            raise ValueError(
+                "client resume requires a fresh server verifier"
+            )
+        _validate_tensor_schema(
+            checkpoint.global_shared_state,
+            initial_broadcast.shared_state,
+            context="resumed server snapshot",
+        )
+        if any(
+            not torch.equal(
+                checkpoint.global_shared_state[name],
+                initial_broadcast.shared_state[name],
+            )
+            for name in checkpoint.global_shared_state
+        ):
+            raise ValueError(
+                "resumed server model differs from client checkpoint"
+            )
+
+        resumed = cls(
+            platform_id=checkpoint.platform_id,
+            config=config,
+            initial_broadcast=initial_broadcast,
+            initialization_seed=initialization_seed,
+            pairwise_key_provider=pairwise_key_provider,
+            device=device,
+        )
+        _load_network_checkpoint(
+            resumed._behavior_network,
+            checkpoint.behavior_network_state,
+            context="client behavior checkpoint",
+        )
+        if checkpoint.pending_network_state is None:
+            resumed._pending_network = None
+        else:
+            pending = _initialized_network(
+                config=config,
+                seed=initialization_seed,
+                device=resumed._device,
+            )
+            _load_network_checkpoint(
+                pending,
+                checkpoint.pending_network_state,
+                context="client pending checkpoint",
+            )
+            resumed._pending_network = pending
+        resumed._active_round_id = checkpoint.active_round_id
+        resumed._active_model_version = (
+            checkpoint.active_model_version
+        )
+        resumed._pending_round_id = checkpoint.pending_round_id
+        resumed._pending_model_version = (
+            checkpoint.pending_model_version
+        )
+        optimizer_network = (
+            resumed._pending_network
+            if resumed._pending_network is not None
+            else resumed._behavior_network
+        )
+        resumed._optimizer = resumed._new_optimizer(optimizer_network)
+        resumed._optimizer.load_state_dict(
+            deepcopy(checkpoint.optimizer_state)
+        )
+        _validate_optimizer_finite(resumed._optimizer)
+        resumed._global_reference = _clone_broadcast(
+            initial_broadcast
+        )
+        resumed._round_authorization_public_key = bytes(
+            initial_broadcast.round_authorization_public_key
+        )
+        resumed._round_verification_key = (
+            Ed25519PublicKey.from_public_bytes(
+                resumed._round_authorization_public_key
+            )
+        )
+        resumed._consumed_round_nonces = set(
+            checkpoint.consumed_round_nonces
+        )
+        resumed._consumed_round_nonces.add(
+            initial_broadcast.round_nonce
+        )
+        return resumed
+
     def prepare_round(self, spec: FederatedRoundSpec) -> None:
         if not self._config.enabled:
             raise RuntimeError("federation is disabled")
@@ -1300,12 +1819,8 @@ class FederatedClient:
         return stats
 
     def declare_readiness(self) -> FederatedContributionReadiness:
-        """Expose only round metadata and sample count for upload preflight."""
+        """Expose only round metadata and sample count for a trainer barrier."""
         spec, _ = self._require_open_round()
-        if not self._config.secure_aggregation_enabled:
-            raise RuntimeError(
-                "secure readiness is unavailable in cleartext mode"
-            )
         if not self._round_trained:
             raise RuntimeError("client must finish local training first")
         if self._update_built:
@@ -1737,6 +2252,34 @@ def _initialized_network(
         torch.manual_seed(seed)
         network = CrossValueNetwork(config)
     return network.to(device)
+
+
+def _checkpoint_tensor_state(
+    state: Mapping[str, torch.Tensor],
+) -> dict[str, torch.Tensor]:
+    """Return a finite, CPU-only tensor state safe for serialization."""
+    frozen = FrozenTensorMap(state)
+    return {name: frozen[name] for name in frozen}
+
+
+def _load_network_checkpoint(
+    network: CrossValueNetwork,
+    state: Mapping[str, torch.Tensor],
+    *,
+    context: str,
+) -> None:
+    expected = network.state_dict()
+    _validate_tensor_schema(state, expected, context=context)
+    network.load_state_dict(
+        {
+            name: state[name].to(
+                device=next(network.parameters()).device
+            )
+            for name in expected
+        },
+        strict=True,
+    )
+    _validate_network_finite(network)
 
 
 def _initialized_shared_state(

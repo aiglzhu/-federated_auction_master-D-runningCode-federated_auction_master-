@@ -1521,3 +1521,231 @@ def test_masked_server_schema_and_runtime_objects_expose_no_keys() -> None:
         for name in ("pairwise_key_provider", "_pairwise_key_provider")
     )
     assert "test-secret" not in repr(providers["P1"])
+
+
+def test_resume_from_preupload_checkpoint_never_reuses_exposed_mask_nonce() -> None:
+    config = _config(secure_aggregation_enabled=True)
+    providers = _pairwise_providers(config.participant_platform_ids)
+    server, clients = _federation(secure_aggregation_enabled=True)
+    old_initial = server.snapshot()
+    server_checkpoint = server.quiescent_checkpoint_state()
+    client_checkpoints = {
+        platform_id: client.quiescent_checkpoint_state()
+        for platform_id, client in clients.items()
+    }
+
+    exposed_spec = server.begin_round()
+    assert exposed_spec is not None
+    for platform_id, client in clients.items():
+        client.prepare_round(exposed_spec)
+        client.train_local((_sample(platform_id),))
+    authorization = _authorize_secure_uploads(server, clients)
+    exposed_updates = tuple(
+        client.build_update(authorization)
+        for client in clients.values()
+    )
+    assert all(
+        isinstance(update, MaskedFederatedClientUpdate)
+        for update in exposed_updates
+    )
+
+    resumed_server = FederatedServer.resume_from_quiescent_checkpoint(
+        config=config,
+        initialization_seed=101,
+        checkpoint=server_checkpoint,
+    )
+    resumed_initial = resumed_server.snapshot()
+    assert resumed_initial.round_authorization_public_key != (
+        old_initial.round_authorization_public_key
+    )
+    resumed_clients = {
+        platform_id: FederatedClient.resume_from_quiescent_checkpoint(
+            config=config,
+            initial_broadcast=resumed_initial,
+            initialization_seed=200 + index,
+            pairwise_key_provider=providers[platform_id],
+            checkpoint=client_checkpoints[platform_id],
+        )
+        for index, platform_id in enumerate(
+            config.participant_platform_ids
+        )
+    }
+
+    retried_spec = resumed_server.begin_round()
+    assert retried_spec is not None
+    assert retried_spec.round_id == exposed_spec.round_id
+    assert retried_spec.base_model_version == (
+        exposed_spec.base_model_version
+    )
+    assert retried_spec.round_nonce != exposed_spec.round_nonce
+    for client in resumed_clients.values():
+        client.prepare_round(retried_spec)
+
+
+def test_quiescent_checkpoint_rejects_an_active_federated_round() -> None:
+    server, clients = _federation(secure_aggregation_enabled=True)
+    round_spec = server.begin_round()
+    assert round_spec is not None
+    for platform_id, client in clients.items():
+        client.prepare_round(round_spec)
+        client.train_local((_sample(platform_id),))
+
+    with pytest.raises(RuntimeError, match="active federated round"):
+        server.quiescent_checkpoint_state()
+    for client in clients.values():
+        with pytest.raises(
+            RuntimeError,
+            match="active federated round",
+        ):
+            client.quiescent_checkpoint_state()
+    _authorize_secure_uploads(server, clients)
+    with pytest.raises(RuntimeError, match="active federated round"):
+        server.quiescent_checkpoint_state()
+
+
+def test_server_resume_preserves_model_but_rotates_runtime_security() -> None:
+    server, clients = _federation()
+    old_public_key = (
+        server.snapshot().round_authorization_public_key
+    )
+    round_spec = server.begin_round()
+    assert round_spec is not None
+    for platform_id, client in clients.items():
+        client.prepare_round(round_spec)
+        client.train_local((_sample(platform_id),))
+    updates = tuple(
+        client.build_update() for client in clients.values()
+    )
+    broadcast = server.aggregate(updates)
+    for client in clients.values():
+        client.accept_broadcast(broadcast)
+    old_global_state = _clone_state(broadcast.shared_state)
+
+    checkpoint = server.quiescent_checkpoint_state()
+    checkpoint = pickle.loads(pickle.dumps(checkpoint))
+    resumed = FederatedServer.resume_from_quiescent_checkpoint(
+        config=_config(),
+        initialization_seed=999,
+        checkpoint=checkpoint,
+    )
+    resumed_snapshot = resumed.snapshot()
+
+    assert resumed.current_round_id == server.current_round_id
+    assert resumed.model_version == server.model_version
+    _assert_state_equal(
+        resumed_snapshot.shared_state,
+        old_global_state,
+    )
+    assert (
+        resumed_snapshot.round_authorization_public_key
+        != old_public_key
+    )
+    next_spec = resumed.begin_round()
+    assert next_spec is not None
+    assert all(
+        not next_spec.round_nonce.startswith(
+            f"{audit.execution_nonce}:"
+        )
+        for audit in checkpoint.execution_audits
+    )
+    assert {
+        round_spec.round_nonce,
+    }.issubset(
+        {
+            nonce
+            for audit in checkpoint.execution_audits
+            for nonce in audit.consumed_round_nonces
+        }
+    )
+
+
+def test_client_resume_preserves_personalized_pending_and_optimizer_state() -> None:
+    server, clients = _federation()
+    round_spec = server.begin_round()
+    assert round_spec is not None
+    for platform_id, client in clients.items():
+        client.prepare_round(round_spec)
+        client.train_local((_sample(platform_id),))
+    broadcast = server.aggregate(
+        tuple(
+            client.build_update() for client in clients.values()
+        )
+    )
+    for client in clients.values():
+        client.accept_broadcast(broadcast)
+        assert client.has_pending_activation
+
+    server_checkpoint = server.quiescent_checkpoint_state()
+    client_checkpoints = {
+        platform_id: pickle.loads(
+            pickle.dumps(client.quiescent_checkpoint_state())
+        )
+        for platform_id, client in clients.items()
+    }
+    resumed_server = FederatedServer.resume_from_quiescent_checkpoint(
+        config=_config(),
+        initialization_seed=101,
+        checkpoint=server_checkpoint,
+    )
+    resumed_clients = {
+        platform_id: FederatedClient.resume_from_quiescent_checkpoint(
+            config=_config(),
+            initial_broadcast=resumed_server.snapshot(),
+            initialization_seed=201 + index,
+            checkpoint=client_checkpoints[platform_id],
+        )
+        for index, platform_id in enumerate(clients)
+    }
+
+    for platform_id, resumed_client in resumed_clients.items():
+        checkpoint = client_checkpoints[platform_id]
+        assert resumed_client.has_pending_activation
+        assert (
+            resumed_client.active_round_id
+            == checkpoint.active_round_id
+        )
+        assert (
+            resumed_client.active_model_version
+            == checkpoint.active_model_version
+        )
+        assert set(checkpoint.consumed_round_nonces).issubset(
+            set(
+                resumed_client.quiescent_checkpoint_state()
+                .consumed_round_nonces
+            )
+        )
+        resumed_client.activate_pending()
+        assert checkpoint.pending_network_state is not None
+        _assert_state_equal(
+            resumed_client.behavior_network.state_dict(),
+            checkpoint.pending_network_state,
+        )
+        _assert_nested_equal(
+            resumed_client.optimizer.state_dict(),
+            checkpoint.optimizer_state,
+        )
+
+    next_spec = resumed_server.begin_round()
+    assert next_spec is not None
+    for client in resumed_clients.values():
+        client.prepare_round(next_spec)
+
+
+def _assert_nested_equal(left: object, right: object) -> None:
+    if isinstance(left, torch.Tensor):
+        assert isinstance(right, torch.Tensor)
+        assert torch.equal(left, right)
+        return
+    if isinstance(left, dict):
+        assert isinstance(right, dict)
+        assert left.keys() == right.keys()
+        for key in left:
+            _assert_nested_equal(left[key], right[key])
+        return
+    if isinstance(left, (tuple, list)):
+        assert isinstance(right, type(left))
+        assert len(left) == len(right)
+        for left_item, right_item in zip(left, right, strict=True):
+            _assert_nested_equal(left_item, right_item)
+        return
+    assert left == right

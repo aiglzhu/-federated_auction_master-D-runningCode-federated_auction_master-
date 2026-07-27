@@ -33,7 +33,7 @@ from env.Domain import (
     VehicleStatus,
     VerifiedSealedIntent,
 )
-from env.Environment import Environment
+from env.Environment import Environment, EnvironmentCheckpoint
 from env.utils.GraphUtils import RoadNetwork, StationIndex
 from env.utils.TaskUtils import PlatformTaskDataset
 from flta.Auction import ServingQualityLedger
@@ -883,3 +883,63 @@ def test_station_arrival_precedes_same_boundary_dropoff_release(
     assert vehicle.load_count == 0
     assert vehicle.route_stops == ()
     assert east_queue.queued_dropoff_count == 1
+
+
+def test_environment_checkpoint_requires_an_episode_boundary(
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+) -> None:
+    environment, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        end_time_s=20,
+    )
+    initial = environment.quiescent_checkpoint_state()
+    assert isinstance(initial, EnvironmentCheckpoint)
+    assert initial.episode_counter == 0
+
+    environment.reset(seed=3)
+    with pytest.raises(RuntimeError, match="episode boundary"):
+        environment.quiescent_checkpoint_state()
+
+    terminal = environment.step(_actions(environment, p1=()))
+    assert terminal.done
+    assert environment.quiescent_checkpoint_state().episode_counter == 1
+
+
+def test_environment_checkpoint_restores_next_episode_identity_and_state(
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+) -> None:
+    original, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        end_time_s=20,
+    )
+    original.reset(seed=5)
+    terminal = original.step(_actions(original, p1=()))
+    assert terminal.done
+    checkpoint = original.quiescent_checkpoint_state()
+
+    restored, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        end_time_s=20,
+    )
+    restored.load_quiescent_checkpoint_state(checkpoint)
+
+    expected = original.reset(seed=9)
+    actual = restored.reset(seed=9)
+    assert actual == expected
+    assert restored.current_frame == original.current_frame
+    assert restored.current_time_s == original.current_time_s
+    assert restored.clock_advance_count == original.clock_advance_count
+
+    mismatched = replace(checkpoint, environment_id="other-environment")
+    fresh, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        end_time_s=20,
+    )
+    with pytest.raises(ValueError, match="identity or configuration"):
+        fresh.load_quiescent_checkpoint_state(mismatched)

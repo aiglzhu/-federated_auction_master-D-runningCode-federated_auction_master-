@@ -144,6 +144,13 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
         ),
         replace(
             ExperimentConfig(),
+            ddqn=replace(
+                ExperimentConfig().ddqn,
+                release_history_window_size=0,
+            ),
+        ),
+        replace(
+            ExperimentConfig(),
             graph=GraphConfig(  # type: ignore[arg-type]
                 shortest_path_source_cache_size=float("nan")
             ),
@@ -254,7 +261,7 @@ def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
 
     assert restored == config
     assert restored.greedy == config.greedy
-    assert snapshot["schema_version"] == 5
+    assert snapshot["schema_version"] == 6
     assert restored.flta_mode is FLTAMode.PRIVATE_DP_FL_MASKED
     assert isinstance(restored.paths.dataset_root, Path)
     assert isinstance(restored.ddqn.hidden_dims, tuple)

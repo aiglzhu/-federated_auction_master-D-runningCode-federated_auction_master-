@@ -387,6 +387,23 @@ class ParcelTransitionAssembler:
         next_state: EncodedDecisionState,
         adjustment: BoundaryTransitionAdjustment | None = None,
     ) -> DDQNTransition:
+        transition = self.preview_resolve(
+            outcome=outcome,
+            next_state=next_state,
+            adjustment=adjustment,
+        )
+        self.commit_resolutions((outcome.parcel_id,))
+        return transition
+
+    def preview_resolve(
+        self,
+        *,
+        outcome: DecisionOutcome,
+        next_state: EncodedDecisionState,
+        adjustment: BoundaryTransitionAdjustment | None = None,
+    ) -> DDQNTransition:
+        """Build one transition without consuming its pending decision."""
+
         try:
             pending = self._pending_by_parcel_id[outcome.parcel_id]
         except KeyError as error:
@@ -447,8 +464,28 @@ class ParcelTransitionAssembler:
                 pending.state.behavior_federated_model_version
             ),
         )
-        del self._pending_by_parcel_id[pending.parcel_id]
         return transition
+
+    def commit_resolutions(
+        self,
+        parcel_ids: tuple[str, ...],
+    ) -> None:
+        """Atomically consume a previously previewed parcel set."""
+
+        copied = tuple(parcel_ids)
+        if len(set(copied)) != len(copied):
+            raise ValueError("resolution commit contains a duplicate parcel")
+        missing = tuple(
+            parcel_id
+            for parcel_id in copied
+            if parcel_id not in self._pending_by_parcel_id
+        )
+        if missing:
+            raise ValueError(
+                f"resolution commit has no pending decision: {missing!r}"
+            )
+        for parcel_id in copied:
+            del self._pending_by_parcel_id[parcel_id]
 
 
 class PrivateDDQNAgent:
@@ -640,6 +677,14 @@ class PrivateDDQNAgent:
         return ParcelAction(selected)
 
     def remember(self, transition: DDQNTransition) -> None:
+        self.validate_transition(transition)
+        self._replay.append(transition)
+
+    def validate_transition(self, transition: DDQNTransition) -> None:
+        """Validate replay admission without changing agent state."""
+
+        if not isinstance(transition, DDQNTransition):
+            raise TypeError("transition must be a DDQNTransition")
         if transition.platform_id != self.platform_id:
             raise ValueError("transition belongs to another platform")
         if (
@@ -663,7 +708,18 @@ class PrivateDDQNAgent:
                 transition.next_federated_embedding
             ),
         )
-        self._replay.append(transition)
+
+    def remember_batch(
+        self,
+        transitions: tuple[DDQNTransition, ...],
+    ) -> None:
+        """Validate the complete batch before performing O(1) ring writes."""
+
+        copied = tuple(transitions)
+        for transition in copied:
+            self.validate_transition(transition)
+        for transition in copied:
+            self._replay.append(transition)
 
     def activate_federated_version(
         self,
@@ -853,6 +909,11 @@ class PrivateDDQNAgent:
             map_location=self._device,
             weights_only=False,
         )
+        self.load_checkpoint_state(state)
+
+    def load_checkpoint_state(self, state: Mapping[str, Any]) -> None:
+        """Restore an already-loaded private checkpoint mapping."""
+
         if (
             state.get("platform_id") != self.platform_id
             or state.get("config") != asdict(self._config)

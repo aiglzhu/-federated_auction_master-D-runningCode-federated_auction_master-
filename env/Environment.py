@@ -11,7 +11,7 @@ canonical state only after the complete working-copy step succeeds.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from hashlib import blake2b
 import heapq
 from math import ceil, fsum, isfinite
@@ -96,6 +96,7 @@ from env.utils.TaskUtils import (
 
 
 _TIME_TOLERANCE_S = 1e-9
+_ENVIRONMENT_CHECKPOINT_SCHEMA_VERSION = 1
 _LEDGER_FIELDS = (
     "local_utility_amount",
     "origin_cross_utility_amount",
@@ -105,6 +106,49 @@ _LEDGER_FIELDS = (
     "conflict_penalty_amount",
     "terminal_unserved_penalty_amount",
 )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EnvironmentCheckpoint:
+    """Minimal state needed to reproduce the next episode reset."""
+
+    schema_version: int
+    environment_id: str
+    config_fingerprint: str
+    episode_counter: int
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.schema_version) is not int
+            or self.schema_version
+            != _ENVIRONMENT_CHECKPOINT_SCHEMA_VERSION
+        ):
+            raise ValueError(
+                "unsupported environment checkpoint schema"
+            )
+        if not isinstance(self.environment_id, str) or not self.environment_id:
+            raise ValueError(
+                "environment checkpoint ID must be non-empty"
+            )
+        if (
+            not isinstance(self.config_fingerprint, str)
+            or len(self.config_fingerprint) != 64
+            or any(
+                character not in "0123456789abcdef"
+                for character in self.config_fingerprint
+            )
+        ):
+            raise ValueError(
+                "environment checkpoint fingerprint is invalid"
+            )
+        if (
+            not isinstance(self.episode_counter, int)
+            or isinstance(self.episode_counter, bool)
+            or self.episode_counter < 0
+        ):
+            raise ValueError(
+                "environment episode counter must be non-negative"
+            )
 
 
 class PlatformEnvironment:
@@ -726,6 +770,42 @@ class Environment:
     def observe(self) -> Mapping[str, PlatformObservation]:
         """Return the already-frozen frame; never release tasks on read."""
         return self.current_observations
+
+    def quiescent_checkpoint_state(self) -> EnvironmentCheckpoint:
+        """Checkpoint only where the next operation may be ``reset``."""
+        if self._world is not None and not self._done:
+            raise RuntimeError(
+                "environment checkpoint requires an episode boundary"
+            )
+        return EnvironmentCheckpoint(
+            schema_version=_ENVIRONMENT_CHECKPOINT_SCHEMA_VERSION,
+            environment_id=self._environment_id,
+            config_fingerprint=self._config.snapshot_fingerprint(),
+            episode_counter=self._episode_counter,
+        )
+
+    def load_quiescent_checkpoint_state(
+        self,
+        checkpoint: EnvironmentCheckpoint,
+    ) -> None:
+        """Restore the episode sequence on a fresh environment instance."""
+        if type(checkpoint) is not EnvironmentCheckpoint:
+            raise TypeError(
+                "checkpoint must be EnvironmentCheckpoint"
+            )
+        if self._world is not None:
+            raise RuntimeError(
+                "environment checkpoint must load before the first reset"
+            )
+        if (
+            checkpoint.environment_id != self._environment_id
+            or checkpoint.config_fingerprint
+            != self._config.snapshot_fingerprint()
+        ):
+            raise ValueError(
+                "environment checkpoint identity or configuration differs"
+            )
+        self._episode_counter = checkpoint.episode_counter
 
     def reset(
         self,

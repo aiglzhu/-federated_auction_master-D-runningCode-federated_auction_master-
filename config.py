@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-CONFIG_SCHEMA_VERSION = 5
+CONFIG_SCHEMA_VERSION = 6
 
 
 class SeedDomain(str, Enum):
@@ -478,6 +478,8 @@ class DDQNConfig:
 
     local_feature_dim: int = 32
     release_history_dim: int = 8
+    # Number of this platform's own RELEASE outcomes retained in H_i.
+    release_history_window_size: int = 100
     federated_embedding_dim: int = 16
     hidden_dims: tuple[int, ...] = (64, 64)
     gamma: float = 0.95
@@ -496,6 +498,10 @@ class DDQNConfig:
         for name, value in (
             ("local_feature_dim", self.local_feature_dim),
             ("release_history_dim", self.release_history_dim),
+            (
+                "release_history_window_size",
+                self.release_history_window_size,
+            ),
             ("federated_embedding_dim", self.federated_embedding_dim),
             ("batch_size", self.batch_size),
             ("replay_capacity", self.replay_capacity),

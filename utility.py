@@ -311,6 +311,51 @@ def normalize_decision_reward(
     return raw_reward_amount / normalization_scale
 
 
+def normalize_elapsed_delay(
+    *,
+    arrival_time_s: int,
+    observation_time_s: int,
+    normalization_window_s: int,
+) -> float:
+    """Normalize an origin-visible wait duration for a RELEASE target.
+
+    The non-negative projection makes the formula safe for a frame that
+    precedes an arrival while keeping the configured time window as the sole
+    scale.
+    """
+
+    _require_nonnegative_int("arrival_time_s", arrival_time_s)
+    _require_nonnegative_int("observation_time_s", observation_time_s)
+    _require_positive_int(
+        "normalization_window_s",
+        normalization_window_s,
+    )
+    return max(0, observation_time_s - arrival_time_s) / (
+        normalization_window_s
+    )
+
+
+def release_policy_change(
+    *,
+    normalized_cross_return: float,
+    previous_normalized_cross_return: float,
+) -> float:
+    """Project-defined local auxiliary target for RELEASE value change."""
+
+    _require_finite(
+        "normalized_cross_return",
+        normalized_cross_return,
+    )
+    _require_finite(
+        "previous_normalized_cross_return",
+        previous_normalized_cross_return,
+    )
+    return (
+        normalized_cross_return
+        - previous_normalized_cross_return
+    )
+
+
 def decision_attributable_ledger_total(
     ledger_delta: PlatformLedgerDelta,
 ) -> float:
