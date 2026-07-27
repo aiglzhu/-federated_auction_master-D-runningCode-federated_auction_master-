@@ -863,6 +863,9 @@ class EVConfig: ...
 class RoutingConfig: ...
 
 @dataclass(frozen=True)
+class GreedyConfig: ...
+
+@dataclass(frozen=True)
 class SimulationConfig: ...
 
 @dataclass(frozen=True)
@@ -896,6 +899,7 @@ class ExperimentConfig:
     parcel: ParcelConfig
     ev: EVConfig
     routing: RoutingConfig
+    greedy: GreedyConfig
     simulation: SimulationConfig
     reward: RewardConfig
     auction: AuctionConfig
@@ -919,6 +923,7 @@ class ExperimentConfig:
 - step/start/end time；
 - pickup deadline 生成范围；
 - 图 cache 和 candidate 上限；
+- Greedy 的最小 local 净效用与 WAIT/RELEASE deadline-slack 阈值；
 - auction `f_b / mu / alpha / beta / serving-quality window / cold-start score`；
 - DP `epsilon_a / sensitivity / private RNG key reference / query nonce schema`；
 - LSH `hash_count / bucket_width / landmark_count / location_obfuscation_time_threshold_s`；

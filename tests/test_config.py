@@ -14,6 +14,7 @@ from config import (
     ExperimentConfig,
     FederatedConfig,
     GraphConfig,
+    GreedyConfig,
     ParcelConfig,
     PathConfig,
     PrivacyConfig,
@@ -92,6 +93,18 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
         replace(ExperimentConfig(), ev=EVConfig(vehicle_capacity=0)),
         replace(ExperimentConfig(), ev=EVConfig(dropoff_load_target=21)),
         replace(ExperimentConfig(), routing=RoutingConfig(candidate_ev_limit=0)),
+        replace(
+            ExperimentConfig(),
+            greedy=GreedyConfig(
+                min_local_net_utility_amount=float("nan")
+            ),
+        ),
+        replace(
+            ExperimentConfig(),
+            greedy=GreedyConfig(
+                release_deadline_slack_threshold_s=-1
+            ),
+        ),
         replace(ExperimentConfig(), simulation=SimulationConfig(platform_num=1)),
         replace(
             ExperimentConfig(),
@@ -227,6 +240,8 @@ def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
     serialized = json.dumps(snapshot, sort_keys=True)
 
     assert restored == config
+    assert restored.greedy == config.greedy
+    assert snapshot["schema_version"] == 2
     assert isinstance(restored.paths.dataset_root, Path)
     assert isinstance(restored.ddqn.hidden_dims, tuple)
     assert isinstance(restored.federated.participant_platform_ids, tuple)

@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-CONFIG_SCHEMA_VERSION = 1
+CONFIG_SCHEMA_VERSION = 2
 
 
 class SeedDomain(str, Enum):
@@ -296,6 +296,24 @@ class RoutingConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class GreedyConfig:
+    """Deterministic baseline decision thresholds."""
+
+    min_local_net_utility_amount: float = 0.0
+    release_deadline_slack_threshold_s: int = 300
+
+    def validate(self) -> None:
+        if not isfinite(float(self.min_local_net_utility_amount)):
+            raise ValueError(
+                "greedy.min_local_net_utility_amount must be finite"
+            )
+        _require_nonnegative(
+            "greedy.release_deadline_slack_threshold_s",
+            self.release_deadline_slack_threshold_s,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class SimulationConfig:
     """Shared physical time and number of private platforms."""
 
@@ -561,6 +579,7 @@ class ExperimentConfig:
     parcel: ParcelConfig = field(default_factory=ParcelConfig)
     ev: EVConfig = field(default_factory=EVConfig)
     routing: RoutingConfig = field(default_factory=RoutingConfig)
+    greedy: GreedyConfig = field(default_factory=GreedyConfig)
     simulation: SimulationConfig = field(default_factory=SimulationConfig)
     reward: RewardConfig = field(default_factory=RewardConfig)
     auction: AuctionConfig = field(default_factory=AuctionConfig)
@@ -589,6 +608,7 @@ class ExperimentConfig:
             self.parcel,
             self.ev,
             self.routing,
+            self.greedy,
             self.simulation,
             self.reward,
             self.auction,
@@ -756,6 +776,9 @@ class ExperimentConfig:
             ev=EVConfig(**_require_mapping(payload.pop("ev"), "ev")),
             routing=RoutingConfig(
                 **_require_mapping(payload.pop("routing"), "routing")
+            ),
+            greedy=GreedyConfig(
+                **_require_mapping(payload.pop("greedy"), "greedy")
             ),
             simulation=SimulationConfig(
                 **_require_mapping(payload.pop("simulation"), "simulation")
