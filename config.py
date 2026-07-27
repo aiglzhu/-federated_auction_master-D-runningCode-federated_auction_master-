@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-CONFIG_SCHEMA_VERSION = 4
+CONFIG_SCHEMA_VERSION = 5
 
 
 class SeedDomain(str, Enum):
@@ -41,6 +41,42 @@ class SeedDomain(str, Enum):
     FEDERATED_INIT = "federated-init"
     TRAIN_SHUFFLE = "train-shuffle"
     EVALUATION = "evaluation"
+
+
+class FLTAMode(str, Enum):
+    """Closed, reproducible FLTA ablation configurations."""
+
+    REGION_NON_DP_NO_FL = "region_non_dp_no_fl"
+    PRIVATE_DP_NO_FL = "private_dp_no_fl"
+    PRIVATE_DP_FL_CLEAR = "private_dp_fl_clear"
+    PRIVATE_DP_FL_MASKED = "private_dp_fl_masked"
+
+    @property
+    def federation_enabled(self) -> bool:
+        return self in {
+            FLTAMode.PRIVATE_DP_FL_CLEAR,
+            FLTAMode.PRIVATE_DP_FL_MASKED,
+        }
+
+    @property
+    def secure_aggregation_enabled(self) -> bool:
+        return self is FLTAMode.PRIVATE_DP_FL_MASKED
+
+    @property
+    def location_privacy_mode(self) -> str:
+        return (
+            "region_only"
+            if self is FLTAMode.REGION_NON_DP_NO_FL
+            else "obfuscated"
+        )
+
+    @property
+    def bid_privacy_mode(self) -> str:
+        return (
+            "identity"
+            if self is FLTAMode.REGION_NON_DP_NO_FL
+            else "dp"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -498,6 +534,7 @@ class FederatedConfig:
     shared_input_dim: int = 8
     shared_hidden_dims: tuple[int, ...] = (64,)
     shared_embedding_dim: int = 16
+    authorized_time_bucket_size_s: int = 300
     learning_rate: float = 1e-3
     fusion_beta: float = 1.0
     fusion_delta: float = 2.0
@@ -529,6 +566,10 @@ class FederatedConfig:
             raise ValueError("federated.shared_hidden_dims must be positive")
         _require_positive(
             "federated.shared_embedding_dim", self.shared_embedding_dim
+        )
+        _require_positive(
+            "federated.authorized_time_bucket_size_s",
+            self.authorized_time_bucket_size_s,
         )
         _require_positive("federated.learning_rate", self.learning_rate)
         _require_positive("federated.fusion_beta", self.fusion_beta)
@@ -615,6 +656,7 @@ class ExperimentConfig:
     """Root immutable configuration and stable seed/snapshot interface."""
 
     master_seed: int = 20260717
+    flta_mode: FLTAMode = FLTAMode.PRIVATE_DP_FL_MASKED
     paths: PathConfig = field(default_factory=PathConfig)
     graph: GraphConfig = field(default_factory=GraphConfig)
     regions: RegionConfig = field(default_factory=RegionConfig)
@@ -643,6 +685,8 @@ class ExperimentConfig:
     def validate(self) -> None:
         if not 0 <= self.master_seed < 2**63:
             raise ValueError("master_seed must fit an unsigned 63-bit integer")
+        if not isinstance(self.flta_mode, FLTAMode):
+            raise ValueError("flta_mode must be a FLTAMode")
         for section in (
             self.paths,
             self.graph,
@@ -710,6 +754,15 @@ class ExperimentConfig:
             != self.ddqn.federated_embedding_dim
         ):
             raise ValueError("federated and DDQN embedding dimensions must match")
+        if (
+            self.federated.enabled
+            != self.flta_mode.federation_enabled
+            or self.federated.secure_aggregation_enabled
+            != self.flta_mode.secure_aggregation_enabled
+        ):
+            raise ValueError(
+                "federated flags must match the selected FLTA mode"
+            )
 
     def derive_seed(
         self,
@@ -813,6 +866,7 @@ class ExperimentConfig:
 
         config = cls(
             master_seed=int(payload.pop("master_seed")),
+            flta_mode=FLTAMode(payload.pop("flta_mode")),
             paths=PathConfig(**paths),
             graph=GraphConfig(
                 **_require_mapping(payload.pop("graph"), "graph")

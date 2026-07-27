@@ -13,6 +13,7 @@ from config import (
     EVConfig,
     ExperimentConfig,
     FederatedConfig,
+    FLTAMode,
     GraphConfig,
     GreedyConfig,
     ParcelConfig,
@@ -35,6 +36,7 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
     config.validate()
 
     assert config.platform_ids == ("P1", "P2", "P3", "P4")
+    assert config.flta_mode is FLTAMode.PRIVATE_DP_FL_MASKED
     assert config.federated.participant_platform_ids == config.platform_ids
     assert config.parcel.pickup_deadline_policy == "fixed"
     assert config.parcel.pickup_deadline_min_s == 900
@@ -152,6 +154,13 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
                 participant_platform_ids=("P1", "P2", "P3"),
             ),
         ),
+        replace(
+            ExperimentConfig(),
+            federated=replace(
+                ExperimentConfig().federated,
+                authorized_time_bucket_size_s=0,
+            ),
+        ),
         replace(ExperimentConfig(), training=TrainingConfig(total_episodes=0)),
         replace(ExperimentConfig(), progress=ProgressConfig(min_interval_s=-0.1)),
     ),
@@ -245,7 +254,8 @@ def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
 
     assert restored == config
     assert restored.greedy == config.greedy
-    assert snapshot["schema_version"] == 4
+    assert snapshot["schema_version"] == 5
+    assert restored.flta_mode is FLTAMode.PRIVATE_DP_FL_MASKED
     assert isinstance(restored.paths.dataset_root, Path)
     assert isinstance(restored.ddqn.hidden_dims, tuple)
     assert isinstance(restored.federated.participant_platform_ids, tuple)
@@ -309,3 +319,47 @@ def test_default_input_paths_are_project_relative_and_complete() -> None:
     assert config.paths.graph_path.is_absolute()
     assert config.paths.region_nodes_path.is_file()
     assert config.paths.station_centers_path.is_file()
+
+
+@pytest.mark.parametrize(
+    ("mode", "federated_enabled", "secure_enabled"),
+    (
+        (FLTAMode.REGION_NON_DP_NO_FL, False, False),
+        (FLTAMode.PRIVATE_DP_NO_FL, False, False),
+        (FLTAMode.PRIVATE_DP_FL_CLEAR, True, False),
+        (FLTAMode.PRIVATE_DP_FL_MASKED, True, True),
+    ),
+)
+def test_flta_mode_is_a_closed_consistent_ablation(
+    mode: FLTAMode,
+    federated_enabled: bool,
+    secure_enabled: bool,
+) -> None:
+    default = ExperimentConfig()
+    config = replace(
+        default,
+        flta_mode=mode,
+        federated=replace(
+            default.federated,
+            enabled=federated_enabled,
+            secure_aggregation_enabled=secure_enabled,
+        ),
+    )
+
+    config.validate()
+    assert ExperimentConfig.from_json(config.to_json()) == config
+
+
+def test_flta_mode_rejects_inconsistent_federation_flags() -> None:
+    default = ExperimentConfig()
+
+    with pytest.raises(ValueError, match="FLTA mode"):
+        replace(
+            default,
+            flta_mode=FLTAMode.PRIVATE_DP_NO_FL,
+        ).validate()
+    with pytest.raises(ValueError, match="flta_mode"):
+        replace(
+            default,
+            flta_mode="custom",  # type: ignore[arg-type]
+        ).validate()

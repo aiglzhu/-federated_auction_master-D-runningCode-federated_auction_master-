@@ -770,6 +770,24 @@ def test_knowledge_embedding_is_frozen_versioned_and_validates_features() -> Non
         client.knowledge_embedding((0.25,))
 
 
+def test_knowledge_embeddings_vectorize_and_preserve_parcel_identity() -> None:
+    _, clients = _federation()
+    client = clients["P1"]
+
+    batch = client.knowledge_embeddings(
+        {
+            "parcel-b": (0.75, 0.25),
+            "parcel-a": (0.25, 0.75),
+        }
+    )
+
+    assert tuple(batch) == ("parcel-a", "parcel-b")
+    assert batch["parcel-a"] == client.knowledge_embedding((0.25, 0.75))
+    assert batch["parcel-b"] == client.knowledge_embedding((0.75, 0.25))
+    with pytest.raises(TypeError):
+        batch["parcel-c"] = batch["parcel-a"]  # type: ignore[index]
+
+
 def test_disabled_federation_keeps_version_zero_and_local_clients_isolated() -> None:
     server, clients = _federation(enabled=False)
     before = {

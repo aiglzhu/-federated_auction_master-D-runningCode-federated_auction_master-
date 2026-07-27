@@ -545,17 +545,95 @@ class FrozenFederatedEmbedding:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class FrozenFederatedKnowledgeBatch:
+    """Per-parcel FL knowledge frozen against one decision frame/version."""
+
+    frame: DecisionFrameRef
+    platform_id: str
+    federated_round_id: int
+    federated_model_version: int
+    embeddings_by_parcel_id: Mapping[str, FrozenFederatedEmbedding]
+
+    def __post_init__(self) -> None:
+        _require_id("platform_id", self.platform_id)
+        _require_nonnegative_int(
+            "federated_round_id",
+            self.federated_round_id,
+        )
+        _require_nonnegative_int(
+            "federated_model_version",
+            self.federated_model_version,
+        )
+        copied: dict[str, FrozenFederatedEmbedding] = {}
+        embedding_dimension: int | None = None
+        for parcel_id, embedding in sorted(
+            self.embeddings_by_parcel_id.items()
+        ):
+            _require_id("parcel_id", parcel_id)
+            if not isinstance(embedding, FrozenFederatedEmbedding):
+                raise TypeError(
+                    "federated knowledge values must be "
+                    "FrozenFederatedEmbedding"
+                )
+            if (
+                embedding.federated_round_id
+                != self.federated_round_id
+                or embedding.federated_model_version
+                != self.federated_model_version
+            ):
+                raise ValueError(
+                    "federated knowledge mixes round/model versions"
+                )
+            if embedding_dimension is None:
+                embedding_dimension = len(embedding.values)
+            elif len(embedding.values) != embedding_dimension:
+                raise ValueError(
+                    "federated knowledge mixes embedding dimensions"
+                )
+            copied[parcel_id] = embedding
+        object.__setattr__(
+            self,
+            "embeddings_by_parcel_id",
+            MappingProxyType(copied),
+        )
+
+    def embedding_for(self, parcel_id: str) -> FrozenFederatedEmbedding:
+        """Return the exact knowledge vector bound to one parcel."""
+        _require_id("parcel_id", parcel_id)
+        try:
+            return self.embeddings_by_parcel_id[parcel_id]
+        except KeyError as error:
+            raise KeyError(
+                f"federated knowledge has no parcel {parcel_id!r}"
+            ) from error
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class PolicyDecisionContext:
     raw_environment_observation: PlatformObservation
     own_release_history: OwnReleaseHistorySnapshot
-    federated_embedding: FrozenFederatedEmbedding
+    federated_knowledge: FrozenFederatedKnowledgeBatch
 
     def __post_init__(self) -> None:
-        if (
-            self.raw_environment_observation.platform_id
-            != self.own_release_history.platform_id
+        observation = self.raw_environment_observation
+        if not (
+            observation.platform_id
+            == self.own_release_history.platform_id
+            == self.federated_knowledge.platform_id
         ):
             raise ValueError("policy context mixes platform identities")
+        if observation.frame != self.federated_knowledge.frame:
+            raise ValueError("policy context mixes decision frames")
+        expected_parcel_ids = frozenset(
+            parcel.parcel_id for parcel in observation.waiting_pickups
+        )
+        knowledge_parcel_ids = frozenset(
+            self.federated_knowledge.embeddings_by_parcel_id
+        )
+        if knowledge_parcel_ids != expected_parcel_ids:
+            raise ValueError(
+                "federated knowledge must cover exactly the waiting pickups"
+            )
 
     @property
     def platform_id(self) -> str:

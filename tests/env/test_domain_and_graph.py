@@ -19,6 +19,7 @@ from env.Domain import (
     DecisionFrameRef,
     DecisionOutcomeCode,
     FrozenFederatedEmbedding,
+    FrozenFederatedKnowledgeBatch,
     GeoPoint,
     InvalidLifecycleTransition,
     JointStepResult,
@@ -611,10 +612,18 @@ def test_observation_context_and_action_batch_are_platform_private() -> None:
             schema_version=1,
             normalized_features=(0.0, 0.0),
         ),
-        federated_embedding=FrozenFederatedEmbedding(
+        federated_knowledge=FrozenFederatedKnowledgeBatch(
+            frame=frame,
+            platform_id="P1",
             federated_round_id=0,
             federated_model_version=0,
-            values=(0.0, 0.0),
+            embeddings_by_parcel_id={
+                "pickup-1": FrozenFederatedEmbedding(
+                    federated_round_id=0,
+                    federated_model_version=0,
+                    values=(0.0, 0.0),
+                )
+            },
         ),
     )
     decisions = [ParcelDecision(parcel_id="pickup-1", action=ParcelAction.WAIT)]
@@ -630,6 +639,18 @@ def test_observation_context_and_action_batch_are_platform_private() -> None:
     assert isinstance(observation.waiting_pickups, tuple)
     assert isinstance(observation.vehicles, tuple)
     assert context.platform_id == "P1"
+    with pytest.raises(ValueError, match="exactly"):
+        PolicyDecisionContext(
+            raw_environment_observation=observation,
+            own_release_history=context.own_release_history,
+            federated_knowledge=FrozenFederatedKnowledgeBatch(
+                frame=frame,
+                platform_id="P1",
+                federated_round_id=0,
+                federated_model_version=0,
+                embeddings_by_parcel_id={},
+            ),
+        )
     assert tuple(item.parcel_id for item in action_batch.decisions) == ("pickup-1",)
     with pytest.raises(ValueError):
         PlatformActionBatch(
@@ -644,6 +665,97 @@ def test_observation_context_and_action_batch_are_platform_private() -> None:
         ParcelDecision(
             parcel_id="pickup-1",
             action=7,  # type: ignore[arg-type]
+        )
+
+
+def test_federated_knowledge_batch_is_per_parcel_and_defensively_frozen() -> None:
+    frame = DecisionFrameRef(
+        environment_id="env-1",
+        episode_id="episode-1",
+        decision_frame_id="frame-1",
+        current_time_s=100,
+    )
+    first = FrozenFederatedEmbedding(
+        federated_round_id=3,
+        federated_model_version=4,
+        values=(0.1, 0.2),
+    )
+    second = FrozenFederatedEmbedding(
+        federated_round_id=3,
+        federated_model_version=4,
+        values=(0.3, 0.4),
+    )
+    source = {"pickup-2": second, "pickup-1": first}
+
+    batch = FrozenFederatedKnowledgeBatch(
+        frame=frame,
+        platform_id="P1",
+        federated_round_id=3,
+        federated_model_version=4,
+        embeddings_by_parcel_id=source,
+    )
+    source["pickup-1"] = second
+
+    assert tuple(batch.embeddings_by_parcel_id) == ("pickup-1", "pickup-2")
+    assert batch.embedding_for("pickup-1") is first
+    with pytest.raises(TypeError):
+        batch.embeddings_by_parcel_id["pickup-3"] = first  # type: ignore[index]
+    with pytest.raises(KeyError, match="pickup-missing"):
+        batch.embedding_for("pickup-missing")
+    empty = FrozenFederatedKnowledgeBatch(
+        frame=frame,
+        platform_id="P1",
+        federated_round_id=8,
+        federated_model_version=9,
+        embeddings_by_parcel_id={},
+    )
+    assert empty.embeddings_by_parcel_id == {}
+    assert (
+        empty.federated_round_id,
+        empty.federated_model_version,
+    ) == (8, 9)
+
+
+def test_federated_knowledge_batch_rejects_mixed_versions_and_dimensions() -> None:
+    frame = DecisionFrameRef(
+        environment_id="env-1",
+        episode_id="episode-1",
+        decision_frame_id="frame-1",
+        current_time_s=100,
+    )
+
+    with pytest.raises(ValueError, match="round/model"):
+        FrozenFederatedKnowledgeBatch(
+            frame=frame,
+            platform_id="P1",
+            federated_round_id=1,
+            federated_model_version=2,
+            embeddings_by_parcel_id={
+                "pickup-1": FrozenFederatedEmbedding(
+                    federated_round_id=1,
+                    federated_model_version=3,
+                    values=(0.0, 0.0),
+                )
+            },
+        )
+    with pytest.raises(ValueError, match="dimension"):
+        FrozenFederatedKnowledgeBatch(
+            frame=frame,
+            platform_id="P1",
+            federated_round_id=1,
+            federated_model_version=2,
+            embeddings_by_parcel_id={
+                "pickup-1": FrozenFederatedEmbedding(
+                    federated_round_id=1,
+                    federated_model_version=2,
+                    values=(0.0,),
+                ),
+                "pickup-2": FrozenFederatedEmbedding(
+                    federated_round_id=1,
+                    federated_model_version=2,
+                    values=(0.0, 0.0),
+                ),
+            },
         )
 
 

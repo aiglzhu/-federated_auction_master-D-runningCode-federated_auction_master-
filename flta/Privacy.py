@@ -1,8 +1,8 @@
-"""Paper-compatible location obfuscation and client-side DP bidding.
+"""Location-publication and client-side bid mechanisms.
 
-Exact parcel truth enters only :class:`PaperReleaseSanitizer`. Candidate
-platforms receive the frozen public descriptor and combine it with their own
-planning snapshot. Runtime secret material is injected and deliberately has no
+Exact parcel truth enters only origin release sanitizers. Candidate platforms
+receive the frozen public descriptor and combine it with their own planning
+snapshot. Runtime secret material is injected and deliberately has no
 serialization path.
 """
 
@@ -838,6 +838,10 @@ class PrivateParcelTokenRegistry:
     def platform_id(self) -> str:
         return self._platform_id
 
+    @property
+    def registered_token_count(self) -> int:
+        return len(self._tokens)
+
     def register(self, parcel_token: str) -> None:
         _require_id("parcel_token", parcel_token)
         if parcel_token in self._tokens:
@@ -888,6 +892,14 @@ class PaperReleaseSanitizer:
         self._token_registry = token_registry
         self._random_provider = random_provider
         self._query_counts: dict[tuple[str, str], int] = {}
+
+    @property
+    def location_privacy_mode(self) -> str:
+        return "obfuscated"
+
+    @property
+    def token_registry(self) -> PrivateParcelTokenRegistry:
+        return self._token_registry
 
     def sanitize(
         self,
@@ -957,6 +969,100 @@ class PaperReleaseSanitizer:
         )
 
 
+class RegionOnlySanitizer:
+    """Controlled ablation that publishes only the exact region ID."""
+
+    __slots__ = (
+        "_global_region_ids",
+        "_query_counts",
+        "_random_provider",
+        "_token_registry",
+        "platform_id",
+    )
+
+    def __init__(
+        self,
+        *,
+        platform_id: str,
+        global_region_ids: frozenset[str],
+        token_registry: PrivateParcelTokenRegistry,
+        random_provider: PrivateRandomProvider,
+    ) -> None:
+        _require_id("platform_id", platform_id)
+        if token_registry.platform_id != platform_id:
+            raise ValueError("token registry belongs to another platform")
+        global_region_ids = frozenset(global_region_ids)
+        if not global_region_ids or any(
+            not isinstance(region_id, str) or not region_id
+            for region_id in global_region_ids
+        ):
+            raise ValueError(
+                "global Region IDs must be a non-empty set"
+            )
+        self.platform_id = platform_id
+        self._global_region_ids = global_region_ids
+        self._token_registry = token_registry
+        self._random_provider = random_provider
+        self._query_counts: dict[tuple[str, str], int] = {}
+
+    @property
+    def location_privacy_mode(self) -> str:
+        return "region_only"
+
+    @property
+    def token_registry(self) -> PrivateParcelTokenRegistry:
+        return self._token_registry
+
+    @property
+    def global_region_ids(self) -> frozenset[str]:
+        return self._global_region_ids
+
+    def sanitize(
+        self,
+        own_release_view: OwnReleaseTruthView,
+    ) -> tuple[PublicParcelDescriptor, ...]:
+        if own_release_view.platform_id != self.platform_id:
+            raise ValueError("release truth view belongs to another platform")
+        descriptors: list[PublicParcelDescriptor] = []
+        for parcel in sorted(
+            own_release_view.parcels,
+            key=lambda item: item.parcel_id,
+        ):
+            if parcel.region_id not in self._global_region_ids:
+                raise ValueError(
+                    "released parcel has an unknown global Region"
+                )
+            query_key = (
+                own_release_view.frame.episode_id,
+                parcel.parcel_id,
+            )
+            query_index = self._query_counts.get(query_key, 0)
+            self._query_counts[query_key] = query_index + 1
+            context = (
+                own_release_view.frame.episode_id,
+                own_release_view.frame.decision_frame_id,
+                parcel.parcel_id,
+                self.platform_id,
+                str(query_index),
+            )
+            parcel_token = self._random_provider.opaque_token(
+                domain="public-parcel-token",
+                context=context,
+            )
+            self._token_registry.register(parcel_token)
+            descriptors.append(
+                PaperReleaseSanitizer.public_descriptor(
+                    parcel_token=parcel_token,
+                    obfuscated_region_id=parcel.region_id,
+                    fare_amount=parcel.fare_amount,
+                    decision_frame_id=(
+                        own_release_view.frame.decision_frame_id
+                    ),
+                )
+            )
+        return tuple(descriptors)
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PrivacyQueryNonce:
     """Frozen domain-separation context for one candidate intent."""
@@ -1008,8 +1114,27 @@ class NoisyBidComponents:
         ):
             if not isfinite(float(getattr(self, name))):
                 raise ValueError(f"{name} must be finite")
-        if self.potential_scale <= 0 or self.beta_scale <= 0:
-            raise ValueError("Laplace scales must be positive")
+        if self.potential_scale < 0 or self.beta_scale < 0:
+            raise ValueError("bid component scales must be non-negative")
+
+
+class BidMechanism(Protocol):
+    """Client-side transformation from true to sealed bid components."""
+
+    platform_id: str
+
+    @property
+    def bid_privacy_mode(self) -> str: ...
+
+    def perturb(
+        self,
+        *,
+        true_potential_component: float,
+        true_beta: float,
+        nonce: PrivacyQueryNonce,
+    ) -> NoisyBidComponents: ...
+
+    def intent_token(self, nonce: PrivacyQueryNonce) -> str: ...
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1124,6 +1249,10 @@ class LaplaceBidMechanism:
         self._random_provider = random_provider
         self._accountant = accountant
 
+    @property
+    def bid_privacy_mode(self) -> str:
+        return "dp"
+
     def perturb(
         self,
         *,
@@ -1191,13 +1320,67 @@ class LaplaceBidMechanism:
         )
 
 
+class IdentityBidMechanism:
+    """Controlled non-DP ablation that preserves true bid components."""
+
+    __slots__ = ("_random_provider", "platform_id")
+
+    def __init__(
+        self,
+        *,
+        platform_id: str,
+        random_provider: PrivateRandomProvider,
+    ) -> None:
+        _require_id("platform_id", platform_id)
+        self.platform_id = platform_id
+        self._random_provider = random_provider
+
+    @property
+    def bid_privacy_mode(self) -> str:
+        return "identity"
+
+    def perturb(
+        self,
+        *,
+        true_potential_component: float,
+        true_beta: float,
+        nonce: PrivacyQueryNonce,
+    ) -> NoisyBidComponents:
+        if nonce.platform_id != self.platform_id:
+            raise ValueError("privacy nonce belongs to another platform")
+        for name, value in (
+            ("true_potential_component", true_potential_component),
+            ("true_beta", true_beta),
+        ):
+            if not isfinite(float(value)):
+                raise ValueError(f"{name} must be finite")
+        return NoisyBidComponents(
+            privacy_query_id=self._random_provider.opaque_token(
+                domain="auction-identity-query-id",
+                context=nonce.context,
+            ),
+            noisy_potential_component=float(true_potential_component),
+            noisy_beta=float(true_beta),
+            potential_scale=0.0,
+            beta_scale=0.0,
+        )
+
+    def intent_token(self, nonce: PrivacyQueryNonce) -> str:
+        if nonce.platform_id != self.platform_id:
+            raise ValueError("privacy nonce belongs to another platform")
+        return self._random_provider.opaque_token(
+            domain="sealed-identity-intent-token",
+            context=nonce.context,
+        )
+
+
 class PaperCrossBidder:
     """Automatic non-origin candidate intent builder for one platform."""
 
     __slots__ = (
         "_auction_config",
+        "_bid_mechanism",
         "_enabled",
-        "_laplace_mechanism",
         "_next_query_index",
         "_own_token_registry",
         "_region_index",
@@ -1212,23 +1395,36 @@ class PaperCrossBidder:
         supported_region_ids: frozenset[str],
         region_index: RegionIndex,
         auction_config: AuctionConfig,
-        laplace_mechanism: LaplaceBidMechanism,
         own_token_registry: PrivateParcelTokenRegistry,
+        bid_mechanism: BidMechanism | None = None,
+        laplace_mechanism: BidMechanism | None = None,
         enabled: bool = True,
     ) -> None:
         _require_id("platform_id", platform_id)
         auction_config.validate()
-        if laplace_mechanism.platform_id != platform_id:
-            raise ValueError("Laplace mechanism belongs to another platform")
+        if (bid_mechanism is None) == (laplace_mechanism is None):
+            raise ValueError(
+                "provide exactly one bid_mechanism or laplace_mechanism"
+            )
+        resolved_mechanism = (
+            bid_mechanism
+            if bid_mechanism is not None
+            else laplace_mechanism
+        )
+        assert resolved_mechanism is not None
+        if resolved_mechanism.platform_id != platform_id:
+            raise ValueError("bid mechanism belongs to another platform")
         if own_token_registry.platform_id != platform_id:
             raise ValueError("token registry belongs to another platform")
         if not isinstance(supported_region_ids, frozenset):
             supported_region_ids = frozenset(supported_region_ids)
-        if any(
+        if not supported_region_ids or any(
             not isinstance(region_id, str) or not region_id
             for region_id in supported_region_ids
         ):
-            raise ValueError("supported Region IDs must be non-empty")
+            raise ValueError(
+                "supported Region IDs must be a non-empty set"
+            )
         for region_id in supported_region_ids:
             region_index.region(region_id)
         if not isinstance(enabled, bool):
@@ -1237,10 +1433,30 @@ class PaperCrossBidder:
         self._supported_region_ids = supported_region_ids
         self._region_index = region_index
         self._auction_config = auction_config
-        self._laplace_mechanism = laplace_mechanism
+        self._bid_mechanism = resolved_mechanism
         self._own_token_registry = own_token_registry
         self._enabled = enabled
         self._next_query_index = 0
+
+    @property
+    def bid_privacy_mode(self) -> str:
+        return self._bid_mechanism.bid_privacy_mode
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    @property
+    def token_registry(self) -> PrivateParcelTokenRegistry:
+        return self._own_token_registry
+
+    @property
+    def supported_region_ids(self) -> frozenset[str]:
+        return self._supported_region_ids
+
+    @property
+    def generated_intent_count(self) -> int:
+        return self._next_query_index
 
     def build_intents(
         self,
@@ -1311,12 +1527,12 @@ class PaperCrossBidder:
                 query_index=self._next_query_index,
             )
             self._next_query_index += 1
-            noisy = self._laplace_mechanism.perturb(
+            noisy = self._bid_mechanism.perturb(
                 true_potential_component=true_potential_component,
                 true_beta=true_beta,
                 nonce=nonce,
             )
-            intent_token = self._laplace_mechanism.intent_token(nonce)
+            intent_token = self._bid_mechanism.intent_token(nonce)
             bundles.append(
                 CandidateIntentBundle(
                     server_payload=SealedBidIntent(

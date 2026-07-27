@@ -101,6 +101,24 @@ def _transition(
     )
 
 
+def test_active_federated_behavior_version_is_read_only() -> None:
+    agent = PrivateDDQNAgent(
+        platform_id="P1",
+        config=_config(),
+        initialization_seed=1,
+        exploration_seed=2,
+        replay_seed=3,
+    )
+
+    agent.activate_federated_version(
+        federated_round_id=2,
+        federated_model_version=3,
+    )
+
+    assert agent.active_federated_round_id == 2
+    assert agent.active_federated_model_version == 3
+
+
 def _agent(
     *,
     platform_id: str = "P1",

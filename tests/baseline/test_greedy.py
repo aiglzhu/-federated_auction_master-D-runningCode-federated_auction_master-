@@ -442,7 +442,12 @@ def test_neutral_context_and_policy_are_deterministic_and_platform_private(
         travel_cost_per_km=config.reward.travel_cost_per_km,
     )
 
-    assert set(context.federated_embedding.values) == {0.0}
+    assert all(
+        set(embedding.values) == {0.0}
+        for embedding in (
+            context.federated_knowledge.embeddings_by_parcel_id.values()
+        )
+    )
     assert set(context.own_release_history.normalized_features) == {0.0}
     assert policy.decide(context) == policy.decide(context)
     assert not hasattr(policy, "environment")

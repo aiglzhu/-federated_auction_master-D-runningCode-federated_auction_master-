@@ -554,6 +554,14 @@ class PrivateDDQNAgent:
         return self._optimization_steps
 
     @property
+    def active_federated_round_id(self) -> int:
+        return self._active_federated_round_id
+
+    @property
+    def active_federated_model_version(self) -> int:
+        return self._active_federated_model_version
+
+    @property
     def epsilon(self) -> float:
         fraction = min(
             1.0,

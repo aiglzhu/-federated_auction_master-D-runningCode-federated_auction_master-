@@ -1194,10 +1194,13 @@ Trainer 在环境外构造：
 class PolicyDecisionContext:
     raw_environment_observation: PlatformObservation
     own_release_history: OwnReleaseHistory
-    federated_embedding: FrozenFederatedEmbedding
-    federated_round_id: int
-    federated_model_version: int
+    federated_knowledge: FrozenFederatedKnowledgeBatch
 ```
+
+`FrozenFederatedKnowledgeBatch` 绑定 `frame/platform/round/model version`，
+并以不可变 `Mapping[parcel_id, FrozenFederatedEmbedding]` 精确覆盖本平台当步
+全部 waiting pickup。不同包裹的 authorized features 不得共用一个 batch 级
+embedding；空任务平台仍保留 round/model version 以参加 Trainer barrier。
 
 Environment 只校验 platform 集合和 environment frame；Trainer/FLTA 校验同一步所有 policy context 的 FL round/version。过期、跨 frame、跨 platform 或混合 policy version 的 action 必须在各自责任层拒绝，不能自动修正。
 
@@ -1370,6 +1373,21 @@ Q(LOCAL), Q(WAIT), Q(RELEASE)
 ```
 
 DDQN 本地策略只接收本平台 observation。`z_fed` 是 learned knowledge，不包含其他平台当步原始状态。
+
+首个生产 feature schema 冻结为：
+
+- private local encoder 使用本包裹的 time/fare/capacity、本平台 backlog/fleet/
+  load/route/station queue，以及从同一 frozen snapshot 只读计算的 directed
+  nearest distance、可行 EV 比例、最小 exact insertion extra distance 和
+  deadline slack；不足 `local_feature_dim` 的尾部显式补零；
+- federated authorized encoder 只使用当前全局时钟位置、按
+  `parcel.pickup_fare_amount` 归一的 fare、本平台 backlog/idle/spare
+  capacity/station queue 和 own-release history；
+- authorized encoder 不接收 all-platform mapping，也不使用 exact
+  coordinate/node/region、parcel deadline 或其他平台状态。策略决策前不得调用
+  release sanitizer，因此 WAIT/LOCAL 不会推进 location-obfuscation query；
+- 每个平台 encoder 对象不得 alias；基础字段数超过配置维度时必须拒绝，不能
+  截断。
 
 梯度所有权冻结为：
 
@@ -2475,16 +2493,25 @@ python -m pytest \
 - 组合 private DDQN、cross-value knowledge、privacy gateway 和 auction；
 - 将 knowledge embedding 注入 DDQN observation；
 - 不复制下层公式；
-- 支持 ablation flags：
+- 支持 `FLTAMode` 配置闭集：
 
   ```text
   DDQN + region-only non-DP auction（FL off）
   DDQN + location obfuscation + DP auction（FL off）
-  DDQN + auction + FL（masking off，仅限受控消融）
+  DDQN + location obfuscation + DP auction + FL（masking off，仅限受控消融）
   DDQN + location obfuscation + DP auction + FL + masking
   ```
 
+四种模式依次为 `REGION_NON_DP_NO_FL`、`PRIVATE_DP_NO_FL`、
+`PRIVATE_DP_FL_CLEAR`、`PRIVATE_DP_FL_MASKED`。配置中的
+`federated.enabled/secure_aggregation_enabled` 必须与模式完全一致，禁止用
+任意布尔组合形成未定义实验。
+
 每个 ablation 都必须提供明确 `ReleaseSanitizer/CrossBidder/Auctioneer`，`RELEASE` 永远不能变成“没有 matcher 的永久 no-winner”。
+由于平台没有固定 Region 归属，所有启用的 `CrossBidder` 必须覆盖全部全局
+Region；精确 service radius、capacity、route 和 deadline 仍由 candidate 私有
+预检查与 truth kernel 判定。sanitizer 与同平台 bidder 必须共享唯一 private
+parcel-token registry，且不同平台 registry 不得 alias。
 
 **Tests**
 
@@ -2506,7 +2533,8 @@ python -m pytest \
 
 **Actions**
 
-- 将 raw environment observation + own history + frozen federated embedding 组成 N 个 `PolicyDecisionContext`；
+- 将 raw environment observation + own history + 按 parcel 冻结的
+  federated knowledge batch 组成 N 个 `PolicyDecisionContext`；
 - 同时调用 N 个私有 policy 并收齐 action；
 - 一次 environment step；
 - 全部 transition enqueue 后再各自 optimize；

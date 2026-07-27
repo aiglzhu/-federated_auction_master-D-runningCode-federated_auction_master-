@@ -1112,6 +1112,14 @@ class FederatedClient:
         return self._optimizer
 
     @property
+    def federation_enabled(self) -> bool:
+        return self._config.enabled
+
+    @property
+    def secure_aggregation_enabled(self) -> bool:
+        return self._config.secure_aggregation_enabled
+
+    @property
     def active_round_id(self) -> int:
         return self._active_round_id
 
@@ -1122,6 +1130,14 @@ class FederatedClient:
     @property
     def has_pending_activation(self) -> bool:
         return self._pending_network is not None
+
+    @property
+    def pending_round_id(self) -> int | None:
+        return self._pending_round_id
+
+    @property
+    def pending_model_version(self) -> int | None:
+        return self._pending_model_version
 
     def prepare_round(self, spec: FederatedRoundSpec) -> None:
         if not self._config.enabled:
@@ -1552,26 +1568,63 @@ class FederatedClient:
         self,
         authorized_features: tuple[float, ...],
     ) -> FrozenFederatedEmbedding:
-        features = self._validate_features(authorized_features)
+        return self.knowledge_embeddings(
+            {"single": authorized_features}
+        )["single"]
+
+    def knowledge_embeddings(
+        self,
+        authorized_features_by_parcel_id: Mapping[
+            str,
+            tuple[float, ...],
+        ],
+    ) -> Mapping[str, FrozenFederatedEmbedding]:
+        """Encode a parcel batch in one vectorized network forward pass."""
+        features_by_parcel_id = {
+            parcel_id: self._validate_features(features)
+            for parcel_id, features in sorted(
+                authorized_features_by_parcel_id.items()
+            )
+        }
+        for parcel_id in features_by_parcel_id:
+            _require_id("parcel_id", parcel_id)
+        if not features_by_parcel_id:
+            return MappingProxyType({})
         if not self._config.enabled:
-            return neutral_federated_embedding(self._config)
+            neutral = neutral_federated_embedding(self._config)
+            return MappingProxyType(
+                {
+                    parcel_id: neutral
+                    for parcel_id in features_by_parcel_id
+                }
+            )
         tensor = torch.tensor(
-            (features,),
+            tuple(features_by_parcel_id.values()),
             dtype=torch.float32,
             device=self._device,
         )
         self._behavior_network.eval()
         with torch.no_grad():
-            values = (
+            encoded = (
                 self._behavior_network.encode(tensor)
-                .squeeze(0)
                 .detach()
                 .cpu()
             )
-        return FrozenFederatedEmbedding(
-            federated_round_id=self._active_round_id,
-            federated_model_version=self._active_model_version,
-            values=tuple(float(value) for value in values),
+        return MappingProxyType(
+            {
+                parcel_id: FrozenFederatedEmbedding(
+                    federated_round_id=self._active_round_id,
+                    federated_model_version=(
+                        self._active_model_version
+                    ),
+                    values=tuple(float(value) for value in row),
+                )
+                for parcel_id, row in zip(
+                    features_by_parcel_id,
+                    encoded,
+                    strict=True,
+                )
+            }
         )
 
     def _validate_features(

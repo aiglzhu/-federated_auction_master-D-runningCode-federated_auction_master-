@@ -7,6 +7,7 @@ from math import isfinite
 from config import ExperimentConfig, GreedyConfig, RoutingConfig
 from env.Domain import (
     FrozenFederatedEmbedding,
+    FrozenFederatedKnowledgeBatch,
     LocalAssignmentProposal,
     LocalMatcher,
     OwnReleaseHistorySnapshot,
@@ -250,10 +251,21 @@ def build_neutral_greedy_context(
                 (0.0,) * config.ddqn.release_history_dim
             ),
         ),
-        federated_embedding=FrozenFederatedEmbedding(
+        federated_knowledge=FrozenFederatedKnowledgeBatch(
+            frame=observation.frame,
+            platform_id=observation.platform_id,
             federated_round_id=0,
             federated_model_version=0,
-            values=(0.0,) * config.ddqn.federated_embedding_dim,
+            embeddings_by_parcel_id={
+                pickup.parcel_id: FrozenFederatedEmbedding(
+                    federated_round_id=0,
+                    federated_model_version=0,
+                    values=(
+                        (0.0,) * config.ddqn.federated_embedding_dim
+                    ),
+                )
+                for pickup in observation.waiting_pickups
+            },
         ),
     )
 
