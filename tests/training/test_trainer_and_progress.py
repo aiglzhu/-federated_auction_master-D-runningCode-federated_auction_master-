@@ -1,0 +1,1719 @@
+from __future__ import annotations
+
+import ast
+from dataclasses import replace
+import io
+import json
+from pathlib import Path
+from types import MappingProxyType
+from typing import Mapping
+
+import pytest
+
+from config import DDQNConfig, ExperimentConfig, FLTAMode, SeedDomain
+from env.Domain import (
+    DecisionFrameRef,
+    DecisionOutcome,
+    DecisionOutcomeCode,
+    FrozenFederatedEmbedding,
+    FrozenFederatedKnowledgeBatch,
+    GeoPoint,
+    OriginAssignmentReceipt,
+    OwnReleaseHistorySnapshot,
+    ParcelAction,
+    ParcelDecisionObservation,
+    ParcelStatus,
+    PlatformLedgerDelta,
+    PlatformObservation,
+    PlatformStepResult,
+    PolicyDecisionContext,
+    JointStepResult,
+)
+from env.Environment import Environment, EnvironmentCheckpoint
+from env.utils.MetricUtils import MetricSnapshot
+from flta.FLTA import (
+    AuthorizedFederatedFeatures,
+    FLTA,
+    FLTABehaviorLock,
+    FLTAContextBuild,
+    FLTAEnvironmentServices,
+    FLTAPlatformPolicy,
+)
+from flta.DDQN import (
+    DDQNTransition,
+    EncodedDecisionState,
+    ParcelTransitionAssembler,
+    PrivateDDQNAgent,
+)
+from flta.FederatedLearning import (
+    CrossValueOutcomeSample,
+    FederatedClient,
+    FederatedServer,
+)
+from flta.Privacy import HMACPairwiseKeyProvider
+from training.Trainer import (
+    MultiPlatformTrainer,
+    OwnReleaseHistoryLedger,
+    ReleaseDecisionEvidence,
+    TrainerCheckpoint,
+)
+from training.utils.ProgressUtils import JsonlEventLogger, TerminalProgress
+
+
+def test_release_history_preview_is_immutable_until_commit() -> None:
+    ledger = OwnReleaseHistoryLedger(
+        platform_id="P1",
+        feature_dimension=8,
+        window_size=2,
+        reward_normalization_scale=10.0,
+        waiting_delay_normalization_s=20,
+    )
+    frame = DecisionFrameRef(
+        environment_id="env-1",
+        episode_id="episode-1",
+        decision_frame_id="frame-1",
+        current_time_s=0,
+    )
+    evidence = ReleaseDecisionEvidence(
+        frame=frame,
+        platform_id="P1",
+        parcel_id="parcel-1",
+        arrival_time_s=0,
+        authorized_features=(0.25, 0.75),
+    )
+    outcome = DecisionOutcome(
+        parcel_id="parcel-1",
+        origin_platform_id="P1",
+        action=ParcelAction.RELEASE,
+        outcome_code=DecisionOutcomeCode.CROSS_COMMITTED,
+        reward_amount=3.0,
+        done=True,
+    )
+    receipt = OriginAssignmentReceipt(
+        assignment_id="assignment-1",
+        parcel_id="parcel-1",
+        outcome_code=DecisionOutcomeCode.CROSS_COMMITTED,
+        origin_utility_amount=3.0,
+        noisy_payment_amount=2.0,
+        committed_time_s=10,
+    )
+
+    preview = ledger.preview(
+        release_evidence=(evidence,),
+        decision_outcomes=(outcome,),
+        origin_assignment_receipts=(receipt,),
+        next_time_s=20,
+    )
+
+    assert ledger.revision == 0
+    assert ledger.records == ()
+    assert ledger.snapshot().normalized_features == (0.0,) * 8
+    assert preview.appended_records[0].matched is True
+    assert preview.appended_records[0].normalized_cross_return == 0.3
+    assert preview.appended_records[0].normalized_policy_change == 0.3
+    assert preview.next_snapshot.normalized_features == pytest.approx(
+        (0.5, 1.0, 0.3, 0.2, 0.5, 0.3, 0.0, 0.0)
+    )
+
+    ledger.commit(preview)
+
+    assert ledger.revision == 1
+    assert ledger.records == preview.next_records
+    assert ledger.snapshot() == preview.next_snapshot
+
+
+class _DecisionAgent:
+    def __init__(self) -> None:
+        self.platform_id = "P1"
+        self.active_federated_round_id = 3
+        self.active_federated_model_version = 5
+        self.select_calls = 0
+
+    def select_action(self, **_: object) -> ParcelAction:
+        self.select_calls += 1
+        return ParcelAction.WAIT
+
+
+class _LocalEncoder:
+    platform_id = "P1"
+
+    def encode(
+        self,
+        *,
+        pickup: ParcelDecisionObservation,
+        observation: PlatformObservation,
+    ) -> tuple[float, ...]:
+        del observation
+        return (float(len(pickup.parcel_id)), 1.0)
+
+
+def _observation(
+    *,
+    frame_id: str = "frame-1",
+    current_time_s: int = 10,
+) -> PlatformObservation:
+    frame = DecisionFrameRef(
+        environment_id="env-1",
+        episode_id="episode-1",
+        decision_frame_id=frame_id,
+        current_time_s=current_time_s,
+    )
+    pickup = ParcelDecisionObservation(
+        parcel_id="parcel-1",
+        origin_platform_id="P1",
+        road_node_id="node-1",
+        location=GeoPoint(longitude_deg=104.0, latitude_deg=30.7),
+        region_id="R1",
+        arrival_time_s=0,
+        deadline_s=100,
+        fare_amount=10.0,
+        status=ParcelStatus.WAITING,
+    )
+    return PlatformObservation(
+        frame=frame,
+        platform_id="P1",
+        waiting_pickups=(pickup,),
+        vehicles=(),
+        station_queues=(),
+    )
+
+
+def _context() -> PolicyDecisionContext:
+    observation = _observation()
+    return PolicyDecisionContext(
+        raw_environment_observation=observation,
+        own_release_history=OwnReleaseHistorySnapshot(
+            platform_id="P1",
+            schema_version=1,
+            normalized_features=(0.2, 0.4),
+        ),
+        federated_knowledge=FrozenFederatedKnowledgeBatch(
+            frame=observation.frame,
+            platform_id="P1",
+            federated_round_id=3,
+            federated_model_version=5,
+            embeddings_by_parcel_id={
+                "parcel-1": FrozenFederatedEmbedding(
+                    federated_round_id=3,
+                    federated_model_version=5,
+                    values=(0.6, 0.8),
+                )
+            },
+        ),
+    )
+
+
+def test_policy_encode_states_is_pure_and_decide_reuses_it() -> None:
+    agent = _DecisionAgent()
+    policy = FLTAPlatformPolicy(
+        platform_id="P1",
+        agent=agent,
+        encoder=_LocalEncoder(),
+    )
+    policy._activate(
+        FLTABehaviorLock(
+            environment_id="env-1",
+            episode_id="episode-1",
+            federated_round_id=3,
+            federated_model_version=5,
+            explore=True,
+        )
+    )
+    context = _context()
+
+    states = policy.encode_states(context)
+
+    assert agent.select_calls == 0
+    assert states["parcel-1"].local_observation == (8.0, 1.0)
+    assert states["parcel-1"].own_release_history == (0.2, 0.4)
+    assert states["parcel-1"].federated_embedding == (0.6, 0.8)
+
+    batch = policy.decide(context)
+
+    assert agent.select_calls == 1
+    assert batch.decisions[0].action is ParcelAction.WAIT
+    assert (
+        policy.encoded_state_for(
+            decision_frame_id="frame-1",
+            parcel_id="parcel-1",
+        )
+        == states["parcel-1"]
+    )
+
+
+class _AuthorizedEncoder:
+    platform_id = "P1"
+
+    def encode(self, **_: object) -> tuple[float, ...]:
+        return tuple(float(index) for index in range(8))
+
+
+class _KnowledgeClient:
+    platform_id = "P1"
+    active_round_id = 3
+    active_model_version = 5
+
+    def knowledge_embeddings(
+        self,
+        authorized_features_by_parcel_id: Mapping[
+            str,
+            tuple[float, ...],
+        ],
+    ) -> Mapping[str, FrozenFederatedEmbedding]:
+        return {
+            parcel_id: FrozenFederatedEmbedding(
+                federated_round_id=3,
+                federated_model_version=5,
+                values=(features[0],) * 16,
+            )
+            for parcel_id, features
+            in authorized_features_by_parcel_id.items()
+        }
+
+
+def test_context_build_returns_exact_authorized_feature_evidence() -> None:
+    config = ExperimentConfig()
+    lock = FLTABehaviorLock(
+        environment_id="env-1",
+        episode_id="episode-1",
+        federated_round_id=3,
+        federated_model_version=5,
+        explore=True,
+    )
+    flta = object.__new__(FLTA)
+    flta._config = config
+    flta._active_lock = lock
+    flta._policies = MappingProxyType({"P1": object()})
+    flta._authorized_feature_encoders = MappingProxyType(
+        {"P1": _AuthorizedEncoder()}
+    )
+    flta._federated_clients = MappingProxyType(
+        {"P1": _KnowledgeClient()}
+    )
+    observation = _observation()
+    history = OwnReleaseHistorySnapshot(
+        platform_id="P1",
+        schema_version=1,
+        normalized_features=(0.0,) * config.ddqn.release_history_dim,
+    )
+
+    built = flta.build_context_with_evidence(
+        observation=observation,
+        own_release_history=history,
+    )
+
+    assert isinstance(built, FLTAContextBuild)
+    evidence = built.authorized_features_by_parcel_id["parcel-1"]
+    assert isinstance(evidence, AuthorizedFederatedFeatures)
+    assert evidence.frame == observation.frame
+    assert evidence.values == tuple(float(index) for index in range(8))
+    assert (
+        built.context.federated_knowledge
+        .embedding_for("parcel-1")
+        .values
+        == (0.0,) * 16
+    )
+
+
+def _encoded_state(
+    *,
+    value: float,
+    frame_id: str,
+    action_mask: tuple[bool, bool, bool] = (True, True, True),
+) -> EncodedDecisionState:
+    return EncodedDecisionState(
+        platform_id="P1",
+        local_observation=(value, value),
+        own_release_history=(value, value),
+        federated_embedding=(value, value),
+        action_mask=action_mask,
+        environment_time_s=int(value),
+        decision_frame_id=frame_id,
+        behavior_federated_round_id=3,
+        behavior_federated_model_version=5,
+    )
+
+
+def test_transition_preview_does_not_consume_pending_decision() -> None:
+    assembler = ParcelTransitionAssembler(platform_id="P1")
+    assembler.begin(
+        parcel_id="parcel-1",
+        state=_encoded_state(value=0.0, frame_id="frame-1"),
+        action=ParcelAction.WAIT,
+    )
+    outcome = DecisionOutcome(
+        parcel_id="parcel-1",
+        origin_platform_id="P1",
+        action=ParcelAction.WAIT,
+        outcome_code=DecisionOutcomeCode.WAIT_CONTINUES,
+        reward_amount=0.0,
+        done=False,
+    )
+
+    transition = assembler.preview_resolve(
+        outcome=outcome,
+        next_state=_encoded_state(value=1.0, frame_id="frame-2"),
+    )
+
+    assert transition.next_local_observation == (1.0, 1.0)
+    assert assembler.pending_count == 1
+
+    assembler.commit_resolutions(("parcel-1",))
+
+    assert assembler.pending_count == 0
+
+
+def _ddqn_config() -> DDQNConfig:
+    return DDQNConfig(
+        local_feature_dim=2,
+        release_history_dim=2,
+        release_history_window_size=4,
+        federated_embedding_dim=2,
+        hidden_dims=(4,),
+        batch_size=2,
+        replay_capacity=8,
+        warmup_transitions=0,
+        epsilon_start=0.0,
+        epsilon_end=0.0,
+        epsilon_decay_steps=10,
+        target_sync_interval_steps=2,
+    )
+
+
+def _transition(parcel_id: str) -> DDQNTransition:
+    return DDQNTransition(
+        platform_id="P1",
+        parcel_id=parcel_id,
+        local_observation=(0.0, 0.0),
+        own_release_history=(0.0, 0.0),
+        federated_embedding=(0.0, 0.0),
+        action=ParcelAction.WAIT,
+        reward_amount=0.0,
+        next_local_observation=(1.0, 1.0),
+        next_own_release_history=(1.0, 1.0),
+        next_federated_embedding=(1.0, 1.0),
+        done=False,
+        action_mask=(True, True, True),
+        next_action_mask=(True, True, True),
+        environment_time_s=0,
+        decision_frame_id="frame-1",
+        behavior_federated_round_id=3,
+        behavior_federated_model_version=5,
+    )
+
+
+def test_agent_validates_entire_batch_before_replay_mutation() -> None:
+    agent = PrivateDDQNAgent(
+        platform_id="P1",
+        config=_ddqn_config(),
+        initialization_seed=1,
+        exploration_seed=2,
+        replay_seed=3,
+    )
+    agent.activate_federated_version(
+        federated_round_id=3,
+        federated_model_version=5,
+    )
+    valid = _transition("parcel-1")
+    invalid = replace(
+        _transition("parcel-2"),
+        next_local_observation=(1.0,),
+    )
+
+    with pytest.raises(ValueError, match="local_observation"):
+        agent.remember_batch((valid, invalid))
+
+    assert len(agent.replay) == 0
+
+    agent.remember_batch((valid, _transition("parcel-2")))
+
+    assert len(agent.replay) == 2
+
+
+class _TrainerAgent:
+    def __init__(
+        self,
+        platform_id: str,
+        events: list[str],
+    ) -> None:
+        self.platform_id = platform_id
+        self.active_federated_round_id = 0
+        self.active_federated_model_version = 0
+        self.events = events
+        self.remembered: tuple[DDQNTransition, ...] = ()
+        self.selected_inputs: list[dict[str, object]] = []
+        self.parameter_revision = 0
+        self.selection_parameter_revisions: list[int] = []
+
+    def activate_federated_version(
+        self,
+        *,
+        federated_round_id: int,
+        federated_model_version: int,
+    ) -> None:
+        self.active_federated_round_id = federated_round_id
+        self.active_federated_model_version = (
+            federated_model_version
+        )
+
+    def select_action(self, **values: object) -> ParcelAction:
+        self.events.append(f"select:{self.platform_id}")
+        self.selected_inputs.append(dict(values))
+        self.selection_parameter_revisions.append(
+            self.parameter_revision
+        )
+        return ParcelAction.WAIT
+
+    def validate_transition(
+        self,
+        transition: DDQNTransition,
+    ) -> None:
+        assert transition.platform_id == self.platform_id
+        self.events.append(f"validate:{self.platform_id}")
+
+    def remember_batch(
+        self,
+        transitions: tuple[DDQNTransition, ...],
+    ) -> None:
+        self.events.append(f"remember:{self.platform_id}")
+        self.remembered = (*self.remembered, *transitions)
+
+    def optimize(self) -> None:
+        self.events.append(f"optimize:{self.platform_id}")
+        self.parameter_revision += 1
+
+    def checkpoint_state(self) -> dict[str, object]:
+        return {
+            "platform_id": self.platform_id,
+            "remembered": self.remembered,
+            "active_round_id": self.active_federated_round_id,
+            "active_model_version": (
+                self.active_federated_model_version
+            ),
+        }
+
+    def load_checkpoint_state(
+        self,
+        state: Mapping[str, object],
+    ) -> None:
+        assert state["platform_id"] == self.platform_id
+        self.remembered = tuple(state["remembered"])  # type: ignore[arg-type]
+        self.active_federated_round_id = int(
+            state["active_round_id"]  # type: ignore[arg-type]
+        )
+        self.active_federated_model_version = int(
+            state["active_model_version"]  # type: ignore[arg-type]
+        )
+
+
+class _TrainerEncoder:
+    def __init__(self, platform_id: str) -> None:
+        self.platform_id = platform_id
+
+    def encode(self, **_: object) -> tuple[float, ...]:
+        return (0.25, 0.75)
+
+
+class _Matcher:
+    def __init__(self, platform_id: str) -> None:
+        self.platform_id = platform_id
+
+    def plan(self, *_: object) -> tuple[object, ...]:
+        return ()
+
+
+class _Sanitizer:
+    def __init__(
+        self,
+        platform_id: str,
+        registry: object,
+        *,
+        location_privacy_mode: str = "region_only",
+    ) -> None:
+        self.platform_id = platform_id
+        self.location_privacy_mode = location_privacy_mode
+        self.token_registry = registry
+        self.global_region_ids = frozenset(("R1",))
+
+    def sanitize(self, _: object) -> tuple[object, ...]:
+        return ()
+
+
+class _Bidder:
+    def __init__(
+        self,
+        platform_id: str,
+        registry: object,
+        *,
+        bid_privacy_mode: str = "identity",
+    ) -> None:
+        self.platform_id = platform_id
+        self.bid_privacy_mode = bid_privacy_mode
+        self.token_registry = registry
+        self.supported_region_ids = frozenset(("R1",))
+        self.enabled = True
+
+    def build_intents(
+        self,
+        *_: object,
+    ) -> tuple[object, ...]:
+        return ()
+
+
+class _Auction:
+    def settle(self, *_: object) -> tuple[object, ...]:
+        return ()
+
+
+class _Quality:
+    def reset(self) -> _Quality:
+        return self
+
+    def snapshot(self) -> object:
+        return object()
+
+    def advance(self, **_: object) -> _Quality:
+        return self
+
+
+class _OneStepEnvironment:
+    def __init__(
+        self,
+        platform_ids: tuple[str, ...],
+        events: list[str],
+        *,
+        terminal_after_steps: int = 1,
+        config_fingerprint: str = "0" * 64,
+    ) -> None:
+        self._platform_ids = platform_ids
+        self._events = events
+        self._episode_counter = 0
+        self._observations: Mapping[str, PlatformObservation] = {}
+        self.clock_advance_count = 0
+        self.world_revision = 0
+        self.done = False
+        self.step_calls = 0
+        self._terminal_after_steps = terminal_after_steps
+        self._config_fingerprint = config_fingerprint
+
+    def reset(
+        self,
+        seed: int | None = None,
+    ) -> Mapping[str, PlatformObservation]:
+        del seed
+        self._episode_counter += 1
+        self.clock_advance_count = 0
+        self.world_revision = 0
+        self.done = False
+        frame = DecisionFrameRef(
+            environment_id="trainer-env",
+            episode_id=f"episode-{self._episode_counter}",
+            decision_frame_id="frame-0",
+            current_time_s=0,
+        )
+        self._observations = {
+            platform_id: PlatformObservation(
+                frame=frame,
+                platform_id=platform_id,
+                waiting_pickups=(
+                    ParcelDecisionObservation(
+                        parcel_id=f"{platform_id}-parcel",
+                        origin_platform_id=platform_id,
+                        road_node_id="node-1",
+                        location=GeoPoint(
+                            longitude_deg=104.0,
+                            latitude_deg=30.7,
+                        ),
+                        region_id="R1",
+                        arrival_time_s=0,
+                        deadline_s=100,
+                        fare_amount=10.0,
+                        status=ParcelStatus.WAITING,
+                    ),
+                ),
+                vehicles=(),
+                station_queues=(),
+            )
+            for platform_id in self._platform_ids
+        }
+        return MappingProxyType(dict(self._observations))
+
+    def observe(self) -> Mapping[str, PlatformObservation]:
+        return self._observations
+
+    @property
+    def metrics(self) -> MetricSnapshot:
+        return MetricSnapshot(
+            pickup_collected_count=0,
+            pickup_unloaded_count=0,
+            dropoff_delivered_count=0,
+            station_return_started_count=0,
+            expired_pickup_count=0,
+            local_assignment_count=0,
+            cross_assignment_count=0,
+            ledger_totals_by_platform={},
+        )
+
+    def quiescent_checkpoint_state(self) -> EnvironmentCheckpoint:
+        if self._observations and not self.done:
+            raise RuntimeError(
+                "environment checkpoint requires an episode boundary"
+            )
+        return EnvironmentCheckpoint(
+            schema_version=1,
+            environment_id="trainer-env",
+            config_fingerprint=self._config_fingerprint,
+            episode_counter=self._episode_counter,
+        )
+
+    def load_quiescent_checkpoint_state(
+        self,
+        checkpoint: EnvironmentCheckpoint,
+    ) -> None:
+        if self._observations:
+            raise RuntimeError("environment was already reset")
+        assert checkpoint.environment_id == "trainer-env"
+        assert (
+            checkpoint.config_fingerprint
+            == self._config_fingerprint
+        )
+        self._episode_counter = checkpoint.episode_counter
+
+    def step(
+        self,
+        actions: Mapping[str, object],
+    ) -> JointStepResult:
+        self._events.append("environment:step")
+        self.step_calls += 1
+        settled = next(iter(self._observations.values())).frame
+        terminal = self.step_calls >= self._terminal_after_steps
+        next_frame = replace(
+            settled,
+            decision_frame_id=f"frame-{self.step_calls}",
+            current_time_s=20 * self.step_calls,
+        )
+        platform_results = {}
+        for platform_id in self._platform_ids:
+            batch = actions[platform_id]
+            decision = batch.decisions[0]  # type: ignore[attr-defined]
+            next_observation = PlatformObservation(
+                frame=next_frame,
+                platform_id=platform_id,
+                waiting_pickups=(
+                    ()
+                    if terminal
+                    else self._observations[
+                        platform_id
+                    ].waiting_pickups
+                ),
+                vehicles=(),
+                station_queues=(),
+            )
+            platform_results[platform_id] = PlatformStepResult(
+                platform_id=platform_id,
+                next_observation=next_observation,
+                decision_outcomes=(
+                    DecisionOutcome(
+                        parcel_id=decision.parcel_id,
+                        origin_platform_id=platform_id,
+                        action=decision.action,
+                        outcome_code=(
+                            DecisionOutcomeCode.TERMINAL_UNSERVED
+                            if terminal
+                            else DecisionOutcomeCode.WAIT_CONTINUES
+                        ),
+                        reward_amount=(-10.0 if terminal else 0.0),
+                        done=terminal,
+                    ),
+                ),
+                boundary_adjustments=(),
+                origin_assignment_receipts=(),
+                serving_assignment_receipts=(),
+                ledger_delta=PlatformLedgerDelta(
+                    platform_id=platform_id,
+                    terminal_unserved_penalty_amount=(
+                        -10.0 if terminal else 0.0
+                    ),
+                ),
+                done=terminal,
+            )
+        self._observations = MappingProxyType(
+            {
+                platform_id: result.next_observation
+                for platform_id, result in platform_results.items()
+            }
+        )
+        self.clock_advance_count += 1
+        self.world_revision += 1
+        self.done = terminal
+        return JointStepResult(
+            frame=settled,
+            platform_results=platform_results,
+            done=terminal,
+        )
+
+
+def _trainer_stack(
+    *,
+    terminal_after_steps: int = 1,
+    total_episodes: int = 1,
+    checkpoint_interval_episodes: int = 50,
+    evaluation_interval_episodes: int = 50,
+) -> tuple[
+    MultiPlatformTrainer,
+    _OneStepEnvironment,
+    dict[str, _TrainerAgent],
+    list[str],
+]:
+    base = ExperimentConfig()
+    mode = FLTAMode.REGION_NON_DP_NO_FL
+    config = replace(
+        base,
+        flta_mode=mode,
+        regions=replace(base.regions, region_count=1),
+        privacy=replace(base.privacy, location_landmark_count=1),
+        simulation=replace(base.simulation, platform_num=2),
+        dataset=replace(
+            base.dataset,
+            active_regions_per_platform=1,
+        ),
+        ddqn=replace(
+            base.ddqn,
+            local_feature_dim=2,
+            release_history_dim=2,
+            federated_embedding_dim=2,
+        ),
+        federated=replace(
+            base.federated,
+            enabled=False,
+            secure_aggregation_enabled=False,
+            participant_platform_ids=("P1", "P2"),
+            shared_embedding_dim=2,
+        ),
+        training=replace(
+            base.training,
+            total_episodes=total_episodes,
+            checkpoint_interval_episodes=(
+                checkpoint_interval_episodes
+            ),
+            evaluation_interval_episodes=(
+                evaluation_interval_episodes
+            ),
+        ),
+    )
+    config.validate()
+    events: list[str] = []
+    agents = {
+        platform_id: _TrainerAgent(platform_id, events)
+        for platform_id in config.platform_ids
+    }
+    registries = {
+        platform_id: object()
+        for platform_id in config.platform_ids
+    }
+    services = FLTAEnvironmentServices(
+        mode=mode,
+        platform_ids=config.platform_ids,
+        global_region_ids=frozenset(("R1",)),
+        local_matchers={
+            platform_id: _Matcher(platform_id)
+            for platform_id in config.platform_ids
+        },
+        release_sanitizers={
+            platform_id: _Sanitizer(
+                platform_id,
+                registries[platform_id],
+            )
+            for platform_id in config.platform_ids
+        },
+        cross_bidders={
+            platform_id: _Bidder(
+                platform_id,
+                registries[platform_id],
+            )
+            for platform_id in config.platform_ids
+        },
+        auctioneer=_Auction(),
+        serving_quality_tracker=_Quality(),
+    )
+    flta = FLTA(
+        config=config,
+        ddqn_agents=agents,
+        local_observation_encoders={
+            platform_id: _TrainerEncoder(platform_id)
+            for platform_id in config.platform_ids
+        },
+        authorized_feature_encoders={},
+        federated_clients={},
+        environment_services=services,
+    )
+    environment = _OneStepEnvironment(
+        config.platform_ids,
+        events,
+        terminal_after_steps=terminal_after_steps,
+        config_fingerprint=config.snapshot_fingerprint(),
+    )
+    trainer = MultiPlatformTrainer(
+        config=config,
+        environment=environment,  # type: ignore[arg-type]
+        flta=flta,
+        ddqn_agents=agents,  # type: ignore[arg-type]
+    )
+    return trainer, environment, agents, events
+
+
+def test_trainer_collects_all_actions_then_steps_once_and_enqueues_all() -> None:
+    trainer, environment, agents, events = _trainer_stack()
+
+    result = trainer.run_episode(
+        seed=7,
+        explore=True,
+        learning=True,
+    )
+
+    assert environment.step_calls == 1
+    assert result.clock_advance_count == 1
+    assert result.global_step_count == 1
+    assert all(
+        len(agent.remembered) == 1
+        for agent in agents.values()
+    )
+    assert events == [
+        "select:P1",
+        "select:P2",
+        "environment:step",
+        "validate:P1",
+        "validate:P2",
+        "remember:P1",
+        "remember:P2",
+        "optimize:P1",
+        "optimize:P2",
+    ]
+    assert all(
+        transition.done
+        and transition.next_action_mask == (False, False, False)
+        for agent in agents.values()
+        for transition in agent.remembered
+    )
+    assert all(
+        agent.selection_parameter_revisions == [0]
+        and agent.parameter_revision == 1
+        for agent in agents.values()
+    )
+
+
+def test_trainer_exposes_bounded_action_clock_and_outcome_audit() -> None:
+    trainer, _, _, _ = _trainer_stack()
+
+    trainer.run_episode(
+        seed=7,
+        explore=True,
+        learning=True,
+    )
+    audit = trainer.audit_snapshot
+
+    assert audit.episode_count == 1
+    assert audit.joint_step_count == 1
+    assert audit.clock_advance_count == 1
+    assert audit.action_counts == {
+        "LOCAL": 0,
+        "RELEASE": 0,
+        "WAIT": 2,
+    }
+    assert audit.outcome_counts["terminal_unserved"] == 2
+    assert audit.federation_attempt_count == 0
+    assert audit.federation_commit_count == 0
+    assert trainer.manifest()["process_audit"] == audit.to_dict()
+
+
+def test_environment_has_no_federated_knowledge_or_model_state() -> None:
+    environment_slots = set(Environment.__slots__)
+
+    assert environment_slots.isdisjoint(
+        {
+            "_federated_embedding",
+            "_federated_round_id",
+            "_federated_model_version",
+            "_federated_server",
+            "_federated_clients",
+            "_knowledge_embedding",
+        }
+    )
+
+
+def test_evaluation_does_not_mutate_replay_or_persistent_history() -> None:
+    trainer, _, agents, _ = _trainer_stack()
+    history_before = {
+        platform_id: trainer.release_history(platform_id)
+        for platform_id in agents
+    }
+
+    trainer.run_episode(
+        seed=9,
+        explore=False,
+        learning=False,
+    )
+
+    assert all(not agent.remembered for agent in agents.values())
+    assert {
+        platform_id: trainer.release_history(platform_id)
+        for platform_id in agents
+    } == history_before
+    assert trainer.completed_training_episodes == 0
+
+
+def test_nonterminal_next_state_equals_the_next_actual_action_state() -> None:
+    trainer, _, agents, _ = _trainer_stack(
+        terminal_after_steps=2,
+    )
+
+    trainer.run_episode(
+        seed=11,
+        explore=False,
+        learning=True,
+    )
+
+    for agent in agents.values():
+        first_transition = agent.remembered[0]
+        second_action_input = agent.selected_inputs[1]
+        assert (
+            first_transition.next_local_observation
+            == second_action_input["local_observation"]
+        )
+        assert (
+            first_transition.next_own_release_history
+            == second_action_input["own_release_history"]
+        )
+        assert (
+            first_transition.next_federated_embedding
+            == second_action_input["federated_embedding"]
+        )
+        assert (
+            first_transition.behavior_federated_model_version
+            == agent.active_federated_model_version
+            == 0
+        )
+
+
+def test_trainer_rejects_mixed_context_versions_before_any_action() -> None:
+    trainer, _, agents, _ = _trainer_stack()
+    observations = trainer.start_episode(
+        seed=13,
+        explore=False,
+        learning=True,
+    )
+    builds = {
+        platform_id: trainer._flta.build_context_with_evidence(
+            observation=observation,
+            own_release_history=trainer.release_history(
+                platform_id
+            ),
+        )
+        for platform_id, observation in observations.items()
+    }
+    p2 = builds["P2"]
+    old_knowledge = p2.context.federated_knowledge
+    bad_knowledge = FrozenFederatedKnowledgeBatch(
+        frame=old_knowledge.frame,
+        platform_id="P2",
+        federated_round_id=0,
+        federated_model_version=1,
+        embeddings_by_parcel_id={
+            parcel_id: FrozenFederatedEmbedding(
+                federated_round_id=0,
+                federated_model_version=1,
+                values=embedding.values,
+            )
+            for parcel_id, embedding
+            in old_knowledge.embeddings_by_parcel_id.items()
+        },
+    )
+    builds["P2"] = FLTAContextBuild(
+        context=PolicyDecisionContext(
+            raw_environment_observation=(
+                p2.context.raw_environment_observation
+            ),
+            own_release_history=p2.context.own_release_history,
+            federated_knowledge=bad_knowledge,
+        ),
+        authorized_features_by_parcel_id={},
+    )
+
+    with pytest.raises(ValueError, match="mix federated"):
+        trainer._validate_context_barrier(
+            builds,
+            next(iter(observations.values())).frame,
+        )
+
+    assert all(not agent.selected_inputs for agent in agents.values())
+
+
+class _FederatedFeatureEncoder:
+    def __init__(self, platform_id: str) -> None:
+        self.platform_id = platform_id
+
+    def encode(self, **_: object) -> tuple[float, ...]:
+        return (0.2, 0.8)
+
+
+def _pairwise_providers(
+    platform_ids: tuple[str, ...],
+) -> dict[str, HMACPairwiseKeyProvider]:
+    shared = b"trainer-test-shared-secret".ljust(32, b"!")
+    return {
+        platform_id: HMACPairwiseKeyProvider(
+            platform_id=platform_id,
+            provider_name="trainer-test",
+            shared_secrets_by_peer_id={
+                peer_id: shared
+                for peer_id in platform_ids
+                if peer_id != platform_id
+            },
+        )
+        for platform_id in platform_ids
+    }
+
+
+def _federated_trainer_stack(
+    *,
+    secure_aggregation_enabled: bool = True,
+) -> tuple[
+    MultiPlatformTrainer,
+    _OneStepEnvironment,
+    dict[str, _TrainerAgent],
+    dict[str, FederatedClient],
+    dict[str, HMACPairwiseKeyProvider],
+]:
+    base = ExperimentConfig()
+    mode = (
+        FLTAMode.PRIVATE_DP_FL_MASKED
+        if secure_aggregation_enabled
+        else FLTAMode.PRIVATE_DP_FL_CLEAR
+    )
+    config = replace(
+        base,
+        flta_mode=mode,
+        regions=replace(base.regions, region_count=1),
+        privacy=replace(base.privacy, location_landmark_count=1),
+        simulation=replace(base.simulation, platform_num=2),
+        dataset=replace(
+            base.dataset,
+            active_regions_per_platform=1,
+        ),
+        ddqn=replace(
+            base.ddqn,
+            local_feature_dim=2,
+            release_history_dim=2,
+            federated_embedding_dim=2,
+        ),
+        federated=replace(
+            base.federated,
+            enabled=True,
+            secure_aggregation_enabled=secure_aggregation_enabled,
+            participant_platform_ids=("P1", "P2"),
+            round_interval_episodes=1,
+            local_epochs=1,
+            shared_input_dim=2,
+            shared_hidden_dims=(3,),
+            shared_embedding_dim=2,
+            secure_min_contributors=2,
+            pairwise_mask_provider_name="trainer-test",
+        ),
+    )
+    config.validate()
+    events: list[str] = []
+    agents = {
+        platform_id: _TrainerAgent(platform_id, events)
+        for platform_id in config.platform_ids
+    }
+    providers = (
+        _pairwise_providers(config.platform_ids)
+        if secure_aggregation_enabled
+        else {}
+    )
+    server = FederatedServer(
+        config=config.federated,
+        initialization_seed=1,
+    )
+    initial = server.snapshot()
+    clients = {
+        platform_id: FederatedClient(
+            platform_id=platform_id,
+            config=config.federated,
+            initial_broadcast=initial,
+            initialization_seed=10 + index,
+            pairwise_key_provider=providers.get(platform_id),
+        )
+        for index, platform_id in enumerate(config.platform_ids)
+    }
+    registries = {
+        platform_id: object()
+        for platform_id in config.platform_ids
+    }
+    services = FLTAEnvironmentServices(
+        mode=mode,
+        platform_ids=config.platform_ids,
+        global_region_ids=frozenset(("R1",)),
+        local_matchers={
+            platform_id: _Matcher(platform_id)
+            for platform_id in config.platform_ids
+        },
+        release_sanitizers={
+            platform_id: _Sanitizer(
+                platform_id,
+                registries[platform_id],
+                location_privacy_mode="obfuscated",
+            )
+            for platform_id in config.platform_ids
+        },
+        cross_bidders={
+            platform_id: _Bidder(
+                platform_id,
+                registries[platform_id],
+                bid_privacy_mode="dp",
+            )
+            for platform_id in config.platform_ids
+        },
+        auctioneer=_Auction(),
+        serving_quality_tracker=_Quality(),
+    )
+    flta = FLTA(
+        config=config,
+        ddqn_agents=agents,
+        local_observation_encoders={
+            platform_id: _TrainerEncoder(platform_id)
+            for platform_id in config.platform_ids
+        },
+        authorized_feature_encoders={
+            platform_id: _FederatedFeatureEncoder(platform_id)
+            for platform_id in config.platform_ids
+        },
+        federated_clients=clients,
+        environment_services=services,
+    )
+    environment = _OneStepEnvironment(
+        config.platform_ids,
+        events,
+        config_fingerprint=config.snapshot_fingerprint(),
+    )
+    trainer = MultiPlatformTrainer(
+        config=config,
+        environment=environment,  # type: ignore[arg-type]
+        flta=flta,
+        ddqn_agents=agents,  # type: ignore[arg-type]
+        federated_server=server,
+        federated_clients=clients,
+    )
+    return trainer, environment, agents, clients, providers
+
+
+def _cross_sample(platform_id: str) -> CrossValueOutcomeSample:
+    return CrossValueOutcomeSample(
+        platform_id=platform_id,
+        authorized_features=(0.2, 0.8),
+        matched=True,
+        normalized_origin_utility=0.4,
+        normalized_clearing_payment=0.3,
+        normalized_waiting_delay=0.1,
+        normalized_cross_return=0.5,
+        normalized_policy_change=0.2,
+    )
+
+
+def test_federation_contributor_barrier_aborts_before_mask_and_keeps_samples(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    trainer, environment, _, _, _ = _federated_trainer_stack()
+    trainer._cross_samples["P1"].append(_cross_sample("P1"))
+    mask_calls = 0
+    original = HMACPairwiseKeyProvider.derive_mask
+
+    def derive_spy(
+        provider: HMACPairwiseKeyProvider,
+        **kwargs: object,
+    ) -> object:
+        nonlocal mask_calls
+        mask_calls += 1
+        return original(provider, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        HMACPairwiseKeyProvider,
+        "derive_mask",
+        derive_spy,
+    )
+
+    result = trainer.run_federation_round()
+
+    assert result.committed is False
+    assert result.reason == "insufficient_contributors"
+    assert result.sample_counts == {"P1": 1, "P2": 0}
+    assert mask_calls == 0
+    assert trainer.cross_sample_count("P1") == 1
+    assert trainer.cross_sample_count("P2") == 0
+    assert environment.clock_advance_count == 0
+
+
+def test_cleartext_ablation_still_uses_readiness_barrier() -> None:
+    trainer, environment, _, _, _ = _federated_trainer_stack(
+        secure_aggregation_enabled=False,
+    )
+    trainer._cross_samples["P1"].append(_cross_sample("P1"))
+
+    result = trainer.run_federation_round()
+
+    assert result.committed is True
+    assert result.sample_counts == {"P1": 1, "P2": 0}
+    assert result.model_version == 1
+    assert environment.clock_advance_count == 0
+
+
+def test_successful_federation_is_clock_free_and_activates_next_episode() -> None:
+    trainer, environment, agents, clients, _ = (
+        _federated_trainer_stack()
+    )
+    for platform_id in ("P1", "P2"):
+        trainer._cross_samples[platform_id].append(
+            _cross_sample(platform_id)
+        )
+
+    result = trainer.run_federation_round()
+
+    assert result.committed is True
+    assert result.model_version == 1
+    assert environment.clock_advance_count == 0
+    assert all(
+        client.active_model_version == 0
+        and client.pending_model_version == 1
+        for client in clients.values()
+    )
+    assert all(
+        trainer.cross_sample_count(platform_id) == 0
+        for platform_id in ("P1", "P2")
+    )
+
+    trainer.start_episode(
+        seed=17,
+        explore=False,
+        learning=True,
+    )
+
+    assert all(
+        client.active_model_version == 1
+        and not client.has_pending_activation
+        for client in clients.values()
+    )
+    assert all(
+        agent.active_federated_model_version == 1
+        for agent in agents.values()
+    )
+
+
+def test_configured_federation_runs_only_after_episode_terminal() -> None:
+    trainer, environment, _, _, _ = _federated_trainer_stack()
+    for platform_id in ("P1", "P2"):
+        trainer._cross_samples[platform_id].append(
+            _cross_sample(platform_id)
+        )
+
+    episode = trainer.run_episode(
+        seed=31,
+        explore=False,
+        learning=True,
+    )
+
+    assert episode.federation_result is not None
+    assert episode.federation_result.committed is True
+    assert episode.clock_advance_count == 1
+    assert environment.clock_advance_count == 1
+    assert trainer.episode_active is False
+
+
+def test_trainer_checkpoint_round_trip_restores_next_episode_sequence(
+    tmp_path: Path,
+) -> None:
+    trainer, _, agents, _ = _trainer_stack()
+    trainer.run_episode(seed=19, learning=True, explore=False)
+    checkpoint_path = tmp_path / "trainer.pt"
+
+    trainer.save_checkpoint(checkpoint_path)
+    checkpoint = trainer.load_checkpoint_file(checkpoint_path)
+
+    assert isinstance(checkpoint, TrainerCheckpoint)
+    assert checkpoint.completed_training_episodes == 1
+    assert checkpoint.global_training_steps == 1
+    fresh, _, fresh_agents, _ = _trainer_stack()
+    fresh.load_checkpoint_state(checkpoint)
+    observations = fresh.start_episode(
+        seed=23,
+        learning=True,
+        explore=False,
+    )
+
+    assert fresh.completed_training_episodes == 1
+    assert fresh.global_training_steps == 1
+    assert {
+        observation.frame.episode_id
+        for observation in observations.values()
+    } == {"episode-2"}
+    assert {
+        platform_id: len(agent.remembered)
+        for platform_id, agent in fresh_agents.items()
+    } == {
+        platform_id: len(agent.remembered)
+        for platform_id, agent in agents.items()
+    }
+
+
+def test_trainer_checkpoint_is_rejected_during_an_episode() -> None:
+    trainer, _, _, _ = _trainer_stack()
+    trainer.start_episode(
+        seed=29,
+        learning=True,
+        explore=False,
+    )
+
+    with pytest.raises(RuntimeError, match="episode boundary"):
+        trainer.checkpoint_state()
+
+
+def test_manifest_has_complete_deterministic_seed_audit(
+    tmp_path: Path,
+) -> None:
+    trainer, _, _, _ = _trainer_stack()
+
+    first = trainer.manifest()
+    second = trainer.manifest()
+
+    assert first == second
+    assert len(first["manifest_fingerprint"]) == 64
+    assert len(first["seed_audit"]) == len(tuple(SeedDomain)) * 3
+    serialized = str(first).lower()
+    assert "private_key" not in serialized
+    assert "shared_secret" not in serialized
+    target = trainer.write_manifest(tmp_path / "manifest.json")
+    assert target.read_text(encoding="utf-8").endswith("\n")
+    assert '"seed_audit"' in target.read_text(encoding="utf-8")
+
+
+def test_trainer_federation_resume_rotates_security_epoch(
+    tmp_path: Path,
+) -> None:
+    trainer, _, _, _, _ = _federated_trainer_stack()
+    old_server = trainer._federated_server
+    assert old_server is not None
+    old_public_key = (
+        old_server.snapshot().round_authorization_public_key
+    )
+    checkpoint = trainer.checkpoint_state()
+    checkpoint_path = tmp_path / "federated-trainer.pt"
+    trainer.save_checkpoint(checkpoint_path)
+
+    resumed_server, resumed_clients = (
+        MultiPlatformTrainer.resume_federation_components(
+            config=trainer._config,
+            checkpoint=checkpoint,
+            pairwise_key_providers=_pairwise_providers(
+                trainer._config.platform_ids
+            ),
+        )
+    )
+
+    assert (
+        resumed_server.snapshot().round_authorization_public_key
+        != old_public_key
+    )
+    assert set(resumed_clients) == {"P1", "P2"}
+    checkpoint_bytes = checkpoint_path.read_bytes()
+    assert b"trainer-test-shared-secret" not in checkpoint_bytes
+
+    template, fresh_environment, fresh_agents, _, _ = (
+        _federated_trainer_stack()
+    )
+    resumed_flta = FLTA(
+        config=trainer._config,
+        ddqn_agents=fresh_agents,
+        local_observation_encoders={
+            platform_id: _TrainerEncoder(platform_id)
+            for platform_id in trainer._config.platform_ids
+        },
+        authorized_feature_encoders={
+            platform_id: _FederatedFeatureEncoder(platform_id)
+            for platform_id in trainer._config.platform_ids
+        },
+        federated_clients=resumed_clients,
+        environment_services=template._flta.environment_services,
+    )
+    resumed_trainer = MultiPlatformTrainer(
+        config=trainer._config,
+        environment=fresh_environment,  # type: ignore[arg-type]
+        flta=resumed_flta,
+        ddqn_agents=fresh_agents,  # type: ignore[arg-type]
+        federated_server=resumed_server,
+        federated_clients=resumed_clients,
+    )
+
+    resumed_trainer.load_checkpoint_state(
+        checkpoint,
+        federation_already_resumed=True,
+    )
+
+    assert resumed_trainer.completed_training_episodes == 0
+    exposed = old_server.begin_round()
+    retried = resumed_server.begin_round()
+    assert exposed is not None and retried is not None
+    assert exposed.round_id == retried.round_id
+    assert exposed.round_nonce != retried.round_nonce
+
+
+class _TTYBuffer(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+class _NonTTYBuffer(io.StringIO):
+    def isatty(self) -> bool:
+        return False
+
+
+class _FakeBar:
+    created = 0
+    instances: list[_FakeBar] = []
+
+    def __init__(self, **_: object) -> None:
+        type(self).created += 1
+        type(self).instances.append(self)
+        self.updates: list[int] = []
+        self.refresh_count = 0
+        self.closed = False
+        self.postfixes: list[dict[str, object]] = []
+
+    def update(self, amount: int) -> None:
+        self.updates.append(amount)
+
+    def set_postfix(
+        self,
+        values: Mapping[str, object],
+        *,
+        refresh: bool,
+    ) -> None:
+        assert refresh is False
+        self.postfixes.append(dict(values))
+
+    def refresh(self) -> None:
+        self.refresh_count += 1
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_one_training_run_constructs_exactly_one_tqdm(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import training.utils.ProgressUtils as progress_module
+
+    _FakeBar.created = 0
+    _FakeBar.instances = []
+    monkeypatch.setattr(progress_module, "tqdm", _FakeBar)
+    trainer, environment, _, _ = _trainer_stack(
+        total_episodes=3,
+    )
+
+    run = trainer.train(
+        progress_stream=_TTYBuffer(),
+        event_log_path=tmp_path / "training.jsonl",
+        manifest_path=tmp_path / "manifest.json",
+    )
+
+    assert _FakeBar.created == 1
+    assert sum(_FakeBar.instances[0].updates) == 3
+    assert run.training_episodes_run == 3
+    assert environment.step_calls == 3
+
+
+def test_training_schedule_reuses_bar_for_eval_and_checkpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import training.utils.ProgressUtils as progress_module
+
+    _FakeBar.created = 0
+    _FakeBar.instances = []
+    monkeypatch.setattr(progress_module, "tqdm", _FakeBar)
+    trainer, environment, _, _ = _trainer_stack(
+        total_episodes=2,
+        checkpoint_interval_episodes=1,
+        evaluation_interval_episodes=1,
+    )
+    log_path = tmp_path / "events.jsonl"
+
+    run = trainer.train(
+        progress_stream=_TTYBuffer(),
+        event_log_path=log_path,
+        manifest_path=tmp_path / "manifest.json",
+        checkpoint_dir=tmp_path / "checkpoints",
+    )
+
+    assert _FakeBar.created == 1
+    assert environment.step_calls == 4
+    assert run.training_episodes_run == 2
+    assert run.evaluation_episodes_run == 2
+    assert len(run.checkpoint_paths) == 2
+    events = tuple(
+        json.loads(line)["event"]
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+    )
+    assert events.count("episode_completed") == 2
+    assert events.count("evaluation_completed") == 2
+    assert events.count("checkpoint_saved") == 2
+
+
+def test_only_progress_utils_imports_tqdm_and_components_do_not_print() -> None:
+    project_root = Path(__file__).resolve().parents[2]
+    imported_tqdm: list[Path] = []
+    forbidden_calls: list[tuple[Path, int, str]] = []
+    for package in ("env", "flta", "baseline", "training"):
+        for path in (project_root / package).rglob("*.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    if any(alias.name == "tqdm" for alias in node.names):
+                        imported_tqdm.append(path)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.module == "tqdm":
+                        imported_tqdm.append(path)
+                elif isinstance(node, ast.Call):
+                    if isinstance(node.func, ast.Name) and node.func.id == "print":
+                        forbidden_calls.append((path, node.lineno, "print"))
+                    if (
+                        isinstance(node.func, ast.Attribute)
+                        and node.func.attr in {"write", "StreamHandler"}
+                        and (
+                            isinstance(node.func.value, ast.Name)
+                            and node.func.value.id in {"tqdm", "logging"}
+                        )
+                    ):
+                        forbidden_calls.append(
+                            (path, node.lineno, node.func.attr)
+                        )
+
+    assert set(imported_tqdm) == {
+        project_root / "training/utils/ProgressUtils.py"
+    }
+    assert forbidden_calls == []
+
+
+def test_tty_updates_use_carriage_return_without_per_update_newline() -> None:
+    stream = _TTYBuffer()
+    progress = TerminalProgress(
+        total=2,
+        enabled=True,
+        min_interval_s=0.0,
+        stream=stream,
+    )
+
+    progress.advance(postfix={"episode": 1})
+    progress.advance(postfix={"episode": 2})
+    before_close = stream.getvalue()
+    progress.close()
+
+    assert "\r" in before_close
+    assert "\n" not in before_close
+
+
+def test_non_tty_disables_live_bar(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import training.utils.ProgressUtils as progress_module
+
+    def forbidden_tqdm(**_: object) -> object:
+        raise AssertionError("non-TTY output must not construct tqdm")
+
+    monkeypatch.setattr(progress_module, "tqdm", forbidden_tqdm)
+
+    with TerminalProgress(
+        total=2,
+        enabled=True,
+        min_interval_s=0.0,
+        stream=_NonTTYBuffer(),
+    ) as progress:
+        progress.advance()
+        progress.advance()
+
+    assert progress.current == 2
+
+
+def test_exception_path_final_refreshes_and_closes_bar(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import training.utils.ProgressUtils as progress_module
+
+    _FakeBar.created = 0
+    _FakeBar.instances = []
+    monkeypatch.setattr(progress_module, "tqdm", _FakeBar)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with TerminalProgress(
+            total=2,
+            enabled=True,
+            min_interval_s=10.0,
+            stream=_TTYBuffer(),
+        ) as progress:
+            progress.advance()
+            raise RuntimeError("boom")
+
+    bar = _FakeBar.instances[0]
+    assert bar.refresh_count >= 1
+    assert bar.closed is True
+    assert bar.postfixes[-1]["status"] == "failed"
+
+
+def test_progress_min_interval_uses_monotonic_throttling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import training.utils.ProgressUtils as progress_module
+
+    _FakeBar.created = 0
+    _FakeBar.instances = []
+    monkeypatch.setattr(progress_module, "tqdm", _FakeBar)
+    times = iter((0.0, 0.1, 0.3, 0.3))
+
+    progress = TerminalProgress(
+        total=3,
+        enabled=True,
+        min_interval_s=0.2,
+        stream=_TTYBuffer(),
+        clock=lambda: next(times),
+    )
+    progress.advance()
+    progress.advance()
+    progress.advance()
+    progress.close()
+
+    assert _FakeBar.instances[0].updates == [1, 2]
+
+
+def test_jsonl_event_logger_writes_details_without_console_handler(
+    tmp_path: Path,
+) -> None:
+    log_path = tmp_path / "events.jsonl"
+
+    with JsonlEventLogger(log_path) as logger:
+        logger.emit("episode_completed", episode=1, reward=2.5)
+        logger.emit("checkpoint_saved", path="checkpoint.pt")
+
+    records = tuple(
+        json.loads(line)
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+    )
+    assert records == (
+        {
+            "episode": 1,
+            "event": "episode_completed",
+            "reward": 2.5,
+        },
+        {
+            "event": "checkpoint_saved",
+            "path": "checkpoint.pt",
+        },
+    )

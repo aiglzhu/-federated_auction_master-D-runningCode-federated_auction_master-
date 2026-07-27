@@ -1,0 +1,945 @@
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import Mapping
+
+import networkx as nx
+import pytest
+
+from config import EVConfig, ExperimentConfig, SimulationConfig
+from env.Domain import (
+    CandidateIntentBundle,
+    CandidatePrivateReceipt,
+    DecisionOutcomeCode,
+    GeoPoint,
+    LocalAssignmentProposal,
+    OpaqueAuctionAward,
+    OpaqueAuctionLot,
+    OwnReleaseTruthView,
+    Parcel,
+    ParcelAction,
+    ParcelDecision,
+    ParcelType,
+    PlatformActionBatch,
+    PlatformLocalActionView,
+    PlatformPlanningSnapshot,
+    PublicParcelDescriptor,
+    SanitizedPublicSnapshot,
+    SealedBidIntent,
+    ServingQualitySnapshot,
+    Station,
+    StopType,
+    VehicleSnapshot,
+    VehicleStatus,
+    VerifiedSealedIntent,
+)
+from env.Environment import Environment, EnvironmentCheckpoint
+from env.utils.GraphUtils import RoadNetwork, StationIndex
+from env.utils.TaskUtils import PlatformTaskDataset
+from flta.Auction import ServingQualityLedger
+
+
+class RecordingMatcher:
+    def __init__(self, platform_id: str, *, accept: bool = True) -> None:
+        self.platform_id = platform_id
+        self.accept = accept
+        self.calls: list[tuple[str, ...]] = []
+
+    def plan(
+        self,
+        local_actions: PlatformLocalActionView,
+        own_shadow_state: PlatformPlanningSnapshot,
+        planning: object,
+    ) -> tuple[LocalAssignmentProposal, ...]:
+        del own_shadow_state
+        self.calls.append(local_actions.local_parcel_ids)
+        if not self.accept:
+            return ()
+        proposals: list[LocalAssignmentProposal] = []
+        for request in local_actions.local_pickups:
+            options = planning.feasible_insertions(
+                request,
+                PlatformPlanningSnapshot(
+                    frame=local_actions.frame,
+                    platform_id=self.platform_id,
+                    vehicles=planning.current_vehicles,
+                ),
+            )
+            if options:
+                option = options[0]
+                proposals.append(
+                    LocalAssignmentProposal(
+                        proposal_token=(
+                            f"proposal:{self.platform_id}:"
+                            f"{request.parcel_id}"
+                        ),
+                        frame=local_actions.frame,
+                        platform_id=self.platform_id,
+                        parcel_id=request.parcel_id,
+                        vehicle_id=option.vehicle_id,
+                        insertion=option,
+                    )
+                )
+        return tuple(proposals)
+
+
+class RecordingSanitizer:
+    def __init__(
+        self,
+        platform_id: str,
+        *,
+        succeeds: bool = True,
+    ) -> None:
+        self.platform_id = platform_id
+        self.succeeds = succeeds
+        self.calls: list[OwnReleaseTruthView] = []
+
+    def sanitize(
+        self,
+        own_release_view: OwnReleaseTruthView,
+    ) -> tuple[PublicParcelDescriptor, ...]:
+        self.calls.append(own_release_view)
+        if not self.succeeds:
+            return ()
+        return tuple(
+            PublicParcelDescriptor(
+                parcel_token=f"token:{parcel.parcel_id}",
+                obfuscated_region_id="R-public",
+                fare_amount=parcel.fare_amount,
+                decision_frame_id=(
+                    own_release_view.frame.decision_frame_id
+                ),
+            )
+            for parcel in own_release_view.parcels
+        )
+
+
+class RecordingBidder:
+    def __init__(
+        self,
+        platform_id: str,
+        *,
+        bid: bool,
+        barrier_log: list[str],
+    ) -> None:
+        self.platform_id = platform_id
+        self.bid = bid
+        self.barrier_log = barrier_log
+        self.snapshots: list[SanitizedPublicSnapshot] = []
+
+    def build_intents(
+        self,
+        public_snapshot: SanitizedPublicSnapshot,
+        own_planning_state: PlatformPlanningSnapshot,
+    ) -> tuple[CandidateIntentBundle, ...]:
+        self.barrier_log.append(f"bid:{self.platform_id}")
+        self.snapshots.append(public_snapshot)
+        if not self.bid or not own_planning_state.vehicles:
+            return ()
+        vehicle_id = own_planning_state.vehicles[0].vehicle_id
+        return tuple(
+            CandidateIntentBundle(
+                server_payload=SealedBidIntent(
+                    intent_token=(
+                        f"intent:{self.platform_id}:"
+                        f"{descriptor.parcel_token}"
+                    ),
+                    parcel_token=descriptor.parcel_token,
+                    bidder_platform_id=self.platform_id,
+                    noisy_potential_component=0.2,
+                    noisy_beta=0.3,
+                    privacy_query_id=(
+                        f"query:{self.platform_id}:"
+                        f"{descriptor.parcel_token}"
+                    ),
+                    decision_frame_id=(
+                        public_snapshot.frame.decision_frame_id
+                    ),
+                ),
+                private_receipt=CandidatePrivateReceipt(
+                    intent_token=(
+                        f"intent:{self.platform_id}:"
+                        f"{descriptor.parcel_token}"
+                    ),
+                    bidder_platform_id=self.platform_id,
+                    true_potential_component=0.2,
+                    true_beta=0.3,
+                    private_candidate_vehicle_ids=(vehicle_id,),
+                ),
+            )
+            for descriptor in public_snapshot.descriptors
+        )
+
+
+class RecordingAuctioneer:
+    def __init__(
+        self,
+        *,
+        barrier_log: list[str],
+        expected_bidder_count: int,
+    ) -> None:
+        self.barrier_log = barrier_log
+        self.expected_bidder_count = expected_bidder_count
+        self.calls: list[
+            tuple[
+                tuple[OpaqueAuctionLot, ...],
+                tuple[VerifiedSealedIntent, ...],
+                ServingQualitySnapshot,
+            ]
+        ] = []
+
+    def settle(
+        self,
+        lots: tuple[OpaqueAuctionLot, ...],
+        verified_opaque_intents: tuple[VerifiedSealedIntent, ...],
+        serving_quality: ServingQualitySnapshot,
+    ) -> tuple[OpaqueAuctionAward, ...]:
+        assert sum(
+            entry.startswith("bid:") for entry in self.barrier_log
+        ) == self.expected_bidder_count
+        self.barrier_log.append("auction")
+        self.calls.append(
+            (lots, verified_opaque_intents, serving_quality)
+        )
+        winner = min(
+            verified_opaque_intents,
+            key=lambda item: (
+                item.server_payload.noisy_potential_component,
+                item.server_payload.noisy_beta,
+                item.server_payload.bidder_platform_id,
+            ),
+        ).server_payload
+        return (
+            OpaqueAuctionAward(
+                parcel_token=lots[0].parcel_token,
+                winner_intent_token=winner.intent_token,
+                winner_platform_id=winner.bidder_platform_id,
+                noisy_payment_amount=5.0,
+                valid_bidder_count=len(verified_opaque_intents),
+                decision_frame_id=lots[0].decision_frame_id,
+            ),
+        )
+
+
+@pytest.fixture
+def road_network(directed_road_graph: nx.MultiDiGraph) -> RoadNetwork:
+    return RoadNetwork(directed_road_graph, source_cache_size=8)
+
+
+@pytest.fixture
+def station_index(road_network: RoadNetwork) -> StationIndex:
+    return StationIndex(
+        stations=(
+            Station(
+                station_id="S-west",
+                region_id="R1",
+                road_node_id="station_west",
+                location=road_network.location("station_west"),
+            ),
+            Station(
+                station_id="S-east",
+                region_id="R2",
+                road_node_id="station_east",
+                location=road_network.location("station_east"),
+            ),
+        ),
+        road_network=road_network,
+    )
+
+
+def _config(*, end_time_s: int = 60) -> ExperimentConfig:
+    return replace(
+        ExperimentConfig(),
+        simulation=SimulationConfig(
+            platform_num=2,
+            start_time_s=0,
+            end_time_s=end_time_s,
+            step_size_s=20,
+        ),
+        ev=EVConfig(
+            vehicles_per_platform=1,
+            speed_km_per_s=0.01,
+            vehicle_capacity=2,
+            service_radius_km=10.0,
+            dropoff_load_target=1,
+        ),
+    )
+
+
+def _point(node_id: str) -> GeoPoint:
+    coordinates = {
+        "station_west": (0.0, 0.0),
+        "dropoff": (1.0, 0.0),
+        "pickup": (2.0, 0.0),
+        "station_east": (3.0, 0.0),
+    }
+    longitude, latitude = coordinates[node_id]
+    return GeoPoint(
+        longitude_deg=longitude,
+        latitude_deg=latitude,
+    )
+
+
+def _pickup(
+    parcel_id: str,
+    *,
+    platform_id: str = "P1",
+    deadline_s: int = 100,
+) -> Parcel:
+    return Parcel(
+        parcel_id=parcel_id,
+        parcel_type=ParcelType.PICKUP,
+        origin_platform_id=platform_id,
+        road_node_id="pickup",
+        location=_point("pickup"),
+        region_id="R1",
+        arrival_time_s=0,
+        deadline_s=deadline_s,
+        fare_amount=10.0,
+        dispatch_station_id=None,
+    )
+
+
+def _dropoff(
+    parcel_id: str,
+    *,
+    platform_id: str = "P1",
+    arrival_time_s: int = 20,
+    station_id: str = "S-west",
+) -> Parcel:
+    return Parcel(
+        parcel_id=parcel_id,
+        parcel_type=ParcelType.DROPOFF,
+        origin_platform_id=platform_id,
+        road_node_id="dropoff",
+        location=_point("dropoff"),
+        region_id="R1",
+        arrival_time_s=arrival_time_s,
+        deadline_s=None,
+        fare_amount=0.0,
+        dispatch_station_id=station_id,
+    )
+
+
+def _vehicle(
+    platform_id: str,
+    *,
+    node_id: str = "station_west",
+    max_capacity: int = 2,
+) -> VehicleSnapshot:
+    return VehicleSnapshot(
+        vehicle_id=f"{platform_id}-EV1",
+        platform_id=platform_id,
+        current_road_node_id=node_id,
+        current_location=_point(node_id),
+        status=VehicleStatus.IDLE,
+        max_capacity=max_capacity,
+        speed_km_per_s=0.01,
+        service_radius_km=10.0,
+        load_count=0,
+        route_version=0,
+        route_stops=(),
+        onboard_parcel_ids=(),
+        active_leg_target_stop_id=None,
+        active_leg_remaining_distance_km=0.0,
+    )
+
+
+def _dataset(
+    platform_id: str,
+    *,
+    pickups: tuple[Parcel, ...] = (),
+    dropoffs: tuple[Parcel, ...] = (),
+) -> PlatformTaskDataset:
+    return PlatformTaskDataset(
+        platform_id=platform_id,
+        pickup_parcels=pickups,
+        dropoff_parcels=dropoffs,
+        active_region_ids=frozenset({"R1"}),
+    )
+
+
+def _environment(
+    *,
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+    p1_pickups: tuple[Parcel, ...] = (),
+    p1_dropoffs: tuple[Parcel, ...] = (),
+    p1_matcher_accept: bool = True,
+    p1_sanitize_success: bool = True,
+    p2_bid: bool = True,
+    p1_capacity: int = 2,
+    end_time_s: int = 60,
+) -> tuple[
+    Environment,
+    Mapping[str, RecordingMatcher],
+    Mapping[str, RecordingSanitizer],
+    Mapping[str, RecordingBidder],
+    RecordingAuctioneer,
+]:
+    barrier_log: list[str] = []
+    matchers = {
+        platform_id: RecordingMatcher(
+            platform_id,
+            accept=(
+                p1_matcher_accept if platform_id == "P1" else True
+            ),
+        )
+        for platform_id in ("P1", "P2")
+    }
+    sanitizers = {
+        platform_id: RecordingSanitizer(
+            platform_id,
+            succeeds=(
+                p1_sanitize_success
+                if platform_id == "P1"
+                else True
+            ),
+        )
+        for platform_id in ("P1", "P2")
+    }
+    bidders = {
+        "P1": RecordingBidder(
+            "P1",
+            bid=False,
+            barrier_log=barrier_log,
+        ),
+        "P2": RecordingBidder(
+            "P2",
+            bid=p2_bid,
+            barrier_log=barrier_log,
+        ),
+    }
+    auctioneer = RecordingAuctioneer(
+        barrier_log=barrier_log,
+        expected_bidder_count=2,
+    )
+    config = _config(end_time_s=end_time_s)
+    environment = Environment.from_components(
+        config=config,
+        road_network=road_network,
+        station_index=station_index,
+        platform_datasets={
+            "P1": _dataset(
+                "P1",
+                pickups=p1_pickups,
+                dropoffs=p1_dropoffs,
+            ),
+            "P2": _dataset("P2"),
+        },
+        initial_vehicles={
+            "P1": (_vehicle("P1", max_capacity=p1_capacity),),
+            "P2": (_vehicle("P2"),),
+        },
+        local_matchers=matchers,
+        release_sanitizers=sanitizers,
+        cross_bidders=bidders,
+        auctioneer=auctioneer,
+        serving_quality_tracker=ServingQualityLedger.from_config(
+            platform_ids=config.platform_ids,
+            config=config.auction,
+        ),
+        environment_id="test-environment",
+    )
+    return (
+        environment,
+        matchers,
+        sanitizers,
+        bidders,
+        auctioneer,
+    )
+
+
+def _actions(
+    environment: Environment,
+    *,
+    p1: tuple[ParcelDecision, ...],
+    p2: tuple[ParcelDecision, ...] = (),
+    reverse: bool = False,
+) -> Mapping[str, PlatformActionBatch]:
+    frame = environment.current_frame
+    batches = {
+        "P1": PlatformActionBatch(
+            frame=frame,
+            platform_id="P1",
+            decisions=p1,
+        ),
+        "P2": PlatformActionBatch(
+            frame=frame,
+            platform_id="P2",
+            decisions=p2,
+        ),
+    }
+    return (
+        {"P2": batches["P2"], "P1": batches["P1"]}
+        if reverse
+        else batches
+    )
+
+
+def test_action_barrier_fails_before_protocol_calls_or_state_mutation(
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+) -> None:
+    pickup = _pickup("pickup-1")
+    environment, matchers, sanitizers, bidders, auctioneer = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        p1_pickups=(pickup,),
+    )
+    observations = environment.reset(seed=7)
+    assert environment.observe() is observations
+    assert environment.observe() is observations
+    frame = environment.current_frame
+    revision = environment.world_revision
+
+    with pytest.raises(ValueError, match="platform.*barrier|platform set"):
+        environment.step(
+            {
+                "P1": PlatformActionBatch(
+                    frame=frame,
+                    platform_id="P1",
+                    decisions=(
+                        ParcelDecision(
+                            parcel_id=pickup.parcel_id,
+                            action=ParcelAction.WAIT,
+                        ),
+                    ),
+                )
+            }
+        )
+
+    assert environment.current_frame is frame
+    assert environment.current_observations is observations
+    assert environment.world_revision == revision
+    assert all(not matcher.calls for matcher in matchers.values())
+    assert all(not sanitizer.calls for sanitizer in sanitizers.values())
+    assert all(not bidder.snapshots for bidder in bidders.values())
+    assert auctioneer.calls == []
+
+
+def test_release_uses_two_barriers_and_returns_role_safe_results(
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+) -> None:
+    pickup = _pickup("pickup-1")
+    environment, _, sanitizers, bidders, auctioneer = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        p1_pickups=(pickup,),
+    )
+    initial = environment.reset(seed=3)
+
+    result = environment.step(
+        _actions(
+            environment,
+            p1=(
+                ParcelDecision(
+                    parcel_id=pickup.parcel_id,
+                    action=ParcelAction.RELEASE,
+                ),
+            ),
+            reverse=True,
+        )
+    )
+
+    assert result.frame == initial["P1"].frame
+    assert environment.current_time_s == 20
+    assert environment.clock_advance_count == 1
+    assert tuple(sanitizers["P1"].calls[0].parcels) == (pickup,)
+    assert sanitizers["P2"].calls == []
+    assert bidders["P1"].snapshots[0] is bidders["P2"].snapshots[0]
+    assert tuple(
+        descriptor.parcel_token
+        for descriptor in bidders["P1"].snapshots[0].descriptors
+    ) == ("token:pickup-1",)
+    assert len(auctioneer.calls) == 1
+    lots, verified, _ = auctioneer.calls[0]
+    assert tuple(lot.parcel_token for lot in lots) == (
+        "token:pickup-1",
+    )
+    assert tuple(
+        intent.server_payload.bidder_platform_id
+        for intent in verified
+    ) == ("P2",)
+
+    p1_result = result.platform_results["P1"]
+    p2_result = result.platform_results["P2"]
+    assert tuple(
+        outcome.outcome_code
+        for outcome in p1_result.decision_outcomes
+    ) == (DecisionOutcomeCode.CROSS_COMMITTED,)
+    assert len(p1_result.origin_assignment_receipts) == 1
+    assert p1_result.serving_assignment_receipts == ()
+    assert p2_result.decision_outcomes == ()
+    assert p2_result.origin_assignment_receipts == ()
+    assert len(p2_result.serving_assignment_receipts) == 1
+    assert not hasattr(result, "assignments")
+    assert not hasattr(result, "execution_capabilities")
+    assert (
+        environment.platform_environments[
+            "P1"
+        ].current_observation
+        is p1_result.next_observation
+    )
+    assert all(
+        vehicle.platform_id == platform_id
+        for platform_id, observation
+        in result.next_platform_observations.items()
+        for vehicle in observation.vehicles
+    )
+
+
+def test_local_failure_stays_private_and_does_not_auto_release(
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+) -> None:
+    pickup = _pickup("pickup-1")
+    environment, matchers, sanitizers, bidders, auctioneer = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        p1_pickups=(pickup,),
+        p1_matcher_accept=False,
+    )
+    environment.reset(seed=4)
+
+    result = environment.step(
+        _actions(
+            environment,
+            p1=(
+                ParcelDecision(
+                    parcel_id=pickup.parcel_id,
+                    action=ParcelAction.LOCAL,
+                ),
+            ),
+        )
+    )
+
+    assert matchers["P1"].calls == [("pickup-1",)]
+    assert sanitizers["P1"].calls == []
+    assert all(not bidder.snapshots for bidder in bidders.values())
+    assert auctioneer.calls == []
+    outcome = result.platform_results["P1"].decision_outcomes[0]
+    assert (
+        outcome.outcome_code
+        is DecisionOutcomeCode.LOCAL_RESOURCE_CONFLICT
+    )
+    assert outcome.done is False
+    assert tuple(
+        pickup.parcel_id
+        for pickup in result.platform_results[
+            "P1"
+        ].next_observation.waiting_pickups
+    ) == ("pickup-1",)
+
+
+@pytest.mark.parametrize(
+    ("sanitize_success", "bid", "expected_outcome"),
+    (
+        (
+            False,
+            True,
+            DecisionOutcomeCode.PRIVACY_ENCODING_FAILED,
+        ),
+        (
+            True,
+            False,
+            DecisionOutcomeCode.NO_VALID_BIDDER,
+        ),
+    ),
+)
+def test_unsuccessful_release_returns_to_private_waiting_backlog(
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+    sanitize_success: bool,
+    bid: bool,
+    expected_outcome: DecisionOutcomeCode,
+) -> None:
+    pickup = _pickup("pickup-1")
+    environment, _, _, bidders, auctioneer = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        p1_pickups=(pickup,),
+        p1_sanitize_success=sanitize_success,
+        p2_bid=bid,
+    )
+    environment.reset(seed=13)
+
+    result = environment.step(
+        _actions(
+            environment,
+            p1=(
+                ParcelDecision(
+                    parcel_id=pickup.parcel_id,
+                    action=ParcelAction.RELEASE,
+                ),
+            ),
+        )
+    )
+    p1_result = result.platform_results["P1"]
+
+    assert p1_result.decision_outcomes[0].outcome_code is (
+        expected_outcome
+    )
+    assert p1_result.decision_outcomes[0].done is False
+    assert tuple(
+        item.parcel_id
+        for item in p1_result.next_observation.waiting_pickups
+    ) == ("pickup-1",)
+    assert auctioneer.calls == []
+    if not sanitize_success:
+        assert all(not bidder.snapshots for bidder in bidders.values())
+
+
+def test_boundary_release_does_not_wake_idle_ev_at_empty_station(
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+) -> None:
+    dropoff = _dropoff("dropoff-at-next-boundary")
+    environment, _, _, _, _ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        p1_dropoffs=(dropoff,),
+        end_time_s=40,
+    )
+    environment.reset(seed=5)
+
+    first = environment.step(
+        _actions(environment, p1=())
+    )
+    p1_observation = first.platform_results["P1"].next_observation
+    p1_vehicle = p1_observation.vehicles[0]
+    west_queue = next(
+        queue
+        for queue in p1_observation.station_queues
+        if queue.station_id == "S-west"
+    )
+
+    assert p1_vehicle.status is VehicleStatus.IDLE
+    assert p1_vehicle.route_stops == ()
+    assert west_queue.queued_dropoff_count == 1
+    second = environment.step(_actions(environment, p1=()))
+    p1_vehicle_after = second.platform_results[
+        "P1"
+    ].next_observation.vehicles[0]
+    west_queue_after = next(
+        queue
+        for queue in second.platform_results[
+            "P1"
+        ].next_observation.station_queues
+        if queue.station_id == "S-west"
+    )
+    assert p1_vehicle_after.status is VehicleStatus.IDLE
+    assert p1_vehicle_after.route_stops == ()
+    assert west_queue_after.queued_dropoff_count == 1
+
+
+def test_wait_then_boundary_expiry_returns_pending_transition_adjustment(
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+) -> None:
+    pickup = _pickup("expires", deadline_s=10)
+    environment, _, _, _, _ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        p1_pickups=(pickup,),
+        end_time_s=40,
+    )
+    environment.reset(seed=6)
+
+    result = environment.step(
+        _actions(
+            environment,
+            p1=(
+                ParcelDecision(
+                    parcel_id=pickup.parcel_id,
+                    action=ParcelAction.WAIT,
+                ),
+            ),
+        )
+    )
+    p1_result = result.platform_results["P1"]
+
+    assert p1_result.decision_outcomes[0].outcome_code is (
+        DecisionOutcomeCode.WAIT_CONTINUES
+    )
+    assert p1_result.decision_outcomes[0].done is False
+    assert p1_result.boundary_adjustments[0].outcome_code is (
+        DecisionOutcomeCode.EXPIRED
+    )
+    assert p1_result.boundary_adjustments[0].done is True
+    assert p1_result.next_observation.waiting_pickups == ()
+    assert p1_result.ledger_delta.expiry_penalty_amount < 0
+
+
+def test_route_movement_is_applied_before_next_observation_freezes(
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+) -> None:
+    pickup = _pickup("local-pickup", deadline_s=100)
+    environment, _, sanitizers, _, _ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        p1_pickups=(pickup,),
+    )
+    environment.reset(seed=8)
+
+    first = environment.step(
+        _actions(
+            environment,
+            p1=(
+                ParcelDecision(
+                    parcel_id=pickup.parcel_id,
+                    action=ParcelAction.LOCAL,
+                ),
+            ),
+        )
+    )
+    vehicle = first.platform_results["P1"].next_observation.vehicles[0]
+
+    assert sanitizers["P1"].calls == []
+    assert vehicle.status is VehicleStatus.EN_ROUTE
+    assert vehicle.active_leg_target_stop_id is not None
+    assert vehicle.active_leg_remaining_distance_km == pytest.approx(0.1)
+    assert vehicle.route_stops[0].stop_type is StopType.PICKUP
+    assert vehicle.route_stops[0].parcel_id == "local-pickup"
+
+
+def test_mapping_iteration_order_does_not_change_joint_result(
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+) -> None:
+    first, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        p1_pickups=(_pickup("pickup-1"),),
+    )
+    second, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        p1_pickups=(_pickup("pickup-1"),),
+    )
+    first.reset(seed=11)
+    second.reset(seed=11)
+    decision = ParcelDecision(
+        parcel_id="pickup-1",
+        action=ParcelAction.RELEASE,
+    )
+
+    first_result = first.step(
+        _actions(first, p1=(decision,), reverse=False)
+    )
+    second_result = second.step(
+        _actions(second, p1=(decision,), reverse=True)
+    )
+
+    assert first_result == second_result
+    assert first.world_revision == second.world_revision
+
+
+def test_station_arrival_precedes_same_boundary_dropoff_release(
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+) -> None:
+    pickup = _pickup("fills-ev", deadline_s=100)
+    boundary_dropoff = _dropoff(
+        "arrives-after-station-transaction",
+        arrival_time_s=60,
+        station_id="S-east",
+    )
+    environment, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        p1_pickups=(pickup,),
+        p1_dropoffs=(boundary_dropoff,),
+        p1_capacity=1,
+        end_time_s=80,
+    )
+    environment.reset(seed=12)
+    environment.step(
+        _actions(
+            environment,
+            p1=(
+                ParcelDecision(
+                    parcel_id=pickup.parcel_id,
+                    action=ParcelAction.LOCAL,
+                ),
+            ),
+        )
+    )
+    environment.step(_actions(environment, p1=()))
+
+    third = environment.step(_actions(environment, p1=()))
+    observation = third.platform_results["P1"].next_observation
+    vehicle = observation.vehicles[0]
+    east_queue = next(
+        queue
+        for queue in observation.station_queues
+        if queue.station_id == "S-east"
+    )
+
+    assert environment.current_time_s == 60
+    assert vehicle.status is VehicleStatus.IDLE
+    assert vehicle.load_count == 0
+    assert vehicle.route_stops == ()
+    assert east_queue.queued_dropoff_count == 1
+
+
+def test_environment_checkpoint_requires_an_episode_boundary(
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+) -> None:
+    environment, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        end_time_s=20,
+    )
+    initial = environment.quiescent_checkpoint_state()
+    assert isinstance(initial, EnvironmentCheckpoint)
+    assert initial.episode_counter == 0
+
+    environment.reset(seed=3)
+    with pytest.raises(RuntimeError, match="episode boundary"):
+        environment.quiescent_checkpoint_state()
+
+    terminal = environment.step(_actions(environment, p1=()))
+    assert terminal.done
+    assert environment.quiescent_checkpoint_state().episode_counter == 1
+
+
+def test_environment_checkpoint_restores_next_episode_identity_and_state(
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+) -> None:
+    original, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        end_time_s=20,
+    )
+    original.reset(seed=5)
+    terminal = original.step(_actions(original, p1=()))
+    assert terminal.done
+    checkpoint = original.quiescent_checkpoint_state()
+
+    restored, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        end_time_s=20,
+    )
+    restored.load_quiescent_checkpoint_state(checkpoint)
+
+    expected = original.reset(seed=9)
+    actual = restored.reset(seed=9)
+    assert actual == expected
+    assert restored.current_frame == original.current_frame
+    assert restored.current_time_s == original.current_time_s
+    assert restored.clock_advance_count == original.clock_advance_count
+
+    mismatched = replace(checkpoint, environment_id="other-environment")
+    fresh, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        end_time_s=20,
+    )
+    with pytest.raises(ValueError, match="identity or configuration"):
+        fresh.load_quiescent_checkpoint_state(mismatched)

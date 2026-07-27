@@ -1,0 +1,273 @@
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+
+from env.Domain import DecisionOutcomeCode, PlatformLedgerDelta
+from utility import (
+    adaptive_fusion_weight,
+    auction_social_welfare,
+    decision_attributable_ledger_total,
+    decision_attributable_reward,
+    double_dqn_target,
+    federated_sample_weight,
+    laplace_scale,
+    local_net_utility,
+    nondecision_ledger_total,
+    normalize_decision_reward,
+    normalize_elapsed_delay,
+    release_policy_change,
+    origin_platform_utility,
+    paper_dp_bid,
+    paper_private_bid,
+    platform_ledger_total,
+    potential_service_quality,
+    reverse_vickrey_payment,
+    travel_cost,
+    winning_platform_utility,
+)
+
+
+def test_local_utility_formula_uses_exact_extra_distance() -> None:
+    assert travel_cost(3.5, 0.8) == pytest.approx(2.8)
+    assert local_net_utility(20.0, 3.5, 0.8) == pytest.approx(17.2)
+    assert local_net_utility(1.0, 3.0, 1.0) == pytest.approx(-2.0)
+
+
+@pytest.mark.parametrize(
+    ("regional", "total", "expected"),
+    ((0, 0, 0.0), (0, 12, 0.0), (3, 12, 0.25), (12, 12, 1.0)),
+)
+def test_potential_service_quality(
+    regional: int,
+    total: int,
+    expected: float,
+) -> None:
+    assert potential_service_quality(regional, total) == pytest.approx(expected)
+
+
+def test_private_and_dp_bid_hand_calculations() -> None:
+    common = {
+        "basic_fare_amount": 2.0,
+        "revenue_sharing_ratio": 0.5,
+        "parcel_fare_amount": 10.0,
+        "public_historical_quality_score": 0.8,
+    }
+
+    assert paper_private_bid(
+        **common,
+        true_potential_component=0.2,
+        true_beta=0.3,
+        valid_candidate_count=3,
+    ) == pytest.approx(4.2)
+    assert paper_private_bid(
+        **common,
+        true_potential_component=0.2,
+        true_beta=0.3,
+        valid_candidate_count=1,
+    ) == pytest.approx(7.0)
+    assert paper_dp_bid(
+        **common,
+        noisy_potential_component=0.3,
+        noisy_beta=0.25,
+    ) == pytest.approx(4.5)
+    assert paper_dp_bid(
+        basic_fare_amount=0.0,
+        revenue_sharing_ratio=1.0,
+        parcel_fare_amount=10.0,
+        noisy_potential_component=-1.0,
+        noisy_beta=0.0,
+        public_historical_quality_score=0.0,
+    ) == pytest.approx(-10.0)
+
+
+def test_laplace_scale_has_no_randomness_or_clipping() -> None:
+    assert laplace_scale(1.0, 0.5) == pytest.approx(2.0)
+    assert laplace_scale(0.0, 0.5) == 0.0
+    with pytest.raises(ValueError):
+        laplace_scale(1.0, 0.0)
+
+
+def test_reverse_vickrey_and_utility_identity_for_multiple_bidders() -> None:
+    payment = reverse_vickrey_payment((4.5, 5.1, 6.0))
+    origin = origin_platform_utility(10.0, payment)
+    winner = winning_platform_utility(payment, 4.2)
+    welfare = auction_social_welfare(10.0, 4.2)
+
+    assert payment == pytest.approx(5.1)
+    assert origin == pytest.approx(4.9)
+    assert winner == pytest.approx(0.9)
+    assert welfare == pytest.approx(5.8)
+    assert origin + winner == pytest.approx(welfare)
+
+
+def test_single_bidder_uses_project_payment_rule_and_true_private_bid() -> None:
+    payment = reverse_vickrey_payment((4.5,))
+    origin = origin_platform_utility(10.0, payment)
+    winner = winning_platform_utility(payment, 7.0)
+    welfare = auction_social_welfare(10.0, 7.0)
+
+    assert payment == pytest.approx(4.5)
+    assert origin == pytest.approx(5.5)
+    assert winner == pytest.approx(-2.5)
+    assert welfare == pytest.approx(3.0)
+    assert origin + winner == pytest.approx(welfare)
+
+
+def test_reverse_vickrey_requires_nonempty_sorted_finite_bids() -> None:
+    with pytest.raises(ValueError):
+        reverse_vickrey_payment(())
+    with pytest.raises(ValueError):
+        reverse_vickrey_payment((5.0, 4.0))
+    with pytest.raises(ValueError):
+        reverse_vickrey_payment((4.0, math.nan))
+
+
+def test_adaptive_fusion_weight_matches_threshold_and_is_monotone() -> None:
+    low_distance = adaptive_fusion_weight(0.0, beta=2.0, delta=1.0)
+    at_threshold = adaptive_fusion_weight(1.0, beta=2.0, delta=1.0)
+    high_distance = adaptive_fusion_weight(2.0, beta=2.0, delta=1.0)
+
+    assert low_distance == pytest.approx(0.88079707798)
+    assert at_threshold == pytest.approx(0.5)
+    assert high_distance == pytest.approx(0.11920292202)
+    assert low_distance > at_threshold > high_distance
+    assert adaptive_fusion_weight(1e9, beta=2.0, delta=1.0) == pytest.approx(0.0)
+
+
+def test_federated_sample_weight() -> None:
+    assert federated_sample_weight(30, 120) == pytest.approx(0.25)
+    assert federated_sample_weight(0, 120) == 0.0
+    with pytest.raises(ValueError):
+        federated_sample_weight(121, 120)
+    with pytest.raises(ValueError):
+        federated_sample_weight(0, 0)
+
+
+def test_double_dqn_target_uses_online_argmax_and_target_evaluation() -> None:
+    reward = torch.tensor([1.0, -2.0, 0.5])
+    done = torch.tensor([False, True, False])
+    online_next_q = torch.tensor(
+        [[1.0, 5.0, 4.0], [9.0, 8.0, 7.0], [2.0, 2.0, 1.0]],
+        requires_grad=True,
+    )
+    target_next_q = torch.tensor(
+        [[10.0, 20.0, 30.0], [40.0, 50.0, 60.0], [7.0, 9.0, 11.0]],
+        requires_grad=True,
+    )
+    action_mask = torch.tensor(
+        [[True, False, True], [False, False, False], [True, True, False]]
+    )
+    online_before = online_next_q.detach().clone()
+    target_before = target_next_q.detach().clone()
+
+    result = double_dqn_target(
+        reward=reward,
+        done=done,
+        gamma=0.9,
+        online_next_q=online_next_q,
+        target_next_q=target_next_q,
+        next_action_mask=action_mask,
+    )
+
+    assert torch.allclose(result, torch.tensor([28.0, -2.0, 6.8]))
+    assert not result.requires_grad
+    assert torch.equal(online_next_q.detach(), online_before)
+    assert torch.equal(target_next_q.detach(), target_before)
+
+
+def test_double_dqn_rejects_nonterminal_state_without_legal_action() -> None:
+    with pytest.raises(ValueError):
+        double_dqn_target(
+            reward=torch.tensor([0.0]),
+            done=torch.tensor([False]),
+            gamma=0.9,
+            online_next_q=torch.tensor([[1.0, 2.0, 3.0]]),
+            target_next_q=torch.tensor([[4.0, 5.0, 6.0]]),
+            next_action_mask=torch.tensor([[False, False, False]]),
+        )
+
+
+@pytest.mark.parametrize(
+    ("outcome_code", "expected"),
+    (
+        (DecisionOutcomeCode.LOCAL_COMMITTED, 8.0),
+        (DecisionOutcomeCode.CROSS_COMMITTED, 4.9),
+        (DecisionOutcomeCode.WAIT_CONTINUES, 0.0),
+        (DecisionOutcomeCode.NO_VALID_BIDDER, 0.0),
+        (DecisionOutcomeCode.PRIVACY_ENCODING_FAILED, 0.0),
+        (DecisionOutcomeCode.LOCAL_RESOURCE_CONFLICT, -1.0),
+        (DecisionOutcomeCode.EXPIRED, -10.0),
+        (DecisionOutcomeCode.TERMINAL_UNSERVED, -10.0),
+    ),
+)
+def test_decision_reward_mapping(
+    outcome_code: DecisionOutcomeCode,
+    expected: float,
+) -> None:
+    reward = decision_attributable_reward(
+        outcome_code,
+        local_utility_amount=8.0,
+        origin_cross_utility_amount=4.9,
+        local_conflict_penalty_amount=-1.0,
+        expiry_penalty_amount=-10.0,
+        terminal_unserved_penalty_amount=-10.0,
+    )
+
+    assert reward == pytest.approx(expected)
+
+
+def test_decision_and_nondecision_ledgers_reconcile_exactly() -> None:
+    ledger = PlatformLedgerDelta(
+        platform_id="P1",
+        local_utility_amount=8.0,
+        origin_cross_utility_amount=4.9,
+        serving_cross_utility_amount=0.9,
+        dropoff_operational_utility_amount=0.6,
+        conflict_penalty_amount=-1.0,
+    )
+    normalized_rewards = tuple(
+        normalize_decision_reward(value, normalization_scale=20.0)
+        for value in (8.0, 4.9, -1.0, 0.0)
+    )
+
+    assert decision_attributable_ledger_total(ledger) == pytest.approx(11.9)
+    assert nondecision_ledger_total(ledger) == pytest.approx(1.5)
+    assert platform_ledger_total(ledger) == pytest.approx(13.4)
+    assert sum(normalized_rewards) == pytest.approx(0.595)
+    assert sum(normalized_rewards) * 20.0 == pytest.approx(
+        decision_attributable_ledger_total(ledger)
+    )
+
+
+def test_release_target_normalization_is_explicit_and_finite() -> None:
+    assert normalize_elapsed_delay(
+        arrival_time_s=100,
+        observation_time_s=160,
+        normalization_window_s=300,
+    ) == pytest.approx(0.2)
+    assert normalize_elapsed_delay(
+        arrival_time_s=100,
+        observation_time_s=80,
+        normalization_window_s=300,
+    ) == 0.0
+    assert release_policy_change(
+        normalized_cross_return=0.4,
+        previous_normalized_cross_return=0.1,
+    ) == pytest.approx(0.3)
+    with pytest.raises(ValueError):
+        normalize_elapsed_delay(
+            arrival_time_s=0,
+            observation_time_s=1,
+            normalization_window_s=0,
+        )
+
+
+def test_ledger_rejects_positive_penalty_amounts() -> None:
+    with pytest.raises(ValueError):
+        PlatformLedgerDelta(
+            platform_id="P1",
+            conflict_penalty_amount=1.0,
+        )

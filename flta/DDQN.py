@@ -1,0 +1,1020 @@
+"""Platform-private three-action Double DQN and frozen replay contracts."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import asdict, dataclass
+from math import fsum, isfinite
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Any, Mapping
+
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as functional
+
+from config import DDQNConfig, ExperimentConfig, SeedDomain
+from env.Domain import (
+    BoundaryTransitionAdjustment,
+    DecisionOutcome,
+    ParcelAction,
+)
+from utility import double_dqn_target
+
+
+_ACTION_COUNT = len(ParcelAction)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EncodedDecisionState:
+    """Behavior-time policy input with a frozen federated version."""
+
+    platform_id: str
+    local_observation: tuple[float, ...]
+    own_release_history: tuple[float, ...]
+    federated_embedding: tuple[float, ...]
+    action_mask: tuple[bool, bool, bool]
+    environment_time_s: int
+    decision_frame_id: str
+    behavior_federated_round_id: int
+    behavior_federated_model_version: int
+
+    def __post_init__(self) -> None:
+        _require_id("platform_id", self.platform_id)
+        _require_id("decision_frame_id", self.decision_frame_id)
+        for name in (
+            "local_observation",
+            "own_release_history",
+            "federated_embedding",
+        ):
+            values = tuple(float(value) for value in getattr(self, name))
+            if not values or any(not isfinite(value) for value in values):
+                raise ValueError(f"{name} must contain finite values")
+            object.__setattr__(self, name, values)
+        object.__setattr__(
+            self,
+            "action_mask",
+            _validated_action_mask(self.action_mask),
+        )
+        _require_nonnegative_int(
+            "environment_time_s",
+            self.environment_time_s,
+        )
+        _require_nonnegative_int(
+            "behavior_federated_round_id",
+            self.behavior_federated_round_id,
+        )
+        _require_nonnegative_int(
+            "behavior_federated_model_version",
+            self.behavior_federated_model_version,
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DDQNTransition:
+    """One immutable parcel-decision transition stored exactly as observed."""
+
+    platform_id: str
+    parcel_id: str
+    local_observation: tuple[float, ...]
+    own_release_history: tuple[float, ...]
+    federated_embedding: tuple[float, ...]
+    action: ParcelAction
+    reward_amount: float
+    next_local_observation: tuple[float, ...]
+    next_own_release_history: tuple[float, ...]
+    next_federated_embedding: tuple[float, ...]
+    done: bool
+    action_mask: tuple[bool, bool, bool]
+    next_action_mask: tuple[bool, bool, bool]
+    environment_time_s: int
+    decision_frame_id: str
+    behavior_federated_round_id: int
+    behavior_federated_model_version: int
+
+    def __post_init__(self) -> None:
+        _require_id("platform_id", self.platform_id)
+        _require_id("parcel_id", self.parcel_id)
+        _require_id("decision_frame_id", self.decision_frame_id)
+        for name in (
+            "local_observation",
+            "own_release_history",
+            "federated_embedding",
+            "next_local_observation",
+            "next_own_release_history",
+            "next_federated_embedding",
+        ):
+            values = tuple(float(value) for value in getattr(self, name))
+            if not values or any(not isfinite(value) for value in values):
+                raise ValueError(f"{name} must contain finite values")
+            object.__setattr__(self, name, values)
+        if not isinstance(self.action, ParcelAction):
+            raise ValueError("action must be a ParcelAction")
+        if not isfinite(float(self.reward_amount)):
+            raise ValueError("reward_amount must be finite")
+        if not isinstance(self.done, bool):
+            raise ValueError("done must be bool")
+        action_mask = _validated_action_mask(self.action_mask)
+        next_action_mask = _validated_action_mask(self.next_action_mask)
+        if not any(action_mask) or not action_mask[int(self.action)]:
+            raise ValueError("transition action must be legal")
+        if not self.done and not any(next_action_mask):
+            raise ValueError(
+                "nonterminal transition requires a legal next action"
+            )
+        object.__setattr__(self, "action_mask", action_mask)
+        object.__setattr__(self, "next_action_mask", next_action_mask)
+        _require_nonnegative_int(
+            "environment_time_s",
+            self.environment_time_s,
+        )
+        _require_nonnegative_int(
+            "behavior_federated_round_id",
+            self.behavior_federated_round_id,
+        )
+        _require_nonnegative_int(
+            "behavior_federated_model_version",
+            self.behavior_federated_model_version,
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DDQNUpdateStats:
+    optimization_step: int
+    loss_amount: float
+    mean_target_amount: float
+    gradient_norm: float
+    target_synced: bool
+
+    def __post_init__(self) -> None:
+        _require_nonnegative_int(
+            "optimization_step",
+            self.optimization_step,
+        )
+        for name in (
+            "loss_amount",
+            "mean_target_amount",
+            "gradient_norm",
+        ):
+            if not isfinite(float(getattr(self, name))):
+                raise ValueError(f"{name} must be finite")
+        if not isinstance(self.target_synced, bool):
+            raise ValueError("target_synced must be bool")
+
+
+class PrivateQNetwork(nn.Module):
+    """Private MLP Q head over local, history, and frozen FL features."""
+
+    def __init__(self, config: DDQNConfig) -> None:
+        super().__init__()
+        config.validate()
+        input_dim = (
+            config.local_feature_dim
+            + config.release_history_dim
+            + config.federated_embedding_dim
+        )
+        layers: list[nn.Module] = []
+        previous_dim = input_dim
+        for hidden_dim in config.hidden_dims:
+            layers.extend(
+                (
+                    nn.Linear(previous_dim, hidden_dim),
+                    nn.ReLU(),
+                )
+            )
+            previous_dim = hidden_dim
+        self.hidden_layers = nn.Sequential(*layers)
+        self.output_layer = nn.Linear(previous_dim, _ACTION_COUNT)
+
+    def forward(
+        self,
+        local_observation: torch.Tensor,
+        own_release_history: torch.Tensor,
+        federated_embedding: torch.Tensor,
+    ) -> torch.Tensor:
+        features = torch.cat(
+            (
+                local_observation,
+                own_release_history,
+                federated_embedding.detach(),
+            ),
+            dim=-1,
+        )
+        return self.output_layer(self.hidden_layers(features))
+
+
+class ReplayBuffer:
+    """O(1) ring writes with a platform-private deterministic sampler."""
+
+    __slots__ = (
+        "_capacity",
+        "_cursor",
+        "_platform_id",
+        "_rng",
+        "_size",
+        "_storage",
+    )
+
+    def __init__(
+        self,
+        *,
+        platform_id: str,
+        capacity: int,
+        seed: int,
+    ) -> None:
+        _require_id("platform_id", platform_id)
+        if capacity <= 0:
+            raise ValueError("replay capacity must be positive")
+        _require_nonnegative_int("seed", seed)
+        self._platform_id = platform_id
+        self._capacity = capacity
+        self._storage: list[DDQNTransition | None] = [None] * capacity
+        self._cursor = 0
+        self._size = 0
+        self._rng = np.random.default_rng(seed)
+
+    def __len__(self) -> int:
+        return self._size
+
+    @property
+    def rng(self) -> np.random.Generator:
+        return self._rng
+
+    def append(self, transition: DDQNTransition) -> None:
+        if transition.platform_id != self._platform_id:
+            raise ValueError("transition belongs to another platform")
+        self._storage[self._cursor] = transition
+        self._cursor = (self._cursor + 1) % self._capacity
+        self._size = min(self._size + 1, self._capacity)
+
+    def sample(self, batch_size: int) -> tuple[DDQNTransition, ...]:
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        if batch_size > self._size:
+            raise ValueError("not enough replay entries")
+        positions = self._rng.choice(
+            self._size,
+            size=batch_size,
+            replace=False,
+        )
+        sampled: list[DDQNTransition] = []
+        for position in np.atleast_1d(positions):
+            item = self._storage[int(position)]
+            if item is None:
+                raise AssertionError("replay ring contains an empty live slot")
+            sampled.append(item)
+        return tuple(sampled)
+
+    def discard_older_than(self, minimum_model_version: int) -> None:
+        _require_nonnegative_int(
+            "minimum_model_version",
+            minimum_model_version,
+        )
+        kept = tuple(
+            item
+            for item in self._ordered_items()
+            if item.behavior_federated_model_version
+            >= minimum_model_version
+        )
+        self._storage = [None] * self._capacity
+        self._cursor = 0
+        self._size = 0
+        for item in kept:
+            self.append(item)
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "platform_id": self._platform_id,
+            "capacity": self._capacity,
+            "storage": tuple(self._storage),
+            "cursor": self._cursor,
+            "size": self._size,
+            "rng_state": deepcopy(self._rng.bit_generator.state),
+        }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        if (
+            state.get("platform_id") != self._platform_id
+            or state.get("capacity") != self._capacity
+        ):
+            raise ValueError("replay checkpoint identity differs")
+        storage = list(state["storage"])
+        if len(storage) != self._capacity or any(
+            item is not None
+            and (
+                not isinstance(item, DDQNTransition)
+                or item.platform_id != self._platform_id
+            )
+            for item in storage
+        ):
+            raise ValueError("invalid replay checkpoint storage")
+        cursor = int(state["cursor"])
+        size = int(state["size"])
+        if (
+            not 0 <= cursor < self._capacity
+            or not 0 <= size <= self._capacity
+        ):
+            raise ValueError("invalid replay checkpoint cursor")
+        self._storage = storage
+        self._cursor = cursor
+        self._size = size
+        self._rng.bit_generator.state = deepcopy(state["rng_state"])
+
+    def _ordered_items(self) -> tuple[DDQNTransition, ...]:
+        if self._size == 0:
+            return ()
+        start = (
+            0 if self._size < self._capacity else self._cursor
+        )
+        ordered: list[DDQNTransition] = []
+        for offset in range(self._size):
+            item = self._storage[(start + offset) % self._capacity]
+            if item is None:
+                raise AssertionError("replay ring contains an empty live slot")
+            ordered.append(item)
+        return tuple(ordered)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _PendingDecision:
+    parcel_id: str
+    state: EncodedDecisionState
+    action: ParcelAction
+
+
+class ParcelTransitionAssembler:
+    """Resolve environment outcomes into transitions without fake actions."""
+
+    __slots__ = ("_pending_by_parcel_id", "_platform_id")
+
+    def __init__(self, *, platform_id: str) -> None:
+        _require_id("platform_id", platform_id)
+        self._platform_id = platform_id
+        self._pending_by_parcel_id: dict[str, _PendingDecision] = {}
+
+    @property
+    def pending_count(self) -> int:
+        return len(self._pending_by_parcel_id)
+
+    def begin(
+        self,
+        *,
+        parcel_id: str,
+        state: EncodedDecisionState,
+        action: ParcelAction,
+    ) -> None:
+        _require_id("parcel_id", parcel_id)
+        if state.platform_id != self._platform_id:
+            raise ValueError("decision state belongs to another platform")
+        if not isinstance(action, ParcelAction):
+            raise ValueError("action must be a ParcelAction")
+        if not state.action_mask[int(action)]:
+            raise ValueError("pending decision action is illegal")
+        if parcel_id in self._pending_by_parcel_id:
+            raise ValueError("parcel already has a pending decision")
+        self._pending_by_parcel_id[parcel_id] = _PendingDecision(
+            parcel_id=parcel_id,
+            state=state,
+            action=action,
+        )
+
+    def resolve(
+        self,
+        *,
+        outcome: DecisionOutcome,
+        next_state: EncodedDecisionState,
+        adjustment: BoundaryTransitionAdjustment | None = None,
+    ) -> DDQNTransition:
+        transition = self.preview_resolve(
+            outcome=outcome,
+            next_state=next_state,
+            adjustment=adjustment,
+        )
+        self.commit_resolutions((outcome.parcel_id,))
+        return transition
+
+    def preview_resolve(
+        self,
+        *,
+        outcome: DecisionOutcome,
+        next_state: EncodedDecisionState,
+        adjustment: BoundaryTransitionAdjustment | None = None,
+    ) -> DDQNTransition:
+        """Build one transition without consuming its pending decision."""
+
+        try:
+            pending = self._pending_by_parcel_id[outcome.parcel_id]
+        except KeyError as error:
+            raise ValueError("outcome has no pending decision") from error
+        if (
+            outcome.origin_platform_id != self._platform_id
+            or outcome.action is not pending.action
+            or next_state.platform_id != self._platform_id
+        ):
+            raise ValueError("outcome or next state contradicts pending decision")
+        if (
+            next_state.behavior_federated_round_id
+            != pending.state.behavior_federated_round_id
+            or next_state.behavior_federated_model_version
+            != pending.state.behavior_federated_model_version
+        ):
+            raise ValueError(
+                "one transition cannot mix federated behavior versions"
+            )
+        reward_amount = outcome.reward_amount
+        done = outcome.done
+        if adjustment is not None:
+            if (
+                outcome.done
+                or adjustment.parcel_id != pending.parcel_id
+                or adjustment.origin_platform_id != self._platform_id
+            ):
+                raise ValueError(
+                    "boundary adjustment contradicts pending outcome"
+                )
+            reward_amount = fsum(
+                (
+                    reward_amount,
+                    adjustment.reward_adjustment_amount,
+                )
+            )
+            done = True
+        transition = DDQNTransition(
+            platform_id=self._platform_id,
+            parcel_id=pending.parcel_id,
+            local_observation=pending.state.local_observation,
+            own_release_history=pending.state.own_release_history,
+            federated_embedding=pending.state.federated_embedding,
+            action=pending.action,
+            reward_amount=reward_amount,
+            next_local_observation=next_state.local_observation,
+            next_own_release_history=next_state.own_release_history,
+            next_federated_embedding=next_state.federated_embedding,
+            done=done,
+            action_mask=pending.state.action_mask,
+            next_action_mask=next_state.action_mask,
+            environment_time_s=pending.state.environment_time_s,
+            decision_frame_id=pending.state.decision_frame_id,
+            behavior_federated_round_id=(
+                pending.state.behavior_federated_round_id
+            ),
+            behavior_federated_model_version=(
+                pending.state.behavior_federated_model_version
+            ),
+        )
+        return transition
+
+    def commit_resolutions(
+        self,
+        parcel_ids: tuple[str, ...],
+    ) -> None:
+        """Atomically consume a previously previewed parcel set."""
+
+        copied = tuple(parcel_ids)
+        if len(set(copied)) != len(copied):
+            raise ValueError("resolution commit contains a duplicate parcel")
+        missing = tuple(
+            parcel_id
+            for parcel_id in copied
+            if parcel_id not in self._pending_by_parcel_id
+        )
+        if missing:
+            raise ValueError(
+                f"resolution commit has no pending decision: {missing!r}"
+            )
+        for parcel_id in copied:
+            del self._pending_by_parcel_id[parcel_id]
+
+
+class PrivateDDQNAgent:
+    """One platform's fully isolated DDQN learner."""
+
+    __slots__ = (
+        "_active_federated_model_version",
+        "_active_federated_round_id",
+        "_config",
+        "_device",
+        "_environment_steps",
+        "_exploration_rng",
+        "_optimization_steps",
+        "_replay",
+        "online_network",
+        "optimizer",
+        "platform_id",
+        "target_network",
+    )
+
+    def __init__(
+        self,
+        *,
+        platform_id: str,
+        config: DDQNConfig,
+        initialization_seed: int,
+        exploration_seed: int,
+        replay_seed: int,
+        device: str | torch.device = "cpu",
+    ) -> None:
+        _require_id("platform_id", platform_id)
+        config.validate()
+        for name, seed in (
+            ("initialization_seed", initialization_seed),
+            ("exploration_seed", exploration_seed),
+            ("replay_seed", replay_seed),
+        ):
+            _require_nonnegative_int(name, seed)
+        self.platform_id = platform_id
+        self._config = config
+        self._device = torch.device(device)
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(initialization_seed)
+            self.online_network = PrivateQNetwork(config).to(self._device)
+        self.target_network = deepcopy(self.online_network).to(self._device)
+        self.target_network.requires_grad_(False)
+        self.target_network.eval()
+        self.optimizer = torch.optim.Adam(
+            self.online_network.parameters(),
+            lr=config.learning_rate,
+        )
+        self._replay = ReplayBuffer(
+            platform_id=platform_id,
+            capacity=config.replay_capacity,
+            seed=replay_seed,
+        )
+        self._exploration_rng = np.random.default_rng(exploration_seed)
+        self._environment_steps = 0
+        self._optimization_steps = 0
+        self._active_federated_round_id = 0
+        self._active_federated_model_version = 0
+
+    @classmethod
+    def from_experiment_config(
+        cls,
+        *,
+        platform_id: str,
+        experiment_config: ExperimentConfig,
+        device: str | torch.device = "cpu",
+    ) -> PrivateDDQNAgent:
+        return cls(
+            platform_id=platform_id,
+            config=experiment_config.ddqn,
+            initialization_seed=experiment_config.derive_seed(
+                SeedDomain.DDQN_INIT,
+                platform_id,
+            ),
+            exploration_seed=experiment_config.derive_seed(
+                SeedDomain.DDQN_EXPLORATION,
+                platform_id,
+            ),
+            replay_seed=experiment_config.derive_seed(
+                SeedDomain.DDQN_REPLAY,
+                platform_id,
+            ),
+            device=device,
+        )
+
+    @property
+    def replay(self) -> ReplayBuffer:
+        return self._replay
+
+    @property
+    def exploration_rng(self) -> np.random.Generator:
+        return self._exploration_rng
+
+    @property
+    def environment_steps(self) -> int:
+        return self._environment_steps
+
+    @property
+    def optimization_steps(self) -> int:
+        return self._optimization_steps
+
+    @property
+    def active_federated_round_id(self) -> int:
+        return self._active_federated_round_id
+
+    @property
+    def active_federated_model_version(self) -> int:
+        return self._active_federated_model_version
+
+    @property
+    def epsilon(self) -> float:
+        fraction = min(
+            1.0,
+            self._environment_steps / self._config.epsilon_decay_steps,
+        )
+        return (
+            self._config.epsilon_start
+            + fraction
+            * (
+                self._config.epsilon_end
+                - self._config.epsilon_start
+            )
+        )
+
+    def select_action(
+        self,
+        *,
+        local_observation: tuple[float, ...],
+        own_release_history: tuple[float, ...],
+        federated_embedding: tuple[float, ...],
+        action_mask: tuple[bool, bool, bool],
+        explore: bool,
+    ) -> ParcelAction:
+        self._validate_feature_dimensions(
+            local_observation=local_observation,
+            own_release_history=own_release_history,
+            federated_embedding=federated_embedding,
+        )
+        mask = _validated_action_mask(action_mask)
+        legal_actions = np.flatnonzero(np.asarray(mask, dtype=np.bool_))
+        if legal_actions.size == 0:
+            raise ValueError("at least one action must be legal")
+        epsilon = self.epsilon
+        if explore:
+            self._environment_steps += 1
+        if (
+            explore
+            and self._exploration_rng.random() < epsilon
+        ):
+            selected = int(
+                legal_actions[
+                    int(
+                        self._exploration_rng.integers(
+                            0,
+                            legal_actions.size,
+                        )
+                    )
+                ]
+            )
+            return ParcelAction(selected)
+        with torch.no_grad():
+            q_values = self.online_network(
+                _feature_tensor(
+                    local_observation,
+                    device=self._device,
+                ),
+                _feature_tensor(
+                    own_release_history,
+                    device=self._device,
+                ),
+                _feature_tensor(
+                    federated_embedding,
+                    device=self._device,
+                ),
+            )[0]
+            mask_tensor = torch.tensor(
+                mask,
+                dtype=torch.bool,
+                device=self._device,
+            )
+            selected = int(
+                q_values.masked_fill(~mask_tensor, -torch.inf)
+                .argmax()
+                .item()
+            )
+        return ParcelAction(selected)
+
+    def remember(self, transition: DDQNTransition) -> None:
+        self.validate_transition(transition)
+        self._replay.append(transition)
+
+    def validate_transition(self, transition: DDQNTransition) -> None:
+        """Validate replay admission without changing agent state."""
+
+        if not isinstance(transition, DDQNTransition):
+            raise TypeError("transition must be a DDQNTransition")
+        if transition.platform_id != self.platform_id:
+            raise ValueError("transition belongs to another platform")
+        if (
+            transition.behavior_federated_round_id
+            != self._active_federated_round_id
+            or transition.behavior_federated_model_version
+            != self._active_federated_model_version
+        ):
+            raise ValueError("transition uses an inactive behavior version")
+        self._validate_feature_dimensions(
+            local_observation=transition.local_observation,
+            own_release_history=transition.own_release_history,
+            federated_embedding=transition.federated_embedding,
+        )
+        self._validate_feature_dimensions(
+            local_observation=transition.next_local_observation,
+            own_release_history=(
+                transition.next_own_release_history
+            ),
+            federated_embedding=(
+                transition.next_federated_embedding
+            ),
+        )
+
+    def remember_batch(
+        self,
+        transitions: tuple[DDQNTransition, ...],
+    ) -> None:
+        """Validate the complete batch before performing O(1) ring writes."""
+
+        copied = tuple(transitions)
+        for transition in copied:
+            self.validate_transition(transition)
+        for transition in copied:
+            self._replay.append(transition)
+
+    def activate_federated_version(
+        self,
+        *,
+        federated_round_id: int,
+        federated_model_version: int,
+    ) -> None:
+        _require_nonnegative_int(
+            "federated_round_id",
+            federated_round_id,
+        )
+        _require_nonnegative_int(
+            "federated_model_version",
+            federated_model_version,
+        )
+        if (
+            federated_round_id < self._active_federated_round_id
+            or federated_model_version
+            < self._active_federated_model_version
+        ):
+            raise ValueError("federated behavior version cannot move backward")
+        self._active_federated_round_id = federated_round_id
+        self._active_federated_model_version = (
+            federated_model_version
+        )
+        self._replay.discard_older_than(
+            max(
+                0,
+                federated_model_version
+                - self._config.max_replay_version_age,
+            )
+        )
+
+    def optimize(self) -> DDQNUpdateStats | None:
+        minimum_size = max(
+            self._config.batch_size,
+            self._config.warmup_transitions,
+        )
+        if len(self._replay) < minimum_size:
+            return None
+        batch = self._replay.sample(self._config.batch_size)
+        local = _batch_tensor(
+            (item.local_observation for item in batch),
+            device=self._device,
+        )
+        history = _batch_tensor(
+            (item.own_release_history for item in batch),
+            device=self._device,
+        )
+        embedding = _batch_tensor(
+            (item.federated_embedding for item in batch),
+            device=self._device,
+        )
+        next_local = _batch_tensor(
+            (item.next_local_observation for item in batch),
+            device=self._device,
+        )
+        next_history = _batch_tensor(
+            (item.next_own_release_history for item in batch),
+            device=self._device,
+        )
+        next_embedding = _batch_tensor(
+            (item.next_federated_embedding for item in batch),
+            device=self._device,
+        )
+        actions = torch.tensor(
+            [int(item.action) for item in batch],
+            dtype=torch.long,
+            device=self._device,
+        )
+        rewards = torch.tensor(
+            [item.reward_amount for item in batch],
+            dtype=torch.float32,
+            device=self._device,
+        )
+        dones = torch.tensor(
+            [item.done for item in batch],
+            dtype=torch.bool,
+            device=self._device,
+        )
+        next_masks = torch.tensor(
+            [item.next_action_mask for item in batch],
+            dtype=torch.bool,
+            device=self._device,
+        )
+
+        predicted = self.online_network(
+            local,
+            history,
+            embedding,
+        ).gather(1, actions.unsqueeze(1)).squeeze(1)
+        with torch.no_grad():
+            next_online_q = self.online_network(
+                next_local,
+                next_history,
+                next_embedding,
+            )
+            next_target_q = self.target_network(
+                next_local,
+                next_history,
+                next_embedding,
+            )
+            targets = double_dqn_target(
+                reward=rewards,
+                done=dones,
+                gamma=self._config.gamma,
+                online_next_q=next_online_q,
+                target_next_q=next_target_q,
+                next_action_mask=next_masks,
+            )
+        loss = functional.smooth_l1_loss(predicted, targets)
+        self.optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        gradient_norm = torch.nn.utils.clip_grad_norm_(
+            self.online_network.parameters(),
+            self._config.gradient_clip_norm,
+        )
+        self.optimizer.step()
+        self._optimization_steps += 1
+        target_synced = (
+            self._optimization_steps
+            % self._config.target_sync_interval_steps
+            == 0
+        )
+        if target_synced:
+            self.sync_target()
+        return DDQNUpdateStats(
+            optimization_step=self._optimization_steps,
+            loss_amount=float(loss.detach().item()),
+            mean_target_amount=float(targets.mean().item()),
+            gradient_norm=float(gradient_norm),
+            target_synced=target_synced,
+        )
+
+    def sync_target(self) -> None:
+        self.target_network.load_state_dict(
+            self.online_network.state_dict()
+        )
+        self.target_network.requires_grad_(False)
+        self.target_network.eval()
+
+    def checkpoint_state(self) -> dict[str, Any]:
+        return {
+            "platform_id": self.platform_id,
+            "config": asdict(self._config),
+            "online_network": self.online_network.state_dict(),
+            "target_network": self.target_network.state_dict(),
+            "optimizer": self.optimizer.state_dict(),
+            "replay": self._replay.state_dict(),
+            "exploration_rng_state": deepcopy(
+                self._exploration_rng.bit_generator.state
+            ),
+            "environment_steps": self._environment_steps,
+            "optimization_steps": self._optimization_steps,
+            "active_federated_round_id": (
+                self._active_federated_round_id
+            ),
+            "active_federated_model_version": (
+                self._active_federated_model_version
+            ),
+        }
+
+    def save_checkpoint(self, path: Path) -> None:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path: Path | None = None
+        try:
+            with NamedTemporaryFile(
+                dir=path.parent,
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as stream:
+                temporary_path = Path(stream.name)
+            torch.save(self.checkpoint_state(), temporary_path)
+            os.replace(temporary_path, path)
+        finally:
+            if (
+                temporary_path is not None
+                and temporary_path.exists()
+            ):
+                temporary_path.unlink()
+
+    def load_checkpoint(self, path: Path) -> None:
+        state = torch.load(
+            Path(path),
+            map_location=self._device,
+            weights_only=False,
+        )
+        self.load_checkpoint_state(state)
+
+    def load_checkpoint_state(self, state: Mapping[str, Any]) -> None:
+        """Restore an already-loaded private checkpoint mapping."""
+
+        if (
+            state.get("platform_id") != self.platform_id
+            or state.get("config") != asdict(self._config)
+        ):
+            raise ValueError("DDQN checkpoint identity or config differs")
+        self.online_network.load_state_dict(state["online_network"])
+        self.target_network.load_state_dict(state["target_network"])
+        self.target_network.requires_grad_(False)
+        self.target_network.eval()
+        self.optimizer.load_state_dict(state["optimizer"])
+        self._replay.load_state_dict(state["replay"])
+        self._exploration_rng.bit_generator.state = deepcopy(
+            state["exploration_rng_state"]
+        )
+        self._environment_steps = int(state["environment_steps"])
+        self._optimization_steps = int(state["optimization_steps"])
+        self._active_federated_round_id = int(
+            state["active_federated_round_id"]
+        )
+        self._active_federated_model_version = int(
+            state["active_federated_model_version"]
+        )
+
+    def _validate_feature_dimensions(
+        self,
+        *,
+        local_observation: tuple[float, ...],
+        own_release_history: tuple[float, ...],
+        federated_embedding: tuple[float, ...],
+    ) -> None:
+        for name, values, expected_dim in (
+            (
+                "local_observation",
+                local_observation,
+                self._config.local_feature_dim,
+            ),
+            (
+                "own_release_history",
+                own_release_history,
+                self._config.release_history_dim,
+            ),
+            (
+                "federated_embedding",
+                federated_embedding,
+                self._config.federated_embedding_dim,
+            ),
+        ):
+            if (
+                len(values) != expected_dim
+                or any(not isfinite(float(value)) for value in values)
+            ):
+                raise ValueError(
+                    f"{name} must contain {expected_dim} finite values"
+                )
+
+
+def _feature_tensor(
+    values: tuple[float, ...],
+    *,
+    device: torch.device,
+) -> torch.Tensor:
+    return torch.tensor(
+        (values,),
+        dtype=torch.float32,
+        device=device,
+    )
+
+
+def _batch_tensor(
+    values: Any,
+    *,
+    device: torch.device,
+) -> torch.Tensor:
+    return torch.tensor(
+        tuple(values),
+        dtype=torch.float32,
+        device=device,
+    )
+
+
+def _validated_action_mask(
+    action_mask: Any,
+) -> tuple[bool, bool, bool]:
+    values = tuple(action_mask)
+    if len(values) != _ACTION_COUNT or any(
+        not isinstance(value, (bool, np.bool_))
+        for value in values
+    ):
+        raise ValueError("action mask must contain three booleans")
+    return tuple(bool(value) for value in values)  # type: ignore[return-value]
+
+
+def _require_id(name: str, value: str) -> None:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{name} must be a non-empty string")
+
+
+def _require_nonnegative_int(name: str, value: int) -> None:
+    if (
+        not isinstance(value, int)
+        or isinstance(value, bool)
+        or value < 0
+    ):
+        raise ValueError(f"{name} must be a non-negative integer")
