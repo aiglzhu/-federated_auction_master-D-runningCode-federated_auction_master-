@@ -74,6 +74,7 @@ from env.utils.DynamicsUtils import (
     VehicleRuntimeState,
 )
 from env.utils.GraphUtils import (
+    RegionIndex,
     RoadNetwork,
     StationIndex,
     load_precomputed_regions_and_stations,
@@ -90,6 +91,7 @@ from env.utils.SettlementUtils import (
 from env.utils.TaskUtils import (
     ArrivalStream,
     PlatformTaskDataset,
+    TaskPartition,
     TaskPartitioner,
     read_canonical_orders,
 )
@@ -149,6 +151,44 @@ class EnvironmentCheckpoint:
             raise ValueError(
                 "environment episode counter must be non-negative"
             )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PreparedEnvironment:
+    """Single-load inputs shared by runtime assembly and audit manifests."""
+
+    road_network: RoadNetwork
+    region_index: RegionIndex
+    station_index: StationIndex
+    task_partition: TaskPartition
+    initial_vehicles: Mapping[str, tuple[VehicleSnapshot, ...]]
+
+    def __post_init__(self) -> None:
+        platform_ids = self.task_partition.manifest.platform_ids
+        vehicles = dict(self.initial_vehicles)
+        if (
+            len(vehicles) != len(platform_ids)
+            or frozenset(vehicles) != frozenset(platform_ids)
+        ):
+            raise ValueError(
+                "prepared fleets do not match partition platform IDs"
+            )
+        if len(self.region_index.regions) != len(
+            self.station_index.stations
+        ):
+            raise ValueError(
+                "prepared Region and Station counts differ"
+            )
+        object.__setattr__(
+            self,
+            "initial_vehicles",
+            MappingProxyType(
+                {
+                    platform_id: tuple(vehicles[platform_id])
+                    for platform_id in platform_ids
+                }
+            ),
+        )
 
 
 class PlatformEnvironment:
@@ -660,16 +700,11 @@ class Environment:
         )
 
     @classmethod
-    def from_config(
+    def prepare_from_config(
         cls,
         config: ExperimentConfig,
-        local_matchers: Mapping[str, LocalMatcher],
-        release_sanitizers: Mapping[str, ReleaseSanitizer],
-        cross_bidders: Mapping[str, CrossBidder],
-        auctioneer: Auctioneer,
-        serving_quality_tracker: ServingQualityTracker,
-    ) -> Environment:
-        """Load and partition the real dataset once, then construct the world."""
+    ) -> PreparedEnvironment:
+        """Load the graph and source data once, retaining the partition audit."""
         config.validate()
         graph = load_road_graph(config.paths.graph_path, config.graph)
         road_network = RoadNetwork(
@@ -685,6 +720,14 @@ class Environment:
                 road_network=road_network,
             )
         )
+        if len(region_index.regions) != config.regions.region_count:
+            raise ValueError(
+                "loaded Region count differs from configuration"
+            )
+        if len(station_index.stations) != config.stations.station_count:
+            raise ValueError(
+                "loaded Station count differs from configuration"
+            )
         source_paths = tuple(
             sorted(
                 config.paths.dataset_root.glob(
@@ -705,16 +748,43 @@ class Environment:
             orders,
             platform_ids=config.platform_ids,
         )
-        initial_vehicles = _generate_initial_vehicles(
-            config=config,
+        return PreparedEnvironment(
+            road_network=road_network,
+            region_index=region_index,
             station_index=station_index,
+            task_partition=partition,
+            initial_vehicles=_generate_initial_vehicles(
+                config=config,
+                station_index=station_index,
+            ),
         )
+
+    @classmethod
+    def from_prepared(
+        cls,
+        *,
+        config: ExperimentConfig,
+        prepared: PreparedEnvironment,
+        local_matchers: Mapping[str, LocalMatcher],
+        release_sanitizers: Mapping[str, ReleaseSanitizer],
+        cross_bidders: Mapping[str, CrossBidder],
+        auctioneer: Auctioneer,
+        serving_quality_tracker: ServingQualityTracker,
+    ) -> Environment:
+        """Create mutable episode state from one prepared input set."""
+        if (
+            prepared.task_partition.manifest.platform_ids
+            != config.platform_ids
+        ):
+            raise ValueError(
+                "prepared partition differs from configured platforms"
+            )
         return cls.from_components(
             config=config,
-            road_network=road_network,
-            station_index=station_index,
-            platform_datasets=partition.datasets,
-            initial_vehicles=initial_vehicles,
+            road_network=prepared.road_network,
+            station_index=prepared.station_index,
+            platform_datasets=prepared.task_partition.datasets,
+            initial_vehicles=prepared.initial_vehicles,
             local_matchers=local_matchers,
             release_sanitizers=release_sanitizers,
             cross_bidders=cross_bidders,
@@ -723,6 +793,27 @@ class Environment:
             environment_id=(
                 f"environment:{config.snapshot_fingerprint()[:20]}"
             ),
+        )
+
+    @classmethod
+    def from_config(
+        cls,
+        config: ExperimentConfig,
+        local_matchers: Mapping[str, LocalMatcher],
+        release_sanitizers: Mapping[str, ReleaseSanitizer],
+        cross_bidders: Mapping[str, CrossBidder],
+        auctioneer: Auctioneer,
+        serving_quality_tracker: ServingQualityTracker,
+    ) -> Environment:
+        """Load and partition the real dataset once, then construct the world."""
+        return cls.from_prepared(
+            config=config,
+            prepared=cls.prepare_from_config(config),
+            local_matchers=local_matchers,
+            release_sanitizers=release_sanitizers,
+            cross_bidders=cross_bidders,
+            auctioneer=auctioneer,
+            serving_quality_tracker=serving_quality_tracker,
         )
 
     @property

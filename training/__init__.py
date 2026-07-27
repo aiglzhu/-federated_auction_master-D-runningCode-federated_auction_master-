@@ -13,6 +13,14 @@ from training.Trainer import (
     TrainingRunResult,
     TrainingStepResult,
 )
+from training.Experiment import (
+    ExperimentMethod,
+    ExperimentRunSummary,
+    ExperimentRuntime,
+    RunMode,
+    build_experiment_runtime,
+    execute_experiment,
+)
 
 __all__ = [
     "EpisodeTrainingResult",
@@ -26,4 +34,10 @@ __all__ = [
     "TrainerCheckpoint",
     "TrainingRunResult",
     "TrainingStepResult",
+    "ExperimentMethod",
+    "ExperimentRunSummary",
+    "ExperimentRuntime",
+    "RunMode",
+    "build_experiment_runtime",
+    "execute_experiment",
 ]
