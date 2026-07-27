@@ -2730,6 +2730,19 @@ wall time 仅与同一机器、同一依赖环境生成的 baseline 比较；CI 
 - 新入口稳定后再列出旧文件的删除/归档清单。
 - 删除旧文件属于单独、可审计任务，不在重构中顺手执行。
 
+**Verify**
+
+```bash
+python -m pytest tests/test_installation_smoke.py -q
+python -m pytest tests -q
+python run_experiment.py --mode train --method greedy --smoke
+python run_experiment.py --mode train --method flta --smoke
+python run_experiment.py --mode eval --method flta --smoke
+```
+
+旧配置清单仅包含 `config/experiment.json` 与 `config/rl_settings.json`；道路数据
+目录中的 cache/summary JSON 是数据产物，不得随旧配置归档误删。
+
 ---
 
 ## 12. 验收矩阵
