@@ -1729,7 +1729,7 @@ def test_manifest_has_complete_deterministic_seed_audit(
 
     assert first == second
     resolved_config_fingerprint = trainer._config.snapshot_fingerprint()
-    assert first["schema_version"] == 3
+    assert first["schema_version"] == 4
     assert first["config_fingerprint"] == resolved_config_fingerprint
     assert (
         first["resolved_config_fingerprint"]
@@ -1741,10 +1741,20 @@ def test_manifest_has_complete_deterministic_seed_audit(
         "profit_report_schema": 1,
         "authorized_fl_feature_schema": 1,
         "ddqn_checkpoint_schema": 1,
-        "experiment_manifest_schema": 3,
-        "trainer_manifest_schema": 3,
+        "experiment_manifest_schema": 4,
+        "trainer_manifest_schema": 4,
     }
     assert first["source_control"] == provenance
+    assert first["config_resolution"] == {
+        "schema_version": 1,
+        "source": {
+            "kind": "programmatic",
+            "content_sha256": None,
+        },
+        "overrides": [],
+        "resolved_config_fingerprint": resolved_config_fingerprint,
+        "resolved_config": trainer._config.to_snapshot_dict(),
+    }
     assert len(first["manifest_fingerprint"]) == 64
     assert len(first["seed_audit"]) == len(tuple(SeedDomain)) * 3
     serialized = str(first).lower()
@@ -1955,7 +1965,7 @@ def test_training_schedule_reuses_bar_for_eval_and_checkpoint(
     manifest = json.loads(
         run.manifest_path.read_text(encoding="utf-8")
     )
-    assert manifest["schema_version"] == 3
+    assert manifest["schema_version"] == 4
     assert manifest["execution"]["platform_profit_totals"] == (
         completed["platform_profit_totals"]
     )

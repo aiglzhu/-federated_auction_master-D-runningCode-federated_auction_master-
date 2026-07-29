@@ -11,8 +11,11 @@ import networkx as nx
 import pytest
 
 from config import (
+    ConfigOverride,
+    ConfigSource,
     ExperimentConfig,
     FLTAMode,
+    ResolvedExperimentConfig,
     smoke_experiment_config,
 )
 from env.Environment import Environment
@@ -136,7 +139,6 @@ def tiny_file_backed_config(tmp_path: Path) -> ExperimentConfig:
         routing=replace(
             base.routing,
             candidate_ev_limit=1,
-            top_k_ev=1,
         ),
         simulation=replace(
             base.simulation,
@@ -235,7 +237,7 @@ def test_greedy_eval_writes_config_partition_seed_and_model_manifest(
     resolved_config_fingerprint = (
         tiny_file_backed_config.snapshot_fingerprint()
     )
-    assert payload["schema_version"] == 3
+    assert payload["schema_version"] == 4
     assert payload["method"] == "greedy"
     assert payload["mode"] == "eval"
     assert payload["config_fingerprint"] == (
@@ -247,14 +249,28 @@ def test_greedy_eval_writes_config_partition_seed_and_model_manifest(
     assert payload["config"] == (
         tiny_file_backed_config.to_snapshot_dict()
     )
+    assert payload["config_resolution"] == {
+        "schema_version": 1,
+        "source": {
+            "kind": "programmatic",
+            "content_sha256": None,
+        },
+        "overrides": [],
+        "resolved_config_fingerprint": (
+            resolved_config_fingerprint
+        ),
+        "resolved_config": (
+            tiny_file_backed_config.to_snapshot_dict()
+        ),
+    }
     assert payload["behavior_versions"] == {
         "auction_mechanism": "paper-reverse-vickrey-v1",
         "reward_schema": 1,
         "profit_report_schema": 1,
         "authorized_fl_feature_schema": 1,
         "ddqn_checkpoint_schema": 1,
-        "experiment_manifest_schema": 3,
-        "trainer_manifest_schema": 3,
+        "experiment_manifest_schema": 4,
+        "trainer_manifest_schema": 4,
     }
     assert set(payload["source_control"]) == {"commit", "dirty"}
     commit = payload["source_control"]["commit"]
@@ -306,9 +322,25 @@ def test_flta_train_uses_private_ddqn_per_platform_and_supports_eval(
             evaluation_interval_episodes=2,
         ),
     )
+    config_resolution = ResolvedExperimentConfig(
+        config=config,
+        source=ConfigSource(
+            kind="json",
+            content_sha256="a" * 64,
+        ),
+        overrides=(
+            ConfigOverride(
+                option="--master-seed",
+                field_path="master_seed",
+                previous_value=16,
+                resolved_value=17,
+            ),
+        ),
+    )
     runtime = build_experiment_runtime(
         config=config,
         method=ExperimentMethod.FLTA,
+        config_resolution=config_resolution,
     )
 
     assert set(runtime.ddqn_agents) == {"P1", "P2"}
@@ -344,6 +376,9 @@ def test_flta_train_uses_private_ddqn_per_platform_and_supports_eval(
     )
     assert payload["model"]["decision_model"] == "private_ddqn"
     assert payload["model"]["private_model_count"] == 2
+    assert payload["config_resolution"] == (
+        config_resolution.to_manifest_dict()
+    )
     trainer_manifest = json.loads(
         (
             config.paths.manifest_dir
@@ -355,6 +390,9 @@ def test_flta_train_uses_private_ddqn_per_platform_and_supports_eval(
     )
     assert train_summary.action_reward_totals == (
         trainer_manifest["execution"]["action_reward_totals"]
+    )
+    assert trainer_manifest["config_resolution"] == (
+        config_resolution.to_manifest_dict()
     )
     assert train_summary.platform_reward_totals == (
         train_summary.action_reward_totals

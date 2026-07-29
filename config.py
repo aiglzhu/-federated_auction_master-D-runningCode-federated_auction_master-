@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 PROJECT_ROOT = Path(__file__).resolve().parent
 CONFIG_SCHEMA_VERSION = 8
 CHECKPOINT_CONFIG_SCHEMA_VERSION = 1
+CONFIG_RESOLUTION_SCHEMA_VERSION = 1
 
 
 class SeedDomain(str, Enum):
@@ -163,12 +164,15 @@ class RegionConfig:
 
     def validate(self) -> None:
         _require_positive("regions.region_count", self.region_count)
-        if self.generation_method not in {"precomputed", "graph_partition", "grid"}:
-            raise ValueError("unsupported Region generation method")
+        if self.generation_method != "precomputed":
+            raise ValueError(
+                "alternative Region generation methods are not implemented"
+            )
         if self.bounds is not None:
-            min_x, min_y, max_x, max_y = self.bounds
-            if not min_x < max_x or not min_y < max_y:
-                raise ValueError("Region bounds must have positive width and height")
+            raise ValueError(
+                "regions.bounds is not configurable until Region "
+                "generation is implemented"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,12 +188,10 @@ class StationConfig:
 
     def validate(self) -> None:
         _require_positive("stations.station_count", self.station_count)
-        if self.generation_method not in {
-            "precomputed_region_centers",
-            "region_centroid",
-            "demand_medoid",
-        }:
-            raise ValueError("unsupported station generation method")
+        if self.generation_method != "precomputed_region_centers":
+            raise ValueError(
+                "alternative Station generation methods are not implemented"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,11 +335,22 @@ class RoutingConfig:
 
     def validate(self) -> None:
         _require_positive("routing.candidate_ev_limit", self.candidate_ev_limit)
-        _require_positive("routing.top_k_ev", self.top_k_ev)
         _require_positive(
             "routing.insertion_candidate_limit", self.insertion_candidate_limit
         )
-        _require_positive("routing.landmark_count", self.landmark_count)
+        if type(self.top_k_ev) is not int or self.top_k_ev != 3:
+            raise ValueError(
+                "routing.top_k_ev is not configurable until implemented"
+            )
+        if type(self.landmark_count) is not int or self.landmark_count != 8:
+            raise ValueError(
+                "routing.landmark_count is not configurable until implemented"
+            )
+        if self.enable_lower_bound_pruning is not True:
+            raise ValueError(
+                "routing.enable_lower_bound_pruning is not configurable "
+                "until implemented"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -681,6 +694,72 @@ class ProgressConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class ConfigSource:
+    """Public provenance for the configuration selected by the caller."""
+
+    kind: Literal["default", "smoke", "json", "programmatic"]
+    content_sha256: str | None = None
+
+    def validate(self) -> None:
+        if self.kind not in {"default", "smoke", "json", "programmatic"}:
+            raise ValueError(f"unknown configuration source kind: {self.kind}")
+        if self.kind == "json":
+            if not _is_sha256(self.content_sha256):
+                raise ValueError(
+                    "JSON configuration source requires a SHA-256 digest"
+                )
+        elif self.content_sha256 is not None:
+            raise ValueError(
+                "only a JSON configuration source may carry a content hash"
+            )
+
+    def to_manifest_dict(self) -> dict[str, str | None]:
+        self.validate()
+        return {
+            "kind": self.kind,
+            "content_sha256": self.content_sha256,
+        }
+
+
+ConfigScalar = str | int | float | bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigOverride:
+    """One immutable, explicit CLI-to-config override audit record."""
+
+    option: str
+    field_path: str
+    previous_value: ConfigScalar
+    resolved_value: ConfigScalar
+
+    def validate(self) -> None:
+        if type(self.option) is not str or not self.option:
+            raise ValueError("configuration override option must be non-empty")
+        if type(self.field_path) is not str or not self.field_path:
+            raise ValueError(
+                "configuration override field_path must be non-empty"
+            )
+        for name, value in (
+            ("previous_value", self.previous_value),
+            ("resolved_value", self.resolved_value),
+        ):
+            if not _is_immutable_json_scalar(value):
+                raise ValueError(
+                    f"configuration override {name} must be a finite JSON scalar"
+                )
+
+    def to_manifest_dict(self) -> dict[str, ConfigScalar]:
+        self.validate()
+        return {
+            "option": self.option,
+            "field_path": self.field_path,
+            "previous_value": self.previous_value,
+            "resolved_value": self.resolved_value,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class ExperimentConfig:
     """Root immutable configuration and stable seed/snapshot interface."""
 
@@ -745,8 +824,6 @@ class ExperimentConfig:
             raise ValueError(
                 "privacy landmark count must equal the global Region count"
             )
-        if self.routing.top_k_ev > self.routing.candidate_ev_limit:
-            raise ValueError("routing top_k_ev exceeds candidate EV limit")
         if self.routing.candidate_ev_limit > self.ev.vehicles_per_platform:
             raise ValueError("routing candidate EV limit exceeds fleet size")
         requested_records = self.simulation.platform_num * (
@@ -928,6 +1005,15 @@ class ExperimentConfig:
         return cls.from_snapshot_dict(payload)
 
     @classmethod
+    def from_external_json(cls, serialized: str) -> ExperimentConfig:
+        """Load a complete schema-8 JSON config without implicit coercion."""
+
+        payload = _strict_json_loads(serialized)
+        expected = cls().to_snapshot_dict()
+        _validate_external_snapshot(payload, expected, path="")
+        return cls.from_snapshot_dict(payload)
+
+    @classmethod
     def from_snapshot_dict(
         cls,
         snapshot: Mapping[str, Any],
@@ -1020,6 +1106,75 @@ class ExperimentConfig:
             raise ValueError(f"unknown configuration fields: {sorted(payload)}")
         config.validate()
         return config
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedExperimentConfig:
+    """Strictly loaded config bound to the exact bytes read from disk."""
+
+    config: ExperimentConfig
+    source_path: Path
+    source_sha256: str
+
+    def to_config_source(self) -> ConfigSource:
+        source = ConfigSource(
+            kind="json",
+            content_sha256=self.source_sha256,
+        )
+        source.validate()
+        return source
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedExperimentConfig:
+    """Resolved config plus JSON-safe source and override audit records."""
+
+    config: ExperimentConfig
+    source: ConfigSource
+    overrides: tuple[ConfigOverride, ...] = ()
+
+    def validate(self) -> None:
+        if not isinstance(self.config, ExperimentConfig):
+            raise ValueError("resolved config must be an ExperimentConfig")
+        if not isinstance(self.source, ConfigSource):
+            raise ValueError("resolved config source must be a ConfigSource")
+        if type(self.overrides) is not tuple or any(
+            not isinstance(override, ConfigOverride)
+            for override in self.overrides
+        ):
+            raise ValueError("resolved config overrides must be a tuple")
+        self.config.validate()
+        self.source.validate()
+        for override in self.overrides:
+            override.validate()
+
+    def to_manifest_dict(self) -> dict[str, Any]:
+        self.validate()
+        return {
+            "schema_version": CONFIG_RESOLUTION_SCHEMA_VERSION,
+            "source": self.source.to_manifest_dict(),
+            "overrides": [
+                override.to_manifest_dict()
+                for override in self.overrides
+            ],
+            "resolved_config_fingerprint": (
+                self.config.snapshot_fingerprint()
+            ),
+            "resolved_config": self.config.to_snapshot_dict(),
+        }
+
+
+def load_experiment_config(path: str | Path) -> LoadedExperimentConfig:
+    """Read and strictly parse one JSON file while retaining its byte hash."""
+
+    source_path = Path(path).resolve()
+    source_bytes = source_path.read_bytes()
+    serialized = source_bytes.decode("utf-8")
+    return LoadedExperimentConfig(
+        config=ExperimentConfig.from_external_json(serialized),
+        source_path=source_path,
+        source_sha256=sha256(source_bytes).hexdigest(),
+    )
 
 
 def smoke_experiment_config(
@@ -1127,6 +1282,145 @@ def _require_mapping(value: Any, name: str) -> Mapping[str, Any]:
     if not isinstance(value, Mapping):
         raise TypeError(f"{name} must be a mapping")
     return value
+
+
+def _strict_json_loads(serialized: str) -> dict[str, Any]:
+    def reject_duplicate_keys(
+        pairs: list[tuple[str, Any]],
+    ) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(
+                    f"duplicate configuration field: {key}"
+                )
+            result[key] = value
+        return result
+
+    def reject_nonfinite_constant(value: str) -> None:
+        raise ValueError(
+            f"configuration numbers must be finite: {value}"
+        )
+
+    payload = json.loads(
+        serialized,
+        object_pairs_hook=reject_duplicate_keys,
+        parse_constant=reject_nonfinite_constant,
+    )
+    if type(payload) is not dict:
+        raise ValueError("configuration JSON must contain an object")
+    return payload
+
+
+def _validate_external_snapshot(
+    value: Any,
+    expected: Any,
+    *,
+    path: str,
+) -> None:
+    field_path = path or "configuration"
+    if isinstance(expected, Mapping):
+        if type(value) is not dict:
+            raise ValueError(f"{field_path} must have object type")
+        unknown = sorted(set(value) - set(expected))
+        missing = sorted(set(expected) - set(value))
+        if unknown:
+            raise ValueError(
+                f"unknown configuration fields at {field_path}: {unknown}"
+            )
+        if missing:
+            raise ValueError(
+                f"missing configuration fields at {field_path}: {missing}"
+            )
+        for key, expected_item in expected.items():
+            child_path = f"{path}.{key}" if path else key
+            _validate_external_snapshot(
+                value[key],
+                expected_item,
+                path=child_path,
+            )
+        return
+    if path == "regions.bounds":
+        if value is None:
+            return
+        if type(value) is not list or len(value) != 4:
+            raise ValueError("regions.bounds must be null or a four-number array")
+        for item in value:
+            _validate_json_number(item, "regions.bounds")
+        return
+    if path == "training.max_steps_per_episode":
+        if value is None:
+            return
+        _validate_json_integer(value, path)
+        return
+    if isinstance(expected, Enum):
+        if type(value) is not str:
+            raise ValueError(f"{field_path} must have string type")
+        enum_type = type(expected)
+        try:
+            enum_type(value)
+        except ValueError as error:
+            raise ValueError(
+                f"{field_path} has unknown enum value: {value}"
+            ) from error
+        return
+    if type(expected) is bool:
+        if type(value) is not bool:
+            raise ValueError(f"{field_path} must have boolean type")
+        return
+    if type(expected) is int:
+        _validate_json_integer(value, field_path)
+        return
+    if type(expected) is float:
+        _validate_json_number(value, field_path)
+        return
+    if type(expected) is str:
+        if type(value) is not str:
+            raise ValueError(f"{field_path} must have string type")
+        return
+    if type(expected) is list:
+        if type(value) is not list:
+            raise ValueError(f"{field_path} must have array type")
+        if not expected:
+            if value:
+                raise ValueError(f"{field_path} must be an empty array")
+            return
+        for item in value:
+            _validate_external_snapshot(
+                item,
+                expected[0],
+                path=f"{field_path}[]",
+            )
+        return
+    if expected is None:
+        if value is not None:
+            raise ValueError(f"{field_path} must be null")
+        return
+    raise TypeError(f"unsupported external config field type at {field_path}")
+
+
+def _validate_json_integer(value: Any, path: str) -> None:
+    if type(value) is not int:
+        raise ValueError(f"{path} must have integer type")
+
+
+def _validate_json_number(value: Any, path: str) -> None:
+    if type(value) not in {int, float} or not isfinite(value):
+        raise ValueError(f"{path} must be a finite number")
+
+
+def _is_sha256(value: Any) -> bool:
+    return (
+        type(value) is str
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
+def _is_immutable_json_scalar(value: Any) -> bool:
+    if value is None or type(value) in {str, int, bool}:
+        return True
+    return type(value) is float and isfinite(value)
 
 
 def _json_safe(value: Any) -> Any:

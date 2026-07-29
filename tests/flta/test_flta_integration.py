@@ -524,7 +524,6 @@ def _real_region_only_stack(
         routing=replace(
             base.routing,
             candidate_ev_limit=1,
-            top_k_ev=1,
         ),
         federated=replace(
             base.federated,

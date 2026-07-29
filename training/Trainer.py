@@ -26,7 +26,12 @@ from artifact_schema import (
     behavior_versions,
     source_control_provenance,
 )
-from config import ExperimentConfig, SeedDomain
+from config import (
+    ConfigSource,
+    ExperimentConfig,
+    ResolvedExperimentConfig,
+    SeedDomain,
+)
 from env.Domain import (
     DecisionFrameRef,
     DecisionOutcome,
@@ -1117,6 +1122,7 @@ class MultiPlatformTrainer:
         "_audit_outcome_counts",
         "_completed_training_episodes",
         "_config",
+        "_config_resolution",
         "_cross_samples",
         "_environment",
         "_episode_action_reward_totals",
@@ -1140,8 +1146,22 @@ class MultiPlatformTrainer:
         ddqn_agents: Mapping[str, PrivateDDQNAgent],
         federated_server: FederatedServer | None = None,
         federated_clients: Mapping[str, FederatedClient] | None = None,
+        config_resolution: ResolvedExperimentConfig | None = None,
     ) -> None:
         config.validate()
+        resolution = (
+            ResolvedExperimentConfig(
+                config=config,
+                source=ConfigSource(kind="programmatic"),
+            )
+            if config_resolution is None
+            else config_resolution
+        )
+        resolution.validate()
+        if resolution.config != config:
+            raise ValueError(
+                "config resolution does not describe the trainer config"
+            )
         platform_ids = tuple(config.platform_ids)
         agents = _validated_platform_mapping(
             "DDQN agents",
@@ -1181,6 +1201,7 @@ class MultiPlatformTrainer:
                 "trainer requires an inactive FLTA instance"
             )
         self._config = config
+        self._config_resolution = resolution
         self._environment = environment
         self._flta = flta
         self._platform_ids = platform_ids
@@ -2113,6 +2134,9 @@ class MultiPlatformTrainer:
             "schema_version": TRAINER_MANIFEST_SCHEMA_VERSION,
             "config_fingerprint": resolved_config_fingerprint,
             "resolved_config_fingerprint": resolved_config_fingerprint,
+            "config_resolution": (
+                self._config_resolution.to_manifest_dict()
+            ),
             "behavior_versions": behavior_versions(),
             "source_control": source_control_provenance(),
             "checkpoint_config_fingerprint": (

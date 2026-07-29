@@ -177,7 +177,6 @@ def test_positive_feasible_local_net_utility_selects_local(
         routing_config=replace(
             config.routing,
             candidate_ev_limit=1,
-            top_k_ev=1,
         ),
         travel_cost_per_km=config.reward.travel_cost_per_km,
     )
@@ -219,7 +218,6 @@ def test_infeasible_local_uses_configured_slack_threshold_for_wait_or_release(
         routing_config=replace(
             config.routing,
             candidate_ev_limit=1,
-            top_k_ev=1,
         ),
         travel_cost_per_km=config.reward.travel_cost_per_km,
     )
@@ -273,7 +271,6 @@ def test_non_positive_local_utility_does_not_select_local(
         routing_config=replace(
             config.routing,
             candidate_ev_limit=1,
-            top_k_ev=1,
         ),
         travel_cost_per_km=100.0,
     )
@@ -437,7 +434,6 @@ def test_neutral_context_and_policy_are_deterministic_and_platform_private(
         routing_config=replace(
             config.routing,
             candidate_ev_limit=1,
-            top_k_ev=1,
         ),
         travel_cost_per_km=config.reward.travel_cost_per_km,
     )
@@ -503,7 +499,6 @@ def test_greedy_policy_and_matcher_run_through_common_environment(
         routing=replace(
             ExperimentConfig().routing,
             candidate_ev_limit=1,
-            top_k_ev=1,
         ),
     )
     pickup = Parcel(
@@ -628,7 +623,6 @@ def test_greedy_cross_loop_uses_production_paper_privacy_and_auction(
         routing=replace(
             ExperimentConfig().routing,
             candidate_ev_limit=1,
-            top_k_ev=1,
         ),
     )
     pickup = Parcel(

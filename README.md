@@ -18,6 +18,7 @@
 |---|---|
 | 环境全局时钟、action barrier、影子状态和原子发布 | 已实现并有测试保护 |
 | 完整 origin/serving 收益报告 | 已实现；七分量 ledger 与动作 reward 分开输出 |
+| strict JSON 完整配置与 resolved-config 审计 | 已实现；未知/未生效字段 fail-fast |
 | candidate-side `BID/SKIP` RL | 计划中，留待 Phase 5 |
 | 累计合作贡献正向影响获胜概率 | 计划中；当前实现的确定性方向相反 |
 | 独立 train/validation/test 与研究复现模式 | 计划中，尚未实施 |
@@ -261,8 +262,39 @@ queue、parcel 坐标、动作、bid 或 ID-level history。
 
 ## 8. 如何修改配置
 
-`config.py` 是唯一配置源；当前 CLI 不读取旧 JSON。运行级修改推荐在自定义入口
-中使用 `dataclasses.replace`，不要在模块之间复制常量：
+`config.py` 是配置 schema 的唯一真相源。CLI 可通过 `--config PATH` 读取一份完整的
+schema 8 JSON 快照，但不会读取旧 `rl_settings.json` 等历史配置。先从 typed 默认值
+导出完整快照，再修改需要的字段：
+
+```python
+from pathlib import Path
+
+from config import ExperimentConfig
+
+Path("experiment.json").write_text(
+    ExperimentConfig().to_json() + "\n",
+    encoding="utf-8",
+)
+```
+
+```bash
+python run_experiment.py \
+  --mode train \
+  --method flta \
+  --config experiment.json \
+  --output-root output/experiment-01 \
+  --master-seed 20260727 \
+  --tensorboard
+```
+
+外部 JSON 必须包含完整快照，且字段名、基础类型和枚举值必须精确匹配；未知字段、
+缺失字段、重复 key、非有限数以及尚未实现的公开选项会立即失败。`--config` 与
+`--smoke` 互斥。只有显式给出的 `--master-seed`、`--output-root`、
+`--tensorboard` 或 `--no-tensorboard` 才覆盖 JSON 值；experiment/trainer
+manifest 的 `config_resolution` 会保存源文件内容 SHA-256、resolved config
+fingerprint 和逐字段 override，不保存本机源文件路径。
+
+程序化运行仍可使用 `dataclasses.replace`，不要在模块之间复制常量：
 
 ```python
 from dataclasses import replace
@@ -341,8 +373,8 @@ print(summary.to_dict())
 
 `regions.generation_method`、`regions.bounds` 和
 `stations.generation_method` 保留了未来生成方式的 schema，但当前生产装配只
-读取 `precomputed` / `precomputed_region_centers` 文件；修改其他枚举不会构建
-对应生成器。
+读取 `precomputed` / `null` / `precomputed_region_centers`。strict JSON
+加载器会拒绝其他值，避免配置被静默忽略。
 
 ### 9.2 数据、Parcel、EV 与仿真
 
@@ -403,7 +435,8 @@ print(summary.to_dict())
 
 `routing.top_k_ev`、`routing.landmark_count` 和
 `routing.enable_lower_bound_pruning` 当前仅保留在配置 schema，生产 matcher
-尚未读取；不要用它们解释实验差异。
+尚未读取。strict JSON 暂时只接受固定值 `3 / 8 / true`，其他值会 fail-fast，
+不得用这些字段解释实验差异。
 
 ### 9.4 Privacy、DDQN 与联邦学习
 

@@ -24,7 +24,12 @@ from baseline.Greedy import (
     GreedyParcelPolicy,
     build_neutral_greedy_context,
 )
-from config import ExperimentConfig, SeedDomain
+from config import (
+    ConfigSource,
+    ExperimentConfig,
+    ResolvedExperimentConfig,
+    SeedDomain,
+)
 from env.Domain import (
     DecisionOutcomeCode,
     ParcelAction,
@@ -92,8 +97,14 @@ class ExperimentRuntime:
     trainer: MultiPlatformTrainer | None
     federated_server: FederatedServer | None
     federated_clients: Mapping[str, FederatedClient]
+    config_resolution: ResolvedExperimentConfig
 
     def __post_init__(self) -> None:
+        self.config_resolution.validate()
+        if self.config_resolution.config != self.config:
+            raise ValueError(
+                "runtime config resolution differs from config"
+            )
         platform_ids = self.config.platform_ids
         expectations = {
             "greedy_policies": (
@@ -388,10 +399,24 @@ def build_experiment_runtime(
     config: ExperimentConfig,
     method: ExperimentMethod | str,
     checkpoint_path: Path | None = None,
+    config_resolution: ResolvedExperimentConfig | None = None,
 ) -> ExperimentRuntime:
     """Build a complete runtime without reading legacy JSON settings."""
     resolved_method = ExperimentMethod(method)
     config.validate()
+    resolution = (
+        ResolvedExperimentConfig(
+            config=config,
+            source=ConfigSource(kind="programmatic"),
+        )
+        if config_resolution is None
+        else config_resolution
+    )
+    resolution.validate()
+    if resolution.config != config:
+        raise ValueError(
+            "config resolution does not describe the runtime config"
+        )
     if (
         resolved_method is ExperimentMethod.GREEDY
         and checkpoint_path is not None
@@ -435,6 +460,7 @@ def build_experiment_runtime(
             trainer=None,
             federated_server=None,
             federated_clients={},
+            config_resolution=resolution,
         )
 
     agents = {
@@ -500,6 +526,7 @@ def build_experiment_runtime(
         ddqn_agents=agents,
         federated_server=server,
         federated_clients=clients,
+        config_resolution=resolution,
     )
     if checkpoint is not None:
         trainer.load_checkpoint_state(
@@ -520,6 +547,7 @@ def build_experiment_runtime(
         trainer=trainer,
         federated_server=server,
         federated_clients=clients,
+        config_resolution=resolution,
     )
 
 
@@ -1123,6 +1151,9 @@ def _experiment_manifest(
         "mode": summary.mode.value,
         "config_fingerprint": resolved_config_fingerprint,
         "resolved_config_fingerprint": resolved_config_fingerprint,
+        "config_resolution": (
+            runtime.config_resolution.to_manifest_dict()
+        ),
         "behavior_versions": behavior_versions(),
         "source_control": source_control_provenance(),
         "data_split": {

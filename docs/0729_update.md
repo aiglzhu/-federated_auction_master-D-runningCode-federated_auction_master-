@@ -154,7 +154,7 @@ DEC-007 决定；如果选择的只是训练加速用 potential shaping，它不
 | DEC-009 | 多 parcel 动作 | deadline/价值稳定排序 + 私有 shadow resource state | `OPEN` | 顺序/冲突/吞吐消融 |
 | DEC-010 | split 单位 | 日期/源文件优先，canonical ID 二次防重 | `PLANNED` | 三集合互斥与 fingerprint |
 | DEC-011 | 随机模式 | `secure_runtime` 默认；`research_reproducible` 显式启用 | `PLANNED` | secret 不泄漏、轨迹复现 |
-| DEC-012 | 配置文件格式 | 先只支持 strict JSON，避免引入额外依赖 | `PLANNED` | unknown/ignored field fail-fast |
+| DEC-012 | 配置文件格式 | 先只支持 strict JSON，避免引入额外依赖 | `IN_PROGRESS` | unknown/ignored field fail-fast；CP-201 质量门已通过，等待提交 |
 | DEC-013 | Adapter 抽象边界 | 只有成都和 tiny synthetic 两个实现后才固定窄 Protocol | `PLANNED` | 同一 contract suite |
 | DEC-014 | GPU 目标 | 以端到端吞吐为准，不以“运行在 CUDA”作为成功 | `PLANNED` | 同机 CPU/CUDA benchmark |
 
@@ -440,7 +440,7 @@ PyTorch 官方说明同一 seed 也不能保证跨 release、跨平台或 CPU/GP
 
 | Commit ID | 建议消息 | 内容 | 状态 |
 |---|---|---|---|
-| CP-201 | `feat: load and persist resolved experiment config` | strict JSON、override、fail-fast | `PLANNED` |
+| CP-201 | `feat: load and persist resolved experiment config` | strict JSON、override、fail-fast | `IN_PROGRESS` |
 | CP-202 | `feat: add held-out experiment split manifests` | split、独立 prepared env/fleet | `PLANNED` |
 | CP-203 | `feat: isolate validation and final test execution` | eval/test barrier 和审计 | `PLANNED` |
 | CP-204 | `feat: add explicit research reproducibility mode` | secure/research RNG contract | `PLANNED` |
@@ -1186,7 +1186,8 @@ docs: add 0729 review and remediation plan
 | CP-002 | 2026-07-29 | `artifact_schema.py`, experiment/trainer/DDQN/partition schema 边界及对应测试、`docs/0729_update.md` | 86 targeted / 420 full passed；Ruff、`git diff --check` passed | `DONE` | `28b4662b4a6af72b0f9d4e19e7dcdadbcc9fbbbb` |
 | CP-003 | 2026-07-29 | `benchmarks/benchmark_environment.py`, `tests/test_performance_protection.py`, `README.md`, `docs/0729_update.md` | 14 targeted / 430 full passed；tiny/medium 各 5 次；Ruff、`git diff --check` passed；Phase 0 交叉审查 PASS | `DONE` | `f342ea631a24bb841e87ec22171aae8be96644c4`；干净报告为 `/tmp/flta-0729-phase0/tiny-clean-report.json` 与 `medium-clean-report.json`，均 `dirty=false`；tiny 结构指纹 `9d127395…`、90 steps/1 FL；medium `44a2d690…`、200 steps/2 FL；raw artifact 不提交 |
 | CP-101 | 2026-07-29 | `utility.py`, `artifact_schema.py`, `MetricUtils.py`, `Trainer.py`, `Experiment.py`, `ProgressUtils.py` 及对应 utility/metric/trainer/e2e/schema 测试 | 87 targeted / 435 full passed；Ruff、`git diff --check` passed；规格 PASS、质量 APPROVED；tiny-v1 对 Phase 0 baseline 比较通过 | `DONE` | `904caecc66c6aac6e21d4d1187a78ac468455c55`；serving-only A/B 仅改变 P2 profit，不改变 action reward/replay/action input/update/audit；tiny 结构指纹保持 `9d127395…` |
-| CP-102 | 2026-07-29 | `README.md`, `docs/experiment_contracts.md`, `docs/0729_update.md` | 文档字段与稳定 TensorBoard/JSON schema 对照；`git diff --check` passed | `DONE` | 完整 profit、origin action reward 与未来 candidate reward 的边界已明确；SHA 在 CP-201 回填 |
+| CP-102 | 2026-07-29 | `README.md`, `docs/experiment_contracts.md`, `docs/0729_update.md` | 文档字段与稳定 TensorBoard/JSON schema 对照；`git diff --check` passed | `DONE` | `aa5304412a9126bf8fef25ce7c7d4c0ebd201b8d`；完整 profit、origin action reward 与未来 candidate reward 的边界已明确 |
+| CP-201 | 2026-07-29 | `config.py`, `run_experiment.py`, experiment/trainer manifest、artifact schema、README 及对应 config/CLI/trainer/e2e 测试 | 159 targeted / 482 full passed；Ruff、compileall、`git diff --check` passed；规格复审 PASS、质量 APPROVED | `IN_PROGRESS` | strict schema-8 JSON、raw source SHA-256、显式 override 审计和 programmatic/external inert-field fail-fast 已通过质量门；提交 SHA 在 CP-202 回填 |
 
 ### 18.3 实施 commit 记录规则
 
