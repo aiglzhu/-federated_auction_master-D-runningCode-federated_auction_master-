@@ -57,6 +57,7 @@ from env.Domain import (
     RoutePlanningService,
     SanitizedPublicSnapshot,
     ServingAssignmentReceipt,
+    ServingQualityLedgerState,
     ServingQualityTracker,
     ServingQualitySnapshot,
     SettlementLedger,
@@ -101,8 +102,10 @@ from env.utils.TaskUtils import (
 
 
 _TIME_TOLERANCE_S = 1e-9
-_ENVIRONMENT_CHECKPOINT_SCHEMA_VERSION = 2
-_SUPPORTED_ENVIRONMENT_CHECKPOINT_SCHEMA_VERSIONS = frozenset((1, 2))
+_ENVIRONMENT_CHECKPOINT_SCHEMA_VERSION = 3
+_SUPPORTED_ENVIRONMENT_CHECKPOINT_SCHEMA_VERSIONS = frozenset(
+    (1, 2, 3)
+)
 _GENERATED_ENVIRONMENT_ID_PREFIX = "environment:"
 _GENERATED_ENVIRONMENT_ID_HEX_LENGTH = 20
 _DATA_SPLIT_ALGORITHM_VERSION = (
@@ -140,6 +143,9 @@ class EnvironmentCheckpoint:
     config_fingerprint: str
     episode_counter: int
     generated_environment_identity: bool = False
+    serving_quality_ledger_state: (
+        ServingQualityLedgerState | None
+    ) = None
 
     def __post_init__(self) -> None:
         self._validate_persisted_fields()
@@ -203,7 +209,29 @@ class EnvironmentCheckpoint:
             raise ValueError(
                 "schema-1 environment checkpoints have no "
                 "identity provenance"
-)
+            )
+        missing_state = object()
+        ledger_state = getattr(
+            self,
+            "serving_quality_ledger_state",
+            missing_state,
+        )
+        if self.schema_version >= 3:
+            if not isinstance(
+                ledger_state,
+                ServingQualityLedgerState,
+            ):
+                raise ValueError(
+                    "environment checkpoint ledger state is missing"
+                )
+        elif (
+            ledger_state is not missing_state
+            and ledger_state is not None
+        ):
+            raise ValueError(
+                "legacy environment checkpoint cannot contain "
+                "serving-quality ledger state"
+            )
 
 
 def _canonical_fingerprint(value: object) -> str:
@@ -1292,6 +1320,20 @@ class Environment:
         """Return the already-frozen frame; never release tasks on read."""
         return self.current_observations
 
+    def _serving_quality_checkpoint_state(
+        self,
+    ) -> ServingQualityLedgerState:
+        state = self._serving_quality_tracker.checkpoint_state()
+        if not isinstance(
+            state,
+            ServingQualityLedgerState,
+        ):
+            raise TypeError(
+                "serving-quality tracker returned invalid "
+                "checkpoint state"
+            )
+        return state
+
     def quiescent_checkpoint_state(self) -> EnvironmentCheckpoint:
         """Checkpoint only where the next operation may be ``reset``."""
         if self._world is not None and not self._done:
@@ -1305,6 +1347,9 @@ class Environment:
             episode_counter=self._episode_counter,
             generated_environment_identity=(
                 self._generated_environment_identity
+            ),
+            serving_quality_ledger_state=(
+                self._serving_quality_checkpoint_state()
             ),
         )
 
@@ -1385,6 +1430,27 @@ class Environment:
         # accepted legacy identity keeps resumed trajectories reproducible.
         self._environment_id = checkpoint.environment_id
         self._episode_counter = checkpoint.episode_counter
+        if checkpoint.schema_version >= 3:
+            ledger_state = checkpoint.serving_quality_ledger_state
+            if ledger_state is None:
+                raise ValueError(
+                    "environment checkpoint ledger state is missing"
+                )
+            self._serving_quality_tracker = (
+                self._serving_quality_tracker_template
+                .restore_checkpoint_state(ledger_state)
+            )
+        else:
+            self._serving_quality_tracker = (
+                self._serving_quality_tracker_template.reset()
+            )
+        self._serving_quality = (
+            self._serving_quality_tracker.snapshot()
+        )
+        self._validate_serving_quality_snapshot(
+            self._serving_quality,
+            platform_ids=self._platform_ids,
+        )
 
     def reset(
         self,
@@ -1412,9 +1478,6 @@ class Environment:
             self._initial_runtime_by_vehicle_id
         )
         self._metric_aggregator = EventMetricAggregator()
-        self._serving_quality_tracker = (
-            self._serving_quality_tracker_template.reset()
-        )
         self._validate_serving_quality_snapshot(
             self._serving_quality_tracker.snapshot(),
             platform_ids=self._platform_ids,

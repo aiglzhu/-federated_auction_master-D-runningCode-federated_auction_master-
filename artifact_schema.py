@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 
 
-AUCTION_MECHANISM_VERSION = "paper-reverse-vickrey-v1"
+AUCTION_MECHANISM_VERSION = "versioned-auction-v2"
 REWARD_SCHEMA_VERSION = 1
 PROFIT_REPORT_SCHEMA_VERSION = 1
 AUTHORIZED_FL_FEATURE_SCHEMA_VERSION = 1

@@ -7,7 +7,7 @@ import subprocess
 
 
 _EXPECTED_BEHAVIOR_VERSIONS = {
-    "auction_mechanism": "paper-reverse-vickrey-v1",
+    "auction_mechanism": "versioned-auction-v2",
     "reward_schema": 1,
     "profit_report_schema": 1,
     "authorized_fl_feature_schema": 1,

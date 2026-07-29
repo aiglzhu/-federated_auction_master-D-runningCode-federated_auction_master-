@@ -120,6 +120,126 @@ def paper_dp_bid(
     )
 
 
+def contribution_aware_cost_v1(
+    *,
+    origin_budget_amount: float,
+    noisy_candidate_cost_amount: float,
+    potential_quality: float,
+    service_reliability: float,
+    bounded_contribution: float,
+    potential_quality_weight: float,
+    reliability_weight: float,
+    contribution_weight: float,
+) -> tuple[float, float]:
+    """Return bounded bonus and effective cost for contribution-aware v1.
+
+    The three weights are non-negative monetary bonus coefficients. The total
+    bonus and the noise-adjusted effective cost are both projected into the
+    origin budget interval. This is a new pure scoring formula; it does not
+    alter the paper-baseline bid or payment formulas.
+    """
+
+    _require_nonnegative("origin_budget_amount", origin_budget_amount)
+    _require_finite(
+        "noisy_candidate_cost_amount",
+        noisy_candidate_cost_amount,
+    )
+    for name, value in (
+        ("potential_quality", potential_quality),
+        ("service_reliability", service_reliability),
+        ("bounded_contribution", bounded_contribution),
+    ):
+        _require_probability(name, value)
+    weighted_signals = (
+        (
+            potential_quality,
+            potential_quality_weight,
+            "potential_quality_weight",
+        ),
+        (
+            service_reliability,
+            reliability_weight,
+            "reliability_weight",
+        ),
+        (
+            bounded_contribution,
+            contribution_weight,
+            "contribution_weight",
+        ),
+    )
+    for _, weight, name in weighted_signals:
+        _require_nonnegative(name, weight)
+    bonus_amount = 0.0
+    for signal, weight, _ in weighted_signals:
+        remaining_budget = origin_budget_amount - bonus_amount
+        bonus_amount += min(remaining_budget, signal * weight)
+        if bonus_amount == origin_budget_amount:
+            break
+    effective_cost_amount = min(
+        origin_budget_amount,
+        max(0.0, noisy_candidate_cost_amount - bonus_amount),
+    )
+    return bonus_amount, effective_cost_amount
+
+
+def contribution_aware_threshold_payment_v1(
+    *,
+    winner_raw_cost_amount: float,
+    winner_bonus_amount: float,
+    runner_up_effective_cost_amount: float | None,
+    origin_budget_amount: float,
+) -> float:
+    """Return the IR- and budget-bounded threshold payment for v1.
+
+    Multiple bidders use the runner-up effective cost plus the winner's bonus.
+    A single bidder uses the origin budget as its reserve threshold.
+    """
+
+    _require_nonnegative(
+        "winner_raw_cost_amount",
+        winner_raw_cost_amount,
+    )
+    _require_nonnegative(
+        "winner_bonus_amount",
+        winner_bonus_amount,
+    )
+    _require_nonnegative(
+        "origin_budget_amount",
+        origin_budget_amount,
+    )
+    if winner_raw_cost_amount > origin_budget_amount:
+        raise ValueError("winner raw cost exceeds origin budget")
+    if winner_bonus_amount > origin_budget_amount:
+        raise ValueError("winner bonus exceeds origin budget")
+    if runner_up_effective_cost_amount is None:
+        return origin_budget_amount
+
+    _require_nonnegative(
+        "runner_up_effective_cost_amount",
+        runner_up_effective_cost_amount,
+    )
+    winner_effective_cost_amount = max(
+        0.0,
+        winner_raw_cost_amount - winner_bonus_amount,
+    )
+    if (
+        runner_up_effective_cost_amount
+        < winner_effective_cost_amount
+    ):
+        raise ValueError(
+            "runner-up effective cost is below winner effective cost"
+        )
+    payment_amount = min(
+        origin_budget_amount,
+        runner_up_effective_cost_amount + winner_bonus_amount,
+    )
+    if payment_amount < winner_raw_cost_amount:
+        raise ValueError(
+            "threshold payment violates winner individual rationality"
+        )
+    return payment_amount
+
+
 def reverse_vickrey_payment(
     sorted_valid_bid_amounts: Sequence[float],
 ) -> float:

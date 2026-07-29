@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import asdict, replace
+from dataclasses import FrozenInstanceError, asdict, replace
 import json
+from math import log1p
 import pickle
 from types import SimpleNamespace
 
@@ -9,6 +10,8 @@ import networkx as nx
 import numpy as np
 import pytest
 
+import config as config_module
+import flta.Auction as auction_module
 from config import (
     AuctionConfig,
     ExperimentConfig,
@@ -59,7 +62,10 @@ from flta.Privacy import (
     RegionSignatureVerifier,
     secure_region_signature,
 )
-from flta.Auction import PaperAuctioneer, ServingQualityLedger
+from flta.Auction import (
+    PaperAuctioneer,
+    ServingQualityLedger,
+)
 
 
 def _frame(
@@ -1033,10 +1039,27 @@ def _quality(**scores: float) -> ServingQualitySnapshot:
     )
 
 
+def _cooperation_quality(
+    *,
+    reliabilities: dict[str, float],
+    contributions: dict[str, float],
+) -> ServingQualitySnapshot:
+    return ServingQualitySnapshot(
+        ledger_version=3,
+        scores_by_platform_id=reliabilities,
+        service_reliability_by_platform_id=reliabilities,
+        bounded_contributions_by_platform_id=contributions,
+    )
+
+
 def test_paper_auction_zero_and_single_bidder_rules() -> None:
     auction = _auction()
     lot = _lot()
 
+    assert (
+        AuctionConfig().mechanism
+        is config_module.AuctionMechanism.PAPER_BASELINE
+    )
     assert auction.settle((lot,), (), _quality()) == ()
 
     (award,) = auction.settle(
@@ -1106,6 +1129,193 @@ def test_paper_auction_ties_break_by_platform_then_intent_token() -> None:
     assert first == reversed_input
     assert first[0].winner_platform_id == "P2"
     assert first[0].noisy_payment_amount == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize(
+    ("improved_metric", "improved_value"),
+    (
+        ("reliability", 0.75),
+        ("contribution", 0.75),
+    ),
+)
+def test_contribution_aware_auction_rewards_public_cooperation_metrics(
+    improved_metric: str,
+    improved_value: float,
+) -> None:
+    auction = _auction(
+        mechanism=(
+            config_module.AuctionMechanism.CONTRIBUTION_AWARE_V1
+        ),
+        basic_fare_amount=0.0,
+        revenue_sharing_ratio=1.0,
+        contribution_aware_quality_weight=0.0,
+        contribution_aware_reliability_weight=0.4,
+        contribution_aware_contribution_weight=0.4,
+        min_service_reliability=0.0,
+    )
+    intents = (
+        _verified_intent(
+            platform_id="P3",
+            noisy_potential=0.6,
+            noisy_beta=0.0,
+        ),
+        _verified_intent(
+            platform_id="P2",
+            noisy_potential=0.6,
+            noisy_beta=0.0,
+        ),
+    )
+    equal_quality = _cooperation_quality(
+        reliabilities={"P2": 0.5, "P3": 0.5},
+        contributions={"P2": 0.25, "P3": 0.25},
+    )
+    reliabilities = {"P2": 0.5, "P3": 0.5}
+    contributions = {"P2": 0.25, "P3": 0.25}
+    (
+        reliabilities
+        if improved_metric == "reliability"
+        else contributions
+    )["P3"] = improved_value
+
+    equal_award = auction.settle((_lot(),), intents, equal_quality)
+    improved_award = auction.settle(
+        (_lot(),),
+        intents,
+        _cooperation_quality(
+            reliabilities=reliabilities,
+            contributions=contributions,
+        ),
+    )
+
+    assert equal_award[0].winner_platform_id == "P2"
+    assert improved_award[0].winner_platform_id == "P3"
+
+
+def test_contribution_aware_auction_enforces_service_reliability_floor() -> None:
+    auction = _auction(
+        mechanism=(
+            config_module.AuctionMechanism.CONTRIBUTION_AWARE_V1
+        ),
+        basic_fare_amount=0.0,
+        revenue_sharing_ratio=1.0,
+        contribution_aware_quality_weight=0.0,
+        contribution_aware_reliability_weight=0.0,
+        contribution_aware_contribution_weight=1.0,
+        min_service_reliability=0.6,
+    )
+    low_reliability = _verified_intent(
+        platform_id="P2",
+        noisy_potential=0.2,
+        noisy_beta=0.0,
+    )
+    eligible = _verified_intent(
+        platform_id="P3",
+        noisy_potential=0.6,
+        noisy_beta=0.0,
+    )
+    quality = _cooperation_quality(
+        reliabilities={"P2": 0.59, "P3": 0.8},
+        contributions={"P2": 1.0, "P3": 0.0},
+    )
+
+    assert auction.settle((_lot(),), (low_reliability,), quality) == ()
+    (award,) = auction.settle(
+        (_lot(),),
+        (low_reliability, eligible),
+        quality,
+    )
+
+    assert award.winner_platform_id == "P3"
+    assert award.valid_bidder_count == 1
+
+
+def test_contribution_aware_payment_respects_proxy_ir_and_budget() -> None:
+    auction = _auction(
+        mechanism=(
+            config_module.AuctionMechanism.CONTRIBUTION_AWARE_V1
+        ),
+        basic_fare_amount=0.0,
+        revenue_sharing_ratio=1.0,
+        contribution_aware_quality_weight=0.0,
+        contribution_aware_reliability_weight=0.0,
+        contribution_aware_contribution_weight=0.0,
+        min_service_reliability=0.0,
+    )
+    winner = _verified_intent(
+        platform_id="P2",
+        noisy_potential=0.4,
+        noisy_beta=0.0,
+    )
+    runner_up = _verified_intent(
+        platform_id="P3",
+        noisy_potential=0.7,
+        noisy_beta=0.0,
+    )
+    over_budget = _verified_intent(
+        platform_id="P4",
+        noisy_potential=1.2,
+        noisy_beta=0.0,
+    )
+    quality = _cooperation_quality(
+        reliabilities={"P2": 0.5, "P3": 0.5, "P4": 0.5},
+        contributions={"P2": 0.0, "P3": 0.0, "P4": 0.0},
+    )
+
+    (single_award,) = auction.settle(
+        (_lot(),),
+        (winner,),
+        quality,
+    )
+    (multiple_award,) = auction.settle(
+        (_lot(),),
+        (over_budget, runner_up, winner),
+        quality,
+    )
+
+    assert single_award.noisy_payment_amount == pytest.approx(10.0)
+    assert multiple_award.noisy_payment_amount == pytest.approx(7.0)
+    assert multiple_award.valid_bidder_count == 2
+    for award in (single_award, multiple_award):
+        assert 4.0 <= award.noisy_payment_amount <= 10.0
+
+
+def test_contribution_aware_ties_are_stable_under_input_reordering() -> None:
+    auction = _auction(
+        mechanism=(
+            config_module.AuctionMechanism.CONTRIBUTION_AWARE_V1
+        ),
+        basic_fare_amount=0.0,
+        revenue_sharing_ratio=1.0,
+        contribution_aware_quality_weight=0.4,
+        contribution_aware_reliability_weight=0.3,
+        contribution_aware_contribution_weight=0.3,
+        min_service_reliability=0.0,
+    )
+    p3 = _verified_intent(
+        platform_id="P3",
+        noisy_potential=0.5,
+        noisy_beta=0.0,
+    )
+    p2 = _verified_intent(
+        platform_id="P2",
+        noisy_potential=0.5,
+        noisy_beta=0.0,
+    )
+    quality = _cooperation_quality(
+        reliabilities={"P2": 0.5, "P3": 0.5},
+        contributions={"P2": 0.5, "P3": 0.5},
+    )
+
+    first = auction.settle((_lot(),), (p3, p2), quality)
+    reversed_input = auction.settle(
+        (_lot(),),
+        (p2, p3),
+        quality,
+    )
+
+    assert first == reversed_input
+    assert first[0].winner_platform_id == "P2"
+    assert first[0].noisy_payment_amount == pytest.approx(5.0)
 
 
 def test_auction_uses_only_trusted_lot_and_server_quality() -> None:
@@ -1394,3 +1604,261 @@ def test_serving_quality_ledger_is_immutable_and_ignores_local_assignments() -> 
 
     assert unchanged is ledger
     assert unchanged.snapshot().ledger_version == 0
+
+
+def test_cooperation_snapshot_separates_counts_and_bounded_contribution() -> None:
+    p2_assignments = (
+        _cross_assignment(
+            assignment_id="P2-A1",
+            parcel_id="P2-parcel-1",
+        ),
+    )
+    p3_assignments = tuple(
+        _cross_assignment(
+            assignment_id=f"P3-A{index}",
+            parcel_id=f"P3-parcel-{index}",
+            serving_platform_id="P3",
+        )
+        for index in range(1, 101)
+    )
+    ledger = ServingQualityLedger(
+        platform_ids=("P1", "P2", "P3"),
+        window_size=100,
+        cold_start_score=0.5,
+        contribution_cap=100,
+    ).advance(
+        assignments=(*p2_assignments, *p3_assignments),
+        lifecycle_events=(
+            _cross_collection(parcel_id="P2-parcel-1"),
+            *(
+                _cross_collection(
+                    parcel_id=f"P3-parcel-{index}",
+                    serving_platform_id="P3",
+                )
+                for index in range(1, 101)
+            ),
+        ),
+    )
+
+    snapshot = ledger.snapshot()
+
+    assert snapshot.shared_out_committed_counts_by_platform_id == {
+        "P1": 101,
+        "P2": 0,
+        "P3": 0,
+    }
+    assert snapshot.served_for_others_awarded_counts_by_platform_id == {
+        "P1": 0,
+        "P2": 1,
+        "P3": 100,
+    }
+    assert snapshot.served_for_others_completed_counts_by_platform_id == {
+        "P1": 0,
+        "P2": 1,
+        "P3": 100,
+    }
+    assert snapshot.service_opportunity_counts_by_platform_id == {
+        "P1": 0,
+        "P2": 1,
+        "P3": 100,
+    }
+    assert snapshot.service_reliability_by_platform_id["P2"] == 1.0
+    assert snapshot.service_reliability_by_platform_id["P3"] == 1.0
+    assert snapshot.normalized_contributions_by_platform_id["P2"] == 1.0
+    assert snapshot.normalized_contributions_by_platform_id["P3"] == 1.0
+    assert snapshot.bounded_contributions_by_platform_id["P2"] == (
+        pytest.approx(log1p(1) / log1p(100))
+    )
+    assert snapshot.bounded_contributions_by_platform_id["P3"] == 1.0
+
+
+def test_cooperation_ledger_is_idempotent_but_rejects_conflicting_identity() -> None:
+    assignment = _cross_assignment(
+        assignment_id="A1",
+        parcel_id="parcel-1",
+    )
+    completion = _cross_collection(parcel_id="parcel-1")
+    ledger = ServingQualityLedger(
+        platform_ids=("P1", "P2"),
+        window_size=10,
+        cold_start_score=0.5,
+    ).advance(
+        assignments=(assignment,),
+        lifecycle_events=(completion,),
+    )
+
+    duplicate = ledger.advance(
+        assignments=(assignment,),
+        lifecycle_events=(completion,),
+    )
+
+    assert duplicate is ledger
+    assert duplicate.snapshot().ledger_version == 1
+    assert (
+        duplicate.snapshot()
+        .served_for_others_completed_counts_by_platform_id["P2"]
+        == 1
+    )
+    with pytest.raises(ValueError, match="conflicting assignment"):
+        ledger.advance(
+            assignments=(
+                replace(assignment, parcel_id="different-parcel"),
+            ),
+            lifecycle_events=(),
+        )
+
+
+def test_cooperation_ledger_state_is_typed_immutable_and_round_trips() -> None:
+    assignment = _cross_assignment(
+        assignment_id="A1",
+        parcel_id="parcel-1",
+    )
+    completion = _cross_collection(parcel_id="parcel-1")
+    ledger = ServingQualityLedger(
+        platform_ids=("P1", "P2"),
+        window_size=10,
+        cold_start_score=0.4,
+        contribution_cap=25,
+    ).advance(
+        assignments=(assignment,),
+        lifecycle_events=(completion,),
+    )
+
+    state = ledger.export_state()
+    restored_state = pickle.loads(pickle.dumps(state))
+    restored = ServingQualityLedger.from_state(restored_state)
+
+    assert isinstance(state, auction_module.ServingQualityLedgerState)
+    assert state.schema_version == 1
+    assert state.seen_assignment_ids == ("A1",)
+    assert state.completed_assignment_ids == ("A1",)
+    assert restored_state == state
+    assert restored.export_state() == state
+    assert restored.snapshot() == ledger.snapshot()
+    assert restored.advance(
+        assignments=(assignment,),
+        lifecycle_events=(completion,),
+    ) is restored
+    with pytest.raises(FrozenInstanceError):
+        state.ledger_version = 99  # type: ignore[misc]
+
+
+def test_bounded_contribution_caps_volume_and_is_suppressed_by_reliability() -> None:
+    p2_assignments = tuple(
+        _cross_assignment(
+            assignment_id=f"P2-A{index}",
+            parcel_id=f"P2-parcel-{index}",
+        )
+        for index in range(1, 101)
+    )
+    p3_assignments = tuple(
+        _cross_assignment(
+            assignment_id=f"P3-A{index}",
+            parcel_id=f"P3-parcel-{index}",
+            serving_platform_id="P3",
+        )
+        for index in range(1, 11)
+    )
+    p4_assignments = tuple(
+        _cross_assignment(
+            assignment_id=f"P4-A{index}",
+            parcel_id=f"P4-parcel-{index}",
+            serving_platform_id="P4",
+        )
+        for index in range(1, 51)
+    )
+    ledger = ServingQualityLedger(
+        platform_ids=("P1", "P2", "P3", "P4"),
+        window_size=100,
+        cold_start_score=0.5,
+        contribution_cap=10,
+    ).advance(
+        assignments=(
+            *p2_assignments,
+            *p3_assignments,
+            *p4_assignments,
+        ),
+        lifecycle_events=(
+            *(
+                _cross_collection(parcel_id=f"P2-parcel-{index}")
+                for index in range(1, 11)
+            ),
+            *(
+                _cross_collection(
+                    parcel_id=f"P3-parcel-{index}",
+                    serving_platform_id="P3",
+                )
+                for index in range(1, 11)
+            ),
+            *(
+                _cross_collection(
+                    parcel_id=f"P4-parcel-{index}",
+                    serving_platform_id="P4",
+                )
+                for index in range(1, 51)
+            ),
+        ),
+    )
+
+    snapshot = ledger.snapshot()
+
+    assert snapshot.service_reliability_by_platform_id["P2"] == 0.1
+    assert snapshot.normalized_contributions_by_platform_id["P2"] == 0.1
+    assert snapshot.bounded_contributions_by_platform_id["P2"] == (
+        pytest.approx(0.1)
+    )
+    assert snapshot.bounded_contributions_by_platform_id["P3"] == 1.0
+    assert snapshot.bounded_contributions_by_platform_id["P4"] == 1.0
+
+
+def test_paper_auction_ignores_new_cumulative_contribution_metrics() -> None:
+    auction = _auction()
+    lots = (_lot(),)
+    intents = (
+        _verified_intent(
+            platform_id="P2",
+            noisy_potential=0.1,
+            noisy_beta=0.2,
+        ),
+        _verified_intent(
+            platform_id="P3",
+            noisy_potential=0.2,
+            noisy_beta=0.1,
+        ),
+    )
+    legacy = _quality(P2=0.5, P3=0.5)
+    enriched = ServingQualitySnapshot(
+        ledger_version=legacy.ledger_version,
+        scores_by_platform_id=legacy.scores_by_platform_id,
+        shared_out_committed_counts_by_platform_id={
+            "P2": 1_000,
+            "P3": 0,
+        },
+        served_for_others_awarded_counts_by_platform_id={
+            "P2": 1,
+            "P3": 10_000,
+        },
+        served_for_others_completed_counts_by_platform_id={
+            "P2": 1,
+            "P3": 5_000,
+        },
+        service_opportunity_counts_by_platform_id={
+            "P2": 1,
+            "P3": 10_000,
+        },
+        service_reliability_by_platform_id={"P2": 0.5, "P3": 0.5},
+        normalized_contributions_by_platform_id={
+            "P2": 1.0,
+            "P3": 0.5,
+        },
+        bounded_contributions_by_platform_id={
+            "P2": 0.1,
+            "P3": 0.5,
+        },
+    )
+
+    assert auction.settle(lots, intents, enriched) == auction.settle(
+        lots,
+        intents,
+        legacy,
+    )

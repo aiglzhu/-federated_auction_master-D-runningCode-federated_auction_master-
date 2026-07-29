@@ -995,13 +995,102 @@ class VerifiedSealedIntent:
 class ServingQualitySnapshot:
     ledger_version: int
     scores_by_platform_id: Mapping[str, float]
+    shared_out_committed_counts_by_platform_id: Mapping[
+        str, int
+    ] = field(default_factory=dict)
+    served_for_others_awarded_counts_by_platform_id: Mapping[
+        str, int
+    ] = field(default_factory=dict)
+    served_for_others_completed_counts_by_platform_id: Mapping[
+        str, int
+    ] = field(default_factory=dict)
+    service_opportunity_counts_by_platform_id: Mapping[
+        str, int
+    ] = field(default_factory=dict)
+    service_reliability_by_platform_id: Mapping[
+        str, float
+    ] = field(default_factory=dict)
+    normalized_contributions_by_platform_id: Mapping[
+        str, float
+    ] = field(default_factory=dict)
+    bounded_contributions_by_platform_id: Mapping[
+        str, float
+    ] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _require_nonnegative_int("ledger_version", self.ledger_version)
-        scores = dict(self.scores_by_platform_id)
+        scores = {
+            platform_id: float(score)
+            for platform_id, score in self.scores_by_platform_id.items()
+        }
         for platform_id, score in scores.items():
             _require_id("serving quality platform ID", platform_id)
             _require_probability("serving quality score", score)
+        platform_ids = frozenset(scores)
+
+        for field_name in (
+            "shared_out_committed_counts_by_platform_id",
+            "served_for_others_awarded_counts_by_platform_id",
+            "served_for_others_completed_counts_by_platform_id",
+            "service_opportunity_counts_by_platform_id",
+        ):
+            raw_counts = dict(getattr(self, field_name))
+            counts = (
+                raw_counts
+                if raw_counts
+                else {platform_id: 0 for platform_id in scores}
+            )
+            if frozenset(counts) != platform_ids:
+                raise ValueError(
+                    f"{field_name} must cover every serving platform"
+                )
+            for platform_id, count in counts.items():
+                _require_nonnegative_int(
+                    f"{field_name}[{platform_id}]",
+                    count,
+                )
+            object.__setattr__(
+                self,
+                field_name,
+                MappingProxyType(counts),
+            )
+
+        for field_name, defaults in (
+            ("service_reliability_by_platform_id", scores),
+            (
+                "normalized_contributions_by_platform_id",
+                {platform_id: 0.0 for platform_id in scores},
+            ),
+            (
+                "bounded_contributions_by_platform_id",
+                {platform_id: 0.0 for platform_id in scores},
+            ),
+        ):
+            raw_values = dict(getattr(self, field_name))
+            values = {
+                platform_id: float(value)
+                for platform_id, value in (
+                    raw_values if raw_values else defaults
+                ).items()
+            }
+            if frozenset(values) != platform_ids:
+                raise ValueError(
+                    f"{field_name} must cover every serving platform"
+                )
+            for platform_id, value in values.items():
+                _require_probability(
+                    f"{field_name}[{platform_id}]",
+                    value,
+                )
+            object.__setattr__(
+                self,
+                field_name,
+                MappingProxyType(values),
+            )
+        if self.service_reliability_by_platform_id != scores:
+            raise ValueError(
+                "serving quality scores and reliability must match"
+            )
         object.__setattr__(
             self,
             "scores_by_platform_id",
@@ -1299,6 +1388,47 @@ class ParcelLifecycleEvent:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class ServingQualityAwardState:
+    assignment_id: str
+    parcel_id: str
+    completed: bool = False
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ServingQualityPlatformState:
+    platform_id: str
+    rolling_awards: tuple[ServingQualityAwardState, ...]
+    shared_out_committed_count: int
+    served_for_others_awarded_count: int
+    served_for_others_completed_count: int
+    service_opportunity_count: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ServingQualityLedgerState:
+    """Algorithm-neutral, typed campaign checkpoint contract."""
+
+    schema_version: int
+    ledger_version: int
+    window_size: int
+    cold_start_score: float
+    contribution_cap: int
+    platform_states: tuple[ServingQualityPlatformState, ...]
+    assignments: tuple[Assignment, ...]
+    active_assignment_id_by_parcel_id: tuple[
+        tuple[str, str], ...
+    ]
+    completed_assignment_ids: tuple[str, ...]
+
+    @property
+    def seen_assignment_ids(self) -> tuple[str, ...]:
+        return tuple(
+            assignment.assignment_id
+            for assignment in self.assignments
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class PlatformStepResult:
     platform_id: str
     next_observation: PlatformObservation
@@ -1474,6 +1604,13 @@ class ServingQualityTracker(Protocol):
     def reset(self) -> ServingQualityTracker: ...
 
     def snapshot(self) -> ServingQualitySnapshot: ...
+
+    def checkpoint_state(self) -> ServingQualityLedgerState: ...
+
+    def restore_checkpoint_state(
+        self,
+        state: ServingQualityLedgerState,
+    ) -> ServingQualityTracker: ...
 
     def advance(
         self,

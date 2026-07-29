@@ -6,6 +6,7 @@ import math
 import pytest
 import torch
 
+import utility as utility_module
 from env.Domain import (
     DecisionOutcomeCode,
     PlatformLedgerDelta,
@@ -131,6 +132,154 @@ def test_reverse_vickrey_requires_nonempty_sorted_finite_bids() -> None:
         reverse_vickrey_payment((5.0, 4.0))
     with pytest.raises(ValueError):
         reverse_vickrey_payment((4.0, math.nan))
+
+
+@pytest.mark.parametrize(
+    ("noisy_cost", "expected_bonus", "expected_effective_cost"),
+    (
+        (10.0, 6.0, 4.0),
+        (-5.0, 6.0, 0.0),
+        (100.0, 6.0, 20.0),
+    ),
+)
+def test_contribution_aware_cost_v1_has_bounded_hand_calculated_outputs(
+    noisy_cost: float,
+    expected_bonus: float,
+    expected_effective_cost: float,
+) -> None:
+    bonus, effective_cost = utility_module.contribution_aware_cost_v1(
+        origin_budget_amount=20.0,
+        noisy_candidate_cost_amount=noisy_cost,
+        potential_quality=0.5,
+        service_reliability=0.5,
+        bounded_contribution=0.5,
+        potential_quality_weight=4.0,
+        reliability_weight=6.0,
+        contribution_weight=2.0,
+    )
+
+    assert bonus == pytest.approx(expected_bonus)
+    assert effective_cost == pytest.approx(expected_effective_cost)
+    assert 0.0 <= bonus <= 20.0
+    assert 0.0 <= effective_cost <= 20.0
+
+
+@pytest.mark.parametrize(
+    "increased_field",
+    (
+        "potential_quality",
+        "service_reliability",
+        "bounded_contribution",
+    ),
+)
+def test_contribution_aware_cost_v1_is_monotone_in_positive_signals(
+    increased_field: str,
+) -> None:
+    inputs = {
+        "origin_budget_amount": 20.0,
+        "noisy_candidate_cost_amount": 12.0,
+        "potential_quality": 0.25,
+        "service_reliability": 0.25,
+        "bounded_contribution": 0.25,
+        "potential_quality_weight": 4.0,
+        "reliability_weight": 4.0,
+        "contribution_weight": 4.0,
+    }
+    _, baseline = utility_module.contribution_aware_cost_v1(**inputs)
+    inputs[increased_field] = 0.75
+
+    _, improved = utility_module.contribution_aware_cost_v1(**inputs)
+
+    assert improved <= baseline
+
+
+def test_contribution_aware_cost_v1_is_monotone_in_noisy_cost() -> None:
+    effective_costs = tuple(
+        utility_module.contribution_aware_cost_v1(
+            origin_budget_amount=20.0,
+            noisy_candidate_cost_amount=noisy_cost,
+            potential_quality=0.5,
+            service_reliability=0.5,
+            bounded_contribution=0.5,
+            potential_quality_weight=4.0,
+            reliability_weight=6.0,
+            contribution_weight=2.0,
+        )[1]
+        for noisy_cost in (-5.0, 5.0, 10.0, 30.0)
+    )
+
+    assert effective_costs == tuple(sorted(effective_costs))
+
+
+def test_contribution_aware_threshold_payment_v1_handles_bidder_counts() -> None:
+    single_bidder = (
+        utility_module.contribution_aware_threshold_payment_v1(
+            winner_raw_cost_amount=8.0,
+            winner_bonus_amount=3.0,
+            runner_up_effective_cost_amount=None,
+            origin_budget_amount=20.0,
+        )
+    )
+    multiple_bidders = (
+        utility_module.contribution_aware_threshold_payment_v1(
+            winner_raw_cost_amount=8.0,
+            winner_bonus_amount=3.0,
+            runner_up_effective_cost_amount=7.0,
+            origin_budget_amount=20.0,
+        )
+    )
+
+    assert single_bidder == pytest.approx(20.0)
+    assert multiple_bidders == pytest.approx(10.0)
+    for payment in (single_bidder, multiple_bidders):
+        assert math.isfinite(payment)
+        assert 8.0 <= payment <= 20.0
+
+
+def test_contribution_aware_v1_rejects_invalid_mechanism_inputs() -> None:
+    with pytest.raises(ValueError, match="weight must be non-negative"):
+        utility_module.contribution_aware_cost_v1(
+            origin_budget_amount=20.0,
+            noisy_candidate_cost_amount=10.0,
+            potential_quality=0.5,
+            service_reliability=0.5,
+            bounded_contribution=0.5,
+            potential_quality_weight=-1.0,
+            reliability_weight=1.0,
+            contribution_weight=1.0,
+        )
+    with pytest.raises(ValueError, match="weight must be non-negative"):
+        utility_module.contribution_aware_cost_v1(
+            origin_budget_amount=20.0,
+            noisy_candidate_cost_amount=10.0,
+            potential_quality=1.0,
+            service_reliability=0.5,
+            bounded_contribution=0.5,
+            potential_quality_weight=20.0,
+            reliability_weight=1.0,
+            contribution_weight=-1.0,
+        )
+    with pytest.raises(ValueError, match="winner raw cost exceeds origin budget"):
+        utility_module.contribution_aware_threshold_payment_v1(
+            winner_raw_cost_amount=21.0,
+            winner_bonus_amount=3.0,
+            runner_up_effective_cost_amount=None,
+            origin_budget_amount=20.0,
+        )
+    with pytest.raises(ValueError, match="runner-up effective cost"):
+        utility_module.contribution_aware_threshold_payment_v1(
+            winner_raw_cost_amount=8.0,
+            winner_bonus_amount=3.0,
+            runner_up_effective_cost_amount=4.0,
+            origin_budget_amount=20.0,
+        )
+    with pytest.raises(ValueError, match="must be finite"):
+        utility_module.contribution_aware_threshold_payment_v1(
+            winner_raw_cost_amount=8.0,
+            winner_bonus_amount=math.nan,
+            runner_up_effective_cost_amount=7.0,
+            origin_budget_amount=20.0,
+        )
 
 
 def test_adaptive_fusion_weight_matches_threshold_and_is_monotone() -> None:

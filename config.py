@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-CONFIG_SCHEMA_VERSION = 10
+CONFIG_SCHEMA_VERSION = 11
 CHECKPOINT_CONFIG_SCHEMA_VERSION = 1
 CONFIG_RESOLUTION_SCHEMA_VERSION = 1
 
@@ -102,6 +102,13 @@ class RandomMode(str, Enum):
 
     SECURE_RUNTIME = "secure_runtime"
     RESEARCH_REPRODUCIBLE = "research_reproducible"
+
+
+class AuctionMechanism(str, Enum):
+    """Closed auction behavior versions selectable by an experiment."""
+
+    PAPER_BASELINE = "paper_baseline"
+    CONTRIBUTION_AWARE_V1 = "contribution_aware_v1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -488,16 +495,25 @@ class RewardConfig:
 
 @dataclass(frozen=True, slots=True)
 class AuctionConfig:
-    """Paper auction coefficients and server-side quality ledger settings."""
+    """Versioned auction coefficients and serving-quality ledger settings."""
 
+    mechanism: AuctionMechanism = AuctionMechanism.PAPER_BASELINE
     basic_fare_amount: float = 2.0
     revenue_sharing_ratio: float = 0.7
     potential_quality_weight: float = 0.5
     historical_quality_weight: float = 0.5
+    contribution_aware_quality_weight: float = 0.4
+    contribution_aware_reliability_weight: float = 0.3
+    contribution_aware_contribution_weight: float = 0.3
+    min_service_reliability: float = 0.5
     serving_quality_window_size: int = 100
     serving_quality_cold_start: float = 0.5
 
     def validate(self) -> None:
+        if not isinstance(self.mechanism, AuctionMechanism):
+            raise ValueError(
+                "auction.mechanism must be an AuctionMechanism"
+            )
         _require_nonnegative("auction.basic_fare_amount", self.basic_fare_amount)
         _require_probability(
             "auction.revenue_sharing_ratio", self.revenue_sharing_ratio
@@ -512,6 +528,29 @@ class AuctionConfig:
             raise ValueError("at least one auction quality weight must be positive")
         if self.potential_quality_weight + self.historical_quality_weight > 1:
             raise ValueError("auction quality weights must sum to at most 1")
+        contribution_aware_weights = (
+            self.contribution_aware_quality_weight,
+            self.contribution_aware_reliability_weight,
+            self.contribution_aware_contribution_weight,
+        )
+        for name, value in zip(
+            (
+                "contribution_aware_quality_weight",
+                "contribution_aware_reliability_weight",
+                "contribution_aware_contribution_weight",
+            ),
+            contribution_aware_weights,
+            strict=True,
+        ):
+            _require_nonnegative(f"auction.{name}", value)
+        if sum(contribution_aware_weights) > 1:
+            raise ValueError(
+                "auction contribution-aware weights must sum to at most 1"
+            )
+        _require_probability(
+            "auction.min_service_reliability",
+            self.min_service_reliability,
+        )
         _require_positive(
             "auction.serving_quality_window_size",
             self.serving_quality_window_size,
@@ -1144,6 +1183,13 @@ class ExperimentConfig:
         ):
             dataset[field_name] = tuple(dataset[field_name])
 
+        auction = dict(
+            _require_mapping(payload.pop("auction"), "auction")
+        )
+        auction["mechanism"] = AuctionMechanism(
+            auction["mechanism"]
+        )
+
         config = cls(
             master_seed=int(payload.pop("master_seed")),
             random_mode=RandomMode(payload.pop("random_mode")),
@@ -1173,9 +1219,7 @@ class ExperimentConfig:
             reward=RewardConfig(
                 **_require_mapping(payload.pop("reward"), "reward")
             ),
-            auction=AuctionConfig(
-                **_require_mapping(payload.pop("auction"), "auction")
-            ),
+            auction=AuctionConfig(**auction),
             privacy=PrivacyConfig(
                 **_require_mapping(payload.pop("privacy"), "privacy")
             ),

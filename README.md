@@ -20,7 +20,7 @@
 | 完整 origin/serving 收益报告 | 已实现；七分量 ledger 与动作 reward 分开输出 |
 | strict JSON 完整配置与 resolved-config 审计 | 已实现；未知/未生效字段 fail-fast |
 | candidate-side `BID/SKIP` RL | 计划中，留待 Phase 5 |
-| 累计合作贡献正向影响获胜概率 | 计划中；当前实现的确定性方向相反 |
+| 累计合作贡献正向影响获胜概率 | 已实现显式 experimental `contribution_aware_v1`；默认 paper baseline 不变，Monte Carlo 留待 CP-403 |
 | 独立 train/validation/test 输入与 fleet | 已实现显式 held-out source、prepared env 和 manifest；独立执行留待 CP-203 |
 | 数据/地图/Region/Station/fleet adapter 与阶段输出 | 计划中，尚未实施 |
 | 路由去重、批量 DDQN 和端到端 GPU 优化 | 计划中，尚未实施 |
@@ -53,7 +53,7 @@ baseline/Greedy.py                greedy 对比算法
 flta/DDQN.py                      每平台私有 Double-DQN
 flta/FLTA.py                      三动作策略和本地/跨平台编排
 flta/Privacy.py                   位置混淆、DP bid、签名和 masking
-flta/Auction.py                   opaque reverse-Vickrey auction
+flta/Auction.py                   版本化 baseline / contribution-aware auction
 flta/FederatedLearning.py         cross-value 联邦学习与安全聚合
 training/Experiment.py            实验装配、train/eval 和产物
 training/Trainer.py               同步多平台训练与 episode barrier
@@ -439,12 +439,24 @@ print(summary.to_dict())
 | `reward.terminal_unserved_penalty_amount` | `-10` | 终局未服务惩罚 |
 | `reward.dropoff_operational_utility_amount` | `0` | drop-off 完成运营效用 |
 | `reward.normalization_scale` | `20` | DDQN/release history 奖励归一化 |
+| `auction.mechanism` | `paper_baseline` | `paper_baseline` 或 experimental `contribution_aware_v1` |
 | `auction.basic_fare_amount` | `2` | 论文 bid 基础 fare |
 | `auction.revenue_sharing_ratio` | `0.7` | origin/serving 收益分成参数 |
 | `auction.potential_quality_weight` | `0.5` | 当前 potential serving quality 权重 |
 | `auction.historical_quality_weight` | `0.5` | 历史 serving quality 权重；两者总和 ≤ 1 |
+| `auction.contribution_aware_quality_weight` | `0.4` | 新机制候选质量 bonus 权重 |
+| `auction.contribution_aware_reliability_weight` | `0.3` | 新机制公开服务可靠性 bonus 权重 |
+| `auction.contribution_aware_contribution_weight` | `0.3` | 新机制有界累计贡献 bonus 权重；三项总和 ≤ 1 |
+| `auction.min_service_reliability` | `0.5` | 新机制候选最低公开服务可靠性 |
 | `auction.serving_quality_window_size` | `100` | 历史质量滑窗 |
 | `auction.serving_quality_cold_start` | `0.5` | 无历史时质量 |
+
+`paper_baseline` 保留原 Eq. (17) 排序与 reverse-Vickrey payment。显式选择
+`contribution_aware_v1` 时，现有 `paper_dp_bid` 仅作为 noisy reserve/cost proxy，
+不解释为精确 EV 路线成本；noisy potential 经 `[0,1]` 后处理后，与公开 reliability
+及 bounded contribution 形成不超过 lot fare 的 bonus，再按 effective cost 升序。
+支付采用受 lot fare 约束的 threshold payment，并保证相对于该 raw proxy 的 serving
+IR。该机制仍为 experimental；DP 胜率 Monte Carlo 与置信区间属于 CP-403，不进入 CI。
 
 `routing.top_k_ev`、`routing.landmark_count` 和
 `routing.enable_lower_bound_pruning` 当前仅保留在配置 schema，生产 matcher

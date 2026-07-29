@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+import config as config_module
 from config import (
     AuctionConfig,
     ConfigOverride,
@@ -85,6 +86,59 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
 
     assert "dropoff_deadline_s" not in {item.name for item in fields(ParcelConfig)}
     assert not hasattr(config.privacy, "max_travel_speed_km_per_s")
+
+
+def test_auction_mechanism_config_is_closed_validated_and_round_trips() -> None:
+    base = ExperimentConfig()
+    enabled = replace(
+        base,
+        auction=replace(
+            base.auction,
+            mechanism=(
+                config_module.AuctionMechanism.CONTRIBUTION_AWARE_V1
+            ),
+            contribution_aware_quality_weight=0.4,
+            contribution_aware_reliability_weight=0.3,
+            contribution_aware_contribution_weight=0.3,
+            min_service_reliability=0.6,
+        ),
+    )
+
+    enabled.validate()
+    snapshot = json.loads(enabled.to_json())
+    restored = ExperimentConfig.from_external_json(enabled.to_json())
+
+    assert (
+        AuctionConfig().mechanism
+        is config_module.AuctionMechanism.PAPER_BASELINE
+    )
+    assert snapshot["schema_version"] == 11
+    assert (
+        snapshot["auction"]["mechanism"]
+        == "contribution_aware_v1"
+    )
+    assert restored == enabled
+    assert (
+        restored.auction.mechanism
+        is config_module.AuctionMechanism.CONTRIBUTION_AWARE_V1
+    )
+
+    invalid_weights = replace(
+        enabled,
+        auction=replace(
+            enabled.auction,
+            contribution_aware_quality_weight=0.5,
+            contribution_aware_reliability_weight=0.4,
+            contribution_aware_contribution_weight=0.2,
+        ),
+    )
+    with pytest.raises(ValueError, match="weights must sum"):
+        invalid_weights.validate()
+
+    unknown = enabled.to_snapshot_dict()
+    unknown["auction"]["mechanism"] = "unknown"
+    with pytest.raises(ValueError, match="auction.mechanism.*unknown"):
+        ExperimentConfig.from_external_json(json.dumps(unknown))
 
 
 def test_smoke_profile_is_bounded_and_keeps_four_platforms(
@@ -339,7 +393,7 @@ def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
 
     assert restored == config
     assert restored.greedy == config.greedy
-    assert snapshot["schema_version"] == 10
+    assert snapshot["schema_version"] == 11
     assert restored.flta_mode is FLTAMode.PRIVATE_DP_FL_MASKED
     assert isinstance(restored.paths.dataset_root, Path)
     assert isinstance(restored.paths.training_log_path, Path)
