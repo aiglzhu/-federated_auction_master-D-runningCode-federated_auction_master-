@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 
-from config import DatasetConfig, ParcelConfig, SeedDomain
+from config import DatasetConfig, DatasetSplit, ParcelConfig, SeedDomain
 from env.Domain import GeoPoint, Parcel, ParcelType
 from env.utils.GraphUtils import RegionIndex, RoadNetwork, StationIndex
 
@@ -34,6 +34,7 @@ class CanonicalOrder:
     """Task-relevant source data; the ignored trip end is intentionally absent."""
 
     canonical_order_id: str
+    semantic_order_id: str
     source_partition: str
     raw_order_id: str
     start_epoch_s: int
@@ -44,6 +45,7 @@ class CanonicalOrder:
     def __post_init__(self) -> None:
         for name, value in (
             ("canonical_order_id", self.canonical_order_id),
+            ("semantic_order_id", self.semantic_order_id),
             ("source_partition", self.source_partition),
             ("raw_order_id", self.raw_order_id),
         ):
@@ -51,6 +53,88 @@ class CanonicalOrder:
                 raise ValueError(f"{name} must be non-empty")
         if self.start_epoch_s < 0 or self.arrival_time_s < 0:
             raise ValueError("order timestamps must be non-negative")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CanonicalOrderPool:
+    """One exact, bounded source pool for a held-out dataset role."""
+
+    role: DatasetSplit
+    source_ids: tuple[str, ...]
+    orders: tuple[CanonicalOrder, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.role, DatasetSplit):
+            raise TypeError("role must be a DatasetSplit")
+        source_ids = tuple(sorted(self.source_ids))
+        if (
+            not source_ids
+            or len(set(source_ids)) != len(source_ids)
+            or any(not source_id for source_id in source_ids)
+        ):
+            raise ValueError(
+                "canonical order pool source IDs must be non-empty and unique"
+            )
+        orders = tuple(
+            sorted(
+                self.orders,
+                key=lambda item: item.canonical_order_id,
+            )
+        )
+        if not orders:
+            raise ValueError(
+                f"{self.role.value} canonical order pool must be non-empty"
+            )
+        if any(order.source_partition not in source_ids for order in orders):
+            raise ValueError(
+                f"{self.role.value} canonical order pool contains an unknown source"
+            )
+        canonical_ids = tuple(
+            order.canonical_order_id for order in orders
+        )
+        semantic_ids = tuple(order.semantic_order_id for order in orders)
+        if len(set(canonical_ids)) != len(canonical_ids):
+            raise ValueError(
+                f"{self.role.value} canonical order pool reuses a canonical ID"
+            )
+        if len(set(semantic_ids)) != len(semantic_ids):
+            raise ValueError(
+                f"{self.role.value} canonical order pool reuses a semantic ID"
+            )
+        object.__setattr__(self, "source_ids", source_ids)
+        object.__setattr__(self, "orders", orders)
+
+    @property
+    def canonical_order_ids(self) -> tuple[str, ...]:
+        return tuple(order.canonical_order_id for order in self.orders)
+
+    @property
+    def semantic_order_ids(self) -> tuple[str, ...]:
+        return tuple(sorted(order.semantic_order_id for order in self.orders))
+
+    @property
+    def split(self) -> DatasetSplit:
+        """Compatibility spelling for consumers that model roles as splits."""
+        return self.role
+
+    @property
+    def fingerprint(self) -> str:
+        payload = {
+            "role": self.role.value,
+            "source_ids": list(self.source_ids),
+            "canonical_order_ids": list(self.canonical_order_ids),
+            "semantic_order_ids": list(self.semantic_order_ids),
+        }
+        return sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
+
+    def to_manifest_dict(self) -> dict[str, object]:
+        return {
+            "role": self.role.value,
+            "source_ids": list(self.source_ids),
+            "canonical_order_ids": list(self.canonical_order_ids),
+            "semantic_order_ids": list(self.semantic_order_ids),
+            "fingerprint": self.fingerprint,
+        }
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -378,9 +462,154 @@ def read_canonical_orders(
 
     Column three (``end_ts``/``trip_end``) is deliberately never parsed.
     """
+    by_canonical_id: dict[str, CanonicalOrder] = {}
+    selection_heap: list[tuple[int, str]] = []
+    for order in _iter_canonical_orders(paths, dataset_config):
+        if order.canonical_order_id in by_canonical_id:
+            continue
+        _offer_bounded_order(
+            order=order,
+            rank_identity=order.canonical_order_id,
+            max_records=dataset_config.max_source_records,
+            selected=by_canonical_id,
+            selection_heap=selection_heap,
+        )
+
+    return tuple(
+        sorted(
+            by_canonical_id.values(),
+            key=lambda item: item.canonical_order_id,
+        )
+    )
+
+
+def load_held_out_order_splits(
+    dataset_root: Path,
+    dataset_config: DatasetConfig,
+) -> Mapping[DatasetSplit, CanonicalOrderPool]:
+    """Load three exact source-file roles without cross-role fallback."""
+    dataset_config.validate()
+    root = Path(dataset_root)
+    if not root.is_dir():
+        raise FileNotFoundError(f"dataset root is not a directory: {root}")
+    resolved_root = root.resolve()
+
+    source_paths_by_role: dict[DatasetSplit, tuple[Path, ...]] = {}
+    source_owner: dict[str, DatasetSplit] = {}
+    resolved_path_owner: dict[Path, DatasetSplit] = {}
+    for role in DatasetSplit:
+        source_ids = dataset_config.source_files_for(role)
+        if not source_ids:
+            raise ValueError(
+                f"{role.value} split requires at least one source file"
+            )
+        role_paths: list[Path] = []
+        for source_id in source_ids:
+            previous_source_owner = source_owner.get(source_id)
+            if (
+                previous_source_owner is not None
+                and previous_source_owner is not role
+            ):
+                raise ValueError(
+                    "source ID overlap between "
+                    f"{previous_source_owner.value} and {role.value}: "
+                    f"{source_id}"
+                )
+            source_owner[source_id] = role
+            source_path = root / source_id
+            resolved_path = source_path.resolve()
+            if resolved_path.parent != resolved_root:
+                raise ValueError(
+                    f"{role.value} source escapes dataset root: {source_id}"
+                )
+            previous_path_owner = resolved_path_owner.get(resolved_path)
+            if (
+                previous_path_owner is not None
+                and previous_path_owner is not role
+            ):
+                raise ValueError(
+                    "resolved source path overlap between "
+                    f"{previous_path_owner.value} and {role.value}: "
+                    f"{source_id}"
+                )
+            resolved_path_owner[resolved_path] = role
+            if not source_path.is_file():
+                raise FileNotFoundError(
+                    f"{role.value} source file does not exist: {source_id}"
+                )
+            role_paths.append(source_path)
+        source_paths_by_role[role] = tuple(role_paths)
+
+    semantic_owner: dict[str, DatasetSplit] = {}
+    canonical_owner: dict[str, DatasetSplit] = {}
+    pools: dict[DatasetSplit, CanonicalOrderPool] = {}
+    for role in DatasetSplit:
+        selected: dict[str, CanonicalOrder] = {}
+        selection_heap: list[tuple[int, str]] = []
+        role_semantic_ids: set[str] = set()
+        for order in _iter_canonical_orders(
+            source_paths_by_role[role],
+            dataset_config,
+        ):
+            if order.semantic_order_id in role_semantic_ids:
+                continue
+            role_semantic_ids.add(order.semantic_order_id)
+
+            previous_semantic_owner = semantic_owner.get(
+                order.semantic_order_id
+            )
+            if (
+                previous_semantic_owner is not None
+                and previous_semantic_owner is not role
+            ):
+                raise ValueError(
+                    "semantic order overlap between "
+                    f"{previous_semantic_owner.value} and {role.value}: "
+                    f"{order.semantic_order_id}"
+                )
+            semantic_owner[order.semantic_order_id] = role
+            previous_canonical_owner = canonical_owner.get(
+                order.canonical_order_id
+            )
+            if (
+                previous_canonical_owner is not None
+                and previous_canonical_owner is not role
+            ):
+                raise ValueError(
+                    "canonical order overlap between "
+                    f"{previous_canonical_owner.value} and {role.value}: "
+                    f"{order.canonical_order_id}"
+                )
+            canonical_owner[order.canonical_order_id] = role
+            _offer_bounded_order(
+                order=order,
+                rank_identity=order.semantic_order_id,
+                max_records=dataset_config.max_source_records,
+                selected=selected,
+                selection_heap=selection_heap,
+            )
+        if not role_semantic_ids:
+            raise ValueError(
+                f"{role.value} split contains no eligible source orders"
+            )
+        pools[role] = CanonicalOrderPool(
+            role=role,
+            source_ids=dataset_config.source_files_for(role),
+            orders=tuple(selected.values()),
+        )
+    return MappingProxyType(pools)
+
+
+def _iter_canonical_orders(
+    paths: Sequence[Path],
+    dataset_config: DatasetConfig,
+) -> Iterable[CanonicalOrder]:
     dataset_config.validate()
     ordered_paths = tuple(
-        sorted((Path(path) for path in paths), key=lambda item: (item.name, str(item)))
+        sorted(
+            (Path(path) for path in paths),
+            key=lambda item: (item.name, str(item)),
+        )
     )
     if not ordered_paths:
         raise ValueError("at least one order source file is required")
@@ -389,9 +618,6 @@ def read_canonical_orders(
         raise ValueError("source file basenames must be unique partitions")
 
     timezone = ZoneInfo(dataset_config.timezone)
-    by_canonical_id: dict[str, CanonicalOrder] = {}
-    seen_canonical_ids: set[str] = set()
-    selection_heap: list[tuple[int, str]] = []
     for path in ordered_paths:
         if not path.is_file():
             raise FileNotFoundError(f"order source does not exist: {path}")
@@ -454,15 +680,14 @@ def read_canonical_orders(
                         _canonical_float(raw_dropoff.latitude_deg),
                     ]
                 )
-                semantic_hash = sha256(
+                semantic_order_id = sha256(
                     semantic_payload.encode("utf-8")
                 ).hexdigest()
-                canonical_order_id = f"{path.name}:{semantic_hash}"
-                if canonical_order_id in seen_canonical_ids:
-                    continue
-                seen_canonical_ids.add(canonical_order_id)
-                order = CanonicalOrder(
-                    canonical_order_id=canonical_order_id,
+                yield CanonicalOrder(
+                    canonical_order_id=(
+                        f"{path.name}:{semantic_order_id}"
+                    ),
+                    semantic_order_id=semantic_order_id,
                     source_partition=path.name,
                     raw_order_id=raw_order_id,
                     start_epoch_s=start_epoch_s,
@@ -470,27 +695,31 @@ def read_canonical_orders(
                     pickup_location=_transform_source_point(raw_pickup),
                     dropoff_location=_transform_source_point(raw_dropoff),
                 )
-                selection_rank = _source_pool_rank(canonical_order_id)
-                if len(by_canonical_id) < dataset_config.max_source_records:
-                    by_canonical_id[canonical_order_id] = order
-                    heapq.heappush(
-                        selection_heap,
-                        (-selection_rank, canonical_order_id),
-                    )
-                elif selection_rank < -selection_heap[0][0]:
-                    _, removed_order_id = heapq.heapreplace(
-                        selection_heap,
-                        (-selection_rank, canonical_order_id),
-                    )
-                    del by_canonical_id[removed_order_id]
-                    by_canonical_id[canonical_order_id] = order
 
-    return tuple(
-        sorted(
-            by_canonical_id.values(),
-            key=lambda item: item.canonical_order_id,
+
+def _offer_bounded_order(
+    *,
+    order: CanonicalOrder,
+    rank_identity: str,
+    max_records: int,
+    selected: dict[str, CanonicalOrder],
+    selection_heap: list[tuple[int, str]],
+) -> None:
+    selection_rank = _source_pool_rank(rank_identity)
+    canonical_order_id = order.canonical_order_id
+    if len(selected) < max_records:
+        selected[canonical_order_id] = order
+        heapq.heappush(
+            selection_heap,
+            (-selection_rank, canonical_order_id),
         )
-    )
+    elif selection_rank < -selection_heap[0][0]:
+        _, removed_order_id = heapq.heapreplace(
+            selection_heap,
+            (-selection_rank, canonical_order_id),
+        )
+        del selected[removed_order_id]
+        selected[canonical_order_id] = order
 
 
 def parse_chengdu_orders(

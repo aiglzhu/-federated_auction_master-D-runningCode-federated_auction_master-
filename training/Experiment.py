@@ -26,6 +26,7 @@ from baseline.Greedy import (
 )
 from config import (
     ConfigSource,
+    DatasetSplit,
     ExperimentConfig,
     ResolvedExperimentConfig,
     SeedDomain,
@@ -36,7 +37,11 @@ from env.Domain import (
     PlatformObservation,
     PlatformProfitBreakdown,
 )
-from env.Environment import Environment, PreparedEnvironment
+from env.Environment import (
+    Environment,
+    PreparedEnvironment,
+    PreparedEnvironmentSplits,
+)
 from flta.Auction import PaperAuctioneer, ServingQualityLedger
 from flta.DDQN import PrivateDDQNAgent
 from flta.FLTA import (
@@ -88,7 +93,7 @@ class ExperimentRuntime:
 
     config: ExperimentConfig
     method: ExperimentMethod
-    prepared: PreparedEnvironment
+    prepared_splits: PreparedEnvironmentSplits
     services: FLTAEnvironmentServices
     environment: Environment
     greedy_policies: Mapping[str, GreedyParcelPolicy]
@@ -155,6 +160,12 @@ class ExperimentRuntime:
             raise ValueError(
                 "greedy runtime cannot own learning components"
             )
+
+    @property
+    def prepared(self) -> PreparedEnvironment:
+        """Active train inputs until CP-203 isolates validation execution."""
+
+        return self.prepared_splits.train
 
     @property
     def partition_fingerprint(self) -> str:
@@ -425,7 +436,10 @@ def build_experiment_runtime(
             "greedy runtime does not accept a DDQN checkpoint"
         )
     config.prepare_output_directories()
-    prepared = Environment.prepare_from_config(config)
+    prepared_splits = (
+        Environment.prepare_split_bundle_from_config(config)
+    )
+    prepared = prepared_splits.train
     services = _build_environment_services(
         config=config,
         prepared=prepared,
@@ -451,7 +465,7 @@ def build_experiment_runtime(
         return ExperimentRuntime(
             config=config,
             method=resolved_method,
-            prepared=prepared,
+            prepared_splits=prepared_splits,
             services=services,
             environment=environment,
             greedy_policies=policies,
@@ -527,6 +541,9 @@ def build_experiment_runtime(
         federated_server=server,
         federated_clients=clients,
         config_resolution=resolution,
+        data_splits_manifest=(
+            prepared_splits.to_manifest_dict()
+        ),
     )
     if checkpoint is not None:
         trainer.load_checkpoint_state(
@@ -538,7 +555,7 @@ def build_experiment_runtime(
     return ExperimentRuntime(
         config=config,
         method=resolved_method,
-        prepared=prepared,
+        prepared_splits=prepared_splits,
         services=services,
         environment=environment,
         greedy_policies={},
@@ -561,11 +578,42 @@ def execute_experiment(
     resolved_mode = RunMode(mode)
     config = runtime.config
     artifact_stem = f"{runtime.method.value}-{resolved_mode.value}"
-    partition_path = (
+    split_partition_paths = {
+        split: (
+            config.paths.manifest_dir
+            / (
+                f"{artifact_stem}-partition.jsonl"
+                if split is DatasetSplit.TRAIN
+                else (
+                    f"{artifact_stem}-{split.value}"
+                    "-partition.jsonl"
+                )
+            )
+        )
+        for split in DatasetSplit
+    }
+    for split, partition_path in split_partition_paths.items():
+        runtime.prepared_splits.by_split[
+            split
+        ].task_partition.manifest.write(partition_path)
+    partition_path = split_partition_paths[DatasetSplit.TRAIN]
+    data_splits_manifest_path = (
         config.paths.manifest_dir
-        / f"{artifact_stem}-partition.jsonl"
+        / f"{artifact_stem}-data-splits.json"
     )
-    runtime.prepared.task_partition.manifest.write(partition_path)
+    full_data_splits_manifest = (
+        runtime.prepared_splits.to_manifest_dict(
+            include_exact_ids=True,
+            partition_manifest_paths={
+                split: str(path)
+                for split, path in split_partition_paths.items()
+            },
+        )
+    )
+    _write_json_atomic(
+        data_splits_manifest_path,
+        full_data_splits_manifest,
+    )
 
     totals = (
         _execute_flta(
@@ -610,7 +658,12 @@ def execute_experiment(
     )
     _write_json_atomic(
         manifest_path,
-        _experiment_manifest(runtime, summary),
+        _experiment_manifest(
+            runtime,
+            summary,
+            data_splits_manifest_path=data_splits_manifest_path,
+            split_partition_paths=split_partition_paths,
+        ),
     )
     return summary
 
@@ -1119,6 +1172,9 @@ def _run_greedy_episode(
 def _experiment_manifest(
     runtime: ExperimentRuntime,
     summary: ExperimentRunSummary,
+    *,
+    data_splits_manifest_path: Path,
+    split_partition_paths: Mapping[DatasetSplit, Path],
 ) -> dict[str, Any]:
     config = runtime.config
     partition = runtime.prepared.task_partition.manifest
@@ -1145,6 +1201,13 @@ def _experiment_manifest(
         for platform_id in (None, *config.platform_ids)
     }
     resolved_config_fingerprint = config.snapshot_fingerprint()
+    data_splits = runtime.prepared_splits.to_manifest_dict(
+        partition_manifest_paths={
+            split: str(path)
+            for split, path in split_partition_paths.items()
+        },
+    )
+    data_splits["manifest_path"] = str(data_splits_manifest_path)
     payload: dict[str, Any] = {
         "schema_version": EXPERIMENT_MANIFEST_SCHEMA_VERSION,
         "method": runtime.method.value,
@@ -1157,13 +1220,18 @@ def _experiment_manifest(
         "behavior_versions": behavior_versions(),
         "source_control": source_control_provenance(),
         "data_split": {
-            "status": "not_configured",
-            "role": "unspecified",
+            "status": "configured",
+            "role": DatasetSplit.TRAIN.value,
             "held_out": False,
             "partition_fingerprint": partition.fingerprint,
+            "fleet_fingerprint": (
+                runtime.prepared.fleet_fingerprint
+            ),
         },
+        "data_splits": data_splits,
         "config": config.to_snapshot_dict(),
         "partition": {
+            "dataset_split": DatasetSplit.TRAIN.value,
             "fingerprint": partition.fingerprint,
             "algorithm_version": partition.algorithm_version,
             "entry_count": len(partition.entries),

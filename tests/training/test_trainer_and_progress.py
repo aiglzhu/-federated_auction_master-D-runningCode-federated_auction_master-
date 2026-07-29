@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import ast
-from dataclasses import replace
+from dataclasses import fields, replace
 import io
 import json
 from math import fsum
@@ -839,6 +839,7 @@ def _trainer_stack(
     checkpoint_interval_episodes: int = 50,
     evaluation_interval_episodes: int = 50,
     tensorboard_enabled: bool = False,
+    data_splits_manifest: Mapping[str, object] | None = None,
 ) -> tuple[
     MultiPlatformTrainer,
     _OneStepEnvironment,
@@ -944,6 +945,7 @@ def _trainer_stack(
         environment=environment,  # type: ignore[arg-type]
         flta=flta,
         ddqn_agents=agents,  # type: ignore[arg-type]
+        data_splits_manifest=data_splits_manifest,
     )
     return trainer, environment, agents, events
 
@@ -1729,7 +1731,7 @@ def test_manifest_has_complete_deterministic_seed_audit(
 
     assert first == second
     resolved_config_fingerprint = trainer._config.snapshot_fingerprint()
-    assert first["schema_version"] == 4
+    assert first["schema_version"] == 5
     assert first["config_fingerprint"] == resolved_config_fingerprint
     assert (
         first["resolved_config_fingerprint"]
@@ -1741,8 +1743,9 @@ def test_manifest_has_complete_deterministic_seed_audit(
         "profit_report_schema": 1,
         "authorized_fl_feature_schema": 1,
         "ddqn_checkpoint_schema": 1,
-        "experiment_manifest_schema": 4,
-        "trainer_manifest_schema": 4,
+        "data_split_manifest_schema": 1,
+        "experiment_manifest_schema": 5,
+        "trainer_manifest_schema": 5,
     }
     assert first["source_control"] == provenance
     assert first["config_resolution"] == {
@@ -1755,6 +1758,7 @@ def test_manifest_has_complete_deterministic_seed_audit(
         "resolved_config_fingerprint": resolved_config_fingerprint,
         "resolved_config": trainer._config.to_snapshot_dict(),
     }
+    assert first["data_splits"] == {"status": "not_configured"}
     assert len(first["manifest_fingerprint"]) == 64
     assert len(first["seed_audit"]) == len(tuple(SeedDomain)) * 3
     serialized = str(first).lower()
@@ -1763,6 +1767,72 @@ def test_manifest_has_complete_deterministic_seed_audit(
     target = trainer.write_manifest(tmp_path / "manifest.json")
     assert target.read_text(encoding="utf-8").endswith("\n")
     assert '"seed_audit"' in target.read_text(encoding="utf-8")
+
+
+def test_trainer_manifest_deeply_freezes_configured_data_splits() -> None:
+    data_splits: dict[str, object] = {
+        "schema_version": 1,
+        "algorithm_version": "source-files-first-semantic-guard-v1",
+        "active_role": "train",
+        "splits": {
+            "train": {
+                "source_ids": ["order_20161101"],
+                "partition_fingerprint": "a" * 64,
+            }
+        },
+        "overlap_audit": {
+            "source_id_overlap_count": 0,
+            "canonical_id_overlap_count": 0,
+            "semantic_id_overlap_count": 0,
+        },
+        "fingerprint": "b" * 64,
+    }
+    expected = json.loads(json.dumps(data_splits))
+    trainer, _, _, _ = _trainer_stack(
+        data_splits_manifest=data_splits,
+    )
+
+    first = trainer.manifest()
+    data_splits["active_role"] = "test"
+    splits = data_splits["splits"]
+    assert isinstance(splits, dict)
+    train = splits["train"]
+    assert isinstance(train, dict)
+    source_ids = train["source_ids"]
+    assert isinstance(source_ids, list)
+    source_ids.append("mutated-by-caller")
+    first_data_splits = first["data_splits"]
+    assert isinstance(first_data_splits, dict)
+    first_data_splits["active_role"] = "validation"
+
+    second = trainer.manifest()
+
+    assert second["data_splits"] == expected
+    assert "data_splits" not in {
+        field.name for field in fields(TrainerCheckpoint)
+    }
+
+
+@pytest.mark.parametrize(
+    ("data_splits", "error"),
+    (
+        ({"schema_version": 2}, "data split manifest schema"),
+        (
+            {"schema_version": 1, "invalid": float("nan")},
+            "JSON-safe",
+        ),
+        (
+            {"schema_version": 1, "invalid": {"not-a-string-key": {1: 2}}},
+            "string keys",
+        ),
+    ),
+)
+def test_trainer_rejects_invalid_data_split_manifests(
+    data_splits: Mapping[str, object],
+    error: str,
+) -> None:
+    with pytest.raises((TypeError, ValueError), match=error):
+        _trainer_stack(data_splits_manifest=data_splits)
 
 
 def test_trainer_federation_resume_rotates_security_epoch(
@@ -1965,7 +2035,7 @@ def test_training_schedule_reuses_bar_for_eval_and_checkpoint(
     manifest = json.loads(
         run.manifest_path.read_text(encoding="utf-8")
     )
-    assert manifest["schema_version"] == 4
+    assert manifest["schema_version"] == 5
     assert manifest["execution"]["platform_profit_totals"] == (
         completed["platform_profit_totals"]
     )

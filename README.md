@@ -21,7 +21,7 @@
 | strict JSON 完整配置与 resolved-config 审计 | 已实现；未知/未生效字段 fail-fast |
 | candidate-side `BID/SKIP` RL | 计划中，留待 Phase 5 |
 | 累计合作贡献正向影响获胜概率 | 计划中；当前实现的确定性方向相反 |
-| 独立 train/validation/test 与研究复现模式 | 计划中，尚未实施 |
+| 独立 train/validation/test 输入与 fleet | 已实现显式 held-out source、prepared env 和 manifest；独立执行留待 CP-203 |
 | 数据/地图/Region/Station/fleet adapter 与阶段输出 | 计划中，尚未实施 |
 | 路由去重、批量 DDQN 和端到端 GPU 优化 | 计划中，尚未实施 |
 | 多 seed、held-out 论文实验 | 尚未开始 |
@@ -92,11 +92,14 @@ Chengdu 原始订单不会提交到 Git。默认目录必须为：
 
 ```text
 dataset/Didichuxing/Chengdu/dataset/
-├── order_20161101
-├── order_20161102
-├── order_20161118                 smoke profile 必需
-└── ...
+├── order_20161101 ... order_20161110   train
+├── order_20161111 ... order_20161120   validation
+└── order_20161121 ... order_20161130   test
 ```
+
+正式默认配置要求以上 30 个精确文件；smoke 配置只读取
+`order_20161118`（train）、`order_20161101`（validation）和
+`order_20161102`（test）。
 
 默认还使用以下已跟踪道路数据：
 
@@ -149,8 +152,8 @@ episode；它用于安装验证，不代表论文正式实验规模。
 
 1. 读取有向 GraphML；
 2. 加载全局 Region 和物理 Station；
-3. 读取统一订单池并生成互斥平台数据；
-4. 为每个平台独立生成 EV；
+3. 按显式文件集合读取 train/validation/test，并分别生成互斥平台数据；
+4. 为三个 split、每个平台分别生成 EV；
 5. 构建一个共享物理世界及各平台私有 `PlatformEnvironment`；
 6. 注入 greedy 或 FLTA 所需的 matcher、privacy、auction 和 trainer。
 
@@ -214,14 +217,22 @@ Chengdu `order_*` 每行必须恰好七列：
 
 读取和分割规则：
 
-1. GCJ-02 坐标先转换为 WGS84，再匹配到有向道路节点。
-2. 超过 `max_map_match_distance_m` 的记录不进入候选池。
-3. 用内容语义 hash 生成稳定 canonical ID，并进行确定性去重/截取。
-4. 所有平台先独立选择稀疏活跃 Region，再从一个全局候选池分配。
-5. 同一个 canonical order 最多属于一个平台且只作为一种 parcel type。
-6. 每个平台得到独立 pickup/drop-off tuple；manifest 保存来源和 fingerprint。
-7. Pickup deadline 在分割完成后按 `ParcelConfig` 生成，不能影响数据归属。
-8. Drop-off 根据目的 Region 落到对应全局 Station 的平台私有队列。
+1. `train_source_files`、`validation_source_files`、`test_source_files` 必须是
+   非空、互斥的精确文件名；缺失文件或跨 split 复用立即失败，不使用 glob 或回退。
+2. 只保留配置时间窗内的严格七列记录，GCJ-02 坐标转换为 WGS84；忽略的 trip-end
+   不参与 ID。
+3. 内容语义 hash 不含源文件名，用于跨文件、跨 split 泄漏检查；canonical ID
+   额外带源文件名，用于来源审计。
+4. 每个 split 独立按语义 hash 确定性截取至 `max_source_records`。该 cap 发生在
+   map-match 前；随后才剔除超过 `max_map_match_distance_m` 的记录。
+5. 每个 split 使用独立 partition seed 和 fleet seed，分别生成 task partition、
+   EV fleet 与 prepared fingerprint；validation/test 不会回退到 train。
+6. split 内所有平台先独立选择稀疏活跃 Region，再从该 split 的全局候选池无放回分配；
+   同一个 canonical order 最多属于一个平台且只作为一种 parcel type。
+7. Pickup deadline 在分割完成后按 `ParcelConfig` 生成；Drop-off 根据目的 Region
+   落到全局 Station 的平台私有队列。
+8. 当前 CP-202 运行时只激活 train；validation/final-test 的隔离执行与审计由
+   CP-203 完成。三个 split 的 source/ID/fingerprint 已写入 data-splits sidecar。
 
 修改 seed 会改变确定性分割；相同输入、配置和 seed 必须得到相同 partition
 fingerprint。若候选数量、活跃 Region 或可地图匹配记录不足，构建会明确失败，
@@ -263,7 +274,7 @@ queue、parcel 坐标、动作、bid 或 ID-level history。
 ## 8. 如何修改配置
 
 `config.py` 是配置 schema 的唯一真相源。CLI 可通过 `--config PATH` 读取一份完整的
-schema 8 JSON 快照，但不会读取旧 `rl_settings.json` 等历史配置。先从 typed 默认值
+schema 9 JSON 快照，但不会读取旧 `rl_settings.json` 等历史配置。先从 typed 默认值
 导出完整快照，再修改需要的字段：
 
 ```python
@@ -381,7 +392,9 @@ print(summary.to_dict())
 | 参数 | 默认值 | 意义/约束 |
 |---|---:|---|
 | `regions.region_count` / `stations.station_count` | `50 / 50` | 必须与预计算文件一致 |
-| `dataset.source_glob` | `order_*` | 输入文件选择 |
+| `dataset.train_source_files` | `order_20161101…10` | train 精确源文件集合 |
+| `dataset.validation_source_files` | `order_20161111…20` | validation 精确源文件集合 |
+| `dataset.test_source_files` | `order_20161121…30` | test 精确源文件集合 |
 | `dataset.max_source_records` | `100000` | 确定性候选池上限 |
 | `dataset.pickup_count_per_platform` | `1000` | 每平台 pickup 数 |
 | `dataset.dropoff_count_per_platform` | `1500` | 每平台 drop-off 数 |
@@ -408,9 +421,8 @@ print(summary.to_dict())
 | `simulation.start_time_s/end_time_s` | `25200 / 27000` | 默认 07:00–07:30 |
 | `simulation.step_size_s` | `20` | 每次联合 step 推进秒数 |
 
-`dataset.schema_name/source_crs/graph_crs/coordinate_transform/reference_date`
-是固定数据契约和快照元数据；当前只接受 Chengdu v1、GCJ-02→WGS84，不是任意
-转换插件。
+`dataset.schema_name/source_crs/graph_crs/coordinate_transform` 是固定数据契约；
+当前只接受 Chengdu v1、GCJ-02→WGS84，不是任意转换插件。
 
 ### 9.3 路由、Greedy、Reward 与 Auction
 
@@ -607,10 +619,10 @@ python run_experiment.py \
 新 checkpoint 使用独立的 behavioral fingerprint。数据输入、平台数、网络
 结构、seed 和会改变仿真/学习的参数必须一致；输出目录、JSONL/TensorBoard
 路径、进度条和 TensorBoard 开关不影响兼容性。因此恢复时可以新增
-`--tensorboard`，也可在 eval 中关闭它。迁移瘦身分支早期的 full-fingerprint
-schema 8 checkpoint 时，可在路径、进度条和 flush 间隔不变的前提下切换
-TensorBoard 开关；schema 7 checkpoint 在其他完整配置一致时也有显式兼容
-fingerprint。加载旧格式后保留原 `environment_id`，确保依赖 frame identity
+`--tensorboard`，也可在 eval 中关闭它。schema 9 将 train 精确源文件集合绑定到
+checkpoint identity；旧通配符输入配置/checkpoint 不承诺自动迁移，应使用明确的
+schema 9 train 文件集合重新验证或生成 checkpoint。加载兼容旧格式后保留原
+`environment_id`，确保依赖 frame identity
 的隐私随机上下文可复现；重存后的环境 checkpoint 会记录 generated-identity
 provenance，避免把无关的显式环境 ID 当作迁移 lineage 接受。对本分支早期
 无 provenance 的 schema 1 重存产物，只兼容规范的
@@ -627,6 +639,9 @@ output/experiment-01/
 ├── checkpoints/flta-train/trainer-episode-*.pt
 ├── logs/flta-train.jsonl
 ├── manifests/flta-train-partition.jsonl
+├── manifests/flta-train-validation-partition.jsonl
+├── manifests/flta-train-test-partition.jsonl
+├── manifests/flta-train-data-splits.json
 ├── manifests/flta-train-experiment.json
 ├── manifests/flta-train-trainer.json
 └── tensorboard/flta-train/events.out.tfevents.*

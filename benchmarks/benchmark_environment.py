@@ -34,7 +34,11 @@ if str(_SOURCE_ROOT) not in sys.path:
 
 
 from artifact_schema import source_control_provenance  # noqa: E402
-from config import ExperimentConfig, smoke_experiment_config  # noqa: E402
+from config import (  # noqa: E402
+    DatasetSplit,
+    ExperimentConfig,
+    smoke_experiment_config,
+)
 from env.utils.GraphUtils import RoadNetwork  # noqa: E402
 from env.utils.RouteUtils import (  # noqa: E402
     InsertionPlanner,
@@ -1214,16 +1218,15 @@ def _data_fingerprint(
     config: ExperimentConfig,
     partition_fingerprint: str,
 ) -> str:
-    dataset_files = tuple(
-        sorted(
-            config.paths.dataset_root.glob(config.dataset.source_glob),
-            key=lambda path: path.name,
-        )
-    )
-    if not dataset_files:
-        raise FileNotFoundError(
-            "benchmark dataset source glob matched no files"
-        )
+    dataset_sources_by_split = {
+        split.value: [
+            _file_digest(
+                config.paths.dataset_root / source_file
+            )
+            for source_file in config.dataset.source_files_for(split)
+        ]
+        for split in DatasetSplit
+    }
     return canonical_fingerprint(
         {
             "partition_manifest": partition_fingerprint,
@@ -1234,9 +1237,7 @@ def _data_fingerprint(
             "station_centers": _file_digest(
                 config.paths.station_centers_path
             ),
-            "dataset_sources": [
-                _file_digest(path) for path in dataset_files
-            ],
+            "dataset_sources_by_split": dataset_sources_by_split,
         }
     )
 

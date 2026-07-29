@@ -8,7 +8,6 @@ material or pairwise shared secrets.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, replace
-from datetime import date
 from enum import Enum
 from hashlib import blake2b, sha256
 import json
@@ -20,9 +19,25 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-CONFIG_SCHEMA_VERSION = 8
+CONFIG_SCHEMA_VERSION = 9
 CHECKPOINT_CONFIG_SCHEMA_VERSION = 1
 CONFIG_RESOLUTION_SCHEMA_VERSION = 1
+
+
+class DatasetSplit(str, Enum):
+    """Stable held-out dataset roles and their derived-seed streams."""
+
+    TRAIN = "train"
+    VALIDATION = "validation"
+    TEST = "test"
+
+    @property
+    def stream_index(self) -> int:
+        return {
+            DatasetSplit.TRAIN: 0,
+            DatasetSplit.VALIDATION: 1,
+            DatasetSplit.TEST: 2,
+        }[self]
 
 
 class SeedDomain(str, Enum):
@@ -31,6 +46,7 @@ class SeedDomain(str, Enum):
     GRAPH = "graph"
     REGION = "region"
     STATION = "station"
+    DATASET_SPLIT = "dataset-split"
     DATASET_ACTIVE_REGIONS = "dataset-active-regions"
     DATASET_PICKUP = "dataset-pickup"
     DATASET_DROPOFF = "dataset-dropoff"
@@ -200,7 +216,15 @@ class DatasetConfig:
 
     name: str = "chengdu"
     schema_name: Literal["didi_chengdu_order_v1"] = "didi_chengdu_order_v1"
-    source_glob: str = "order_*"
+    train_source_files: tuple[str, ...] = tuple(
+        f"order_201611{day:02d}" for day in range(1, 11)
+    )
+    validation_source_files: tuple[str, ...] = tuple(
+        f"order_201611{day:02d}" for day in range(11, 21)
+    )
+    test_source_files: tuple[str, ...] = tuple(
+        f"order_201611{day:02d}" for day in range(21, 31)
+    )
     source_crs: Literal["GCJ-02"] = "GCJ-02"
     graph_crs: Literal["EPSG:4326"] = "EPSG:4326"
     coordinate_transform: Literal["gcj02_to_wgs84"] = "gcj02_to_wgs84"
@@ -214,12 +238,44 @@ class DatasetConfig:
     pickup_window_duration_s: int = 15 * 60
     dropoff_window_start_s: int = 7 * 60 * 60
     dropoff_window_duration_s: int = 15 * 60
-    reference_date: str = "2016-11-01"
     timezone: str = "Asia/Shanghai"
 
     def validate(self) -> None:
-        if not self.name or not self.source_glob:
-            raise ValueError("dataset name and source_glob must be non-empty")
+        if not self.name:
+            raise ValueError("dataset name must be non-empty")
+        source_files_by_split = {
+            split: self.source_files_for(split)
+            for split in DatasetSplit
+        }
+        seen_source_files: set[str] = set()
+        for split, source_files in source_files_by_split.items():
+            if type(source_files) is not tuple or not source_files:
+                raise ValueError(
+                    f"dataset {split.value} source files must be a non-empty tuple"
+                )
+            for source_file in source_files:
+                if (
+                    type(source_file) is not str
+                    or not source_file
+                    or source_file in {".", ".."}
+                    or "/" in source_file
+                    or "\\" in source_file
+                    or "\x00" in source_file
+                    or Path(source_file).name != source_file
+                ):
+                    raise ValueError(
+                        "dataset split source files must be safe basenames"
+                    )
+            if len(set(source_files)) != len(source_files):
+                raise ValueError(
+                    f"dataset {split.value} source files must be unique"
+                )
+            overlap = seen_source_files.intersection(source_files)
+            if overlap:
+                raise ValueError(
+                    "dataset split source files must be mutually exclusive"
+                )
+            seen_source_files.update(source_files)
         if self.schema_name != "didi_chengdu_order_v1":
             raise ValueError("unsupported dataset schema")
         if (
@@ -263,13 +319,21 @@ class DatasetConfig:
             if start_s + duration_s > 24 * 60 * 60:
                 raise ValueError("dataset windows must fit within one day")
         try:
-            date.fromisoformat(self.reference_date)
-        except ValueError as error:
-            raise ValueError("dataset.reference_date must be ISO-8601") from error
-        try:
             ZoneInfo(self.timezone)
         except ZoneInfoNotFoundError as error:
             raise ValueError("dataset.timezone is unknown") from error
+
+    def source_files_for(
+        self,
+        split: DatasetSplit,
+    ) -> tuple[str, ...]:
+        if not isinstance(split, DatasetSplit):
+            raise TypeError("split must be a DatasetSplit")
+        return {
+            DatasetSplit.TRAIN: self.train_source_files,
+            DatasetSplit.VALIDATION: self.validation_source_files,
+            DatasetSplit.TEST: self.test_source_files,
+        }[split]
 
 
 @dataclass(frozen=True, slots=True)
@@ -942,6 +1006,9 @@ class ExperimentConfig:
         training = snapshot["training"]
         training.pop("tensorboard_enabled")
         training.pop("tensorboard_flush_secs")
+        dataset = snapshot["dataset"]
+        dataset.pop("validation_source_files")
+        dataset.pop("test_source_files")
         snapshot.pop("progress")
         payload = {
             "checkpoint_schema_version": (
@@ -1006,7 +1073,7 @@ class ExperimentConfig:
 
     @classmethod
     def from_external_json(cls, serialized: str) -> ExperimentConfig:
-        """Load a complete schema-8 JSON config without implicit coercion."""
+        """Load a complete current-schema JSON config without coercion."""
 
         payload = _strict_json_loads(serialized)
         expected = cls().to_snapshot_dict()
@@ -1057,6 +1124,16 @@ class ExperimentConfig:
             federated["shared_hidden_dims"]
         )
 
+        dataset = dict(
+            _require_mapping(payload.pop("dataset"), "dataset")
+        )
+        for field_name in (
+            "train_source_files",
+            "validation_source_files",
+            "test_source_files",
+        ):
+            dataset[field_name] = tuple(dataset[field_name])
+
         config = cls(
             master_seed=int(payload.pop("master_seed")),
             flta_mode=FLTAMode(payload.pop("flta_mode")),
@@ -1068,9 +1145,7 @@ class ExperimentConfig:
             stations=StationConfig(
                 **_require_mapping(payload.pop("stations"), "stations")
             ),
-            dataset=DatasetConfig(
-                **_require_mapping(payload.pop("dataset"), "dataset")
-            ),
+            dataset=DatasetConfig(**dataset),
             parcel=ParcelConfig(
                 **_require_mapping(payload.pop("parcel"), "parcel")
             ),
@@ -1208,8 +1283,9 @@ def smoke_experiment_config(
         ),
         dataset=replace(
             base.dataset,
-            source_glob="order_20161118",
-            reference_date="2016-11-18",
+            train_source_files=("order_20161118",),
+            validation_source_files=("order_20161101",),
+            test_source_files=("order_20161102",),
             max_source_records=2_000,
             pickup_count_per_platform=12,
             dropoff_count_per_platform=12,

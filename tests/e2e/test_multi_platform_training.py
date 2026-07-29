@@ -13,6 +13,7 @@ import pytest
 from config import (
     ConfigOverride,
     ConfigSource,
+    DatasetSplit,
     ExperimentConfig,
     FLTAMode,
     ResolvedExperimentConfig,
@@ -60,36 +61,37 @@ def tiny_file_backed_config(tmp_path: Path) -> ExperimentConfig:
     )
 
     timezone = ZoneInfo("Asia/Shanghai")
-    rows = []
-    for index in range(8):
-        start_s = int(
-            datetime(
-                2016,
-                11,
-                1,
-                7,
-                0,
-                index,
-                tzinfo=timezone,
-            ).timestamp()
-        )
-        rows.append(
-            ",".join(
-                (
-                    f"order-{index}",
-                    str(start_s),
-                    "ignored",
-                    "0.001",
-                    "0.0",
-                    "0.0",
-                    "0.0",
+    for day in (1, 2, 3):
+        rows = []
+        for index in range(8):
+            start_s = int(
+                datetime(
+                    2016,
+                    11,
+                    day,
+                    7,
+                    0,
+                    index,
+                    tzinfo=timezone,
+                ).timestamp()
+            )
+            rows.append(
+                ",".join(
+                    (
+                        f"order-{day}-{index}",
+                        str(start_s),
+                        "ignored",
+                        "0.001",
+                        "0.0",
+                        "0.0",
+                        "0.0",
+                    )
                 )
             )
+        (dataset_root / f"order_201611{day:02d}").write_text(
+            "\n".join(rows) + "\n",
+            encoding="utf-8",
         )
-    (dataset_root / "order_20161101").write_text(
-        "\n".join(rows) + "\n",
-        encoding="utf-8",
-    )
 
     base = ExperimentConfig()
     mode = FLTAMode.REGION_NON_DP_NO_FL
@@ -112,7 +114,9 @@ def tiny_file_backed_config(tmp_path: Path) -> ExperimentConfig:
         stations=replace(base.stations, station_count=1),
         dataset=replace(
             base.dataset,
-            source_glob="order_*",
+            train_source_files=("order_20161101",),
+            validation_source_files=("order_20161102",),
+            test_source_files=("order_20161103",),
             max_source_records=8,
             pickup_count_per_platform=1,
             dropoff_count_per_platform=1,
@@ -175,7 +179,7 @@ def test_runtime_loads_inputs_once_and_keeps_global_partition_manifest(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls = 0
-    original = Environment.prepare_from_config.__func__
+    original = Environment.prepare_split_bundle_from_config.__func__
 
     def counted_prepare(
         cls: type[Environment],
@@ -187,7 +191,7 @@ def test_runtime_loads_inputs_once_and_keeps_global_partition_manifest(
 
     monkeypatch.setattr(
         Environment,
-        "prepare_from_config",
+        "prepare_split_bundle_from_config",
         classmethod(counted_prepare),
     )
 
@@ -198,13 +202,110 @@ def test_runtime_loads_inputs_once_and_keeps_global_partition_manifest(
 
     manifest = runtime.prepared.task_partition.manifest
     assert calls == 1
+    assert set(runtime.prepared_splits.by_split) == set(DatasetSplit)
+    assert runtime.prepared is runtime.prepared_splits.train
     assert manifest.platform_ids == ("P1", "P2")
     assert len(manifest.entries) == 4
     assert len(
         {entry.canonical_order_id for entry in manifest.entries}
     ) == 4
+    split_task_ids = {
+        split: {
+            entry.canonical_order_id
+            for entry in prepared.task_partition.manifest.entries
+        }
+        for split, prepared
+        in runtime.prepared_splits.by_split.items()
+    }
+    for left_index, left in enumerate(DatasetSplit):
+        for right in tuple(DatasetSplit)[left_index + 1 :]:
+            assert split_task_ids[left].isdisjoint(
+                split_task_ids[right]
+            )
+    assert len(
+        {
+            prepared.task_partition.manifest.fingerprint
+            for prepared
+            in runtime.prepared_splits.by_split.values()
+        }
+    ) == 3
+    assert len(
+        {
+            prepared.fleet_fingerprint
+            for prepared
+            in runtime.prepared_splits.by_split.values()
+        }
+    ) == 3
     observations = runtime.environment.reset(23)
     assert observations_are_platform_private(observations)
+
+
+def test_prepared_splits_are_reproducible_and_role_distinct(
+    tiny_file_backed_config: ExperimentConfig,
+) -> None:
+    first = Environment.prepare_split_bundle_from_config(
+        tiny_file_backed_config
+    )
+    second = Environment.prepare_split_bundle_from_config(
+        tiny_file_backed_config
+    )
+
+    assert first.fingerprint == second.fingerprint
+    assert first.to_manifest_dict(include_exact_ids=True) == (
+        second.to_manifest_dict(include_exact_ids=True)
+    )
+    assert len(
+        {
+            first.by_split[split].prepared_fingerprint
+            for split in DatasetSplit
+        }
+    ) == 3
+    for split in DatasetSplit:
+        first_prepared = first.by_split[split]
+        second_prepared = second.by_split[split]
+        assert first_prepared is not second_prepared
+        assert first_prepared.task_partition == (
+            second_prepared.task_partition
+        )
+        assert first_prepared.initial_vehicles == (
+            second_prepared.initial_vehicles
+        )
+        assert first_prepared.initial_vehicles is not (
+            second_prepared.initial_vehicles
+        )
+        assert first_prepared.fleet_fingerprint == (
+            second_prepared.fleet_fingerprint
+        )
+
+
+def test_split_environment_identity_prevents_checkpoint_cross_loading(
+    tiny_file_backed_config: ExperimentConfig,
+) -> None:
+    runtime = build_experiment_runtime(
+        config=tiny_file_backed_config,
+        method=ExperimentMethod.GREEDY,
+    )
+    validation_environment = Environment.from_prepared(
+        config=tiny_file_backed_config,
+        prepared=runtime.prepared_splits.validation,
+        **runtime.services.environment_kwargs(),
+    )
+    checkpoint = runtime.environment.quiescent_checkpoint_state()
+    with pytest.raises(ValueError, match="environment|identity"):
+        validation_environment.load_quiescent_checkpoint_state(
+            checkpoint
+        )
+
+    train_observations = runtime.environment.reset(31)
+    validation_observations = validation_environment.reset(31)
+
+    train_environment_id = next(
+        iter(train_observations.values())
+    ).frame.environment_id
+    validation_environment_id = next(
+        iter(validation_observations.values())
+    ).frame.environment_id
+    assert train_environment_id != validation_environment_id
 
 
 def test_greedy_eval_writes_config_partition_seed_and_model_manifest(
@@ -237,7 +338,7 @@ def test_greedy_eval_writes_config_partition_seed_and_model_manifest(
     resolved_config_fingerprint = (
         tiny_file_backed_config.snapshot_fingerprint()
     )
-    assert payload["schema_version"] == 4
+    assert payload["schema_version"] == 5
     assert payload["method"] == "greedy"
     assert payload["mode"] == "eval"
     assert payload["config_fingerprint"] == (
@@ -269,8 +370,9 @@ def test_greedy_eval_writes_config_partition_seed_and_model_manifest(
         "profit_report_schema": 1,
         "authorized_fl_feature_schema": 1,
         "ddqn_checkpoint_schema": 1,
-        "experiment_manifest_schema": 4,
-        "trainer_manifest_schema": 4,
+        "data_split_manifest_schema": 1,
+        "experiment_manifest_schema": 5,
+        "trainer_manifest_schema": 5,
     }
     assert set(payload["source_control"]) == {"commit", "dirty"}
     commit = payload["source_control"]["commit"]
@@ -281,11 +383,70 @@ def test_greedy_eval_writes_config_partition_seed_and_model_manifest(
     )
     assert payload["source_control"]["dirty"] in (True, False, None)
     assert payload["data_split"] == {
-        "status": "not_configured",
-        "role": "unspecified",
+        "status": "configured",
+        "role": "train",
         "held_out": False,
         "partition_fingerprint": runtime.partition_fingerprint,
+        "fleet_fingerprint": runtime.prepared.fleet_fingerprint,
     }
+    split_manifest_path = (
+        tiny_file_backed_config.paths.manifest_dir
+        / "greedy-eval-data-splits.json"
+    )
+    assert payload["data_splits"]["schema_version"] == 1
+    assert payload["data_splits"]["algorithm_version"] == (
+        "source-files-first-semantic-guard-v1"
+    )
+    assert payload["data_splits"]["active_role"] == "train"
+    assert payload["data_splits"]["manifest_path"] == str(
+        split_manifest_path
+    )
+    assert set(payload["data_splits"]["splits"]) == {
+        "train",
+        "validation",
+        "test",
+    }
+    assert payload["data_splits"]["overlap_audit"] == {
+        "source_id_overlap_count": 0,
+        "canonical_id_overlap_count": 0,
+        "semantic_id_overlap_count": 0,
+    }
+    full_split_manifest = json.loads(
+        split_manifest_path.read_text(encoding="utf-8")
+    )
+    assert full_split_manifest["fingerprint"] == (
+        payload["data_splits"]["fingerprint"]
+    )
+    assert set(full_split_manifest["splits"]) == {
+        "train",
+        "validation",
+        "test",
+    }
+    for split in DatasetSplit:
+        split_payload = full_split_manifest["splits"][split.value]
+        prepared = runtime.prepared_splits.by_split[split]
+        assert split_payload["source_ids"] == list(
+            prepared.source_audit.source_ids
+        )
+        assert split_payload["canonical_order_ids"] == list(
+            prepared.source_audit.canonical_order_ids
+        )
+        assert split_payload["semantic_order_ids"] == list(
+            prepared.source_audit.semantic_order_ids
+        )
+        assert split_payload["partition_fingerprint"] == (
+            prepared.task_partition.manifest.fingerprint
+        )
+        assert split_payload["fleet_fingerprint"] == (
+            prepared.fleet_fingerprint
+        )
+        partition_path = Path(
+            split_payload["partition_manifest_path"]
+        )
+        assert partition_path.is_file()
+        assert PartitionManifest.read(partition_path) == (
+            prepared.task_partition.manifest
+        )
     assert payload["partition"]["fingerprint"] == (
         runtime.partition_fingerprint
     )

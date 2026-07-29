@@ -12,6 +12,7 @@ from config import (
     ConfigOverride,
     ConfigSource,
     DatasetConfig,
+    DatasetSplit,
     DDQNConfig,
     EVConfig,
     ExperimentConfig,
@@ -53,6 +54,18 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
     assert config.dataset.source_crs == "GCJ-02"
     assert config.dataset.graph_crs == "EPSG:4326"
     assert config.dataset.coordinate_transform == "gcj02_to_wgs84"
+    assert config.dataset.train_source_files == tuple(
+        f"order_201611{day:02d}" for day in range(1, 11)
+    )
+    assert config.dataset.validation_source_files == tuple(
+        f"order_201611{day:02d}" for day in range(11, 21)
+    )
+    assert config.dataset.test_source_files == tuple(
+        f"order_201611{day:02d}" for day in range(21, 31)
+    )
+    assert config.dataset.source_files_for(DatasetSplit.TRAIN) == (
+        config.dataset.train_source_files
+    )
     assert config.dataset.sparse_sampling_concentration > 0
     assert config.paths.training_log_path.name == "training.jsonl"
     assert config.paths.tensorboard_log_dir.name == "tensorboard"
@@ -78,7 +91,9 @@ def test_smoke_profile_is_bounded_and_keeps_four_platforms(
     config = smoke_experiment_config(output_root=tmp_path / "smoke")
 
     assert config.platform_ids == ("P1", "P2", "P3", "P4")
-    assert config.dataset.source_glob == "order_20161118"
+    assert config.dataset.train_source_files == ("order_20161118",)
+    assert config.dataset.validation_source_files == ("order_20161101",)
+    assert config.dataset.test_source_files == ("order_20161102",)
     assert config.dataset.pickup_count_per_platform == 12
     assert config.dataset.dropoff_count_per_platform == 12
     assert config.ev.vehicles_per_platform == 5
@@ -322,7 +337,7 @@ def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
 
     assert restored == config
     assert restored.greedy == config.greedy
-    assert snapshot["schema_version"] == 8
+    assert snapshot["schema_version"] == 9
     assert restored.flta_mode is FLTAMode.PRIVATE_DP_FL_MASKED
     assert isinstance(restored.paths.dataset_root, Path)
     assert isinstance(restored.paths.training_log_path, Path)
@@ -365,6 +380,28 @@ def test_external_json_round_trip_preserves_supported_nondefault_values() -> Non
 
     assert restored == config
     assert restored.to_snapshot_dict() == config.to_snapshot_dict()
+
+
+@pytest.mark.parametrize(
+    "dataset",
+    (
+        DatasetConfig(train_source_files=()),
+        DatasetConfig(validation_source_files=("",)),
+        DatasetConfig(test_source_files=("../order_20161130",)),
+        DatasetConfig(
+            train_source_files=("order_20161101",),
+            validation_source_files=("order_20161101",),
+        ),
+        DatasetConfig(
+            test_source_files=("order_20161130", "order_20161130"),
+        ),
+    ),
+)
+def test_dataset_split_source_files_are_explicit_safe_and_disjoint(
+    dataset: DatasetConfig,
+) -> None:
+    with pytest.raises(ValueError, match="source|split|partition|file"):
+        dataset.validate()
 
 
 def test_json_file_load_binds_config_to_exact_source_bytes(
@@ -692,6 +729,14 @@ def test_checkpoint_fingerprint_excludes_output_and_monitoring(
             min_interval_s=1.0,
         ),
     )
+    held_out_changed = replace(
+        base,
+        dataset=replace(
+            base.dataset,
+            validation_source_files=("validation-alternate",),
+            test_source_files=("test-alternate",),
+        ),
+    )
 
     assert base.snapshot_fingerprint() != (
         monitored.snapshot_fingerprint()
@@ -699,6 +744,19 @@ def test_checkpoint_fingerprint_excludes_output_and_monitoring(
     assert base.checkpoint_fingerprint() == (
         monitored.checkpoint_fingerprint()
     )
+    assert base.snapshot_fingerprint() != (
+        held_out_changed.snapshot_fingerprint()
+    )
+    assert base.checkpoint_fingerprint() == (
+        held_out_changed.checkpoint_fingerprint()
+    )
+    assert base.checkpoint_fingerprint() != replace(
+        base,
+        dataset=replace(
+            base.dataset,
+            train_source_files=("train-alternate",),
+        ),
+    ).checkpoint_fingerprint()
     assert base.checkpoint_fingerprint() != replace(
         base,
         ev=replace(base.ev, vehicle_capacity=19),

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import fields
+from dataclasses import fields, replace
 from datetime import datetime
 import json
 from pathlib import Path
@@ -9,13 +9,14 @@ from zoneinfo import ZoneInfo
 import networkx as nx
 import pytest
 
-from config import DatasetConfig, ParcelConfig
+from config import DatasetConfig, DatasetSplit, ParcelConfig
 from env.Domain import GeoPoint, Parcel, ParcelType, Station
 from env.utils.TaskUtils import (
     ArrivalStream,
     PartitionManifest,
     TaskPartition,
     TaskPartitioner,
+    load_held_out_order_splits,
     parse_chengdu_orders,
 )
 from env.utils.GraphUtils import Region, RegionIndex, RoadNetwork, StationIndex
@@ -32,6 +33,25 @@ def _epoch_at(hour: int, minute: int, second: int = 0) -> int:
             2016,
             11,
             1,
+            hour,
+            minute,
+            second,
+            tzinfo=_TIMEZONE,
+        ).timestamp()
+    )
+
+
+def _epoch_on(
+    day: int,
+    hour: int,
+    minute: int,
+    second: int = 0,
+) -> int:
+    return int(
+        datetime(
+            2016,
+            11,
+            day,
             hour,
             minute,
             second,
@@ -81,7 +101,6 @@ def _dataset_config(
         pickup_window_duration_s=15 * 60,
         dropoff_window_start_s=_WINDOW_START_S,
         dropoff_window_duration_s=15 * 60,
-        reference_date="2016-11-01",
         timezone="Asia/Shanghai",
     )
 
@@ -321,6 +340,135 @@ def test_canonical_identity_preserves_full_float_precision_and_row_order(
     assert tuple(item.canonical_order_id for item in forward) == tuple(
         item.canonical_order_id for item in reverse
     )
+
+
+def test_held_out_order_splits_are_source_and_semantically_disjoint(
+    tmp_path: Path,
+) -> None:
+    point = GeoPoint(longitude_deg=104.0, latitude_deg=30.0)
+    source_ids = {
+        DatasetSplit.TRAIN: "order_train",
+        DatasetSplit.VALIDATION: "order_validation",
+        DatasetSplit.TEST: "order_test",
+    }
+    for split_index, (split, source_id) in enumerate(
+        source_ids.items(),
+        start=1,
+    ):
+        _write_rows(
+            tmp_path / source_id,
+            [
+                _raw_row(
+                    raw_id=f"{split.value}-{record_index}",
+                    start_ts=_epoch_on(
+                        split_index,
+                        7,
+                        0,
+                        record_index,
+                    ),
+                    trip_end="ignored",
+                    pickup=point,
+                    dropoff=point,
+                )
+                for record_index in range(3)
+            ],
+        )
+    config = replace(
+        _dataset_config(max_source_records=1),
+        train_source_files=(source_ids[DatasetSplit.TRAIN],),
+        validation_source_files=(
+            source_ids[DatasetSplit.VALIDATION],
+        ),
+        test_source_files=(source_ids[DatasetSplit.TEST],),
+    )
+
+    first = load_held_out_order_splits(tmp_path, config)
+    second = load_held_out_order_splits(tmp_path, config)
+
+    assert first == second
+    assert set(first) == set(DatasetSplit)
+    assert all(len(pool.orders) == 1 for pool in first.values())
+    assert {
+        split: pool.source_ids
+        for split, pool in first.items()
+    } == {
+        split: (source_id,)
+        for split, source_id in source_ids.items()
+    }
+    for left_index, left in enumerate(DatasetSplit):
+        for right in tuple(DatasetSplit)[left_index + 1 :]:
+            assert set(first[left].canonical_order_ids).isdisjoint(
+                first[right].canonical_order_ids
+            )
+            assert set(first[left].semantic_order_ids).isdisjoint(
+                first[right].semantic_order_ids
+            )
+    assert len({pool.fingerprint for pool in first.values()}) == 3
+
+
+def test_held_out_order_splits_reject_cross_file_semantic_duplicates(
+    tmp_path: Path,
+) -> None:
+    point = GeoPoint(longitude_deg=104.0, latitude_deg=30.0)
+    common = dict(
+        raw_id="same-semantic-order",
+        start_ts=_epoch_on(1, 7, 0),
+        pickup=point,
+        dropoff=point,
+    )
+    _write_rows(
+        tmp_path / "order_train",
+        [_raw_row(**common, trip_end="ignored-a")],
+    )
+    _write_rows(
+        tmp_path / "order_validation",
+        [_raw_row(**common, trip_end="ignored-b")],
+    )
+    _write_rows(
+        tmp_path / "order_test",
+        [
+            _raw_row(
+                raw_id="test-only",
+                start_ts=_epoch_on(3, 7, 0),
+                trip_end="ignored",
+                pickup=point,
+                dropoff=point,
+            )
+        ],
+    )
+    config = replace(
+        _dataset_config(max_source_records=1),
+        train_source_files=("order_train",),
+        validation_source_files=("order_validation",),
+        test_source_files=("order_test",),
+    )
+
+    with pytest.raises(ValueError, match="semantic|leak|overlap"):
+        load_held_out_order_splits(tmp_path, config)
+
+
+def test_held_out_order_splits_never_fall_back_for_a_missing_role(
+    tmp_path: Path,
+) -> None:
+    point = GeoPoint(longitude_deg=104.0, latitude_deg=30.0)
+    row = _raw_row(
+        raw_id="available",
+        start_ts=_epoch_on(1, 7, 0),
+        trip_end="ignored",
+        pickup=point,
+        dropoff=point,
+    )
+    _write_rows(tmp_path / "order_train", [row])
+    _write_rows(tmp_path / "order_validation", [row.replace("available", "v")])
+    config = replace(
+        _dataset_config(max_source_records=1),
+        train_source_files=("order_train",),
+        validation_source_files=("order_validation",),
+        test_source_files=("order_missing_test",),
+    )
+
+    with pytest.raises(FileNotFoundError, match="test|order_missing_test"):
+        load_held_out_order_splits(tmp_path, config)
 
 
 def test_local_timezone_window_is_start_inclusive_and_end_exclusive(

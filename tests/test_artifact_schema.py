@@ -12,8 +12,9 @@ _EXPECTED_BEHAVIOR_VERSIONS = {
     "profit_report_schema": 1,
     "authorized_fl_feature_schema": 1,
     "ddqn_checkpoint_schema": 1,
-    "experiment_manifest_schema": 4,
-    "trainer_manifest_schema": 4,
+    "data_split_manifest_schema": 1,
+    "experiment_manifest_schema": 5,
+    "trainer_manifest_schema": 5,
 }
 
 

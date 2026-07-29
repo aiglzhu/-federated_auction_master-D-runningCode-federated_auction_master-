@@ -21,6 +21,7 @@ from typing import Any, Mapping, TextIO
 import torch
 
 from artifact_schema import (
+    DATA_SPLIT_MANIFEST_SCHEMA_VERSION,
     PROFIT_REPORT_SCHEMA_VERSION,
     TRAINER_MANIFEST_SCHEMA_VERSION,
     behavior_versions,
@@ -1124,6 +1125,7 @@ class MultiPlatformTrainer:
         "_config",
         "_config_resolution",
         "_cross_samples",
+        "_data_splits_manifest",
         "_environment",
         "_episode_action_reward_totals",
         "_episode_profit_breakdowns",
@@ -1147,6 +1149,7 @@ class MultiPlatformTrainer:
         federated_server: FederatedServer | None = None,
         federated_clients: Mapping[str, FederatedClient] | None = None,
         config_resolution: ResolvedExperimentConfig | None = None,
+        data_splits_manifest: Mapping[str, Any] | None = None,
     ) -> None:
         config.validate()
         resolution = (
@@ -1202,6 +1205,9 @@ class MultiPlatformTrainer:
             )
         self._config = config
         self._config_resolution = resolution
+        self._data_splits_manifest = _freeze_data_splits_manifest(
+            data_splits_manifest
+        )
         self._environment = environment
         self._flta = flta
         self._platform_ids = platform_ids
@@ -2137,6 +2143,9 @@ class MultiPlatformTrainer:
             "config_resolution": (
                 self._config_resolution.to_manifest_dict()
             ),
+            "data_splits": _thaw_json_value(
+                self._data_splits_manifest
+            ),
             "behavior_versions": behavior_versions(),
             "source_control": source_control_provenance(),
             "checkpoint_config_fingerprint": (
@@ -2825,6 +2834,61 @@ def _validate_observation_barrier(
                 "observation key and platform identity differ"
             )
     return frame
+
+
+def _freeze_data_splits_manifest(
+    manifest: Mapping[str, Any] | None,
+) -> Mapping[str, Any]:
+    if manifest is None:
+        return MappingProxyType({"status": "not_configured"})
+    if not isinstance(manifest, Mapping):
+        raise TypeError("data splits manifest must be a mapping")
+    schema_version = manifest.get("schema_version")
+    if (
+        type(schema_version) is not int
+        or schema_version != DATA_SPLIT_MANIFEST_SCHEMA_VERSION
+    ):
+        raise ValueError("unsupported data split manifest schema")
+    frozen = _freeze_json_value(manifest)
+    if not isinstance(frozen, Mapping):
+        raise AssertionError("frozen data splits manifest is not a mapping")
+    return frozen
+
+
+def _freeze_json_value(value: Any) -> Any:
+    if value is None or type(value) in {bool, int, str}:
+        return value
+    if type(value) is float:
+        if not isfinite(value):
+            raise ValueError(
+                "data splits manifest values must be JSON-safe and finite"
+            )
+        return value
+    if isinstance(value, Mapping):
+        if any(type(key) is not str for key in value):
+            raise TypeError(
+                "data splits manifest mappings require string keys"
+            )
+        return MappingProxyType(
+            {
+                key: _freeze_json_value(value[key])
+                for key in sorted(value)
+            }
+        )
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_json_value(item) for item in value)
+    raise TypeError("data splits manifest values must be JSON-safe")
+
+
+def _thaw_json_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {
+            key: _thaw_json_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, tuple):
+        return [_thaw_json_value(item) for item in value]
+    return value
 
 
 def _validated_platform_mapping(
