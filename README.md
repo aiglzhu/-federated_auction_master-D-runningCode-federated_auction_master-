@@ -5,6 +5,29 @@
 以及联邦 cross-value 模型生成的知识表示；只有 `RELEASE` 包裹进入统一隐私
 拍卖。
 
+## 0. 2026-07-29 审查与改造状态
+
+当前代码基线的完整审查见 [0729 代码审查](docs/0729_review.md)，按依赖顺序组织的实施计划
+见 [0729 修改与完善计划](docs/0729_update.md)。
+
+实施状态：已获授权并进入 Phase 0；下表中的业务能力只有在对应测试门和 commit 台账完成后
+才会更新为“已实现”。
+
+| 项目 | 当前状态 |
+|---|---|
+| 环境全局时钟、action barrier、影子状态和原子发布 | 已实现并有测试保护 |
+| 完整 origin/serving 收益报告与 candidate-side RL | 计划中，尚未实施 |
+| 累计合作贡献正向影响获胜概率 | 计划中；当前实现的确定性方向相反 |
+| 独立 train/validation/test 与研究复现模式 | 计划中，尚未实施 |
+| 数据/地图/Region/Station/fleet adapter 与阶段输出 | 计划中，尚未实施 |
+| 路由去重、批量 DDQN 和端到端 GPU 优化 | 计划中，尚未实施 |
+| 多 seed、held-out 论文实验 | 尚未开始 |
+
+实施顺序固定为：不变量与基线仪表 → 完整收益报告 → 配置/划分/复现 → 累计合作
+ledger → 版本化拍卖 → candidate-side RL → reward/FL/资源耦合 → 环境参数化与阶段输出
+→ 性能优化 → 论文实验。每个阶段的修改点、测试、planned commit、实际 SHA 和回滚信息都在
+`docs/0729_update.md` 的台账中维护；通过对应质量门前，不把计划能力描述为当前能力。
+
 ## 1. 当前项目结构
 
 ```text
@@ -37,8 +60,10 @@ training/utils/ProgressUtils.py   单行 tqdm、JSONL、TensorBoard
 旧 FA2C 入口、小写 `flta` 模块及其专属测试/基准已从 Git 跟踪树移除。本机保留
 在被忽略的 `legacy/` 中，长期恢复以 Git 历史为准。
 
-详细语义见 [仿真环境说明](docs/simulation_environment.md)，重构依据和验收记录
-见 [0726 更新计划](docs/0726_update.md)。
+详细语义见 [仿真环境说明](docs/simulation_environment.md)，历史重构依据和验收记录
+见 [0726 更新计划](docs/0726_update.md)；当前问题与后续执行边界以
+[0729 代码审查](docs/0729_review.md) 和
+[0729 修改与完善计划](docs/0729_update.md) 为准。
 
 ## 2. 安装与数据准备
 
