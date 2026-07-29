@@ -299,7 +299,7 @@ $PYTHON_BIN -m pytest tests/test_utility.py -q --capture=no
 
 | Commit ID | 建议消息 | 内容 | 状态 |
 |---|---|---|---|
-| CP-001 | `test: freeze profit split and experiment invariants` | 收益恒等式、schema 和 contract tests | `PLANNED` |
+| CP-001 | `test: freeze profit split and experiment invariants` | 收益恒等式、schema 和 contract tests | `IN_PROGRESS`（本提交，SHA 在下一台账提交回填） |
 | CP-002 | `feat: version experiment behavior and artifacts` | 机制/收益/FL/artifact 版本 | `PLANNED` |
 | CP-003 | `perf: record tiny and medium behavior baselines` | 仪表、profile 和修改前基线 | `PLANNED` |
 
@@ -1169,8 +1169,8 @@ Commit：`CP-804 perf: batch replay collation and ddqn updates`
 
 | Commit ID | 内容 | 当前工作区状态 | 实际 SHA |
 |---|---|---|---|
-| CP-DOC-001 | 新增 `docs/0729_review.md` | `IN_PROGRESS`，纳入文档基线提交 | 待提交后回填 |
-| CP-DOC-002 | 新增本计划并更新 README | `IN_PROGRESS`，纳入文档基线提交 | 待提交后回填 |
+| CP-DOC-001 | 新增 `docs/0729_review.md` | `DONE` | `cfdd1595ea3ddba9c0067e14e51657ee7422a33c` |
+| CP-DOC-002 | 新增本计划并更新 README | `DONE` | `cfdd1595ea3ddba9c0067e14e51657ee7422a33c` |
 
 两份文档和 README 使用一个独立 green 文档提交：
 
@@ -1178,7 +1178,13 @@ Commit：`CP-804 perf: batch replay collation and ddqn updates`
 docs: add 0729 review and remediation plan
 ```
 
-### 18.2 实施 commit 记录规则
+### 18.2 阶段实施记录
+
+| Commit ID | Date | Files | Tests | 状态 | 实际 SHA/备注 |
+|---|---|---|---|---|---|
+| CP-001 | 2026-07-29 | `env/Domain.py`, `utility.py`, `tests/test_utility.py`, `docs/experiment_contracts.md`, `docs/0729_update.md` | targeted utility、全量 pytest、Ruff、`git diff --check` | `IN_PROGRESS` | 本提交；SHA 在下一台账提交回填 |
+
+### 18.3 实施 commit 记录规则
 
 每次实施后填写：
 

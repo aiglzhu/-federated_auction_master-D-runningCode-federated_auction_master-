@@ -10,7 +10,11 @@ from collections.abc import Sequence
 from math import exp, isfinite
 from typing import TYPE_CHECKING
 
-from env.Domain import DecisionOutcomeCode, PlatformLedgerDelta
+from env.Domain import (
+    DecisionOutcomeCode,
+    PlatformLedgerDelta,
+    PlatformProfitBreakdown,
+)
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -359,13 +363,32 @@ def release_policy_change(
 def decision_attributable_ledger_total(
     ledger_delta: PlatformLedgerDelta,
 ) -> float:
-    """Raw utility causally attributable to origin pickup decisions."""
+    """Origin pickup action attribution, not complete platform profit."""
     return (
         ledger_delta.local_utility_amount
         + ledger_delta.origin_cross_utility_amount
         + ledger_delta.expiry_penalty_amount
         + ledger_delta.conflict_penalty_amount
         + ledger_delta.terminal_unserved_penalty_amount
+    )
+
+
+def platform_profit_breakdown(
+    ledger_delta: PlatformLedgerDelta,
+) -> PlatformProfitBreakdown:
+    """Return the complete platform-profit components for one ledger delta."""
+    return PlatformProfitBreakdown(
+        local_utility_amount=ledger_delta.local_utility_amount,
+        origin_cross_utility_amount=ledger_delta.origin_cross_utility_amount,
+        serving_cross_utility_amount=ledger_delta.serving_cross_utility_amount,
+        dropoff_operational_utility_amount=(
+            ledger_delta.dropoff_operational_utility_amount
+        ),
+        expiry_penalty_amount=ledger_delta.expiry_penalty_amount,
+        conflict_penalty_amount=ledger_delta.conflict_penalty_amount,
+        terminal_unserved_penalty_amount=(
+            ledger_delta.terminal_unserved_penalty_amount
+        ),
     )
 
 
@@ -378,9 +401,16 @@ def nondecision_ledger_total(ledger_delta: PlatformLedgerDelta) -> float:
 
 
 def platform_ledger_total(ledger_delta: PlatformLedgerDelta) -> float:
-    return decision_attributable_ledger_total(
-        ledger_delta
-    ) + nondecision_ledger_total(ledger_delta)
+    breakdown = platform_profit_breakdown(ledger_delta)
+    return (
+        breakdown.local_utility_amount
+        + breakdown.origin_cross_utility_amount
+        + breakdown.serving_cross_utility_amount
+        + breakdown.dropoff_operational_utility_amount
+        + breakdown.expiry_penalty_amount
+        + breakdown.conflict_penalty_amount
+        + breakdown.terminal_unserved_penalty_amount
+    )
 
 
 def _validate_bid_public_inputs(

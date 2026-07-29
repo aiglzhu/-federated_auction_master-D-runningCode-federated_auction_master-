@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import json
 import math
 
 import pytest
 import torch
 
-from env.Domain import DecisionOutcomeCode, PlatformLedgerDelta
+from env.Domain import (
+    DecisionOutcomeCode,
+    PlatformLedgerDelta,
+    PlatformProfitBreakdown,
+)
 from utility import (
     adaptive_fusion_weight,
     auction_social_welfare,
@@ -22,6 +27,7 @@ from utility import (
     origin_platform_utility,
     paper_dp_bid,
     paper_private_bid,
+    platform_profit_breakdown,
     platform_ledger_total,
     potential_service_quality,
     reverse_vickrey_payment,
@@ -240,6 +246,73 @@ def test_decision_and_nondecision_ledgers_reconcile_exactly() -> None:
     assert sum(normalized_rewards) * 20.0 == pytest.approx(
         decision_attributable_ledger_total(ledger)
     )
+
+
+def test_platform_profit_breakdown_has_stable_json_safe_zero_schema() -> None:
+    breakdown = platform_profit_breakdown(
+        PlatformLedgerDelta(platform_id="P1")
+    )
+    expected = {
+        "local_utility_amount": 0.0,
+        "origin_cross_utility_amount": 0.0,
+        "serving_cross_utility_amount": 0.0,
+        "dropoff_operational_utility_amount": 0.0,
+        "expiry_penalty_amount": 0.0,
+        "conflict_penalty_amount": 0.0,
+        "terminal_unserved_penalty_amount": 0.0,
+    }
+
+    assert isinstance(breakdown, PlatformProfitBreakdown)
+    assert type(breakdown.to_dict()) is dict
+    assert breakdown.to_dict() == expected
+    assert json.loads(json.dumps(breakdown.to_dict())) == expected
+    assert platform_ledger_total(
+        PlatformLedgerDelta(platform_id="P1")
+    ) == pytest.approx(0.0)
+
+
+def test_platform_profit_breakdown_preserves_all_amounts_and_precision() -> None:
+    ledger = PlatformLedgerDelta(
+        platform_id="P1",
+        local_utility_amount=8.125000000000002,
+        origin_cross_utility_amount=-0.25,
+        serving_cross_utility_amount=0.9000000000000001,
+        dropoff_operational_utility_amount=0.625,
+        expiry_penalty_amount=-1.5,
+        conflict_penalty_amount=-0.125,
+        terminal_unserved_penalty_amount=-2.0,
+    )
+
+    breakdown = platform_profit_breakdown(ledger)
+
+    assert breakdown.local_utility_amount == ledger.local_utility_amount
+    assert breakdown.origin_cross_utility_amount == -0.25
+    assert breakdown.serving_cross_utility_amount == 0.9000000000000001
+    assert breakdown.dropoff_operational_utility_amount == 0.625
+    assert breakdown.expiry_penalty_amount == -1.5
+    assert breakdown.conflict_penalty_amount == -0.125
+    assert breakdown.terminal_unserved_penalty_amount == -2.0
+    assert platform_ledger_total(ledger) == pytest.approx(
+        8.125000000000002
+        - 0.25
+        + 0.9000000000000001
+        + 0.625
+        - 1.5
+        - 0.125
+        - 2.0
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    (math.nan, math.inf, -math.inf),
+    ids=("nan", "positive-infinity", "negative-infinity"),
+)
+def test_platform_profit_breakdown_rejects_nonfinite_amounts(
+    value: float,
+) -> None:
+    with pytest.raises(ValueError, match="local_utility_amount must be finite"):
+        PlatformProfitBreakdown(local_utility_amount=value)
 
 
 def test_release_target_normalization_is_explicit_and_finite() -> None:

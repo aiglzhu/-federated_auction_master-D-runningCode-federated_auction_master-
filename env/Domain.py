@@ -1221,6 +1221,48 @@ class PlatformLedgerDelta:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class PlatformProfitBreakdown:
+    local_utility_amount: float = 0.0
+    origin_cross_utility_amount: float = 0.0
+    serving_cross_utility_amount: float = 0.0
+    dropoff_operational_utility_amount: float = 0.0
+    expiry_penalty_amount: float = 0.0
+    conflict_penalty_amount: float = 0.0
+    terminal_unserved_penalty_amount: float = 0.0
+
+    def __post_init__(self) -> None:
+        for name in (
+            "local_utility_amount",
+            "origin_cross_utility_amount",
+            "serving_cross_utility_amount",
+            "dropoff_operational_utility_amount",
+            "expiry_penalty_amount",
+            "conflict_penalty_amount",
+            "terminal_unserved_penalty_amount",
+        ):
+            _require_finite(name, getattr(self, name))
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "local_utility_amount": float(self.local_utility_amount),
+            "origin_cross_utility_amount": float(
+                self.origin_cross_utility_amount
+            ),
+            "serving_cross_utility_amount": float(
+                self.serving_cross_utility_amount
+            ),
+            "dropoff_operational_utility_amount": float(
+                self.dropoff_operational_utility_amount
+            ),
+            "expiry_penalty_amount": float(self.expiry_penalty_amount),
+            "conflict_penalty_amount": float(self.conflict_penalty_amount),
+            "terminal_unserved_penalty_amount": float(
+                self.terminal_unserved_penalty_amount
+            ),
+        }
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class SettlementLedger:
     frame: DecisionFrameRef
     entries: tuple[PlatformLedgerDelta, ...]
