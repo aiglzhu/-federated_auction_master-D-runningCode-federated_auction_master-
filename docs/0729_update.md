@@ -5,7 +5,7 @@
 >
 > 更新日期：2026-07-29  
 > 审查基线：`6e4e30f855256235013046e3b41eb65ddaadf056`  
-> 当前状态：**IN_PROGRESS——用户已授权按本计划修改、测试与提交；当前执行 Phase 0。**  
+> 当前状态：**IN_PROGRESS——Phase 0 已通过质量门；当前执行 Phase 1。**
 > 直接依据：[0729 代码审查](0729_review.md)  
 > 历史架构依据：[0726 更新计划](0726_update.md)
 
@@ -301,7 +301,7 @@ $PYTHON_BIN -m pytest tests/test_utility.py -q --capture=no
 |---|---|---|---|
 | CP-001 | `test: freeze profit split and experiment invariants` | 收益恒等式、schema 和 contract tests | `DONE`（`ebf9c99fa0319e9b61b4645668dc7d7548e21540`） |
 | CP-002 | `feat: version experiment behavior and artifacts` | 机制/收益/FL/artifact 版本 | `DONE`（`28b4662b4a6af72b0f9d4e19e7dcdadbcc9fbbbb`） |
-| CP-003 | `perf: record tiny and medium behavior baselines` | 仪表、profile 和修改前基线 | `IN_PROGRESS`（本提交，SHA 在下一台账提交回填） |
+| CP-003 | `perf: record tiny and medium behavior baselines` | 仪表、profile 和修改前基线 | `DONE`（`f342ea631a24bb841e87ec22171aae8be96644c4`） |
 
 ### 4.5 退出条件
 
@@ -1184,7 +1184,7 @@ docs: add 0729 review and remediation plan
 |---|---|---|---|---|---|
 | CP-001 | 2026-07-29 | `env/Domain.py`, `utility.py`, `tests/test_utility.py`, `docs/experiment_contracts.md`, `docs/0729_update.md` | 30 targeted / 401 full passed；Ruff、`git diff --check` passed | `DONE` | `ebf9c99fa0319e9b61b4645668dc7d7548e21540` |
 | CP-002 | 2026-07-29 | `artifact_schema.py`, experiment/trainer/DDQN/partition schema 边界及对应测试、`docs/0729_update.md` | 86 targeted / 420 full passed；Ruff、`git diff --check` passed | `DONE` | `28b4662b4a6af72b0f9d4e19e7dcdadbcc9fbbbb` |
-| CP-003 | 2026-07-29 | `benchmarks/benchmark_environment.py`, `tests/test_performance_protection.py`, `README.md`, `docs/0729_update.md` | 14 targeted / 430 full passed；tiny/medium 各 5 次；Ruff、`git diff --check` passed | `IN_PROGRESS` | tiny 结构指纹 `9d127395…`、90 steps/1 FL；medium `44a2d690…`、200 steps/2 FL；完整临时报告位于 `/tmp/flta-0729-phase0/`，不提交 raw artifact |
+| CP-003 | 2026-07-29 | `benchmarks/benchmark_environment.py`, `tests/test_performance_protection.py`, `README.md`, `docs/0729_update.md` | 14 targeted / 430 full passed；tiny/medium 各 5 次；Ruff、`git diff --check` passed；Phase 0 交叉审查 PASS | `DONE` | `f342ea631a24bb841e87ec22171aae8be96644c4`；干净报告为 `/tmp/flta-0729-phase0/tiny-clean-report.json` 与 `medium-clean-report.json`，均 `dirty=false`；tiny 结构指纹 `9d127395…`、90 steps/1 FL；medium `44a2d690…`、200 steps/2 FL；raw artifact 不提交 |
 
 ### 18.3 实施 commit 记录规则
 
