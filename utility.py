@@ -384,6 +384,7 @@ def decision_attributable_reward(
     *,
     local_utility_amount: float,
     origin_cross_utility_amount: float,
+    wait_delay_penalty_amount: float,
     local_conflict_penalty_amount: float,
     expiry_penalty_amount: float,
     terminal_unserved_penalty_amount: float,
@@ -394,12 +395,14 @@ def decision_attributable_reward(
     for name, value in (
         ("local_utility_amount", local_utility_amount),
         ("origin_cross_utility_amount", origin_cross_utility_amount),
+        ("wait_delay_penalty_amount", wait_delay_penalty_amount),
         ("local_conflict_penalty_amount", local_conflict_penalty_amount),
         ("expiry_penalty_amount", expiry_penalty_amount),
         ("terminal_unserved_penalty_amount", terminal_unserved_penalty_amount),
     ):
         _require_finite(name, value)
     for name, value in (
+        ("wait_delay_penalty_amount", wait_delay_penalty_amount),
         ("local_conflict_penalty_amount", local_conflict_penalty_amount),
         ("expiry_penalty_amount", expiry_penalty_amount),
         ("terminal_unserved_penalty_amount", terminal_unserved_penalty_amount),
@@ -411,8 +414,9 @@ def decision_attributable_reward(
         return local_utility_amount
     if outcome_code is DecisionOutcomeCode.CROSS_COMMITTED:
         return origin_cross_utility_amount
+    if outcome_code is DecisionOutcomeCode.WAIT_CONTINUES:
+        return wait_delay_penalty_amount
     if outcome_code in {
-        DecisionOutcomeCode.WAIT_CONTINUES,
         DecisionOutcomeCode.NO_VALID_BIDDER,
         DecisionOutcomeCode.PRIVACY_ENCODING_FAILED,
     }:
@@ -424,6 +428,40 @@ def decision_attributable_reward(
     if outcome_code is DecisionOutcomeCode.TERMINAL_UNSERVED:
         return terminal_unserved_penalty_amount
     raise AssertionError(f"unhandled decision outcome: {outcome_code}")
+
+
+def discounted_wait_then_terminal_return(
+    *,
+    wait_steps: int,
+    wait_delay_penalty_amount: float,
+    terminal_unserved_penalty_amount: float,
+    gamma: float,
+) -> float:
+    """Return the discounted reward for waiting before terminal failure."""
+    _require_nonnegative_int("wait_steps", wait_steps)
+    _require_finite(
+        "wait_delay_penalty_amount",
+        wait_delay_penalty_amount,
+    )
+    _require_finite(
+        "terminal_unserved_penalty_amount",
+        terminal_unserved_penalty_amount,
+    )
+    _require_probability("gamma", gamma)
+    if gamma >= 1:
+        raise ValueError("gamma must be less than 1")
+    if wait_delay_penalty_amount > 0:
+        raise ValueError(
+            "wait_delay_penalty_amount must be non-positive"
+        )
+    if terminal_unserved_penalty_amount > 0:
+        raise ValueError(
+            "terminal_unserved_penalty_amount must be non-positive"
+        )
+    return fsum(
+        gamma**step * wait_delay_penalty_amount
+        for step in range(wait_steps)
+    ) + gamma**wait_steps * terminal_unserved_penalty_amount
 
 
 def normalize_decision_reward(

@@ -352,7 +352,7 @@ def test_double_dqn_rejects_nonterminal_state_without_legal_action() -> None:
     (
         (DecisionOutcomeCode.LOCAL_COMMITTED, 8.0),
         (DecisionOutcomeCode.CROSS_COMMITTED, 4.9),
-        (DecisionOutcomeCode.WAIT_CONTINUES, 0.0),
+        (DecisionOutcomeCode.WAIT_CONTINUES, -0.5),
         (DecisionOutcomeCode.NO_VALID_BIDDER, 0.0),
         (DecisionOutcomeCode.PRIVACY_ENCODING_FAILED, 0.0),
         (DecisionOutcomeCode.LOCAL_RESOURCE_CONFLICT, -1.0),
@@ -368,12 +368,30 @@ def test_decision_reward_mapping(
         outcome_code,
         local_utility_amount=8.0,
         origin_cross_utility_amount=4.9,
+        wait_delay_penalty_amount=-0.5,
         local_conflict_penalty_amount=-1.0,
         expiry_penalty_amount=-10.0,
         terminal_unserved_penalty_amount=-10.0,
     )
 
     assert reward == pytest.approx(expected)
+
+
+def test_wait_shaping_reward_is_not_part_of_platform_profit_ledger() -> None:
+    wait_reward = decision_attributable_reward(
+        DecisionOutcomeCode.WAIT_CONTINUES,
+        local_utility_amount=0.0,
+        origin_cross_utility_amount=0.0,
+        wait_delay_penalty_amount=-0.5,
+        local_conflict_penalty_amount=-1.0,
+        expiry_penalty_amount=-10.0,
+        terminal_unserved_penalty_amount=-10.0,
+    )
+
+    assert wait_reward == pytest.approx(-0.5)
+    assert decision_attributable_ledger_total(
+        PlatformLedgerDelta(platform_id="P1")
+    ) == 0.0
 
 
 def test_decision_and_nondecision_ledgers_reconcile_exactly() -> None:

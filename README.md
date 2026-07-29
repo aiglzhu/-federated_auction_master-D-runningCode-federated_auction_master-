@@ -434,6 +434,7 @@ print(summary.to_dict())
 | `greedy.min_local_net_utility_amount` | `0` | LOCAL 最低净效用 |
 | `greedy.release_deadline_slack_threshold_s` | `300` | 低 slack 时倾向 RELEASE |
 | `reward.travel_cost_per_km` | `0.1` | 路程成本 |
+| `reward.wait_delay_penalty_amount` | `-0.5` | WAIT 训练 shaping；不进入经营收益，并受折扣安全边界校验 |
 | `reward.local_conflict_penalty_amount` | `-1` | 本地资源冲突惩罚 |
 | `reward.expiry_penalty_amount` | `-10` | pickup 过期惩罚 |
 | `reward.terminal_unserved_penalty_amount` | `-10` | 终局未服务惩罚 |

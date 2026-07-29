@@ -1669,7 +1669,9 @@ class Environment:
                         origin_platform_id=parcel.origin_platform_id,
                         action=ParcelAction.WAIT,
                         outcome_code=DecisionOutcomeCode.WAIT_CONTINUES,
-                        reward_amount=0.0,
+                        reward_amount=(
+                            self._config.reward.wait_delay_penalty_amount
+                        ),
                         done=False,
                     )
                 )

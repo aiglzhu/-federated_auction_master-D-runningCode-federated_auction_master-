@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from hashlib import blake2b, sha256
 import json
-from math import isfinite
+from math import isclose, isfinite
 import os
 from pathlib import Path
 from typing import Any, Literal, Mapping
@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-CONFIG_SCHEMA_VERSION = 11
+CONFIG_SCHEMA_VERSION = 12
 CHECKPOINT_CONFIG_SCHEMA_VERSION = 1
 CONFIG_RESOLUTION_SCHEMA_VERSION = 1
 
@@ -472,6 +472,7 @@ class RewardConfig:
     """Decision-attributable reward and operational ledger parameters."""
 
     travel_cost_per_km: float = 0.1
+    wait_delay_penalty_amount: float = -0.5
     local_conflict_penalty_amount: float = -1.0
     expiry_penalty_amount: float = -10.0
     terminal_unserved_penalty_amount: float = -10.0
@@ -481,6 +482,7 @@ class RewardConfig:
     def validate(self) -> None:
         _require_nonnegative("reward.travel_cost_per_km", self.travel_cost_per_km)
         for name, value in (
+            ("wait_delay_penalty_amount", self.wait_delay_penalty_amount),
             ("local_conflict_penalty_amount", self.local_conflict_penalty_amount),
             ("expiry_penalty_amount", self.expiry_penalty_amount),
             (
@@ -488,7 +490,7 @@ class RewardConfig:
                 self.terminal_unserved_penalty_amount,
             ),
         ):
-            if value > 0:
+            if not isfinite(float(value)) or value > 0:
                 raise ValueError(f"reward.{name} must be non-positive")
         _require_positive("reward.normalization_scale", self.normalization_scale)
 
@@ -928,6 +930,24 @@ class ExperimentConfig:
             self.progress,
         ):
             section.validate()
+        wait_penalty_upper_bound = (
+            (1.0 - self.ddqn.gamma)
+            * self.reward.terminal_unserved_penalty_amount
+        )
+        if (
+            self.reward.wait_delay_penalty_amount
+            > wait_penalty_upper_bound
+            and not isclose(
+                self.reward.wait_delay_penalty_amount,
+                wait_penalty_upper_bound,
+                rel_tol=1e-12,
+                abs_tol=1e-12,
+            )
+        ):
+            raise ValueError(
+                "reward wait delay penalty must be <= (1 - gamma) * "
+                "terminal unserved penalty"
+            )
         if self.dataset.active_regions_per_platform > self.regions.region_count:
             raise ValueError("active regions per platform exceeds Region count")
         if (
