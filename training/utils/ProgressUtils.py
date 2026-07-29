@@ -8,13 +8,15 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 import json
-from math import fsum, isfinite
+from math import fsum, isclose, isfinite
 from pathlib import Path
 import sys
 from time import monotonic
 from typing import Any, TextIO
 
 from tqdm import tqdm
+
+from env.Domain import PlatformProfitBreakdown
 
 
 class TerminalProgress:
@@ -317,13 +319,20 @@ class TensorBoardMetricLogger:
         *,
         episode: int,
         global_steps: int,
-        platform_rewards: Mapping[str, float],
+        platform_profit_totals: Mapping[str, float],
+        platform_profit_breakdowns: Mapping[
+            str,
+            PlatformProfitBreakdown,
+        ],
+        action_reward_totals: Mapping[str, float],
         federated_model_version: int,
     ) -> None:
-        writer = self._log_rewards(
+        writer = self._log_profit_report(
             prefix="train",
             step=episode,
-            platform_rewards=platform_rewards,
+            platform_profit_totals=platform_profit_totals,
+            platform_profit_breakdowns=platform_profit_breakdowns,
+            action_reward_totals=action_reward_totals,
         )
         if writer is None:
             return
@@ -342,38 +351,96 @@ class TensorBoardMetricLogger:
         self,
         *,
         after_episode: int,
-        platform_rewards: Mapping[str, float],
+        platform_profit_totals: Mapping[str, float],
+        platform_profit_breakdowns: Mapping[
+            str,
+            PlatformProfitBreakdown,
+        ],
+        action_reward_totals: Mapping[str, float],
     ) -> None:
-        self._log_rewards(
+        self._log_profit_report(
             prefix="eval",
             step=after_episode,
-            platform_rewards=platform_rewards,
+            platform_profit_totals=platform_profit_totals,
+            platform_profit_breakdowns=platform_profit_breakdowns,
+            action_reward_totals=action_reward_totals,
         )
 
-    def _log_rewards(
+    def _log_profit_report(
         self,
         *,
         prefix: str,
         step: int,
-        platform_rewards: Mapping[str, float],
+        platform_profit_totals: Mapping[str, float],
+        platform_profit_breakdowns: Mapping[
+            str,
+            PlatformProfitBreakdown,
+        ],
+        action_reward_totals: Mapping[str, float],
     ) -> Any | None:
         writer = self._active_writer()
         if writer is None:
             return None
-        rewards = {
-            str(platform_id): float(reward)
-            for platform_id, reward in sorted(
-                platform_rewards.items()
-            )
+        profits = {
+            str(platform_id): float(value)
+            for platform_id, value
+            in sorted(platform_profit_totals.items())
         }
+        breakdowns = dict(sorted(platform_profit_breakdowns.items()))
+        rewards = {
+            str(platform_id): float(value)
+            for platform_id, value
+            in sorted(action_reward_totals.items())
+        }
+        if not (
+            profits.keys()
+            == breakdowns.keys()
+            == rewards.keys()
+        ):
+            raise ValueError(
+                "TensorBoard profit and reward participant sets differ"
+            )
+        for platform_id, breakdown in breakdowns.items():
+            if type(breakdown) is not PlatformProfitBreakdown:
+                raise TypeError(
+                    "TensorBoard profit breakdown must be typed"
+                )
+            if not isclose(
+                profits[platform_id],
+                fsum(breakdown.to_dict().values()),
+                rel_tol=1e-12,
+                abs_tol=1e-9,
+            ):
+                raise ValueError(
+                    "TensorBoard platform profit differs from breakdown"
+                )
         writer.add_scalar(
-            f"{prefix}/reward_total",
+            f"{prefix}/platform_profit_total",
+            fsum(profits.values()),
+            step,
+        )
+        for platform_id, profit in profits.items():
+            writer.add_scalar(
+                f"{prefix}/platform_profit/{platform_id}",
+                profit,
+                step,
+            )
+        for platform_id, breakdown in breakdowns.items():
+            for component, value in breakdown.to_dict().items():
+                writer.add_scalar(
+                    f"{prefix}/platform_profit_breakdown/"
+                    f"{component}/{platform_id}",
+                    value,
+                    step,
+                )
+        writer.add_scalar(
+            f"{prefix}/action_reward_total",
             fsum(rewards.values()),
             step,
         )
         for platform_id, reward in rewards.items():
             writer.add_scalar(
-                f"{prefix}/reward/{platform_id}",
+                f"{prefix}/action_reward/{platform_id}",
                 reward,
                 step,
             )

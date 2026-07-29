@@ -7,7 +7,7 @@ Callers pass already-sanitized scalar values and receive deterministic results.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from math import exp, isfinite
+from math import exp, fsum, isfinite
 from typing import TYPE_CHECKING
 
 from env.Domain import (
@@ -400,16 +400,31 @@ def nondecision_ledger_total(ledger_delta: PlatformLedgerDelta) -> float:
     )
 
 
+def platform_profit_total(
+    breakdown: PlatformProfitBreakdown,
+) -> float:
+    """Return the authoritative total for a complete profit breakdown."""
+    return fsum(breakdown.to_dict().values())
+
+
+def add_platform_profit_breakdowns(
+    left: PlatformProfitBreakdown,
+    right: PlatformProfitBreakdown,
+) -> PlatformProfitBreakdown:
+    """Add two complete breakdowns without losing component identity."""
+    left_values = left.to_dict()
+    right_values = right.to_dict()
+    return PlatformProfitBreakdown(
+        **{
+            name: fsum((left_values[name], right_values[name]))
+            for name in left_values
+        }
+    )
+
+
 def platform_ledger_total(ledger_delta: PlatformLedgerDelta) -> float:
-    breakdown = platform_profit_breakdown(ledger_delta)
-    return (
-        breakdown.local_utility_amount
-        + breakdown.origin_cross_utility_amount
-        + breakdown.serving_cross_utility_amount
-        + breakdown.dropoff_operational_utility_amount
-        + breakdown.expiry_penalty_amount
-        + breakdown.conflict_penalty_amount
-        + breakdown.terminal_unserved_penalty_amount
+    return platform_profit_total(
+        platform_profit_breakdown(ledger_delta)
     )
 
 

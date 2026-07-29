@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import Enum
 from hashlib import sha256
 import json
-from math import fsum
+from math import fsum, isclose, isfinite
 from pathlib import Path
 import secrets
 from tempfile import NamedTemporaryFile
@@ -15,6 +15,7 @@ from typing import Any, Mapping, TextIO
 
 from artifact_schema import (
     EXPERIMENT_MANIFEST_SCHEMA_VERSION,
+    PROFIT_REPORT_SCHEMA_VERSION,
     behavior_versions,
     source_control_provenance,
 )
@@ -28,6 +29,7 @@ from env.Domain import (
     DecisionOutcomeCode,
     ParcelAction,
     PlatformObservation,
+    PlatformProfitBreakdown,
 )
 from env.Environment import Environment, PreparedEnvironment
 from flta.Auction import PaperAuctioneer, ServingQualityLedger
@@ -55,6 +57,10 @@ from flta.Privacy import (
 )
 from training.Trainer import MultiPlatformTrainer
 from training.utils.ProgressUtils import JsonlEventLogger, TerminalProgress
+from utility import (
+    add_platform_profit_breakdowns,
+    platform_profit_total,
+)
 
 
 class ExperimentMethod(str, Enum):
@@ -160,6 +166,40 @@ class ExperimentRuntime:
         )
 
 
+def _zero_profit_breakdowns(
+    config: ExperimentConfig,
+) -> dict[str, PlatformProfitBreakdown]:
+    return {
+        platform_id: PlatformProfitBreakdown()
+        for platform_id in config.platform_ids
+    }
+
+
+def _profit_report_dict(
+    *,
+    platform_profit_totals: Mapping[str, float],
+    platform_profit_breakdowns: Mapping[
+        str,
+        PlatformProfitBreakdown,
+    ],
+    action_reward_totals: Mapping[str, float],
+) -> dict[str, Any]:
+    return {
+        "profit_report_schema_version": PROFIT_REPORT_SCHEMA_VERSION,
+        "platform_profit_totals": dict(platform_profit_totals),
+        "platform_profit_breakdowns": {
+            platform_id: breakdown.to_dict()
+            for platform_id, breakdown
+            in platform_profit_breakdowns.items()
+        },
+        "action_reward_totals": dict(action_reward_totals),
+        "platform_reward_totals": dict(action_reward_totals),
+        "deprecated_aliases": {
+            "platform_reward_totals": "action_reward_totals"
+        },
+    }
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ExperimentRunSummary:
     """JSON-safe bounded summary returned by the command-line entry."""
@@ -174,7 +214,12 @@ class ExperimentRunSummary:
     partition_fingerprint: str
     partition_manifest_path: Path
     experiment_manifest_path: Path
-    platform_reward_totals: Mapping[str, float]
+    platform_profit_totals: Mapping[str, float]
+    platform_profit_breakdowns: Mapping[
+        str,
+        PlatformProfitBreakdown,
+    ]
+    action_reward_totals: Mapping[str, float]
     process_audit: Mapping[str, Any]
 
     def __post_init__(self) -> None:
@@ -192,17 +237,65 @@ class ExperimentRunSummary:
                 or value < 0
             ):
                 raise ValueError(f"{name} must be non-negative")
+        profits = {
+            platform_id: float(value)
+            for platform_id, value
+            in sorted(self.platform_profit_totals.items())
+        }
+        breakdowns = dict(
+            sorted(self.platform_profit_breakdowns.items())
+        )
+        rewards = {
+            platform_id: float(value)
+            for platform_id, value
+            in sorted(self.action_reward_totals.items())
+        }
+        if any(
+            not isinstance(platform_id, str)
+            or not platform_id
+            or not isfinite(profits[platform_id])
+            or not isfinite(rewards.get(platform_id, float("nan")))
+            for platform_id in profits
+        ):
+            raise ValueError(
+                "summary profit and reward totals must be finite"
+            )
+        if not (
+            profits.keys()
+            == breakdowns.keys()
+            == rewards.keys()
+        ):
+            raise ValueError(
+                "summary profit and reward participant sets differ"
+            )
+        for platform_id, breakdown in breakdowns.items():
+            if type(breakdown) is not PlatformProfitBreakdown:
+                raise TypeError(
+                    "summary profit breakdown must be typed"
+                )
+            if not isclose(
+                profits[platform_id],
+                platform_profit_total(breakdown),
+                rel_tol=1e-12,
+                abs_tol=1e-9,
+            ):
+                raise ValueError(
+                    "summary platform profit differs from breakdown"
+                )
         object.__setattr__(
             self,
-            "platform_reward_totals",
-            MappingProxyType(
-                {
-                    platform_id: float(value)
-                    for platform_id, value in sorted(
-                        self.platform_reward_totals.items()
-                    )
-                }
-            ),
+            "platform_profit_totals",
+            MappingProxyType(profits),
+        )
+        object.__setattr__(
+            self,
+            "platform_profit_breakdowns",
+            MappingProxyType(breakdowns),
+        )
+        object.__setattr__(
+            self,
+            "action_reward_totals",
+            MappingProxyType(rewards),
         )
         object.__setattr__(
             self,
@@ -247,11 +340,33 @@ class ExperimentRunSummary:
             "experiment_manifest_path": str(
                 self.experiment_manifest_path
             ),
-            "platform_reward_totals": dict(
-                self.platform_reward_totals
+            "profit_report_schema_version": (
+                PROFIT_REPORT_SCHEMA_VERSION
             ),
+            "platform_profit_totals": dict(
+                self.platform_profit_totals
+            ),
+            "platform_profit_breakdowns": {
+                platform_id: breakdown.to_dict()
+                for platform_id, breakdown
+                in self.platform_profit_breakdowns.items()
+            },
+            "action_reward_totals": dict(
+                self.action_reward_totals
+            ),
+            "platform_reward_totals": dict(
+                self.action_reward_totals
+            ),
+            "deprecated_aliases": {
+                "platform_reward_totals": "action_reward_totals"
+            },
             "process_audit": dict(self.process_audit),
         }
+
+    @property
+    def platform_reward_totals(self) -> Mapping[str, float]:
+        """Deprecated alias for action-attributable rewards."""
+        return self.action_reward_totals
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -259,7 +374,12 @@ class _ExecutionTotals:
     episode_count: int
     evaluation_episode_count: int
     global_step_count: int
-    platform_reward_totals: Mapping[str, float]
+    platform_profit_totals: Mapping[str, float]
+    platform_profit_breakdowns: Mapping[
+        str,
+        PlatformProfitBreakdown,
+    ]
+    action_reward_totals: Mapping[str, float]
     process_audit: Mapping[str, Any]
 
 
@@ -453,7 +573,11 @@ def execute_experiment(
         partition_fingerprint=runtime.partition_fingerprint,
         partition_manifest_path=partition_path,
         experiment_manifest_path=manifest_path,
-        platform_reward_totals=totals.platform_reward_totals,
+        platform_profit_totals=totals.platform_profit_totals,
+        platform_profit_breakdowns=(
+            totals.platform_profit_breakdowns
+        ),
+        action_reward_totals=totals.action_reward_totals,
         process_audit=totals.process_audit,
     )
     _write_json_atomic(
@@ -664,7 +788,6 @@ def _execute_flta(
                 config.paths.tensorboard_log_dir / artifact_stem
             ),
         )
-        last = result.last_training_episode
         return _ExecutionTotals(
             episode_count=result.training_episodes_run,
             evaluation_episode_count=(
@@ -673,11 +796,13 @@ def _execute_flta(
             global_step_count=(
                 trainer.global_training_steps - global_steps_before
             ),
-            platform_reward_totals=(
-                _zero_rewards(config)
-                if last is None
-                else last.platform_reward_totals
+            platform_profit_totals=(
+                result.platform_profit_totals
             ),
+            platform_profit_breakdowns=(
+                result.platform_profit_breakdowns
+            ),
+            action_reward_totals=result.action_reward_totals,
             process_audit=trainer.audit_snapshot.to_dict(),
         )
 
@@ -700,9 +825,7 @@ def _execute_flta(
                 "evaluation_completed",
                 episode_id=result.episode_id,
                 global_steps=result.global_step_count,
-                platform_rewards=dict(
-                    result.platform_reward_totals
-                ),
+                **result.profit_report_dict(),
             )
             progress.advance(
                 postfix={
@@ -716,7 +839,11 @@ def _execute_flta(
         episode_count=0,
         evaluation_episode_count=1,
         global_step_count=result.global_step_count,
-        platform_reward_totals=result.platform_reward_totals,
+        platform_profit_totals=result.platform_profit_totals,
+        platform_profit_breakdowns=(
+            result.platform_profit_breakdowns
+        ),
+        action_reward_totals=result.action_reward_totals,
         process_audit=trainer.audit_snapshot.to_dict(),
     )
 
@@ -739,7 +866,8 @@ def _execute_greedy(
         / f"{artifact_stem}.jsonl"
     )
     total_steps = 0
-    rewards = _zero_rewards(config)
+    action_rewards = _zero_rewards(config)
+    profit_breakdowns = _zero_profit_breakdowns(config)
     action_counts = {action.name: 0 for action in ParcelAction}
     outcome_counts = {
         outcome.value: 0 for outcome in DecisionOutcomeCode
@@ -771,7 +899,8 @@ def _execute_greedy(
                 )
                 (
                     steps,
-                    episode_rewards,
+                    episode_action_rewards,
+                    episode_profit_breakdowns,
                     episode_actions,
                     episode_outcomes,
                     episode_lifecycle,
@@ -789,12 +918,25 @@ def _execute_greedy(
                     outcome_counts[name] += count
                 for name, count in episode_lifecycle.items():
                     lifecycle_counts[name] += count
-                rewards = {
+                action_rewards = {
                     platform_id: fsum(
                         (
-                            rewards[platform_id],
-                            episode_rewards[platform_id],
+                            action_rewards[platform_id],
+                            episode_action_rewards[platform_id],
                         )
+                    )
+                    for platform_id in config.platform_ids
+                }
+                profit_breakdowns = {
+                    platform_id: add_platform_profit_breakdowns(
+                        profit_breakdowns[platform_id],
+                        episode_profit_breakdowns[platform_id],
+                    )
+                    for platform_id in config.platform_ids
+                }
+                episode_profit_totals = {
+                    platform_id: platform_profit_total(
+                        episode_profit_breakdowns[platform_id]
                     )
                     for platform_id in config.platform_ids
                 }
@@ -802,7 +944,17 @@ def _execute_greedy(
                     "episode_completed",
                     episode=episode_index + 1,
                     global_steps=steps,
-                    platform_rewards=dict(episode_rewards),
+                    **_profit_report_dict(
+                        platform_profit_totals=(
+                            episode_profit_totals
+                        ),
+                        platform_profit_breakdowns=(
+                            episode_profit_breakdowns
+                        ),
+                        action_reward_totals=(
+                            episode_action_rewards
+                        ),
+                    ),
                 )
                 progress.advance(
                     postfix={
@@ -810,6 +962,12 @@ def _execute_greedy(
                         "steps": steps,
                     }
                 )
+    profit_totals = {
+        platform_id: platform_profit_total(
+            profit_breakdowns[platform_id]
+        )
+        for platform_id in config.platform_ids
+    }
     return _ExecutionTotals(
         episode_count=(
             episode_count if mode is RunMode.TRAIN else 0
@@ -818,7 +976,9 @@ def _execute_greedy(
             1 if mode is RunMode.EVAL else 0
         ),
         global_step_count=total_steps,
-        platform_reward_totals=rewards,
+        platform_profit_totals=profit_totals,
+        platform_profit_breakdowns=profit_breakdowns,
+        action_reward_totals=action_rewards,
         process_audit={
             "episode_count": episode_count,
             "joint_step_count": total_steps,
@@ -839,6 +999,7 @@ def _run_greedy_episode(
 ) -> tuple[
     int,
     Mapping[str, float],
+    Mapping[str, PlatformProfitBreakdown],
     Mapping[str, int],
     Mapping[str, int],
     Mapping[str, int],
@@ -900,6 +1061,12 @@ def _run_greedy_episode(
         observations = joint_result.next_platform_observations
         step_count += 1
     metrics = runtime.environment.metrics
+    if frozenset(metrics.platform_profit_breakdowns) != frozenset(
+        config.platform_ids
+    ):
+        raise RuntimeError(
+            "greedy environment profit metrics omit a platform"
+        )
     lifecycle_counts = {
         "pickup_collected": metrics.pickup_collected_count,
         "pickup_unloaded": metrics.pickup_unloaded_count,
@@ -914,6 +1081,7 @@ def _run_greedy_episode(
     return (
         step_count,
         MappingProxyType(rewards),
+        metrics.platform_profit_breakdowns,
         MappingProxyType(action_counts),
         MappingProxyType(outcome_counts),
         MappingProxyType(lifecycle_counts),

@@ -4,6 +4,7 @@ import ast
 from dataclasses import replace
 import io
 import json
+from math import fsum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping
@@ -26,6 +27,7 @@ from env.Domain import (
     ParcelStatus,
     PlatformLedgerDelta,
     PlatformObservation,
+    PlatformProfitBreakdown,
     PlatformStepResult,
     PolicyDecisionContext,
     JointStepResult,
@@ -598,6 +600,8 @@ class _OneStepEnvironment:
         events: list[str],
         *,
         terminal_after_steps: int = 1,
+        terminal_reward_amount: float = -10.0,
+        serving_profit_by_platform: Mapping[str, float] | None = None,
         config_fingerprint: str = "0" * 64,
         compatible_config_fingerprints: frozenset[str] | None = None,
     ) -> None:
@@ -610,6 +614,17 @@ class _OneStepEnvironment:
         self.done = False
         self.step_calls = 0
         self._terminal_after_steps = terminal_after_steps
+        self._terminal_reward_amount = float(terminal_reward_amount)
+        self._serving_profit_by_platform = {
+            platform_id: float(
+                (serving_profit_by_platform or {}).get(platform_id, 0.0)
+            )
+            for platform_id in platform_ids
+        }
+        self._profit_breakdowns = {
+            platform_id: PlatformProfitBreakdown()
+            for platform_id in platform_ids
+        }
         self._config_fingerprint = config_fingerprint
         self._compatible_config_fingerprints = (
             compatible_config_fingerprints
@@ -626,6 +641,10 @@ class _OneStepEnvironment:
         self.clock_advance_count = 0
         self.world_revision = 0
         self.done = False
+        self._profit_breakdowns = {
+            platform_id: PlatformProfitBreakdown()
+            for platform_id in self._platform_ids
+        }
         frame = DecisionFrameRef(
             environment_id="trainer-env",
             episode_id=f"episode-{self._episode_counter}",
@@ -672,7 +691,12 @@ class _OneStepEnvironment:
             expired_pickup_count=0,
             local_assignment_count=0,
             cross_assignment_count=0,
-            ledger_totals_by_platform={},
+            ledger_totals_by_platform={
+                platform_id: fsum(breakdown.to_dict().values())
+                for platform_id, breakdown
+                in self._profit_breakdowns.items()
+            },
+            platform_profit_breakdowns=self._profit_breakdowns,
         )
 
     def quiescent_checkpoint_state(self) -> EnvironmentCheckpoint:
@@ -730,6 +754,39 @@ class _OneStepEnvironment:
                 vehicles=(),
                 station_queues=(),
             )
+            ledger_delta = PlatformLedgerDelta(
+                platform_id=platform_id,
+                serving_cross_utility_amount=(
+                    self._serving_profit_by_platform[platform_id]
+                ),
+                terminal_unserved_penalty_amount=(
+                    self._terminal_reward_amount
+                    if terminal
+                    else 0.0
+                ),
+            )
+            previous_breakdown = self._profit_breakdowns[platform_id]
+            delta_breakdown = PlatformProfitBreakdown(
+                serving_cross_utility_amount=(
+                    ledger_delta.serving_cross_utility_amount
+                ),
+                terminal_unserved_penalty_amount=(
+                    ledger_delta.terminal_unserved_penalty_amount
+                ),
+            )
+            self._profit_breakdowns[platform_id] = (
+                PlatformProfitBreakdown(
+                    **{
+                        name: fsum(
+                            (
+                                previous_breakdown.to_dict()[name],
+                                delta_breakdown.to_dict()[name],
+                            )
+                        )
+                        for name in previous_breakdown.to_dict()
+                    }
+                )
+            )
             platform_results[platform_id] = PlatformStepResult(
                 platform_id=platform_id,
                 next_observation=next_observation,
@@ -743,19 +800,18 @@ class _OneStepEnvironment:
                             if terminal
                             else DecisionOutcomeCode.WAIT_CONTINUES
                         ),
-                        reward_amount=(-10.0 if terminal else 0.0),
+                        reward_amount=(
+                            self._terminal_reward_amount
+                            if terminal
+                            else 0.0
+                        ),
                         done=terminal,
                     ),
                 ),
                 boundary_adjustments=(),
                 origin_assignment_receipts=(),
                 serving_assignment_receipts=(),
-                ledger_delta=PlatformLedgerDelta(
-                    platform_id=platform_id,
-                    terminal_unserved_penalty_amount=(
-                        -10.0 if terminal else 0.0
-                    ),
-                ),
+                ledger_delta=ledger_delta,
                 done=terminal,
             )
         self._observations = MappingProxyType(
@@ -777,6 +833,8 @@ class _OneStepEnvironment:
 def _trainer_stack(
     *,
     terminal_after_steps: int = 1,
+    terminal_reward_amount: float = -10.0,
+    serving_profit_by_platform: Mapping[str, float] | None = None,
     total_episodes: int = 1,
     checkpoint_interval_episodes: int = 50,
     evaluation_interval_episodes: int = 50,
@@ -874,6 +932,8 @@ def _trainer_stack(
         config.platform_ids,
         events,
         terminal_after_steps=terminal_after_steps,
+        terminal_reward_amount=terminal_reward_amount,
+        serving_profit_by_platform=serving_profit_by_platform,
         config_fingerprint=config.checkpoint_fingerprint(),
         compatible_config_fingerprints=(
             config.checkpoint_compatible_fingerprints()
@@ -900,6 +960,39 @@ def test_trainer_collects_all_actions_then_steps_once_and_enqueues_all() -> None
     assert environment.step_calls == 1
     assert result.clock_advance_count == 1
     assert result.global_step_count == 1
+    assert result.platform_profit_totals == {
+        "P1": pytest.approx(-10.0),
+        "P2": pytest.approx(-10.0),
+    }
+    assert result.action_reward_totals == {
+        "P1": pytest.approx(-10.0),
+        "P2": pytest.approx(-10.0),
+    }
+    assert result.platform_reward_totals == result.action_reward_totals
+    assert {
+        platform_id: breakdown.to_dict()
+        for platform_id, breakdown
+        in result.platform_profit_breakdowns.items()
+    } == {
+        "P1": {
+            "local_utility_amount": 0.0,
+            "origin_cross_utility_amount": 0.0,
+            "serving_cross_utility_amount": 0.0,
+            "dropoff_operational_utility_amount": 0.0,
+            "expiry_penalty_amount": 0.0,
+            "conflict_penalty_amount": 0.0,
+            "terminal_unserved_penalty_amount": -10.0,
+        },
+        "P2": {
+            "local_utility_amount": 0.0,
+            "origin_cross_utility_amount": 0.0,
+            "serving_cross_utility_amount": 0.0,
+            "dropoff_operational_utility_amount": 0.0,
+            "expiry_penalty_amount": 0.0,
+            "conflict_penalty_amount": 0.0,
+            "terminal_unserved_penalty_amount": -10.0,
+        },
+    }
     assert all(
         len(agent.remembered) == 1
         for agent in agents.values()
@@ -926,6 +1019,74 @@ def test_trainer_collects_all_actions_then_steps_once_and_enqueues_all() -> None
         and agent.parameter_revision == 1
         for agent in agents.values()
     )
+
+
+def test_serving_profit_changes_report_without_changing_origin_training() -> None:
+    control, _, control_agents, control_events = _trainer_stack(
+        terminal_reward_amount=0.0,
+    )
+    serving, _, serving_agents, serving_events = _trainer_stack(
+        terminal_reward_amount=0.0,
+        serving_profit_by_platform={"P2": 3.0},
+    )
+
+    control_result = control.run_episode(
+        seed=7,
+        explore=False,
+        learning=True,
+    )
+    serving_result = serving.run_episode(
+        seed=7,
+        explore=False,
+        learning=True,
+    )
+
+    assert control_result.platform_profit_totals == {
+        "P1": 0.0,
+        "P2": 0.0,
+    }
+    assert serving_result.platform_profit_totals == {
+        "P1": 0.0,
+        "P2": 3.0,
+    }
+    assert (
+        serving_result.platform_profit_breakdowns[
+            "P2"
+        ].serving_cross_utility_amount
+        == 3.0
+    )
+    assert (
+        serving_result.action_reward_totals
+        == control_result.action_reward_totals
+        == {"P1": 0.0, "P2": 0.0}
+    )
+    assert serving_result.platform_reward_totals == (
+        serving_result.action_reward_totals
+    )
+    assert {
+        platform_id: agent.remembered
+        for platform_id, agent in serving_agents.items()
+    } == {
+        platform_id: agent.remembered
+        for platform_id, agent in control_agents.items()
+    }
+    assert {
+        platform_id: agent.selected_inputs
+        for platform_id, agent in serving_agents.items()
+    } == {
+        platform_id: agent.selected_inputs
+        for platform_id, agent in control_agents.items()
+    }
+    assert serving_events == control_events
+    assert serving.global_training_steps == control.global_training_steps
+    assert serving.audit_snapshot == control.audit_snapshot
+    assert {
+        platform_id: agent.parameter_revision
+        for platform_id, agent in serving_agents.items()
+    } == {
+        platform_id: agent.parameter_revision
+        for platform_id, agent in control_agents.items()
+    }
 
 
 def test_trainer_exposes_bounded_action_clock_and_outcome_audit() -> None:
@@ -1568,7 +1729,7 @@ def test_manifest_has_complete_deterministic_seed_audit(
 
     assert first == second
     resolved_config_fingerprint = trainer._config.snapshot_fingerprint()
-    assert first["schema_version"] == 2
+    assert first["schema_version"] == 3
     assert first["config_fingerprint"] == resolved_config_fingerprint
     assert (
         first["resolved_config_fingerprint"]
@@ -1577,10 +1738,11 @@ def test_manifest_has_complete_deterministic_seed_audit(
     assert first["behavior_versions"] == {
         "auction_mechanism": "paper-reverse-vickrey-v1",
         "reward_schema": 1,
+        "profit_report_schema": 1,
         "authorized_fl_feature_schema": 1,
         "ddqn_checkpoint_schema": 1,
-        "experiment_manifest_schema": 2,
-        "trainer_manifest_schema": 2,
+        "experiment_manifest_schema": 3,
+        "trainer_manifest_schema": 3,
     }
     assert first["source_control"] == provenance
     assert len(first["manifest_fingerprint"]) == 64
@@ -1757,13 +1919,52 @@ def test_training_schedule_reuses_bar_for_eval_and_checkpoint(
     assert run.training_episodes_run == 2
     assert run.evaluation_episodes_run == 2
     assert len(run.checkpoint_paths) == 2
-    events = tuple(
-        json.loads(line)["event"]
+    records = tuple(
+        json.loads(line)
         for line in log_path.read_text(encoding="utf-8").splitlines()
     )
+    events = tuple(record["event"] for record in records)
     assert events.count("episode_completed") == 2
     assert events.count("evaluation_completed") == 2
     assert events.count("checkpoint_saved") == 2
+    assert run.platform_profit_totals == {
+        "P1": pytest.approx(-20.0),
+        "P2": pytest.approx(-20.0),
+    }
+    assert run.action_reward_totals == run.platform_profit_totals
+    assert run.platform_reward_totals == run.action_reward_totals
+    completed = next(
+        record
+        for record in reversed(records)
+        if record["event"] == "training_completed"
+    )
+    assert completed["platform_profit_totals"] == {
+        "P1": -20.0,
+        "P2": -20.0,
+    }
+    assert completed["action_reward_totals"] == {
+        "P1": -20.0,
+        "P2": -20.0,
+    }
+    assert completed["platform_reward_totals"] == (
+        completed["action_reward_totals"]
+    )
+    assert completed["deprecated_aliases"] == {
+        "platform_reward_totals": "action_reward_totals"
+    }
+    manifest = json.loads(
+        run.manifest_path.read_text(encoding="utf-8")
+    )
+    assert manifest["schema_version"] == 3
+    assert manifest["execution"]["platform_profit_totals"] == (
+        completed["platform_profit_totals"]
+    )
+    assert manifest["execution"]["platform_profit_breakdowns"] == (
+        completed["platform_profit_breakdowns"]
+    )
+    assert manifest["execution"]["action_reward_totals"] == (
+        completed["action_reward_totals"]
+    )
 
 
 def test_only_progress_utils_imports_tqdm_and_components_do_not_print() -> None:
@@ -1967,7 +2168,16 @@ def test_tensorboard_logger_is_lazy_when_disabled(
         logger.log_training_episode(
             episode=1,
             global_steps=3,
-            platform_rewards={"P1": 1.0, "P2": 2.0},
+            platform_profit_totals={"P1": 1.0, "P2": 2.0},
+            platform_profit_breakdowns={
+                "P1": PlatformProfitBreakdown(
+                    local_utility_amount=1.0
+                ),
+                "P2": PlatformProfitBreakdown(
+                    serving_cross_utility_amount=2.0
+                ),
+            },
+            action_reward_totals={"P1": 0.5, "P2": 1.5},
             federated_model_version=4,
         )
 
@@ -2002,12 +2212,30 @@ def test_tensorboard_logger_writes_stable_episode_tags(
         logger.log_training_episode(
             episode=2,
             global_steps=11,
-            platform_rewards={"P2": -1.0, "P1": 3.5},
+            platform_profit_totals={"P2": -1.0, "P1": 3.5},
+            platform_profit_breakdowns={
+                "P1": PlatformProfitBreakdown(
+                    local_utility_amount=3.5
+                ),
+                "P2": PlatformProfitBreakdown(
+                    expiry_penalty_amount=-1.0
+                ),
+            },
+            action_reward_totals={"P2": -2.0, "P1": 3.0},
             federated_model_version=5,
         )
         logger.log_evaluation_episode(
             after_episode=2,
-            platform_rewards={"P2": 2.0, "P1": 4.0},
+            platform_profit_totals={"P2": 2.0, "P1": 4.0},
+            platform_profit_breakdowns={
+                "P1": PlatformProfitBreakdown(
+                    local_utility_amount=4.0
+                ),
+                "P2": PlatformProfitBreakdown(
+                    serving_cross_utility_amount=2.0
+                ),
+            },
+            action_reward_totals={"P2": 0.0, "P1": 4.0},
         )
 
     assert factory_calls == [
@@ -2017,16 +2245,42 @@ def test_tensorboard_logger_writes_stable_episode_tags(
             "purge_step": 2,
         }
     ]
-    assert writer.scalars == [
-        ("train/reward_total", 2.5, 2),
-        ("train/reward/P1", 3.5, 2),
-        ("train/reward/P2", -1.0, 2),
-        ("train/global_steps", 11.0, 2),
-        ("train/federated_model_version", 5.0, 2),
-        ("eval/reward_total", 6.0, 2),
-        ("eval/reward/P1", 4.0, 2),
-        ("eval/reward/P2", 2.0, 2),
-    ]
+    scalars = {
+        (tag, step): value
+        for tag, value, step in writer.scalars
+    }
+    assert scalars[("train/platform_profit_total", 2)] == 2.5
+    assert scalars[("train/platform_profit/P1", 2)] == 3.5
+    assert scalars[("train/platform_profit/P2", 2)] == -1.0
+    assert scalars[
+        (
+            "train/platform_profit_breakdown/"
+            "local_utility_amount/P1",
+            2,
+        )
+    ] == 3.5
+    assert scalars[
+        (
+            "train/platform_profit_breakdown/"
+            "expiry_penalty_amount/P2",
+            2,
+        )
+    ] == -1.0
+    assert scalars[("train/action_reward_total", 2)] == 1.0
+    assert scalars[("train/action_reward/P1", 2)] == 3.0
+    assert scalars[("train/action_reward/P2", 2)] == -2.0
+    assert scalars[("train/global_steps", 2)] == 11.0
+    assert scalars[("train/federated_model_version", 2)] == 5.0
+    assert scalars[("eval/platform_profit_total", 2)] == 6.0
+    assert scalars[
+        (
+            "eval/platform_profit_breakdown/"
+            "serving_cross_utility_amount/P2",
+            2,
+        )
+    ] == 2.0
+    assert scalars[("eval/action_reward_total", 2)] == 4.0
+    assert not any("/reward" in tag for tag, _, _ in writer.scalars)
     assert writer.flush_count == 1
     assert writer.closed is True
 
@@ -2056,16 +2310,24 @@ def test_trainer_writes_real_tensorboard_event_file(
     assert len(event_files) == 1
     accumulator = EventAccumulator(str(log_dir))
     accumulator.Reload()
-    assert set(accumulator.Tags()["scalars"]) == {
-        "eval/reward/P1",
-        "eval/reward/P2",
-        "eval/reward_total",
+    scalar_tags = set(accumulator.Tags()["scalars"])
+    assert {
+        "eval/action_reward/P1",
+        "eval/action_reward/P2",
+        "eval/action_reward_total",
+        "eval/platform_profit/P1",
+        "eval/platform_profit/P2",
+        "eval/platform_profit_total",
         "train/federated_model_version",
         "train/global_steps",
-        "train/reward/P1",
-        "train/reward/P2",
-        "train/reward_total",
-    }
+        "train/action_reward/P1",
+        "train/action_reward/P2",
+        "train/action_reward_total",
+        "train/platform_profit/P1",
+        "train/platform_profit/P2",
+        "train/platform_profit_total",
+    }.issubset(scalar_tags)
+    assert not any("/reward" in tag for tag in scalar_tags)
 
 
 def test_tensorboard_resume_purges_metrics_after_checkpoint(
@@ -2108,5 +2370,5 @@ def test_tensorboard_resume_purges_metrics_after_checkpoint(
 
     accumulator = EventAccumulator(str(log_dir))
     accumulator.Reload()
-    reward_points = accumulator.Scalars("train/reward_total")
+    reward_points = accumulator.Scalars("train/action_reward_total")
     assert [point.step for point in reward_points] == [1, 2]

@@ -21,6 +21,7 @@ from typing import Any, Mapping, TextIO
 import torch
 
 from artifact_schema import (
+    PROFIT_REPORT_SCHEMA_VERSION,
     TRAINER_MANIFEST_SCHEMA_VERSION,
     behavior_versions,
     source_control_provenance,
@@ -35,6 +36,7 @@ from env.Domain import (
     OwnReleaseHistorySnapshot,
     ParcelAction,
     PlatformActionBatch,
+    PlatformProfitBreakdown,
     PlatformObservation,
 )
 from env.Environment import Environment, EnvironmentCheckpoint
@@ -61,8 +63,11 @@ from training.utils.ProgressUtils import (
     TerminalProgress,
 )
 from utility import (
+    add_platform_profit_breakdowns,
     normalize_decision_reward,
     normalize_elapsed_delay,
+    platform_profit_breakdown,
+    platform_profit_total,
     release_policy_change,
 )
 
@@ -71,6 +76,9 @@ _RELEASE_HISTORY_SCHEMA_VERSION = 1
 _RELEASE_HISTORY_BASE_FEATURE_COUNT = 8
 _TRAINER_CHECKPOINT_SCHEMA_VERSION = 1
 _ABSORBING_ACTION_MASK = (False, False, False)
+_DEPRECATED_PROFIT_ALIASES = MappingProxyType(
+    {"platform_reward_totals": "action_reward_totals"}
+)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -729,6 +737,72 @@ class FederationRoundResult:
             )
 
 
+def _freeze_finite_totals(
+    name: str,
+    values: Mapping[str, float],
+) -> Mapping[str, float]:
+    totals = {
+        platform_id: float(value)
+        for platform_id, value in sorted(values.items())
+    }
+    if any(
+        not isinstance(platform_id, str)
+        or not platform_id
+        or not isfinite(value)
+        for platform_id, value in totals.items()
+    ):
+        raise ValueError(f"{name} must contain finite platform totals")
+    return MappingProxyType(totals)
+
+
+def _freeze_profit_breakdowns(
+    values: Mapping[str, PlatformProfitBreakdown],
+) -> Mapping[str, PlatformProfitBreakdown]:
+    breakdowns = dict(sorted(values.items()))
+    if any(
+        not isinstance(platform_id, str)
+        or not platform_id
+        or type(breakdown) is not PlatformProfitBreakdown
+        for platform_id, breakdown in breakdowns.items()
+    ):
+        raise ValueError(
+            "platform_profit_breakdowns must contain typed breakdowns"
+        )
+    return MappingProxyType(breakdowns)
+
+
+def _zero_profit_breakdowns(
+    platform_ids: tuple[str, ...],
+) -> dict[str, PlatformProfitBreakdown]:
+    return {
+        platform_id: PlatformProfitBreakdown()
+        for platform_id in platform_ids
+    }
+
+
+def _profit_report_payload(
+    *,
+    platform_profit_totals: Mapping[str, float],
+    platform_profit_breakdowns: Mapping[
+        str,
+        PlatformProfitBreakdown,
+    ],
+    action_reward_totals: Mapping[str, float],
+) -> dict[str, Any]:
+    return {
+        "profit_report_schema_version": PROFIT_REPORT_SCHEMA_VERSION,
+        "platform_profit_totals": dict(platform_profit_totals),
+        "platform_profit_breakdowns": {
+            platform_id: breakdown.to_dict()
+            for platform_id, breakdown
+            in platform_profit_breakdowns.items()
+        },
+        "action_reward_totals": dict(action_reward_totals),
+        "platform_reward_totals": dict(action_reward_totals),
+        "deprecated_aliases": dict(_DEPRECATED_PROFIT_ALIASES),
+    }
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class EpisodeTrainingResult:
     """Summary of one complete environment episode."""
@@ -737,7 +811,12 @@ class EpisodeTrainingResult:
     learning: bool
     global_step_count: int
     clock_advance_count: int
-    platform_reward_totals: Mapping[str, float]
+    platform_profit_totals: Mapping[str, float]
+    platform_profit_breakdowns: Mapping[
+        str,
+        PlatformProfitBreakdown,
+    ]
+    action_reward_totals: Mapping[str, float]
     final_federated_round_id: int
     final_federated_model_version: int
     federation_result: FederationRoundResult | None
@@ -762,17 +841,63 @@ class EpisodeTrainingResult:
             "final_federated_model_version",
             self.final_federated_model_version,
         )
-        rewards = {
-            platform_id: float(value)
-            for platform_id, value
-            in sorted(self.platform_reward_totals.items())
-        }
-        if any(not isfinite(value) for value in rewards.values()):
-            raise ValueError("episode reward totals must be finite")
+        profits = _freeze_finite_totals(
+            "platform_profit_totals",
+            self.platform_profit_totals,
+        )
+        breakdowns = _freeze_profit_breakdowns(
+            self.platform_profit_breakdowns
+        )
+        rewards = _freeze_finite_totals(
+            "action_reward_totals",
+            self.action_reward_totals,
+        )
+        if not (
+            profits.keys()
+            == breakdowns.keys()
+            == rewards.keys()
+        ):
+            raise ValueError(
+                "episode profit and reward participant sets differ"
+            )
+        for platform_id, total in profits.items():
+            if not isclose(
+                total,
+                platform_profit_total(breakdowns[platform_id]),
+                rel_tol=1e-12,
+                abs_tol=1e-9,
+            ):
+                raise ValueError(
+                    "episode platform profit total differs from breakdown"
+                )
         object.__setattr__(
             self,
-            "platform_reward_totals",
-            MappingProxyType(rewards),
+            "platform_profit_totals",
+            profits,
+        )
+        object.__setattr__(
+            self,
+            "platform_profit_breakdowns",
+            breakdowns,
+        )
+        object.__setattr__(
+            self,
+            "action_reward_totals",
+            rewards,
+        )
+
+    @property
+    def platform_reward_totals(self) -> Mapping[str, float]:
+        """Deprecated alias for action-attributable rewards."""
+        return self.action_reward_totals
+
+    def profit_report_dict(self) -> dict[str, Any]:
+        return _profit_report_payload(
+            platform_profit_totals=self.platform_profit_totals,
+            platform_profit_breakdowns=(
+                self.platform_profit_breakdowns
+            ),
+            action_reward_totals=self.action_reward_totals,
         )
 
 
@@ -783,6 +908,12 @@ class TrainingRunResult:
     training_episodes_run: int
     evaluation_episodes_run: int
     completed_training_episodes: int
+    platform_profit_totals: Mapping[str, float]
+    platform_profit_breakdowns: Mapping[
+        str,
+        PlatformProfitBreakdown,
+    ]
+    action_reward_totals: Mapping[str, float]
     last_training_episode: EpisodeTrainingResult | None
     last_evaluation_episode: EpisodeTrainingResult | None
     checkpoint_paths: tuple[Path, ...]
@@ -815,6 +946,42 @@ class TrainingRunResult:
             raise ValueError(
                 "last evaluation episode is a learning episode"
             )
+        profits = _freeze_finite_totals(
+            "platform_profit_totals",
+            self.platform_profit_totals,
+        )
+        breakdowns = _freeze_profit_breakdowns(
+            self.platform_profit_breakdowns
+        )
+        rewards = _freeze_finite_totals(
+            "action_reward_totals",
+            self.action_reward_totals,
+        )
+        if not (
+            profits.keys()
+            == breakdowns.keys()
+            == rewards.keys()
+        ):
+            raise ValueError(
+                "run profit and reward participant sets differ"
+            )
+        for platform_id, total in profits.items():
+            if not isclose(
+                total,
+                platform_profit_total(breakdowns[platform_id]),
+                rel_tol=1e-12,
+                abs_tol=1e-9,
+            ):
+                raise ValueError(
+                    "run platform profit total differs from breakdown"
+                )
+        object.__setattr__(self, "platform_profit_totals", profits)
+        object.__setattr__(
+            self,
+            "platform_profit_breakdowns",
+            breakdowns,
+        )
+        object.__setattr__(self, "action_reward_totals", rewards)
         object.__setattr__(
             self,
             "checkpoint_paths",
@@ -824,6 +991,20 @@ class TrainingRunResult:
             self,
             "manifest_path",
             Path(self.manifest_path),
+        )
+
+    @property
+    def platform_reward_totals(self) -> Mapping[str, float]:
+        """Deprecated alias for action-attributable rewards."""
+        return self.action_reward_totals
+
+    def profit_report_dict(self) -> dict[str, Any]:
+        return _profit_report_payload(
+            platform_profit_totals=self.platform_profit_totals,
+            platform_profit_breakdowns=(
+                self.platform_profit_breakdowns
+            ),
+            action_reward_totals=self.action_reward_totals,
         )
 
 
@@ -938,7 +1119,8 @@ class MultiPlatformTrainer:
         "_config",
         "_cross_samples",
         "_environment",
-        "_episode_reward_totals",
+        "_episode_action_reward_totals",
+        "_episode_profit_breakdowns",
         "_episode_start_clock_advances",
         "_episode_step_count",
         "_federated_clients",
@@ -1055,9 +1237,12 @@ class MultiPlatformTrainer:
         ] | None = None
         self._episode_step_count = 0
         self._episode_start_clock_advances = 0
-        self._episode_reward_totals = {
+        self._episode_action_reward_totals = {
             platform_id: 0.0 for platform_id in platform_ids
         }
+        self._episode_profit_breakdowns = _zero_profit_breakdowns(
+            platform_ids
+        )
 
     @property
     def completed_training_episodes(self) -> int:
@@ -1150,6 +1335,13 @@ class MultiPlatformTrainer:
         last_training: EpisodeTrainingResult | None = None
         last_evaluation: EpisodeTrainingResult | None = None
         checkpoint_paths: list[Path] = []
+        run_profit_breakdowns = _zero_profit_breakdowns(
+            self._platform_ids
+        )
+        run_action_reward_totals = {
+            platform_id: 0.0
+            for platform_id in self._platform_ids
+        }
 
         with JsonlEventLogger(log_target) as event_log:
             with (
@@ -1199,6 +1391,29 @@ class MultiPlatformTrainer:
                             learning=True,
                         )
                         training_episodes_run += 1
+                        for platform_id in self._platform_ids:
+                            run_profit_breakdowns[platform_id] = (
+                                add_platform_profit_breakdowns(
+                                    run_profit_breakdowns[platform_id],
+                                    last_training
+                                    .platform_profit_breakdowns[
+                                        platform_id
+                                    ],
+                                )
+                            )
+                            run_action_reward_totals[platform_id] = (
+                                fsum(
+                                    (
+                                        run_action_reward_totals[
+                                            platform_id
+                                        ],
+                                        last_training
+                                        .action_reward_totals[
+                                            platform_id
+                                        ],
+                                    )
+                                )
+                            )
                         event_log.emit(
                             "episode_completed",
                             episode=(
@@ -1208,9 +1423,7 @@ class MultiPlatformTrainer:
                             global_steps=(
                                 last_training.global_step_count
                             ),
-                            platform_rewards=dict(
-                                last_training.platform_reward_totals
-                            ),
+                            **last_training.profit_report_dict(),
                             federated_round_id=(
                                 last_training.final_federated_round_id
                             ),
@@ -1224,9 +1437,16 @@ class MultiPlatformTrainer:
                                 self._completed_training_episodes
                             ),
                             global_steps=self._global_training_steps,
-                            platform_rewards=(
+                            platform_profit_totals=(
                                 last_training
-                                .platform_reward_totals
+                                .platform_profit_totals
+                            ),
+                            platform_profit_breakdowns=(
+                                last_training
+                                .platform_profit_breakdowns
+                            ),
+                            action_reward_totals=(
+                                last_training.action_reward_totals
                             ),
                             federated_model_version=(
                                 last_training
@@ -1261,19 +1481,23 @@ class MultiPlatformTrainer:
                                 episode_id=(
                                     last_evaluation.episode_id
                                 ),
-                                platform_rewards=dict(
-                                    last_evaluation
-                                    .platform_reward_totals
-                                ),
+                                **last_evaluation.profit_report_dict(),
                             )
                             tensorboard.log_evaluation_episode(
                                 after_episode=(
                                     self
                                     ._completed_training_episodes
                                 ),
-                                platform_rewards=(
+                                platform_profit_totals=(
                                     last_evaluation
-                                    .platform_reward_totals
+                                    .platform_profit_totals
+                                ),
+                                platform_profit_breakdowns=(
+                                    last_evaluation
+                                    .platform_profit_breakdowns
+                                ),
+                                action_reward_totals=(
+                                    last_evaluation.action_reward_totals
                                 ),
                             )
 
@@ -1308,10 +1532,10 @@ class MultiPlatformTrainer:
                                     last_training
                                     .final_federated_model_version
                                 ),
-                                "reward": round(
+                                "action_reward": round(
                                     fsum(
                                         last_training
-                                        .platform_reward_totals.values()
+                                        .action_reward_totals.values()
                                     ),
                                     4,
                                 ),
@@ -1326,20 +1550,44 @@ class MultiPlatformTrainer:
                         error_type=type(error).__name__,
                     )
                     raise
-                self.write_manifest(manifest_target)
+                run_profit_totals = {
+                    platform_id: platform_profit_total(
+                        run_profit_breakdowns[platform_id]
+                    )
+                    for platform_id in self._platform_ids
+                }
+                run_profit_report = _profit_report_payload(
+                    platform_profit_totals=run_profit_totals,
+                    platform_profit_breakdowns=run_profit_breakdowns,
+                    action_reward_totals=run_action_reward_totals,
+                )
+                self.write_manifest(
+                    manifest_target,
+                    profit_report=run_profit_report,
+                )
                 event_log.emit(
                     "training_completed",
                     completed_episodes=(
                         self._completed_training_episodes
                     ),
                     manifest_path=str(manifest_target),
+                    **run_profit_report,
                 )
+        run_profit_totals = {
+            platform_id: platform_profit_total(
+                run_profit_breakdowns[platform_id]
+            )
+            for platform_id in self._platform_ids
+        }
         return TrainingRunResult(
             training_episodes_run=training_episodes_run,
             evaluation_episodes_run=evaluation_episodes_run,
             completed_training_episodes=(
                 self._completed_training_episodes
             ),
+            platform_profit_totals=run_profit_totals,
+            platform_profit_breakdowns=run_profit_breakdowns,
+            action_reward_totals=run_action_reward_totals,
             last_training_episode=last_training,
             last_evaluation_episode=last_evaluation,
             checkpoint_paths=tuple(checkpoint_paths),
@@ -1382,10 +1630,13 @@ class MultiPlatformTrainer:
         self._episode_start_clock_advances = (
             self._environment.clock_advance_count
         )
-        self._episode_reward_totals = {
+        self._episode_action_reward_totals = {
             platform_id: 0.0
             for platform_id in self._platform_ids
         }
+        self._episode_profit_breakdowns = _zero_profit_breakdowns(
+            self._platform_ids
+        )
         return observations
 
     def step(self) -> TrainingStepResult:
@@ -1540,9 +1791,9 @@ class MultiPlatformTrainer:
             self._global_training_steps += 1
 
         for platform_id in self._platform_ids:
-            self._episode_reward_totals[platform_id] = fsum(
+            self._episode_action_reward_totals[platform_id] = fsum(
                 (
-                    self._episode_reward_totals[platform_id],
+                    self._episode_action_reward_totals[platform_id],
                     *(
                         outcome.reward_amount
                         for outcome in joint_result.platform_results[
@@ -1556,6 +1807,16 @@ class MultiPlatformTrainer:
                             platform_id
                         ].boundary_adjustments
                     ),
+                )
+            )
+            ledger_delta = joint_result.platform_results[
+                platform_id
+            ].ledger_delta
+            step_breakdown = platform_profit_breakdown(ledger_delta)
+            self._episode_profit_breakdowns[platform_id] = (
+                add_platform_profit_breakdowns(
+                    self._episode_profit_breakdowns[platform_id],
+                    step_breakdown,
                 )
             )
         self._episode_step_count += 1
@@ -1638,6 +1899,12 @@ class MultiPlatformTrainer:
                 == 0
             ):
                 federation_result = self.run_federation_round()
+        platform_profit_totals = {
+            platform_id: platform_profit_total(
+                self._episode_profit_breakdowns[platform_id]
+            )
+            for platform_id in self._platform_ids
+        }
         result = EpisodeTrainingResult(
             episode_id=episode_id,
             learning=learning,
@@ -1646,7 +1913,13 @@ class MultiPlatformTrainer:
                 self._environment.clock_advance_count
                 - self._episode_start_clock_advances
             ),
-            platform_reward_totals=self._episode_reward_totals,
+            platform_profit_totals=platform_profit_totals,
+            platform_profit_breakdowns=(
+                self._episode_profit_breakdowns
+            ),
+            action_reward_totals=(
+                self._episode_action_reward_totals
+            ),
             final_federated_round_id=(
                 (
                     self._federated_server.current_round_id
@@ -1668,6 +1941,29 @@ class MultiPlatformTrainer:
             federation_result=federation_result,
         )
         metrics = self._environment.metrics
+        if frozenset(metrics.ledger_totals_by_platform) != frozenset(
+            self._platform_ids
+        ):
+            raise RuntimeError(
+                "environment profit metrics omit a platform"
+            )
+        for platform_id in self._platform_ids:
+            metric_breakdown = metrics.platform_profit_breakdowns[
+                platform_id
+            ]
+            if (
+                metric_breakdown
+                != result.platform_profit_breakdowns[platform_id]
+                or not isclose(
+                    metrics.ledger_totals_by_platform[platform_id],
+                    result.platform_profit_totals[platform_id],
+                    rel_tol=1e-12,
+                    abs_tol=1e-9,
+                )
+            ):
+                raise RuntimeError(
+                    "trainer profit report differs from environment ledger"
+                )
         self._audit_episode_count += 1
         for name, value in (
             ("pickup_collected", metrics.pickup_collected_count),
@@ -1796,7 +2092,11 @@ class MultiPlatformTrainer:
             model_version=broadcast.model_version,
         )
 
-    def manifest(self) -> Mapping[str, Any]:
+    def manifest(
+        self,
+        *,
+        profit_report: Mapping[str, Any] | None = None,
+    ) -> Mapping[str, Any]:
         """Return JSON-safe configuration, seed, and model audit metadata."""
 
         seed_audit = {
@@ -1837,6 +2137,14 @@ class MultiPlatformTrainer:
             ),
             "process_audit": self.audit_snapshot.to_dict(),
         }
+        if profit_report is not None:
+            payload["execution"] = json.loads(
+                json.dumps(
+                    dict(profit_report),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+            )
         serialized = json.dumps(
             payload,
             ensure_ascii=False,
@@ -1848,13 +2156,18 @@ class MultiPlatformTrainer:
         ).hexdigest()
         return MappingProxyType(payload)
 
-    def write_manifest(self, path: Path) -> Path:
+    def write_manifest(
+        self,
+        path: Path,
+        *,
+        profit_report: Mapping[str, Any] | None = None,
+    ) -> Path:
         """Atomically write the current reproducibility manifest."""
 
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         serialized = json.dumps(
-            dict(self.manifest()),
+            dict(self.manifest(profit_report=profit_report)),
             ensure_ascii=False,
             sort_keys=True,
             indent=2,

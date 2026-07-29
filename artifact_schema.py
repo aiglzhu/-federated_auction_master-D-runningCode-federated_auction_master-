@@ -8,10 +8,11 @@ import subprocess
 
 AUCTION_MECHANISM_VERSION = "paper-reverse-vickrey-v1"
 REWARD_SCHEMA_VERSION = 1
+PROFIT_REPORT_SCHEMA_VERSION = 1
 AUTHORIZED_FL_FEATURE_SCHEMA_VERSION = 1
 DDQN_CHECKPOINT_SCHEMA_VERSION = 1
-EXPERIMENT_MANIFEST_SCHEMA_VERSION = 2
-TRAINER_MANIFEST_SCHEMA_VERSION = 2
+EXPERIMENT_MANIFEST_SCHEMA_VERSION = 3
+TRAINER_MANIFEST_SCHEMA_VERSION = 3
 
 _PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -22,6 +23,7 @@ def behavior_versions() -> dict[str, str | int]:
     return {
         "auction_mechanism": AUCTION_MECHANISM_VERSION,
         "reward_schema": REWARD_SCHEMA_VERSION,
+        "profit_report_schema": PROFIT_REPORT_SCHEMA_VERSION,
         "authorized_fl_feature_schema": (
             AUTHORIZED_FL_FEATURE_SCHEMA_VERSION
         ),

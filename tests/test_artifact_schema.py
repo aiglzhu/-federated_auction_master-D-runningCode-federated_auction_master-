@@ -9,10 +9,11 @@ import subprocess
 _EXPECTED_BEHAVIOR_VERSIONS = {
     "auction_mechanism": "paper-reverse-vickrey-v1",
     "reward_schema": 1,
+    "profit_report_schema": 1,
     "authorized_fl_feature_schema": 1,
     "ddqn_checkpoint_schema": 1,
-    "experiment_manifest_schema": 2,
-    "trainer_manifest_schema": 2,
+    "experiment_manifest_schema": 3,
+    "trainer_manifest_schema": 3,
 }
 
 

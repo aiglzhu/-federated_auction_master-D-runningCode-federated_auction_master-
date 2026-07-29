@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime
 import json
+from math import fsum
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -234,7 +235,7 @@ def test_greedy_eval_writes_config_partition_seed_and_model_manifest(
     resolved_config_fingerprint = (
         tiny_file_backed_config.snapshot_fingerprint()
     )
-    assert payload["schema_version"] == 2
+    assert payload["schema_version"] == 3
     assert payload["method"] == "greedy"
     assert payload["mode"] == "eval"
     assert payload["config_fingerprint"] == (
@@ -249,10 +250,11 @@ def test_greedy_eval_writes_config_partition_seed_and_model_manifest(
     assert payload["behavior_versions"] == {
         "auction_mechanism": "paper-reverse-vickrey-v1",
         "reward_schema": 1,
+        "profit_report_schema": 1,
         "authorized_fl_feature_schema": 1,
         "ddqn_checkpoint_schema": 1,
-        "experiment_manifest_schema": 2,
-        "trainer_manifest_schema": 2,
+        "experiment_manifest_schema": 3,
+        "trainer_manifest_schema": 3,
     }
     assert set(payload["source_control"]) == {"commit", "dirty"}
     commit = payload["source_control"]["commit"]
@@ -278,13 +280,34 @@ def test_greedy_eval_writes_config_partition_seed_and_model_manifest(
         "federated_round_id": 0,
         "federated_model_version": 0,
     }
+    assert payload["execution"] == summary.to_dict()
+    assert summary.platform_reward_totals == (
+        summary.action_reward_totals
+    )
+    for platform_id, total in summary.platform_profit_totals.items():
+        assert total == pytest.approx(
+            fsum(
+                summary.platform_profit_breakdowns[
+                    platform_id
+                ].to_dict().values()
+            )
+        )
 
 
 def test_flta_train_uses_private_ddqn_per_platform_and_supports_eval(
     tiny_file_backed_config: ExperimentConfig,
 ) -> None:
+    config = replace(
+        tiny_file_backed_config,
+        training=replace(
+            tiny_file_backed_config.training,
+            total_episodes=2,
+            checkpoint_interval_episodes=2,
+            evaluation_interval_episodes=2,
+        ),
+    )
     runtime = build_experiment_runtime(
-        config=tiny_file_backed_config,
+        config=config,
         method=ExperimentMethod.FLTA,
     )
 
@@ -307,7 +330,7 @@ def test_flta_train_uses_private_ddqn_per_platform_and_supports_eval(
         mode=RunMode.EVAL,
     )
 
-    assert train_summary.episode_count == 1
+    assert train_summary.episode_count == 2
     assert train_summary.evaluation_episode_count == 1
     assert eval_summary.evaluation_episode_count == 1
     assert all(
@@ -321,6 +344,22 @@ def test_flta_train_uses_private_ddqn_per_platform_and_supports_eval(
     )
     assert payload["model"]["decision_model"] == "private_ddqn"
     assert payload["model"]["private_model_count"] == 2
+    trainer_manifest = json.loads(
+        (
+            config.paths.manifest_dir
+            / "flta-train-trainer.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert train_summary.platform_profit_totals == (
+        trainer_manifest["execution"]["platform_profit_totals"]
+    )
+    assert train_summary.action_reward_totals == (
+        trainer_manifest["execution"]["action_reward_totals"]
+    )
+    assert train_summary.platform_reward_totals == (
+        train_summary.action_reward_totals
+    )
+    assert payload["execution"] == train_summary.to_dict()
 
 
 def test_new_entry_has_no_legacy_json_configuration_dependency() -> None:

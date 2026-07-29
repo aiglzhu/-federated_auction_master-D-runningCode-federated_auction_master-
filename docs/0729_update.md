@@ -357,7 +357,7 @@ $PYTHON_BIN -m pytest \
 
 | Commit ID | 建议消息 | 内容 | 状态 |
 |---|---|---|---|
-| CP-101 | `feat: report complete platform profit breakdown` | result/summary/JSONL/TensorBoard | `PLANNED` |
+| CP-101 | `feat: report complete platform profit breakdown` | result/summary/JSONL/TensorBoard | `IN_PROGRESS` |
 | CP-102 | `docs: distinguish platform profit from action reward` | README 与契约说明 | `PLANNED` |
 
 ### 5.5 退出条件
@@ -1149,7 +1149,7 @@ Commit：`CP-804 perf: batch replay collation and ddqn updates`
 
 | 修改 ID | 计划修改 | 主要文件 | 计划测试 | 计划提交 | 状态 | 实际 SHA/备注 |
 |---|---|---|---|---|---|---|
-| CHG-001 | 完整收益与 candidate 信用归因 | `utility.py`, `Trainer.py`, `Experiment.py`, `DDQN.py` | utility/trainer/e2e | CP-101、CP-501~503 | `PLANNED` | — |
+| CHG-001 | 完整收益与 candidate 信用归因 | `utility.py`, `Trainer.py`, `Experiment.py`, `DDQN.py` | utility/trainer/e2e | CP-101、CP-501~503 | `IN_PROGRESS` | CP-101 正在补齐完整收益报告；candidate 信用归因仍留待 CP-501~503 |
 | CHG-002 | 累计贡献与正向 winner priority | `Auction.py`, `utility.py`, `Privacy.py` | auction/statistical | CP-301~302、CP-401~403 | `PLANNED` | — |
 | CHG-003 | held-out split 与独立 fleet | `TaskUtils.py`, `Experiment.py` | task partition/e2e | CP-202~203 | `PLANNED` | — |
 | CHG-004 | preparation adapters | `Preparation.py`, `Environment.py` | adapter/install smoke | CP-701~703 | `PLANNED` | — |
@@ -1185,6 +1185,7 @@ docs: add 0729 review and remediation plan
 | CP-001 | 2026-07-29 | `env/Domain.py`, `utility.py`, `tests/test_utility.py`, `docs/experiment_contracts.md`, `docs/0729_update.md` | 30 targeted / 401 full passed；Ruff、`git diff --check` passed | `DONE` | `ebf9c99fa0319e9b61b4645668dc7d7548e21540` |
 | CP-002 | 2026-07-29 | `artifact_schema.py`, experiment/trainer/DDQN/partition schema 边界及对应测试、`docs/0729_update.md` | 86 targeted / 420 full passed；Ruff、`git diff --check` passed | `DONE` | `28b4662b4a6af72b0f9d4e19e7dcdadbcc9fbbbb` |
 | CP-003 | 2026-07-29 | `benchmarks/benchmark_environment.py`, `tests/test_performance_protection.py`, `README.md`, `docs/0729_update.md` | 14 targeted / 430 full passed；tiny/medium 各 5 次；Ruff、`git diff --check` passed；Phase 0 交叉审查 PASS | `DONE` | `f342ea631a24bb841e87ec22171aae8be96644c4`；干净报告为 `/tmp/flta-0729-phase0/tiny-clean-report.json` 与 `medium-clean-report.json`，均 `dirty=false`；tiny 结构指纹 `9d127395…`、90 steps/1 FL；medium `44a2d690…`、200 steps/2 FL；raw artifact 不提交 |
+| CP-101 | 2026-07-29 | `utility.py`, `artifact_schema.py`, `MetricUtils.py`, `Trainer.py`, `Experiment.py`, `ProgressUtils.py` 及对应 utility/metric/trainer/e2e/schema 测试 | 87 targeted / 435 full passed；Ruff、`git diff --check` passed；规格 PASS、质量 APPROVED；tiny-v1 对 Phase 0 baseline 比较通过 | `IN_PROGRESS` | serving-only A/B 仅改变 P2 profit，不改变 action reward/replay/action input/update/audit；tiny 结构指纹保持 `9d127395…`；SHA 在 CP-102 回填 |
 
 ### 18.3 实施 commit 记录规则
 

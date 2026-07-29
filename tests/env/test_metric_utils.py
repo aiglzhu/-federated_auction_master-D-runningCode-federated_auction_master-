@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 from dataclasses import FrozenInstanceError
+from math import fsum
 
 import pytest
 
@@ -11,10 +13,11 @@ from env.Domain import (
     ParcelStatus,
     ParcelType,
     PlatformLedgerDelta,
+    PlatformProfitBreakdown,
     SettlementLedger,
 )
 from env.utils.DynamicsUtils import DynamicsEvent, DynamicsEventType
-from env.utils.MetricUtils import EventMetricAggregator
+from env.utils.MetricUtils import EventMetricAggregator, MetricSnapshot
 
 
 def _dynamics_event(
@@ -203,6 +206,124 @@ def test_aggregator_accumulates_without_mutating_prior_frozen_snapshots() -> Non
         first.pickup_collected_count = 9  # type: ignore[misc]
     with pytest.raises(TypeError):
         first.ledger_totals_by_platform["P2"] = 9.0  # type: ignore[index]
+
+
+def test_profit_breakdown_is_complete_json_safe_and_includes_zero_platform() -> None:
+    snapshot = EventMetricAggregator().consume(
+        dynamics_events=(),
+        lifecycle_events=(),
+        assignments=(),
+        ledger=_ledger(
+            PlatformLedgerDelta(
+                platform_id="P1",
+                local_utility_amount=8.125,
+                origin_cross_utility_amount=-0.25,
+                serving_cross_utility_amount=0.9,
+                dropoff_operational_utility_amount=0.625,
+                expiry_penalty_amount=-1.5,
+                conflict_penalty_amount=-0.125,
+                terminal_unserved_penalty_amount=-2.0,
+            ),
+            PlatformLedgerDelta(platform_id="P-zero"),
+        ),
+    )
+    expected = {
+        "local_utility_amount": 8.125,
+        "origin_cross_utility_amount": -0.25,
+        "serving_cross_utility_amount": 0.9,
+        "dropoff_operational_utility_amount": 0.625,
+        "expiry_penalty_amount": -1.5,
+        "conflict_penalty_amount": -0.125,
+        "terminal_unserved_penalty_amount": -2.0,
+    }
+    zero = dict.fromkeys(expected, 0.0)
+
+    assert isinstance(
+        snapshot.platform_profit_breakdowns["P1"],
+        PlatformProfitBreakdown,
+    )
+    assert snapshot.platform_profit_breakdowns["P1"].to_dict() == expected
+    assert snapshot.platform_profit_breakdowns["P-zero"].to_dict() == zero
+    serialized = json.loads(
+        json.dumps(
+            {
+                platform_id: breakdown.to_dict()
+                for platform_id, breakdown in (
+                    snapshot.platform_profit_breakdowns.items()
+                )
+            }
+        )
+    )
+    assert serialized == {"P1": expected, "P-zero": zero}
+    assert snapshot.ledger_totals_by_platform["P1"] == pytest.approx(
+        fsum(expected.values())
+    )
+    assert snapshot.ledger_totals_by_platform["P-zero"] == 0.0
+
+
+def test_profit_breakdown_accumulates_without_mutating_old_snapshot() -> None:
+    aggregator = EventMetricAggregator()
+    first = aggregator.consume(
+        dynamics_events=(),
+        lifecycle_events=(),
+        assignments=(),
+        ledger=_ledger(
+            PlatformLedgerDelta(
+                platform_id="P1",
+                local_utility_amount=1.0,
+            )
+        ),
+    )
+    second = aggregator.consume(
+        dynamics_events=(),
+        lifecycle_events=(),
+        assignments=(),
+        ledger=_ledger(
+            PlatformLedgerDelta(
+                platform_id="P1",
+                serving_cross_utility_amount=2.5,
+            )
+        ),
+    )
+
+    assert first.platform_profit_breakdowns["P1"].to_dict() == {
+        "local_utility_amount": 1.0,
+        "origin_cross_utility_amount": 0.0,
+        "serving_cross_utility_amount": 0.0,
+        "dropoff_operational_utility_amount": 0.0,
+        "expiry_penalty_amount": 0.0,
+        "conflict_penalty_amount": 0.0,
+        "terminal_unserved_penalty_amount": 0.0,
+    }
+    assert second.platform_profit_breakdowns["P1"].local_utility_amount == 1.0
+    assert (
+        second.platform_profit_breakdowns["P1"].serving_cross_utility_amount
+        == 2.5
+    )
+    with pytest.raises(TypeError):
+        first.platform_profit_breakdowns["P1"] = PlatformProfitBreakdown()  # type: ignore[index]
+    with pytest.raises(FrozenInstanceError):
+        first.platform_profit_breakdowns["P1"].local_utility_amount = 9.0  # type: ignore[misc]
+    mutable_copy = first.platform_profit_breakdowns["P1"].to_dict()
+    mutable_copy["local_utility_amount"] = 9.0
+    assert first.platform_profit_breakdowns["P1"].local_utility_amount == 1.0
+
+
+def test_metric_snapshot_rejects_total_not_conserved_by_breakdown() -> None:
+    with pytest.raises(ValueError, match="ledger total does not match"):
+        MetricSnapshot(
+            pickup_collected_count=0,
+            pickup_unloaded_count=0,
+            dropoff_delivered_count=0,
+            station_return_started_count=0,
+            expired_pickup_count=0,
+            local_assignment_count=0,
+            cross_assignment_count=0,
+            ledger_totals_by_platform={"P1": 99.0},
+            platform_profit_breakdowns={
+                "P1": PlatformProfitBreakdown(local_utility_amount=1.0)
+            },
+        )
 
 
 def test_consume_is_silent_and_does_not_mutate_input_sequences(

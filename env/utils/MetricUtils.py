@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
-from math import fsum, isfinite
+from dataclasses import dataclass, field
+from math import isfinite
 from types import MappingProxyType
 from typing import Mapping
 
@@ -13,10 +13,15 @@ from env.Domain import (
     ParcelLifecycleEvent,
     ParcelStatus,
     ParcelType,
+    PlatformProfitBreakdown,
     SettlementLedger,
 )
 from env.utils.DynamicsUtils import DynamicsEvent, DynamicsEventType
-from utility import platform_ledger_total
+from utility import (
+    add_platform_profit_breakdowns,
+    platform_profit_breakdown,
+    platform_profit_total,
+)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -29,6 +34,9 @@ class MetricSnapshot:
     local_assignment_count: int
     cross_assignment_count: int
     ledger_totals_by_platform: Mapping[str, float]
+    platform_profit_breakdowns: Mapping[
+        str, PlatformProfitBreakdown
+    ] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         for name in (
@@ -49,10 +57,37 @@ class MetricSnapshot:
             for platform_id, total in ordered_totals.items()
         ):
             raise ValueError("ledger totals require IDs and finite values")
+        ordered_breakdowns = dict(
+            sorted(self.platform_profit_breakdowns.items())
+        )
+        if any(
+            not platform_id
+            or not isinstance(breakdown, PlatformProfitBreakdown)
+            for platform_id, breakdown in ordered_breakdowns.items()
+        ):
+            raise ValueError(
+                "profit breakdowns require IDs and immutable breakdowns"
+            )
+        if ordered_totals.keys() != ordered_breakdowns.keys():
+            raise ValueError(
+                "ledger totals and profit breakdown platform IDs must match"
+            )
+        for platform_id, breakdown in ordered_breakdowns.items():
+            if ordered_totals[platform_id] != platform_profit_total(
+                breakdown
+            ):
+                raise ValueError(
+                    "ledger total does not match platform profit breakdown"
+                )
         object.__setattr__(
             self,
             "ledger_totals_by_platform",
             MappingProxyType(ordered_totals),
+        )
+        object.__setattr__(
+            self,
+            "platform_profit_breakdowns",
+            MappingProxyType(ordered_breakdowns),
         )
 
 
@@ -63,10 +98,10 @@ class EventMetricAggregator:
         "_cross_assignment_count",
         "_dropoff_delivered_count",
         "_expired_pickup_count",
-        "_ledger_totals",
         "_local_assignment_count",
         "_pickup_collected_count",
         "_pickup_unloaded_count",
+        "_platform_profit_breakdowns",
         "_station_return_started_count",
     )
 
@@ -78,7 +113,9 @@ class EventMetricAggregator:
         self._expired_pickup_count = 0
         self._local_assignment_count = 0
         self._cross_assignment_count = 0
-        self._ledger_totals: dict[str, float] = {}
+        self._platform_profit_breakdowns: dict[
+            str, PlatformProfitBreakdown
+        ] = {}
 
     def consume(
         self,
@@ -116,13 +153,22 @@ class EventMetricAggregator:
             ledger.entries,
             key=lambda item: item.platform_id,
         ):
-            previous = self._ledger_totals.get(entry.platform_id, 0.0)
-            self._ledger_totals[entry.platform_id] = fsum(
-                (previous, platform_ledger_total(entry))
+            previous = self._platform_profit_breakdowns.get(
+                entry.platform_id,
+                PlatformProfitBreakdown(),
+            )
+            self._platform_profit_breakdowns[entry.platform_id] = (
+                add_platform_profit_breakdowns(
+                    previous,
+                    platform_profit_breakdown(entry),
+                )
             )
         return self.snapshot()
 
     def snapshot(self) -> MetricSnapshot:
+        ordered_breakdowns = dict(
+            sorted(self._platform_profit_breakdowns.items())
+        )
         return MetricSnapshot(
             pickup_collected_count=self._pickup_collected_count,
             pickup_unloaded_count=self._pickup_unloaded_count,
@@ -133,5 +179,9 @@ class EventMetricAggregator:
             expired_pickup_count=self._expired_pickup_count,
             local_assignment_count=self._local_assignment_count,
             cross_assignment_count=self._cross_assignment_count,
-            ledger_totals_by_platform=self._ledger_totals,
+            ledger_totals_by_platform={
+                platform_id: platform_profit_total(breakdown)
+                for platform_id, breakdown in ordered_breakdowns.items()
+            },
+            platform_profit_breakdowns=ordered_breakdowns,
         )

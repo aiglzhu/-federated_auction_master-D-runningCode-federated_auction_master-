@@ -12,6 +12,7 @@ from env.Domain import (
     PlatformProfitBreakdown,
 )
 from utility import (
+    add_platform_profit_breakdowns,
     adaptive_fusion_weight,
     auction_social_welfare,
     decision_attributable_ledger_total,
@@ -28,6 +29,7 @@ from utility import (
     paper_dp_bid,
     paper_private_bid,
     platform_profit_breakdown,
+    platform_profit_total,
     platform_ledger_total,
     potential_service_quality,
     reverse_vickrey_payment,
@@ -301,6 +303,30 @@ def test_platform_profit_breakdown_preserves_all_amounts_and_precision() -> None
         - 0.125
         - 2.0
     )
+
+
+def test_platform_profit_breakdowns_add_componentwise_with_one_total() -> None:
+    combined = add_platform_profit_breakdowns(
+        PlatformProfitBreakdown(
+            local_utility_amount=1.5,
+            serving_cross_utility_amount=2.0,
+        ),
+        PlatformProfitBreakdown(
+            local_utility_amount=0.5,
+            expiry_penalty_amount=-1.0,
+        ),
+    )
+
+    assert combined.to_dict() == {
+        "local_utility_amount": 2.0,
+        "origin_cross_utility_amount": 0.0,
+        "serving_cross_utility_amount": 2.0,
+        "dropoff_operational_utility_amount": 0.0,
+        "expiry_penalty_amount": -1.0,
+        "conflict_penalty_amount": 0.0,
+        "terminal_unserved_penalty_amount": 0.0,
+    }
+    assert platform_profit_total(combined) == pytest.approx(3.0)
 
 
 @pytest.mark.parametrize(
