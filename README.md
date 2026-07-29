@@ -588,19 +588,36 @@ python -m ruff check \
   config.py utility.py run_experiment.py \
   env baseline flta training tests benchmarks
 
-# 当前环境性能基线
+# tiny-v1：4 平台、12+12 任务/平台、5 EV、2 个训练 episode
 python benchmarks/benchmark_environment.py \
-  --output-root /tmp/flta-benchmark \
-  --report /tmp/flta-benchmark/report.json
+  --profile tiny-v1 \
+  --repetitions 5 \
+  --output-root /tmp/flta-benchmark-tiny \
+  --report /tmp/flta-benchmark-tiny.json
 
-# 与同机基线比较
+# medium-v1：4 平台、24+24 任务/平台、10 EV、4 个训练 episode
 python benchmarks/benchmark_environment.py \
-  --output-root /tmp/flta-benchmark-next \
-  --baseline /tmp/flta-benchmark/report.json
+  --profile medium-v1 \
+  --repetitions 5 \
+  --output-root /tmp/flta-benchmark-medium \
+  --report /tmp/flta-benchmark-medium.json
+
+# 与同机器、同 profile/config/data/software context 的基线比较
+python benchmarks/benchmark_environment.py \
+  --profile tiny-v1 \
+  --repetitions 5 \
+  --output-root /tmp/flta-benchmark-tiny-next \
+  --baseline /tmp/flta-benchmark-tiny.json
 ```
 
-性能报告只能在相同机器、Python/依赖和数据 profile 下比较。基准不会关闭
-deadline、truth revalidation、privacy 或同步 barrier。
+性能报告只允许在相同机器、Python/PyTorch/CUDA、profile、config 和数据
+fingerprint 下比较；context 不一致会直接拒绝，不能把跨机器绝对毫秒数作为
+回归门。报告包含每次运行及 5 次运行的 median/p95、DDQN/route/truth/FL
+调用画像、RSS/CUDA 峰值和 `structural_semantic_fingerprint_v1`。该结构指纹
+验证 workload、partition、全局时钟/barrier 与 FL commit，不包含安全随机
+DP bid、winner、payment、reward 或 masking token；完整轨迹复现要等显式的
+research-reproducible RNG 模式。基准不会关闭 deadline、truth revalidation、
+privacy 或同步 barrier。
 
 ## 13. Legacy 恢复边界
 
