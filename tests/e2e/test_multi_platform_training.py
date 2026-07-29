@@ -327,8 +327,9 @@ def test_greedy_eval_writes_config_partition_seed_and_model_manifest(
     persisted_partition = PartitionManifest.read(
         summary.partition_manifest_path
     )
+    validation_prepared = runtime.prepared_splits.validation
     assert persisted_partition.fingerprint == (
-        runtime.partition_fingerprint
+        validation_prepared.task_partition.manifest.fingerprint
     )
     payload = json.loads(
         summary.experiment_manifest_path.read_text(
@@ -338,7 +339,7 @@ def test_greedy_eval_writes_config_partition_seed_and_model_manifest(
     resolved_config_fingerprint = (
         tiny_file_backed_config.snapshot_fingerprint()
     )
-    assert payload["schema_version"] == 5
+    assert payload["schema_version"] == 6
     assert payload["method"] == "greedy"
     assert payload["mode"] == "eval"
     assert payload["config_fingerprint"] == (
@@ -371,7 +372,7 @@ def test_greedy_eval_writes_config_partition_seed_and_model_manifest(
         "authorized_fl_feature_schema": 1,
         "ddqn_checkpoint_schema": 1,
         "data_split_manifest_schema": 1,
-        "experiment_manifest_schema": 5,
+        "experiment_manifest_schema": 6,
         "trainer_manifest_schema": 5,
     }
     assert set(payload["source_control"]) == {"commit", "dirty"}
@@ -382,12 +383,40 @@ def test_greedy_eval_writes_config_partition_seed_and_model_manifest(
         and all(character in "0123456789abcdef" for character in commit)
     )
     assert payload["source_control"]["dirty"] in (True, False, None)
+    assert payload["runtime_randomness"] == (
+        runtime.randomness_audit.to_manifest_dict()
+    )
+    assert payload["runtime_randomness"]["schema_version"] == 1
+    assert payload["runtime_randomness"]["mode"] == "secure_runtime"
+    assert payload["runtime_randomness"]["dp_rng_provider_name"] == (
+        tiny_file_backed_config.privacy.dp_rng_provider_name
+    )
+    assert (
+        payload["runtime_randomness"]["pairwise_mask_provider_name"]
+        == tiny_file_backed_config.federated.pairwise_mask_provider_name
+    )
+    randomness_fingerprint = payload["runtime_randomness"][
+        "material_fingerprint"
+    ]
+    assert len(randomness_fingerprint) == 64
+    assert all(
+        character in "0123456789abcdef"
+        for character in randomness_fingerprint
+    )
+    serialized_randomness = json.dumps(
+        payload["runtime_randomness"],
+        sort_keys=True,
+    ).lower()
+    for forbidden in ("secret", "private_key", "key_material"):
+        assert forbidden not in serialized_randomness
     assert payload["data_split"] == {
         "status": "configured",
-        "role": "train",
-        "held_out": False,
-        "partition_fingerprint": runtime.partition_fingerprint,
-        "fleet_fingerprint": runtime.prepared.fleet_fingerprint,
+        "role": "validation",
+        "held_out": True,
+        "partition_fingerprint": (
+            validation_prepared.task_partition.manifest.fingerprint
+        ),
+        "fleet_fingerprint": validation_prepared.fleet_fingerprint,
     }
     split_manifest_path = (
         tiny_file_backed_config.paths.manifest_dir
@@ -397,7 +426,7 @@ def test_greedy_eval_writes_config_partition_seed_and_model_manifest(
     assert payload["data_splits"]["algorithm_version"] == (
         "source-files-first-semantic-guard-v1"
     )
-    assert payload["data_splits"]["active_role"] == "train"
+    assert payload["data_splits"]["active_role"] == "validation"
     assert payload["data_splits"]["manifest_path"] == str(
         split_manifest_path
     )
@@ -448,7 +477,7 @@ def test_greedy_eval_writes_config_partition_seed_and_model_manifest(
             prepared.task_partition.manifest
         )
     assert payload["partition"]["fingerprint"] == (
-        runtime.partition_fingerprint
+        validation_prepared.task_partition.manifest.fingerprint
     )
     assert payload["seed_audit"]["graph:GLOBAL"]
     assert payload["model"] == {
@@ -622,7 +651,7 @@ def test_real_chengdu_smoke_closes_four_platform_ddqn_auction_fl_loop(
 
     assert summary.episode_count == 2
     assert summary.evaluation_episode_count == 1
-    assert audit["episode_count"] == 3
+    assert audit["episode_count"] == 2
     assert audit["joint_step_count"] == audit["clock_advance_count"]
     assert all(
         action_counts[action_name] > 0

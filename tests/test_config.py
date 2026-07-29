@@ -24,6 +24,7 @@ from config import (
     PathConfig,
     PrivacyConfig,
     ProgressConfig,
+    RandomMode,
     RegionConfig,
     ResolvedExperimentConfig,
     RewardConfig,
@@ -44,6 +45,7 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
 
     assert config.platform_ids == ("P1", "P2", "P3", "P4")
     assert config.flta_mode is FLTAMode.PRIVATE_DP_FL_MASKED
+    assert config.random_mode is RandomMode.SECURE_RUNTIME
     assert config.federated.participant_platform_ids == config.platform_ids
     assert config.parcel.pickup_deadline_policy == "fixed"
     assert config.parcel.pickup_deadline_min_s == 900
@@ -337,7 +339,7 @@ def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
 
     assert restored == config
     assert restored.greedy == config.greedy
-    assert snapshot["schema_version"] == 9
+    assert snapshot["schema_version"] == 10
     assert restored.flta_mode is FLTAMode.PRIVATE_DP_FL_MASKED
     assert isinstance(restored.paths.dataset_root, Path)
     assert isinstance(restored.paths.training_log_path, Path)
@@ -349,6 +351,22 @@ def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
     assert len(config.snapshot_fingerprint()) == 64
     for forbidden in ("private_key", "shared_secret", "rng_key", "key_material"):
         assert forbidden not in serialized.lower()
+
+
+def test_random_mode_is_closed_and_research_mode_round_trips() -> None:
+    research = replace(
+        ExperimentConfig(),
+        random_mode=RandomMode.RESEARCH_REPRODUCIBLE,
+    )
+
+    research.validate()
+
+    restored = ExperimentConfig.from_external_json(research.to_json())
+    assert restored.random_mode is RandomMode.RESEARCH_REPRODUCIBLE
+    invalid = research.to_snapshot_dict()
+    invalid["random_mode"] = "unknown"
+    with pytest.raises(ValueError, match="random_mode.*unknown"):
+        ExperimentConfig.from_external_json(json.dumps(invalid))
 
 
 def test_external_json_round_trip_is_strict_and_preserves_snapshot() -> None:

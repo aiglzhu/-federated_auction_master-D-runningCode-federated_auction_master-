@@ -460,11 +460,14 @@ class PreparedEnvironmentSplits:
     def to_manifest_dict(
         self,
         *,
+        active_role: DatasetSplit = DatasetSplit.TRAIN,
         include_exact_ids: bool = False,
         partition_manifest_paths: (
             Mapping[DatasetSplit, str] | None
         ) = None,
     ) -> dict[str, object]:
+        if not isinstance(active_role, DatasetSplit):
+            raise TypeError("active_role must be a DatasetSplit")
         paths = (
             {}
             if partition_manifest_paths is None
@@ -524,7 +527,7 @@ class PreparedEnvironmentSplits:
             "schema_version": DATA_SPLIT_MANIFEST_SCHEMA_VERSION,
             "algorithm_version": _DATA_SPLIT_ALGORITHM_VERSION,
             "split_unit": "explicit_source_file",
-            "active_role": DatasetSplit.TRAIN.value,
+            "active_role": active_role.value,
             "overlap_audit": {
                 "source_id_overlap_count": 0,
                 "canonical_id_overlap_count": 0,

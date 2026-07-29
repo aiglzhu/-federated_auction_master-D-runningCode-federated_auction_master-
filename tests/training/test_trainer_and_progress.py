@@ -55,6 +55,7 @@ from flta.FederatedLearning import (
 )
 from flta.Privacy import HMACPairwiseKeyProvider
 from training.Trainer import (
+    EpisodeTrainingResult,
     MultiPlatformTrainer,
     OwnReleaseHistoryLedger,
     ReleaseDecisionEvidence,
@@ -840,6 +841,7 @@ def _trainer_stack(
     evaluation_interval_episodes: int = 50,
     tensorboard_enabled: bool = False,
     data_splits_manifest: Mapping[str, object] | None = None,
+    validation_runner: object | None = None,
 ) -> tuple[
     MultiPlatformTrainer,
     _OneStepEnvironment,
@@ -946,6 +948,7 @@ def _trainer_stack(
         flta=flta,
         ddqn_agents=agents,  # type: ignore[arg-type]
         data_splits_manifest=data_splits_manifest,
+        validation_runner=validation_runner,  # type: ignore[arg-type]
     )
     return trainer, environment, agents, events
 
@@ -1744,7 +1747,7 @@ def test_manifest_has_complete_deterministic_seed_audit(
         "authorized_fl_feature_schema": 1,
         "ddqn_checkpoint_schema": 1,
         "data_split_manifest_schema": 1,
-        "experiment_manifest_schema": 5,
+        "experiment_manifest_schema": 6,
         "trainer_manifest_schema": 5,
     }
     assert first["source_control"] == provenance
@@ -1969,6 +1972,49 @@ def test_one_training_run_constructs_exactly_one_tqdm(
     assert sum(_FakeBar.instances[0].updates) == 3
     assert run.training_episodes_run == 3
     assert environment.step_calls == 3
+
+
+def test_training_uses_detached_validation_runner_without_reusing_train_world(
+    tmp_path: Path,
+) -> None:
+    validation_calls: list[tuple[TrainerCheckpoint, int]] = []
+    validation_environments: list[_OneStepEnvironment] = []
+
+    def run_validation(
+        checkpoint: TrainerCheckpoint,
+        seed: int,
+    ) -> EpisodeTrainingResult:
+        validation_calls.append((checkpoint, seed))
+        detached, environment, _, _ = _trainer_stack()
+        validation_environments.append(environment)
+        return detached.run_episode(
+            seed=seed,
+            explore=False,
+            learning=False,
+        )
+
+    trainer, train_environment, _, _ = _trainer_stack(
+        total_episodes=2,
+        checkpoint_interval_episodes=50,
+        evaluation_interval_episodes=1,
+        validation_runner=run_validation,
+    )
+
+    run = trainer.train(
+        progress_stream=_NonTTYBuffer(),
+        event_log_path=tmp_path / "training.jsonl",
+        manifest_path=tmp_path / "manifest.json",
+    )
+
+    assert run.evaluation_episodes_run == 2
+    assert len(validation_calls) == 2
+    assert train_environment.step_calls == 2
+    assert all(environment.step_calls == 1 for environment in validation_environments)
+    assert trainer.audit_snapshot.episode_count == 2
+    assert tuple(
+        checkpoint.completed_training_episodes
+        for checkpoint, _ in validation_calls
+    ) == (1, 2)
 
 
 def test_training_schedule_reuses_bar_for_eval_and_checkpoint(

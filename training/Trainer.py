@@ -16,7 +16,7 @@ from math import fsum, isclose, isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from types import MappingProxyType
-from typing import Any, Mapping, TextIO
+from typing import Any, Mapping, Protocol, TextIO
 
 import torch
 
@@ -1105,6 +1105,16 @@ class TrainerCheckpoint:
         )
 
 
+class ValidationEpisodeRunner(Protocol):
+    """Run one evaluation episode on state detached from the trainer."""
+
+    def __call__(
+        self,
+        checkpoint: TrainerCheckpoint,
+        seed: int,
+    ) -> EpisodeTrainingResult: ...
+
+
 class MultiPlatformTrainer:
     """Coordinate N private DDQNs around one atomic environment step."""
 
@@ -1137,6 +1147,7 @@ class MultiPlatformTrainer:
         "_global_training_steps",
         "_histories",
         "_platform_ids",
+        "_validation_runner",
     )
 
     def __init__(
@@ -1150,6 +1161,7 @@ class MultiPlatformTrainer:
         federated_clients: Mapping[str, FederatedClient] | None = None,
         config_resolution: ResolvedExperimentConfig | None = None,
         data_splits_manifest: Mapping[str, Any] | None = None,
+        validation_runner: ValidationEpisodeRunner | None = None,
     ) -> None:
         config.validate()
         resolution = (
@@ -1203,6 +1215,10 @@ class MultiPlatformTrainer:
             raise ValueError(
                 "trainer requires an inactive FLTA instance"
             )
+        if validation_runner is not None and not callable(
+            validation_runner
+        ):
+            raise TypeError("validation_runner must be callable")
         self._config = config
         self._config_resolution = resolution
         self._data_splits_manifest = _freeze_data_splits_manifest(
@@ -1212,6 +1228,7 @@ class MultiPlatformTrainer:
         self._flta = flta
         self._platform_ids = platform_ids
         self._agents = agents
+        self._validation_runner = validation_runner
         self._federated_server = federated_server
         self._federated_clients = clients
         self._histories = {
@@ -1489,16 +1506,38 @@ class MultiPlatformTrainer:
                             )
                             == 0
                         ):
-                            last_evaluation = self.run_episode(
-                                seed=self._config.derive_seed(
+                            evaluation_seed = (
+                                self._config.derive_seed(
                                     SeedDomain.EVALUATION,
                                     stream_index=(
                                         self._completed_training_episodes
                                     ),
-                                ),
-                                explore=False,
-                                learning=False,
+                                )
                             )
+                            if self._validation_runner is None:
+                                last_evaluation = self.run_episode(
+                                    seed=evaluation_seed,
+                                    explore=False,
+                                    learning=False,
+                                )
+                            else:
+                                last_evaluation = (
+                                    self._validation_runner(
+                                        deepcopy(
+                                            self.checkpoint_state()
+                                        ),
+                                        evaluation_seed,
+                                    )
+                                )
+                                if (
+                                    type(last_evaluation)
+                                    is not EpisodeTrainingResult
+                                    or last_evaluation.learning
+                                ):
+                                    raise TypeError(
+                                        "validation runner must return "
+                                        "a non-learning episode result"
+                                    )
                             evaluation_episodes_run += 1
                             event_log.emit(
                                 "evaluation_completed",

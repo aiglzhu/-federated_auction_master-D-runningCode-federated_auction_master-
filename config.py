@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-CONFIG_SCHEMA_VERSION = 9
+CONFIG_SCHEMA_VERSION = 10
 CHECKPOINT_CONFIG_SCHEMA_VERSION = 1
 CONFIG_RESOLUTION_SCHEMA_VERSION = 1
 
@@ -95,6 +95,13 @@ class FLTAMode(str, Enum):
             if self is FLTAMode.REGION_NON_DP_NO_FL
             else "dp"
         )
+
+
+class RandomMode(str, Enum):
+    """Runtime secret source selected explicitly for each experiment."""
+
+    SECURE_RUNTIME = "secure_runtime"
+    RESEARCH_REPRODUCIBLE = "research_reproducible"
 
 
 @dataclass(frozen=True, slots=True)
@@ -828,6 +835,7 @@ class ExperimentConfig:
     """Root immutable configuration and stable seed/snapshot interface."""
 
     master_seed: int = 20260717
+    random_mode: RandomMode = RandomMode.SECURE_RUNTIME
     flta_mode: FLTAMode = FLTAMode.PRIVATE_DP_FL_MASKED
     paths: PathConfig = field(default_factory=PathConfig)
     graph: GraphConfig = field(default_factory=GraphConfig)
@@ -857,6 +865,8 @@ class ExperimentConfig:
     def validate(self) -> None:
         if not 0 <= self.master_seed < 2**63:
             raise ValueError("master_seed must fit an unsigned 63-bit integer")
+        if not isinstance(self.random_mode, RandomMode):
+            raise ValueError("random_mode must be a RandomMode")
         if not isinstance(self.flta_mode, FLTAMode):
             raise ValueError("flta_mode must be a FLTAMode")
         for section in (
@@ -1136,6 +1146,7 @@ class ExperimentConfig:
 
         config = cls(
             master_seed=int(payload.pop("master_seed")),
+            random_mode=RandomMode(payload.pop("random_mode")),
             flta_mode=FLTAMode(payload.pop("flta_mode")),
             paths=PathConfig(**paths),
             graph=GraphConfig(

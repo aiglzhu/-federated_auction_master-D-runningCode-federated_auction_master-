@@ -1,10 +1,16 @@
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 import pytest
+import torch
 
-from config import AuctionConfig, PrivacyConfig
+from config import (
+    AuctionConfig,
+    ExperimentConfig,
+    PrivacyConfig,
+    RandomMode,
+)
 from env.Domain import (
     DecisionFrameRef,
     GeoPoint,
@@ -27,6 +33,7 @@ from flta.Privacy import (
     PrivacyQueryNonce,
     PrivateParcelTokenRegistry,
 )
+from training.Experiment import _build_runtime_randomness
 
 
 def _frame() -> DecisionFrameRef:
@@ -83,6 +90,96 @@ def _identity_mechanism() -> object:
         platform_id="P2",
         random_provider=HMACPrivateRandomProvider(b"i" * 32),
     )
+
+
+def _runtime_dp_sample(runtime_randomness: object) -> tuple[object, ...]:
+    provider = runtime_randomness.private_random_providers["P1"]
+    mechanism = LaplaceBidMechanism(
+        platform_id="P1",
+        config=PrivacyConfig(),
+        random_provider=provider,
+        accountant=PrivacyAccountant(platform_id="P1"),
+    )
+    nonce = PrivacyQueryNonce(
+        episode_id="episode-1",
+        decision_frame_id="frame-1",
+        parcel_token="opaque-parcel",
+        platform_id="P1",
+        query_index=0,
+    )
+    noisy = mechanism.perturb(
+        true_potential_component=0.25,
+        true_beta=0.5,
+        nonce=nonce,
+    )
+    pairwise_mask = runtime_randomness.pairwise_key_providers[
+        "P1"
+    ].derive_mask(
+        peer_platform_id="P2",
+        round_id=1,
+        base_model_version=0,
+        round_nonce="fixed-round",
+        quantization_scale=1_000,
+        tensor_name="weight",
+        shape=(2, 2),
+        dtype="torch.int64",
+    )
+    return (
+        noisy.privacy_query_id,
+        noisy.noisy_potential_component,
+        noisy.noisy_beta,
+        mechanism.intent_token(nonce),
+        pairwise_mask,
+    )
+
+
+def test_research_randomness_reproduces_dp_stream_and_pairwise_masks() -> None:
+    config = replace(
+        ExperimentConfig(),
+        random_mode=RandomMode.RESEARCH_REPRODUCIBLE,
+    )
+
+    first = _build_runtime_randomness(config)
+    second = _build_runtime_randomness(config)
+    first_sample = _runtime_dp_sample(first)
+    second_sample = _runtime_dp_sample(second)
+
+    assert first_sample[:-1] == second_sample[:-1]
+    assert torch.equal(first_sample[-1], second_sample[-1])
+    assert first.audit == second.audit
+
+
+def test_research_randomness_changes_with_master_seed() -> None:
+    config = replace(
+        ExperimentConfig(),
+        random_mode=RandomMode.RESEARCH_REPRODUCIBLE,
+    )
+
+    first = _build_runtime_randomness(config)
+    changed = _build_runtime_randomness(
+        replace(config, master_seed=config.master_seed + 1)
+    )
+    first_sample = _runtime_dp_sample(first)
+    changed_sample = _runtime_dp_sample(changed)
+
+    assert first_sample[:-1] != changed_sample[:-1]
+    assert not torch.equal(first_sample[-1], changed_sample[-1])
+    assert first.audit.material_fingerprint != (
+        changed.audit.material_fingerprint
+    )
+
+
+def test_secure_runtime_randomness_uses_fresh_os_entropy() -> None:
+    config = ExperimentConfig()
+
+    first = _build_runtime_randomness(config)
+    second = _build_runtime_randomness(config)
+
+    assert first.audit.mode is RandomMode.SECURE_RUNTIME
+    assert first.audit.material_fingerprint != (
+        second.audit.material_fingerprint
+    )
+    assert _runtime_dp_sample(first)[:-1] != _runtime_dp_sample(second)[:-1]
 
 
 def test_region_only_sanitizer_publishes_exact_region_through_whitelist() -> None:

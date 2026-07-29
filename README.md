@@ -274,7 +274,7 @@ queue、parcel 坐标、动作、bid 或 ID-level history。
 ## 8. 如何修改配置
 
 `config.py` 是配置 schema 的唯一真相源。CLI 可通过 `--config PATH` 读取一份完整的
-schema 9 JSON 快照，但不会读取旧 `rl_settings.json` 等历史配置。先从 typed 默认值
+schema 10 JSON 快照，但不会读取旧 `rl_settings.json` 等历史配置。先从 typed 默认值
 导出完整快照，再修改需要的字段：
 
 ```python
@@ -367,6 +367,7 @@ print(summary.to_dict())
 | 参数 | 默认值 | 意义/约束 |
 |---|---:|---|
 | `master_seed` | `20260717` | 所有 graph/data/EV/DDQN/FL 随机流的根 seed |
+| `random_mode` | `secure_runtime` | OS 熵；复现实验显式改为 `research_reproducible` |
 | `flta_mode` | masked FL | 选择上表四个封闭隐私/联邦组合 |
 | `paths.dataset_root` | Chengdu dataset | 原始 `order_*` 根目录 |
 | `paths.graph_path` | `chengdu.graphml` | 有向道路图 |
@@ -619,9 +620,9 @@ python run_experiment.py \
 新 checkpoint 使用独立的 behavioral fingerprint。数据输入、平台数、网络
 结构、seed 和会改变仿真/学习的参数必须一致；输出目录、JSONL/TensorBoard
 路径、进度条和 TensorBoard 开关不影响兼容性。因此恢复时可以新增
-`--tensorboard`，也可在 eval 中关闭它。schema 9 将 train 精确源文件集合绑定到
+`--tensorboard`，也可在 eval 中关闭它。schema 10 将 train 精确源文件集合绑定到
 checkpoint identity；旧通配符输入配置/checkpoint 不承诺自动迁移，应使用明确的
-schema 9 train 文件集合重新验证或生成 checkpoint。加载兼容旧格式后保留原
+schema 10 train 文件集合重新验证或生成 checkpoint。加载兼容旧格式后保留原
 `environment_id`，确保依赖 frame identity
 的隐私随机上下文可复现；重存后的环境 checkpoint 会记录 generated-identity
 provenance，避免把无关的显式环境 ID 当作迁移 lineage 接受。对本分支早期
@@ -631,6 +632,10 @@ ID、fingerprint、episode counter 和 provenance marker，不能依赖 pickle
 绕过构造期验证。
 Checkpoint 包含环境、各平台 DDQN/replay、release history 和联邦数值状态，
 但不持久化 runtime 私钥。
+
+`secure_runtime` 每次装配都从操作系统熵创建 DP 和安全聚合密钥；
+`research_reproducible` 才从 `master_seed`、用途域和平台身份确定性派生。公开
+manifest 只记录模式、provider 名和不可逆 material fingerprint，不包含密钥。
 
 典型产物：
 

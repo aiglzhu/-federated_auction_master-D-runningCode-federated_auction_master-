@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from hashlib import sha256
+from hashlib import blake2b, sha256
 import json
 from math import fsum, isclose, isfinite
 from pathlib import Path
@@ -28,6 +28,7 @@ from config import (
     ConfigSource,
     DatasetSplit,
     ExperimentConfig,
+    RandomMode,
     ResolvedExperimentConfig,
     SeedDomain,
 )
@@ -65,7 +66,11 @@ from flta.Privacy import (
     RegionSignatureIndex,
     RegionSignatureVerifier,
 )
-from training.Trainer import MultiPlatformTrainer
+from training.Trainer import (
+    EpisodeTrainingResult,
+    MultiPlatformTrainer,
+    TrainerCheckpoint,
+)
 from training.utils.ProgressUtils import JsonlEventLogger, TerminalProgress
 from utility import (
     add_platform_profit_breakdowns,
@@ -87,6 +92,99 @@ class RunMode(str, Enum):
     EVAL = "eval"
 
 
+def _dataset_split_for_mode(mode: RunMode) -> DatasetSplit:
+    return (
+        DatasetSplit.TRAIN
+        if mode is RunMode.TRAIN
+        else DatasetSplit.VALIDATION
+    )
+
+
+_RUNTIME_RANDOMNESS_AUDIT_SCHEMA_VERSION = 1
+_RESEARCH_DP_SECRET_DOMAIN = "research-dp-runtime-secret-v1"
+_RESEARCH_PAIRWISE_SECRET_DOMAIN = (
+    "research-federated-pairwise-secret-v1"
+)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RuntimeRandomnessAudit:
+    """Public description of runtime-only random key material."""
+
+    mode: RandomMode
+    dp_rng_provider_name: str
+    pairwise_mask_provider_name: str
+    material_fingerprint: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.mode, RandomMode):
+            raise ValueError("randomness audit mode must be a RandomMode")
+        for name in (
+            "dp_rng_provider_name",
+            "pairwise_mask_provider_name",
+        ):
+            value = getattr(self, name)
+            if type(value) is not str or not value:
+                raise ValueError(
+                    f"randomness audit {name} must be non-empty"
+                )
+        if not (
+            type(self.material_fingerprint) is str
+            and len(self.material_fingerprint) == 64
+            and all(
+                character in "0123456789abcdef"
+                for character in self.material_fingerprint
+            )
+        ):
+            raise ValueError(
+                "randomness material fingerprint must be lowercase SHA-256"
+            )
+
+    def to_manifest_dict(self) -> dict[str, str | int]:
+        return {
+            "schema_version": _RUNTIME_RANDOMNESS_AUDIT_SCHEMA_VERSION,
+            "mode": self.mode.value,
+            "dp_rng_provider_name": self.dp_rng_provider_name,
+            "pairwise_mask_provider_name": (
+                self.pairwise_mask_provider_name
+            ),
+            "material_fingerprint": self.material_fingerprint,
+        }
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _RuntimeRandomness:
+    """Runtime providers plus their non-secret public audit record."""
+
+    private_random_providers: Mapping[
+        str,
+        HMACPrivateRandomProvider,
+    ]
+    pairwise_key_providers: Mapping[
+        str,
+        HMACPairwiseKeyProvider,
+    ]
+    audit: RuntimeRandomnessAudit
+
+    def __post_init__(self) -> None:
+        private = dict(sorted(self.private_random_providers.items()))
+        pairwise = dict(sorted(self.pairwise_key_providers.items()))
+        if not private or private.keys() != pairwise.keys():
+            raise ValueError(
+                "runtime randomness providers must cover one platform set"
+            )
+        object.__setattr__(
+            self,
+            "private_random_providers",
+            MappingProxyType(private),
+        )
+        object.__setattr__(
+            self,
+            "pairwise_key_providers",
+            MappingProxyType(pairwise),
+        )
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ExperimentRuntime:
     """Fully assembled runtime with stable public component references."""
@@ -103,12 +201,23 @@ class ExperimentRuntime:
     federated_server: FederatedServer | None
     federated_clients: Mapping[str, FederatedClient]
     config_resolution: ResolvedExperimentConfig
+    randomness_audit: RuntimeRandomnessAudit
 
     def __post_init__(self) -> None:
         self.config_resolution.validate()
         if self.config_resolution.config != self.config:
             raise ValueError(
                 "runtime config resolution differs from config"
+            )
+        if (
+            self.randomness_audit.mode is not self.config.random_mode
+            or self.randomness_audit.dp_rng_provider_name
+            != self.config.privacy.dp_rng_provider_name
+            or self.randomness_audit.pairwise_mask_provider_name
+            != self.config.federated.pairwise_mask_provider_name
+        ):
+            raise ValueError(
+                "runtime randomness audit differs from configuration"
             )
         platform_ids = self.config.platform_ids
         expectations = {
@@ -405,6 +514,124 @@ class _ExecutionTotals:
     process_audit: Mapping[str, Any]
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _DetachedValidationRunner:
+    """Rebuild a validation-only mutable stack for one selection snapshot."""
+
+    config: ExperimentConfig
+    prepared_splits: PreparedEnvironmentSplits
+    config_resolution: ResolvedExperimentConfig
+
+    def __call__(
+        self,
+        checkpoint: TrainerCheckpoint,
+        seed: int,
+    ) -> EpisodeTrainingResult:
+        if type(checkpoint) is not TrainerCheckpoint:
+            raise TypeError(
+                "validation selection state must be a TrainerCheckpoint"
+            )
+        if (
+            checkpoint.config_fingerprint
+            != self.config.checkpoint_fingerprint()
+        ):
+            raise ValueError(
+                "validation selection checkpoint config differs"
+            )
+        prepared = self.prepared_splits.validation
+        randomness = _build_runtime_randomness(self.config)
+        services = _build_environment_services(
+            config=self.config,
+            prepared=prepared,
+            private_random_providers=(
+                randomness.private_random_providers
+            ),
+        )
+        environment = Environment.from_prepared(
+            config=self.config,
+            prepared=prepared,
+            **services.environment_kwargs(),
+        )
+        agents = {
+            platform_id: PrivateDDQNAgent.from_experiment_config(
+                platform_id=platform_id,
+                experiment_config=self.config,
+                device=self.config.training.device,
+            )
+            for platform_id in self.config.platform_ids
+        }
+        for platform_id in self.config.platform_ids:
+            agents[platform_id].validate_checkpoint_state(
+                checkpoint.ddqn_states_by_platform[platform_id]
+            )
+        for platform_id in self.config.platform_ids:
+            agents[platform_id].load_checkpoint_state(
+                checkpoint.ddqn_states_by_platform[platform_id]
+            )
+        if self.config.flta_mode.federation_enabled:
+            server, clients = (
+                MultiPlatformTrainer.resume_federation_components(
+                    config=self.config,
+                    checkpoint=checkpoint,
+                    pairwise_key_providers=(
+                        randomness.pairwise_key_providers
+                    ),
+                    device=self.config.training.device,
+                )
+            )
+        else:
+            server, clients = _build_federated_components(
+                self.config,
+                pairwise_key_providers=(
+                    randomness.pairwise_key_providers
+                ),
+            )
+        flta = FLTA(
+            config=self.config,
+            ddqn_agents=agents,
+            local_observation_encoders={
+                platform_id: ConfiguredLocalObservationEncoder(
+                    platform_id=platform_id,
+                    config=self.config,
+                    road_network=prepared.road_network,
+                )
+                for platform_id in self.config.platform_ids
+            },
+            authorized_feature_encoders=(
+                {
+                    platform_id: ConfiguredAuthorizedFeatureEncoder(
+                        platform_id=platform_id,
+                        config=self.config,
+                    )
+                    for platform_id in self.config.platform_ids
+                }
+                if self.config.flta_mode.federation_enabled
+                else {}
+            ),
+            federated_clients=clients,
+            environment_services=services,
+        )
+        detached = MultiPlatformTrainer(
+            config=self.config,
+            environment=environment,
+            flta=flta,
+            ddqn_agents=agents,
+            federated_server=server,
+            federated_clients=clients,
+            config_resolution=self.config_resolution,
+            data_splits_manifest=(
+                self.prepared_splits.to_manifest_dict(
+                    active_role=DatasetSplit.VALIDATION,
+                )
+            ),
+        )
+        return detached.run_episode(
+            seed=seed,
+            explore=False,
+            learning=False,
+        )
+
+
 def build_experiment_runtime(
     *,
     config: ExperimentConfig,
@@ -436,6 +663,7 @@ def build_experiment_runtime(
             "greedy runtime does not accept a DDQN checkpoint"
         )
     config.prepare_output_directories()
+    runtime_randomness = _build_runtime_randomness(config)
     prepared_splits = (
         Environment.prepare_split_bundle_from_config(config)
     )
@@ -443,6 +671,9 @@ def build_experiment_runtime(
     services = _build_environment_services(
         config=config,
         prepared=prepared,
+        private_random_providers=(
+            runtime_randomness.private_random_providers
+        ),
     )
     environment = Environment.from_prepared(
         config=config,
@@ -475,6 +706,7 @@ def build_experiment_runtime(
             federated_server=None,
             federated_clients={},
             config_resolution=resolution,
+            randomness_audit=runtime_randomness.audit,
         )
 
     agents = {
@@ -501,13 +733,18 @@ def build_experiment_runtime(
                 config=config,
                 checkpoint=checkpoint,
                 pairwise_key_providers=(
-                    _build_pairwise_providers(config)
+                    runtime_randomness.pairwise_key_providers
                 ),
                 device=config.training.device,
             )
         )
     else:
-        server, clients = _build_federated_components(config)
+        server, clients = _build_federated_components(
+            config,
+            pairwise_key_providers=(
+                runtime_randomness.pairwise_key_providers
+            ),
+        )
     flta = FLTA(
         config=config,
         ddqn_agents=agents,
@@ -544,6 +781,11 @@ def build_experiment_runtime(
         data_splits_manifest=(
             prepared_splits.to_manifest_dict()
         ),
+        validation_runner=_DetachedValidationRunner(
+            config=config,
+            prepared_splits=prepared_splits,
+            config_resolution=resolution,
+        ),
     )
     if checkpoint is not None:
         trainer.load_checkpoint_state(
@@ -565,6 +807,7 @@ def build_experiment_runtime(
         federated_server=server,
         federated_clients=clients,
         config_resolution=resolution,
+        randomness_audit=runtime_randomness.audit,
     )
 
 
@@ -577,6 +820,8 @@ def execute_experiment(
     """Execute one configured run and write partition/experiment manifests."""
     resolved_mode = RunMode(mode)
     config = runtime.config
+    active_split = _dataset_split_for_mode(resolved_mode)
+    active_prepared = runtime.prepared_splits.by_split[active_split]
     artifact_stem = f"{runtime.method.value}-{resolved_mode.value}"
     split_partition_paths = {
         split: (
@@ -596,13 +841,14 @@ def execute_experiment(
         runtime.prepared_splits.by_split[
             split
         ].task_partition.manifest.write(partition_path)
-    partition_path = split_partition_paths[DatasetSplit.TRAIN]
+    partition_path = split_partition_paths[active_split]
     data_splits_manifest_path = (
         config.paths.manifest_dir
         / f"{artifact_stem}-data-splits.json"
     )
     full_data_splits_manifest = (
         runtime.prepared_splits.to_manifest_dict(
+            active_role=active_split,
             include_exact_ids=True,
             partition_manifest_paths={
                 split: str(path)
@@ -646,7 +892,9 @@ def execute_experiment(
         federated_model_version=(
             runtime.federated_model_version
         ),
-        partition_fingerprint=runtime.partition_fingerprint,
+        partition_fingerprint=(
+            active_prepared.task_partition.manifest.fingerprint
+        ),
         partition_manifest_path=partition_path,
         experiment_manifest_path=manifest_path,
         platform_profit_totals=totals.platform_profit_totals,
@@ -672,6 +920,10 @@ def _build_environment_services(
     *,
     config: ExperimentConfig,
     prepared: PreparedEnvironment,
+    private_random_providers: Mapping[
+        str,
+        HMACPrivateRandomProvider,
+    ],
 ) -> FLTAEnvironmentServices:
     platform_ids = config.platform_ids
     global_region_ids = frozenset(
@@ -683,13 +935,11 @@ def _build_environment_services(
         )
         for platform_id in platform_ids
     }
-    providers = {
-        platform_id: HMACPrivateRandomProvider(
-            secrets.token_bytes(32),
-            provider_name=config.privacy.dp_rng_provider_name,
+    providers = dict(private_random_providers)
+    if tuple(sorted(providers)) != tuple(sorted(platform_ids)):
+        raise ValueError(
+            "private random providers do not match configured platforms"
         )
-        for platform_id in platform_ids
-    }
 
     if config.flta_mode.location_privacy_mode == "obfuscated":
         signature_index = RegionSignatureIndex.from_experiment_config(
@@ -774,6 +1024,11 @@ def _build_environment_services(
 
 def _build_federated_components(
     config: ExperimentConfig,
+    *,
+    pairwise_key_providers: Mapping[
+        str,
+        HMACPairwiseKeyProvider,
+    ],
 ) -> tuple[
     FederatedServer | None,
     Mapping[str, FederatedClient],
@@ -788,7 +1043,7 @@ def _build_federated_components(
     )
     initial_broadcast = server.snapshot()
     providers = (
-        _build_pairwise_providers(config)
+        pairwise_key_providers
         if config.flta_mode.secure_aggregation_enabled
         else {}
     )
@@ -809,17 +1064,52 @@ def _build_federated_components(
     return server, MappingProxyType(clients)
 
 
-def _build_pairwise_providers(
+def _build_runtime_randomness(
     config: ExperimentConfig,
-) -> Mapping[str, HMACPairwiseKeyProvider]:
+) -> _RuntimeRandomness:
+    """Build secure or explicitly reproducible runtime-only providers."""
+
+    config.validate()
     platform_ids = config.platform_ids
+    material: dict[str, bytes] = {}
+    private_keys = {
+        platform_id: _runtime_secret(
+            config=config,
+            domain=_RESEARCH_DP_SECRET_DOMAIN,
+            identities=(platform_id,),
+        )
+        for platform_id in platform_ids
+    }
+    material.update(
+        {
+            f"dp:{platform_id}": key
+            for platform_id, key in private_keys.items()
+        }
+    )
     pair_keys = {
-        (left, right): secrets.token_bytes(32)
+        (left, right): _runtime_secret(
+            config=config,
+            domain=_RESEARCH_PAIRWISE_SECRET_DOMAIN,
+            identities=(left, right),
+        )
         for left_index, left in enumerate(platform_ids)
         for right in platform_ids[left_index + 1 :]
     }
-    return MappingProxyType(
+    material.update(
         {
+            f"pairwise:{left}:{right}": key
+            for (left, right), key in pair_keys.items()
+        }
+    )
+    return _RuntimeRandomness(
+        private_random_providers={
+            platform_id: HMACPrivateRandomProvider(
+                private_keys[platform_id],
+                provider_name=config.privacy.dp_rng_provider_name,
+            )
+            for platform_id in platform_ids
+        },
+        pairwise_key_providers={
             platform_id: HMACPairwiseKeyProvider(
                 platform_id=platform_id,
                 provider_name=(
@@ -834,8 +1124,57 @@ def _build_pairwise_providers(
                 },
             )
             for platform_id in platform_ids
-        }
+        },
+        audit=RuntimeRandomnessAudit(
+            mode=config.random_mode,
+            dp_rng_provider_name=config.privacy.dp_rng_provider_name,
+            pairwise_mask_provider_name=(
+                config.federated.pairwise_mask_provider_name
+            ),
+            material_fingerprint=_random_material_fingerprint(
+                material
+            ),
+        ),
     )
+
+
+def _runtime_secret(
+    *,
+    config: ExperimentConfig,
+    domain: str,
+    identities: tuple[str, ...],
+) -> bytes:
+    if config.random_mode is RandomMode.SECURE_RUNTIME:
+        return secrets.token_bytes(32)
+    if config.random_mode is not RandomMode.RESEARCH_REPRODUCIBLE:
+        raise ValueError("unsupported runtime random mode")
+    payload = json.dumps(
+        {
+            "master_seed": config.master_seed,
+            "domain": domain,
+            "identities": list(identities),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return blake2b(
+        payload,
+        digest_size=32,
+        person=b"flta-rng-v1",
+    ).digest()
+
+
+def _random_material_fingerprint(
+    material: Mapping[str, bytes],
+) -> str:
+    digest = sha256()
+    for label, secret_material in sorted(material.items()):
+        encoded_label = label.encode("utf-8")
+        digest.update(len(encoded_label).to_bytes(4, "big"))
+        digest.update(encoded_label)
+        digest.update(sha256(secret_material).digest())
+    return digest.hexdigest()
 
 
 def _execute_flta(
@@ -887,6 +1226,11 @@ def _execute_flta(
             process_audit=trainer.audit_snapshot.to_dict(),
         )
 
+    validation_runner = _DetachedValidationRunner(
+        config=config,
+        prepared_splits=runtime.prepared_splits,
+        config_resolution=runtime.config_resolution,
+    )
     with JsonlEventLogger(event_log_path) as event_log:
         with TerminalProgress(
             total=1,
@@ -895,12 +1239,9 @@ def _execute_flta(
             description="evaluation",
             stream=progress_stream,
         ) as progress:
-            result = trainer.run_episode(
-                seed=config.derive_seed(
-                    SeedDomain.EVALUATION
-                ),
-                explore=False,
-                learning=False,
+            result = validation_runner(
+                trainer.checkpoint_state(),
+                config.derive_seed(SeedDomain.EVALUATION),
             )
             event_log.emit(
                 "evaluation_completed",
@@ -937,6 +1278,38 @@ def _execute_greedy(
     progress_stream: TextIO | None,
 ) -> _ExecutionTotals:
     config = runtime.config
+    if mode is RunMode.TRAIN:
+        environment = runtime.environment
+        policies = runtime.greedy_policies
+    else:
+        prepared = runtime.prepared_splits.validation
+        randomness = _build_runtime_randomness(config)
+        services = _build_environment_services(
+            config=config,
+            prepared=prepared,
+            private_random_providers=(
+                randomness.private_random_providers
+            ),
+        )
+        environment = Environment.from_prepared(
+            config=config,
+            prepared=prepared,
+            **services.environment_kwargs(),
+        )
+        policies = MappingProxyType(
+            {
+                platform_id: GreedyParcelPolicy(
+                    platform_id=platform_id,
+                    road_network=prepared.road_network,
+                    greedy_config=config.greedy,
+                    routing_config=config.routing,
+                    travel_cost_per_km=(
+                        config.reward.travel_cost_per_km
+                    ),
+                )
+                for platform_id in config.platform_ids
+            }
+        )
     episode_count = (
         config.training.total_episodes
         if mode is RunMode.TRAIN
@@ -986,7 +1359,9 @@ def _execute_greedy(
                     episode_outcomes,
                     episode_lifecycle,
                 ) = _run_greedy_episode(
-                    runtime=runtime,
+                    config=config,
+                    environment=environment,
+                    policies=policies,
                     seed=config.derive_seed(
                         domain,
                         stream_index=episode_index,
@@ -1075,7 +1450,9 @@ def _execute_greedy(
 
 def _run_greedy_episode(
     *,
-    runtime: ExperimentRuntime,
+    config: ExperimentConfig,
+    environment: Environment,
+    policies: Mapping[str, GreedyParcelPolicy],
     seed: int,
 ) -> tuple[
     int,
@@ -1085,15 +1462,14 @@ def _run_greedy_episode(
     Mapping[str, int],
     Mapping[str, int],
 ]:
-    config = runtime.config
-    observations = runtime.environment.reset(seed)
+    observations = environment.reset(seed)
     rewards = _zero_rewards(config)
     action_counts = {action.name: 0 for action in ParcelAction}
     outcome_counts = {
         outcome.value: 0 for outcome in DecisionOutcomeCode
     }
     step_count = 0
-    while not runtime.environment.done:
+    while not environment.done:
         if (
             config.training.max_steps_per_episode is not None
             and step_count >= config.training.max_steps_per_episode
@@ -1102,7 +1478,7 @@ def _run_greedy_episode(
                 "max_steps_per_episode reached before terminal"
             )
         actions = {
-            platform_id: runtime.greedy_policies[
+            platform_id: policies[
                 platform_id
             ].decide(
                 build_neutral_greedy_context(
@@ -1115,7 +1491,7 @@ def _run_greedy_episode(
         for batch in actions.values():
             for decision in batch.decisions:
                 action_counts[decision.action.name] += 1
-        joint_result = runtime.environment.step(actions)
+        joint_result = environment.step(actions)
         for platform_result in joint_result.platform_results.values():
             for outcome in platform_result.decision_outcomes:
                 outcome_counts[outcome.outcome_code.value] += 1
@@ -1141,7 +1517,7 @@ def _run_greedy_episode(
         }
         observations = joint_result.next_platform_observations
         step_count += 1
-    metrics = runtime.environment.metrics
+    metrics = environment.metrics
     if frozenset(metrics.platform_profit_breakdowns) != frozenset(
         config.platform_ids
     ):
@@ -1177,16 +1553,18 @@ def _experiment_manifest(
     split_partition_paths: Mapping[DatasetSplit, Path],
 ) -> dict[str, Any]:
     config = runtime.config
-    partition = runtime.prepared.task_partition.manifest
+    active_split = _dataset_split_for_mode(summary.mode)
+    prepared = runtime.prepared_splits.by_split[active_split]
+    partition = prepared.task_partition.manifest
     counts = {
         platform_id: {
             "pickup_count": len(
-                runtime.prepared.task_partition.datasets[
+                prepared.task_partition.datasets[
                     platform_id
                 ].pickup_parcels
             ),
             "dropoff_count": len(
-                runtime.prepared.task_partition.datasets[
+                prepared.task_partition.datasets[
                     platform_id
                 ].dropoff_parcels
             ),
@@ -1202,6 +1580,7 @@ def _experiment_manifest(
     }
     resolved_config_fingerprint = config.snapshot_fingerprint()
     data_splits = runtime.prepared_splits.to_manifest_dict(
+        active_role=active_split,
         partition_manifest_paths={
             split: str(path)
             for split, path in split_partition_paths.items()
@@ -1219,19 +1598,22 @@ def _experiment_manifest(
         ),
         "behavior_versions": behavior_versions(),
         "source_control": source_control_provenance(),
+        "runtime_randomness": (
+            runtime.randomness_audit.to_manifest_dict()
+        ),
         "data_split": {
             "status": "configured",
-            "role": DatasetSplit.TRAIN.value,
-            "held_out": False,
+            "role": active_split.value,
+            "held_out": active_split is not DatasetSplit.TRAIN,
             "partition_fingerprint": partition.fingerprint,
             "fleet_fingerprint": (
-                runtime.prepared.fleet_fingerprint
+                prepared.fleet_fingerprint
             ),
         },
         "data_splits": data_splits,
         "config": config.to_snapshot_dict(),
         "partition": {
-            "dataset_split": DatasetSplit.TRAIN.value,
+            "dataset_split": active_split.value,
             "fingerprint": partition.fingerprint,
             "algorithm_version": partition.algorithm_version,
             "entry_count": len(partition.entries),

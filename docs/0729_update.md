@@ -152,8 +152,8 @@ DEC-007 决定；如果选择的只是训练加速用 potential shaping，它不
 | DEC-007 | WAIT 修复 | 先比较经济 holding cost、time-aware discount、potential shaping | `OPEN` | tiny MDP 枚举和 validation pilot |
 | DEC-008 | FL task-level 空间信息 | 先不加入可逆 location；任何 coarse token 先更新 threat model | `OPEN` | 攻击面和消融 |
 | DEC-009 | 多 parcel 动作 | deadline/价值稳定排序 + 私有 shadow resource state | `OPEN` | 顺序/冲突/吞吐消融 |
-| DEC-010 | split 单位 | 日期/源文件优先，canonical ID 二次防重 | `IN_PROGRESS` | 三集合互斥与 fingerprint；当前执行 CP-202 |
-| DEC-011 | 随机模式 | `secure_runtime` 默认；`research_reproducible` 显式启用 | `PLANNED` | secret 不泄漏、轨迹复现 |
+| DEC-010 | split 单位 | 日期/源文件优先，canonical ID 二次防重 | `DONE` | CP-202：三集合互斥、独立 fleet 与 fingerprint |
+| DEC-011 | 随机模式 | `secure_runtime` 默认；`research_reproducible` 显式启用 | `DONE` | CP-204：secret 不入 artifact；research DP/pairwise 流可复现 |
 | DEC-012 | 配置文件格式 | 先只支持 strict JSON，避免引入额外依赖 | `DONE` | CP-201：unknown/ignored field fail-fast，resolved config 可审计 |
 | DEC-013 | Adapter 抽象边界 | 只有成都和 tiny synthetic 两个实现后才固定窄 Protocol | `PLANNED` | 同一 contract suite |
 | DEC-014 | GPU 目标 | 以端到端吞吐为准，不以“运行在 CUDA”作为成功 | `PLANNED` | 同机 CPU/CUDA benchmark |
@@ -449,9 +449,9 @@ PyTorch 官方说明同一 seed 也不能保证跨 release、跨平台或 CPU/GP
 | Commit ID | 建议消息 | 内容 | 状态 |
 |---|---|---|---|
 | CP-201 | `feat: load and persist resolved experiment config` | strict JSON、override、fail-fast | `DONE`（`2b942082162696e522e4608d30ab26671e19a6ad`） |
-| CP-202 | `feat: add held-out experiment split manifests` | split、独立 prepared env/fleet | `IN_PROGRESS` |
-| CP-203 | `feat: isolate validation and final test execution` | eval/test barrier 和审计 | `PLANNED` |
-| CP-204 | `feat: add explicit research reproducibility mode` | secure/research RNG contract | `PLANNED` |
+| CP-202 | `feat: add held-out experiment split manifests` | split、独立 prepared env/fleet | `DONE`（`782ca8b80b8c464b71f060bf30234117ab59804b`） |
+| CP-203 | `feat: isolate validation and final test execution` | detached validation stack 与真实 split 审计；final-test one-shot 留在 CP-901 | `IN_PROGRESS` |
+| CP-204 | `feat: add explicit research reproducibility mode` | secure/research RNG contract | `IN_PROGRESS` |
 
 ### 6.5 退出条件
 
@@ -1159,7 +1159,7 @@ Commit：`CP-804 perf: batch replay collation and ddqn updates`
 |---|---|---|---|---|---|---|
 | CHG-001 | 完整收益与 candidate 信用归因 | `utility.py`, `Trainer.py`, `Experiment.py`, `DDQN.py` | utility/trainer/e2e | CP-101、CP-501~503 | `IN_PROGRESS` | CP-101 已完成完整收益报告（`904caecc66c6…`）；candidate 信用归因仍留待 CP-501~503 |
 | CHG-002 | 累计贡献与正向 winner priority | `Auction.py`, `utility.py`, `Privacy.py` | auction/statistical | CP-301~302、CP-401~403 | `PLANNED` | — |
-| CHG-003 | held-out split 与独立 fleet | `TaskUtils.py`, `Experiment.py` | task partition/e2e | CP-202~203 | `IN_PROGRESS` | CP-202 数据准备与 manifest 已实现；隔离执行留待 CP-203 |
+| CHG-003 | held-out split 与独立 fleet | `TaskUtils.py`, `Experiment.py` | task partition/e2e | CP-202~203 | `IN_PROGRESS` | CP-202 数据准备完成；CP-203 detached validation 已实现，final-test one-shot 在 CP-901 收口 |
 | CHG-004 | preparation adapters | `Preparation.py`, `Environment.py` | adapter/install smoke | CP-701~703 | `PLANNED` | — |
 | CHG-005 | task-level FL | `FLTA.py`, `FederatedLearning.py` | FL/privacy/ablation | CP-611~613 | `PLANNED` | — |
 | CHG-006 | WAIT/reward scale | `utility.py`, `Trainer.py`, `DDQN.py` | reward micro-MDP | CP-601~603 | `PLANNED` | — |

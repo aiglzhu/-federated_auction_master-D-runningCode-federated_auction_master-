@@ -13,7 +13,7 @@ _EXPECTED_BEHAVIOR_VERSIONS = {
     "authorized_fl_feature_schema": 1,
     "ddqn_checkpoint_schema": 1,
     "data_split_manifest_schema": 1,
-    "experiment_manifest_schema": 5,
+    "experiment_manifest_schema": 6,
     "trainer_manifest_schema": 5,
 }
 
