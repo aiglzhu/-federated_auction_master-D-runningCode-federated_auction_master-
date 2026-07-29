@@ -224,6 +224,87 @@ def test_target_network_has_no_gradient_and_legal_argmax_masks_actions() -> None
     )
 
 
+def test_batch_action_selection_matches_serial_and_uses_one_forward() -> None:
+    batch_agent = _agent()
+    serial_agent = _agent(seed_offset=99)
+    serial_agent.load_checkpoint_state(batch_agent.checkpoint_state())
+    states = (
+        _state(value=0.0),
+        _state(value=0.5, action_mask=(True, False, True)),
+        _state(value=1.0, action_mask=(False, True, True)),
+    )
+    forward_calls = 0
+
+    def count_forward(
+        _module: torch.nn.Module,
+        _inputs: tuple[torch.Tensor, ...],
+        _output: torch.Tensor,
+    ) -> None:
+        nonlocal forward_calls
+        forward_calls += 1
+
+    handle = batch_agent.online_network.register_forward_hook(
+        count_forward
+    )
+    try:
+        batched = batch_agent.select_actions_batch(
+            states,
+            explore=False,
+        )
+    finally:
+        handle.remove()
+    serial = tuple(
+        serial_agent.select_action(
+            local_observation=state.local_observation,
+            own_release_history=state.own_release_history,
+            federated_embedding=state.federated_embedding,
+            action_mask=state.action_mask,
+            explore=False,
+        )
+        for state in states
+    )
+
+    assert batched == serial
+    assert forward_calls == 1
+
+
+def test_batch_exploration_consumes_the_same_per_item_rng_stream_as_serial() -> None:
+    config = _config(
+        epsilon_start=0.8,
+        epsilon_end=0.2,
+        epsilon_decay_steps=20,
+    )
+    batch_agent = _agent(config=config)
+    serial_agent = _agent(config=config, seed_offset=99)
+    serial_agent.load_checkpoint_state(batch_agent.checkpoint_state())
+    states = tuple(
+        _state(
+            value=index / 10,
+            action_mask=(True, index % 2 == 0, True),
+        )
+        for index in range(8)
+    )
+
+    batched = batch_agent.select_actions_batch(states, explore=True)
+    serial = tuple(
+        serial_agent.select_action(
+            local_observation=state.local_observation,
+            own_release_history=state.own_release_history,
+            federated_embedding=state.federated_embedding,
+            action_mask=state.action_mask,
+            explore=True,
+        )
+        for state in states
+    )
+
+    assert batched == serial
+    assert batch_agent.environment_steps == serial_agent.environment_steps
+    assert (
+        batch_agent.exploration_rng.bit_generator.state
+        == serial_agent.exploration_rng.bit_generator.state
+    )
+
+
 def test_replay_is_platform_private_and_rejects_foreign_transition() -> None:
     p1 = ReplayBuffer(
         platform_id="P1",

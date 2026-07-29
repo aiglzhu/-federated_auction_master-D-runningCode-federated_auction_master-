@@ -788,15 +788,46 @@ class FLTAPlatformPolicy:
         lock = self._require_context_lock(context)
         observation = context.raw_environment_observation
         states = self.encode_states(context)
-        decisions: list[ParcelDecision] = []
-        for parcel_id, state in states.items():
-            action = self._agent.select_action(
-                local_observation=state.local_observation,
-                own_release_history=state.own_release_history,
-                federated_embedding=state.federated_embedding,
-                action_mask=state.action_mask,
-                explore=lock.explore,
+        ordered_states = tuple(states.items())
+        batch_selector = getattr(
+            self._agent,
+            "select_actions_batch",
+            None,
+        )
+        if callable(batch_selector):
+            actions = tuple(
+                batch_selector(
+                    tuple(state for _, state in ordered_states),
+                    explore=lock.explore,
+                )
             )
+            if (
+                len(actions) != len(ordered_states)
+                or any(
+                    not isinstance(action, ParcelAction)
+                    for action in actions
+                )
+            ):
+                raise TypeError(
+                    "DDQN batch selector returned invalid actions"
+                )
+        else:
+            actions = tuple(
+                self._agent.select_action(
+                    local_observation=state.local_observation,
+                    own_release_history=state.own_release_history,
+                    federated_embedding=state.federated_embedding,
+                    action_mask=state.action_mask,
+                    explore=lock.explore,
+                )
+                for _, state in ordered_states
+            )
+        decisions: list[ParcelDecision] = []
+        for (parcel_id, _), action in zip(
+            ordered_states,
+            actions,
+            strict=True,
+        ):
             if not isinstance(action, ParcelAction):
                 raise TypeError("DDQN agent returned an invalid action")
             decisions.append(
