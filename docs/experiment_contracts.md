@@ -19,9 +19,11 @@ platform_profit =
 ```
 
 `platform_profit_breakdown()` 是七个分量到
-`PlatformProfitBreakdown` 的唯一转换入口，`platform_ledger_total()` 是完整
-求和入口。`PlatformProfitBreakdown.to_dict()` 的字段名和顺序与上述 schema
-一致，并且只返回可 JSON 序列化的普通 `dict`。
+`PlatformProfitBreakdown` 的唯一转换入口，`platform_profit_total()` 是 breakdown
+的唯一求和入口，`platform_ledger_total()` 通过这两个函数计算单个 ledger delta。
+跨 step/episode 合并只使用 `add_platform_profit_breakdowns()`，不复制分量公式。
+`PlatformProfitBreakdown.to_dict()` 的字段名和顺序与上述 schema 一致，并且只返回可
+JSON 序列化的普通 `dict`。
 
 ## 2. Profit 与 action-attributable reward
 
@@ -39,6 +41,16 @@ platform_profit =
 若未来增加 candidate-side action，必须为其建立独立、可追溯的信用归因，
 并验证所有 action attribution 与完整 profit 的关系；不得把 serving 收益
 无差别广播给无关 origin transition。
+
+当前 `profit_report_schema_version=1` 在 episode、training run、实验 summary、
+JSONL、TensorBoard 和 manifest 中分别输出：
+
+- `platform_profit_totals`：完整经营收益；
+- `platform_profit_breakdowns`：逐平台七分量；
+- `action_reward_totals`：当前可归因 origin 动作训练信号。
+
+`platform_reward_totals` 仅为 `action_reward_totals` 的弃用兼容别名，JSON artifact
+必须同时写出 `deprecated_aliases` 映射。它不得被用于命名完整 local profit 图表。
 
 ## 3. 数据 split 与目标泄漏
 

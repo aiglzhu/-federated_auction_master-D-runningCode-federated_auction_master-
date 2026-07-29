@@ -10,14 +10,15 @@
 当前代码基线的完整审查见 [0729 代码审查](docs/0729_review.md)，按依赖顺序组织的实施计划
 见 [0729 修改与完善计划](docs/0729_update.md)。
 
-实施状态：Phase 0 的不变量、版本边界与 tiny/medium 行为基线已通过质量门，当前进入
-Phase 1 完整平台收益报告；下表中的业务能力只有在对应测试门和 commit 台账完成后才会
-更新为“已实现”。
+实施状态：Phase 0 和 Phase 1 已通过质量门，当前进入 Phase 2 的严格配置、held-out
+划分与复现地基；下表中的业务能力只有在对应测试门和 commit 台账完成后才会更新为
+“已实现”。
 
 | 项目 | 当前状态 |
 |---|---|
 | 环境全局时钟、action barrier、影子状态和原子发布 | 已实现并有测试保护 |
-| 完整 origin/serving 收益报告与 candidate-side RL | 计划中，尚未实施 |
+| 完整 origin/serving 收益报告 | 已实现；七分量 ledger 与动作 reward 分开输出 |
+| candidate-side `BID/SKIP` RL | 计划中，留待 Phase 5 |
 | 累计合作贡献正向影响获胜概率 | 计划中；当前实现的确定性方向相反 |
 | 独立 train/validation/test 与研究复现模式 | 计划中，尚未实施 |
 | 数据/地图/Region/Station/fleet adapter 与阶段输出 | 计划中，尚未实施 |
@@ -496,15 +497,21 @@ tensorboard \
 output/tensorboard-smoke/tensorboard/flta-train/events.out.tfevents.*
 ```
 
-当前稳定 scalar tags：
+完整经营收益和动作训练信号使用不同 tags。当前稳定 scalar tags：
 
 ```text
-train/reward_total
-train/reward/P1 ... train/reward/Pn
+train/platform_profit_total
+train/platform_profit/P1 ... train/platform_profit/Pn
+train/platform_profit_breakdown/<component>/P1 ... Pn
+train/action_reward_total
+train/action_reward/P1 ... train/action_reward/Pn
 train/global_steps
 train/federated_model_version
-eval/reward_total
-eval/reward/P1 ... eval/reward/Pn
+eval/platform_profit_total
+eval/platform_profit/P1 ... eval/platform_profit/Pn
+eval/platform_profit_breakdown/<component>/P1 ... Pn
+eval/action_reward_total
+eval/action_reward/P1 ... eval/action_reward/Pn
 ```
 
 TensorBoard 只保存 episode 级可视化指标；JSONL、manifest 和 checkpoint 仍是
@@ -513,6 +520,20 @@ TensorBoard 只保存 episode 级可视化指标；JSONL、manifest 和 checkpoi
 导入或创建 TensorBoard writer。由 checkpoint 恢复到同一 log directory 时，
 writer 从下一个 episode 设置 `purge_step`，会隐藏 checkpoint 之后的陈旧点，
 避免崩溃重跑产生重复 step。
+
+`platform_profit_total` 是论文与经营报告主指标，等于 local、origin-cross、
+serving-cross、drop-off operational utility 以及三类 penalty 的权威 ledger
+总和。`action_reward` 是当前 `LOCAL / WAIT / RELEASE` origin DDQN 的可归因训练
+信号；它不包含当前 origin action 无法控制的 serving-cross 或 drop-off utility。
+serving 收益现在会出现在 episode、run、JSONL、TensorBoard 和 manifest 的完整 profit
+报告中，但不会被广播给无关 origin replay transition。候选平台对 serving 收益的可控
+信用归因要等 Phase 5 的独立 `BID/SKIP` policy。
+
+JSON artifact 使用 `profit_report_schema_version=1`，稳定字段为
+`platform_profit_totals`、`platform_profit_breakdowns` 和
+`action_reward_totals`。兼容字段 `platform_reward_totals` 只是
+`action_reward_totals` 的弃用别名，并由 `deprecated_aliases` 显式声明；不得将其解释
+为完整平台收益。
 
 ## 11. 正式训练、评估与恢复
 
