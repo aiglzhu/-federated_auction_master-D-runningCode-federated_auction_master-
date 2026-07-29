@@ -15,6 +15,7 @@ import torch
 from torch import nn
 from torch.nn import functional as functional
 
+from artifact_schema import DDQN_CHECKPOINT_SCHEMA_VERSION
 from config import DDQNConfig, ExperimentConfig, SeedDomain
 from env.Domain import (
     BoundaryTransitionAdjustment,
@@ -863,6 +864,7 @@ class PrivateDDQNAgent:
 
     def checkpoint_state(self) -> dict[str, Any]:
         return {
+            "schema_version": DDQN_CHECKPOINT_SCHEMA_VERSION,
             "platform_id": self.platform_id,
             "config": asdict(self._config),
             "online_network": self.online_network.state_dict(),
@@ -914,11 +916,7 @@ class PrivateDDQNAgent:
     def load_checkpoint_state(self, state: Mapping[str, Any]) -> None:
         """Restore an already-loaded private checkpoint mapping."""
 
-        if (
-            state.get("platform_id") != self.platform_id
-            or state.get("config") != asdict(self._config)
-        ):
-            raise ValueError("DDQN checkpoint identity or config differs")
+        self.validate_checkpoint_state(state)
         self.online_network.load_state_dict(state["online_network"])
         self.target_network.load_state_dict(state["target_network"])
         self.target_network.requires_grad_(False)
@@ -936,6 +934,24 @@ class PrivateDDQNAgent:
         self._active_federated_model_version = int(
             state["active_federated_model_version"]
         )
+
+    def validate_checkpoint_state(
+        self,
+        state: Mapping[str, Any],
+    ) -> None:
+        """Validate checkpoint identity without mutating agent state."""
+
+        schema_version = state.get("schema_version")
+        if (
+            type(schema_version) is not int
+            or schema_version != DDQN_CHECKPOINT_SCHEMA_VERSION
+        ):
+            raise ValueError("unsupported DDQN checkpoint schema")
+        if (
+            state.get("platform_id") != self.platform_id
+            or state.get("config") != asdict(self._config)
+        ):
+            raise ValueError("DDQN checkpoint identity or config differs")
 
     def _validate_feature_dimensions(
         self,

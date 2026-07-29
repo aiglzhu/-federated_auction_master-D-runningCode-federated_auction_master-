@@ -25,6 +25,9 @@ from flta.DDQN import (
 from utility import double_dqn_target
 
 
+_MISSING = object()
+
+
 def _config(**changes: object) -> DDQNConfig:
     base = DDQNConfig(
         local_feature_dim=4,
@@ -522,6 +525,7 @@ def test_fixed_seeds_reproduce_actions_updates_and_checkpoint(
     first_stats = first.optimize()
     second_stats = second.optimize()
     checkpoint = tmp_path / "p1-ddqn.pt"
+    assert first.checkpoint_state()["schema_version"] == 1
     first.save_checkpoint(checkpoint)
     restored = _agent(config=config, seed_offset=999)
     restored.load_checkpoint(checkpoint)
@@ -539,6 +543,57 @@ def test_fixed_seeds_reproduce_actions_updates_and_checkpoint(
     assert restored.optimization_steps == first.optimization_steps
     assert restored.environment_steps == first.environment_steps
     assert len(restored.replay) == len(first.replay)
+
+
+@pytest.mark.parametrize(
+    "invalid_schema_version",
+    (_MISSING, True, 0, 2),
+    ids=("missing", "bool", "zero", "unknown"),
+)
+def test_ddqn_checkpoint_schema_is_rejected_before_state_mutation(
+    invalid_schema_version: object,
+) -> None:
+    source = _agent()
+    source.remember(_transition())
+    source.select_action(
+        local_observation=(0.0,) * 4,
+        own_release_history=(0.0,) * 2,
+        federated_embedding=(0.0,) * 3,
+        action_mask=(True, True, True),
+        explore=True,
+    )
+    source.activate_federated_version(
+        federated_round_id=7,
+        federated_model_version=8,
+    )
+    state = source.checkpoint_state()
+    if invalid_schema_version is _MISSING:
+        del state["schema_version"]
+    else:
+        state["schema_version"] = invalid_schema_version
+
+    target = _agent(seed_offset=999)
+    online_before = _parameters(target.online_network)
+    target_before = _parameters(target.target_network)
+    rng_before = str(target.exploration_rng.bit_generator.state)
+
+    with pytest.raises(ValueError, match="checkpoint schema"):
+        target.load_checkpoint_state(state)
+
+    _assert_parameters_equal(
+        online_before,
+        _parameters(target.online_network),
+    )
+    _assert_parameters_equal(
+        target_before,
+        _parameters(target.target_network),
+    )
+    assert str(target.exploration_rng.bit_generator.state) == rng_before
+    assert target.environment_steps == 0
+    assert target.optimization_steps == 0
+    assert target.active_federated_round_id == 0
+    assert target.active_federated_model_version == 0
+    assert len(target.replay) == 0
 
 
 def test_from_experiment_config_uses_separate_seed_domains() -> None:

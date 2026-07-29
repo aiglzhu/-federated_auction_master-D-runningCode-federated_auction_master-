@@ -299,8 +299,8 @@ $PYTHON_BIN -m pytest tests/test_utility.py -q --capture=no
 
 | Commit ID | 建议消息 | 内容 | 状态 |
 |---|---|---|---|
-| CP-001 | `test: freeze profit split and experiment invariants` | 收益恒等式、schema 和 contract tests | `IN_PROGRESS`（本提交，SHA 在下一台账提交回填） |
-| CP-002 | `feat: version experiment behavior and artifacts` | 机制/收益/FL/artifact 版本 | `PLANNED` |
+| CP-001 | `test: freeze profit split and experiment invariants` | 收益恒等式、schema 和 contract tests | `DONE`（`ebf9c99fa0319e9b61b4645668dc7d7548e21540`） |
+| CP-002 | `feat: version experiment behavior and artifacts` | 机制/收益/FL/artifact 版本 | `IN_PROGRESS`（本提交，SHA 在下一台账提交回填） |
 | CP-003 | `perf: record tiny and medium behavior baselines` | 仪表、profile 和修改前基线 | `PLANNED` |
 
 ### 4.5 退出条件
@@ -1182,7 +1182,8 @@ docs: add 0729 review and remediation plan
 
 | Commit ID | Date | Files | Tests | 状态 | 实际 SHA/备注 |
 |---|---|---|---|---|---|
-| CP-001 | 2026-07-29 | `env/Domain.py`, `utility.py`, `tests/test_utility.py`, `docs/experiment_contracts.md`, `docs/0729_update.md` | targeted utility、全量 pytest、Ruff、`git diff --check` | `IN_PROGRESS` | 本提交；SHA 在下一台账提交回填 |
+| CP-001 | 2026-07-29 | `env/Domain.py`, `utility.py`, `tests/test_utility.py`, `docs/experiment_contracts.md`, `docs/0729_update.md` | 28 targeted / 399 full passed；Ruff、`git diff --check` passed | `DONE` | `ebf9c99fa0319e9b61b4645668dc7d7548e21540` |
+| CP-002 | 2026-07-29 | `artifact_schema.py`, experiment/trainer/DDQN/partition schema 边界及对应测试、`docs/0729_update.md` | 86 targeted / 420 full passed；Ruff、`git diff --check` passed | `IN_PROGRESS` | 本提交；SHA 在下一台账提交回填 |
 
 ### 18.3 实施 commit 记录规则
 

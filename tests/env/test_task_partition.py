@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import fields
 from datetime import datetime
+import json
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -699,6 +700,40 @@ def test_global_manifest_round_trips_before_deadline_materialization(
     manifest_path.write_text(outside_region, encoding="utf-8")
     with pytest.raises(ValueError, match="outside platform active"):
         PartitionManifest.read(manifest_path)
+
+
+@pytest.mark.parametrize(
+    "schema_version",
+    (True, 1.0, 2),
+    ids=("bool", "float", "unknown"),
+)
+def test_partition_manifest_read_rejects_noncanonical_schema_versions(
+    tmp_path: Path,
+    schema_version: object,
+) -> None:
+    header = {
+        "record_type": "header",
+        "schema_version": schema_version,
+        "algorithm_version": _PARTITION_VERSION_FOR_TEST,
+        "dataset_name": "tiny",
+        "master_seed": 1,
+        "platform_ids": ["P1"],
+        "region_selections": [
+            {
+                "platform_id": "P1",
+                "active_region_ids": ["R1"],
+            }
+        ],
+        "entry_count": 0,
+    }
+    target = tmp_path / "partition.jsonl"
+    target.write_text(
+        json.dumps(header, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="manifest schema version"):
+        PartitionManifest.read(target)
 
 
 def test_arrival_stream_releases_boundary_once_and_rejects_time_regression() -> None:

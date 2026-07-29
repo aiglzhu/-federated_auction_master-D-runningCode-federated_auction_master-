@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import Mapping
 
 import pytest
+import torch
 
 from config import DDQNConfig, ExperimentConfig, FLTAMode, SeedDomain
 from env.Domain import (
@@ -58,6 +59,9 @@ from training.Trainer import (
     TrainerCheckpoint,
 )
 from training.utils.ProgressUtils import JsonlEventLogger, TerminalProgress
+
+
+_MISSING = object()
 
 
 def test_release_history_preview_is_immutable_until_commit() -> None:
@@ -484,6 +488,7 @@ class _TrainerAgent:
 
     def checkpoint_state(self) -> dict[str, object]:
         return {
+            "schema_version": 1,
             "platform_id": self.platform_id,
             "remembered": self.remembered,
             "active_round_id": self.active_federated_round_id,
@@ -492,11 +497,21 @@ class _TrainerAgent:
             ),
         }
 
+    def validate_checkpoint_state(
+        self,
+        state: Mapping[str, object],
+    ) -> None:
+        schema_version = state.get("schema_version")
+        if type(schema_version) is not int or schema_version != 1:
+            raise ValueError("unsupported DDQN checkpoint schema")
+        if state.get("platform_id") != self.platform_id:
+            raise ValueError("DDQN checkpoint identity differs")
+
     def load_checkpoint_state(
         self,
         state: Mapping[str, object],
     ) -> None:
-        assert state["platform_id"] == self.platform_id
+        self.validate_checkpoint_state(state)
         self.remembered = tuple(state["remembered"])  # type: ignore[arg-type]
         self.active_federated_round_id = int(
             state["active_round_id"]  # type: ignore[arg-type]
@@ -1375,6 +1390,116 @@ def test_trainer_checkpoint_round_trip_restores_next_episode_sequence(
     }
 
 
+@pytest.mark.parametrize(
+    "invalid_schema_version",
+    (True, 2),
+    ids=("bool", "unknown"),
+)
+def test_trainer_checkpoint_revalidates_schema_before_state_mutation(
+    invalid_schema_version: object,
+) -> None:
+    source, _, _, _ = _trainer_stack()
+    source.run_episode(seed=19, learning=True, explore=False)
+    checkpoint = source.checkpoint_state()
+    object.__setattr__(
+        checkpoint,
+        "schema_version",
+        invalid_schema_version,
+    )
+    fresh, _, fresh_agents, _ = _trainer_stack()
+
+    with pytest.raises(ValueError, match="trainer checkpoint schema"):
+        fresh.load_checkpoint_state(checkpoint)
+
+    assert fresh.completed_training_episodes == 0
+    assert fresh.global_training_steps == 0
+    assert all(not agent.remembered for agent in fresh_agents.values())
+
+
+@pytest.mark.parametrize(
+    "invalid_schema_version",
+    (True, 2),
+    ids=("bool", "unknown"),
+)
+def test_trainer_checkpoint_file_revalidates_deserialized_schema(
+    tmp_path: Path,
+    invalid_schema_version: object,
+) -> None:
+    trainer, _, _, _ = _trainer_stack()
+    checkpoint = trainer.checkpoint_state()
+    object.__setattr__(
+        checkpoint,
+        "schema_version",
+        invalid_schema_version,
+    )
+    target = tmp_path / "invalid-trainer.pt"
+    torch.save(checkpoint, target)
+
+    with pytest.raises(ValueError, match="trainer checkpoint schema"):
+        MultiPlatformTrainer.load_checkpoint_file(target)
+
+
+@pytest.mark.parametrize(
+    "invalid_schema_version",
+    (_MISSING, True, 0, 2),
+    ids=("missing", "bool", "zero", "unknown"),
+)
+def test_trainer_preflights_nested_ddqn_schema_before_any_restore(
+    invalid_schema_version: object,
+) -> None:
+    source, _, _, _ = _trainer_stack()
+    source.run_episode(seed=19, learning=True, explore=False)
+    checkpoint = source.checkpoint_state()
+    ddqn_states = {
+        platform_id: dict(state)
+        for platform_id, state
+        in checkpoint.ddqn_states_by_platform.items()
+    }
+    if invalid_schema_version is _MISSING:
+        del ddqn_states["P2"]["schema_version"]
+    else:
+        ddqn_states["P2"]["schema_version"] = invalid_schema_version
+    object.__setattr__(
+        checkpoint,
+        "ddqn_states_by_platform",
+        ddqn_states,
+    )
+
+    fresh, environment, agents, _ = _trainer_stack()
+    environment_before = environment.quiescent_checkpoint_state()
+    agents_before = {
+        platform_id: agent.checkpoint_state()
+        for platform_id, agent in agents.items()
+    }
+    histories_before = {
+        platform_id: history.checkpoint_state()
+        for platform_id, history in fresh._histories.items()
+    }
+    cross_samples_before = {
+        platform_id: tuple(samples)
+        for platform_id, samples in fresh._cross_samples.items()
+    }
+
+    with pytest.raises(ValueError, match="DDQN checkpoint schema"):
+        fresh.load_checkpoint_state(checkpoint)
+
+    assert environment.quiescent_checkpoint_state() == environment_before
+    assert {
+        platform_id: agent.checkpoint_state()
+        for platform_id, agent in agents.items()
+    } == agents_before
+    assert {
+        platform_id: history.checkpoint_state()
+        for platform_id, history in fresh._histories.items()
+    } == histories_before
+    assert {
+        platform_id: tuple(samples)
+        for platform_id, samples in fresh._cross_samples.items()
+    } == cross_samples_before
+    assert fresh.completed_training_episodes == 0
+    assert fresh.global_training_steps == 0
+
+
 def test_trainer_checkpoint_allows_monitoring_toggle() -> None:
     source, _, _, _ = _trainer_stack(
         tensorboard_enabled=False,
@@ -1426,13 +1551,38 @@ def test_trainer_checkpoint_is_rejected_during_an_episode() -> None:
 
 def test_manifest_has_complete_deterministic_seed_audit(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    provenance = {
+        "commit": "a" * 40,
+        "dirty": True,
+    }
+    monkeypatch.setattr(
+        "training.Trainer.source_control_provenance",
+        lambda: dict(provenance),
+    )
     trainer, _, _, _ = _trainer_stack()
 
     first = trainer.manifest()
     second = trainer.manifest()
 
     assert first == second
+    resolved_config_fingerprint = trainer._config.snapshot_fingerprint()
+    assert first["schema_version"] == 2
+    assert first["config_fingerprint"] == resolved_config_fingerprint
+    assert (
+        first["resolved_config_fingerprint"]
+        == resolved_config_fingerprint
+    )
+    assert first["behavior_versions"] == {
+        "auction_mechanism": "paper-reverse-vickrey-v1",
+        "reward_schema": 1,
+        "authorized_fl_feature_schema": 1,
+        "ddqn_checkpoint_schema": 1,
+        "experiment_manifest_schema": 2,
+        "trainer_manifest_schema": 2,
+    }
+    assert first["source_control"] == provenance
     assert len(first["manifest_fingerprint"]) == 64
     assert len(first["seed_audit"]) == len(tuple(SeedDomain)) * 3
     serialized = str(first).lower()

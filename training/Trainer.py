@@ -20,6 +20,11 @@ from typing import Any, Mapping, TextIO
 
 import torch
 
+from artifact_schema import (
+    TRAINER_MANIFEST_SCHEMA_VERSION,
+    behavior_versions,
+    source_control_provenance,
+)
 from config import ExperimentConfig, SeedDomain
 from env.Domain import (
     DecisionFrameRef,
@@ -65,7 +70,6 @@ from utility import (
 _RELEASE_HISTORY_SCHEMA_VERSION = 1
 _RELEASE_HISTORY_BASE_FEATURE_COUNT = 8
 _TRAINER_CHECKPOINT_SCHEMA_VERSION = 1
-_TRAINER_MANIFEST_SCHEMA_VERSION = 1
 _ABSORBING_ACTION_MASK = (False, False, False)
 
 
@@ -848,14 +852,7 @@ class TrainerCheckpoint:
     ]
 
     def __post_init__(self) -> None:
-        if (
-            type(self.schema_version) is not int
-            or self.schema_version
-            != _TRAINER_CHECKPOINT_SCHEMA_VERSION
-        ):
-            raise ValueError(
-                "unsupported trainer checkpoint schema"
-            )
+        _validate_trainer_checkpoint_schema(self.schema_version)
         _require_sha256("config_fingerprint", self.config_fingerprint)
         _require_nonnegative_int(
             "completed_training_episodes",
@@ -1809,11 +1806,15 @@ class MultiPlatformTrainer:
             for domain in SeedDomain
             for platform_id in (None, *self._platform_ids)
         }
+        resolved_config_fingerprint = (
+            self._config.snapshot_fingerprint()
+        )
         payload: dict[str, Any] = {
-            "schema_version": _TRAINER_MANIFEST_SCHEMA_VERSION,
-            "config_fingerprint": (
-                self._config.snapshot_fingerprint()
-            ),
+            "schema_version": TRAINER_MANIFEST_SCHEMA_VERSION,
+            "config_fingerprint": resolved_config_fingerprint,
+            "resolved_config_fingerprint": resolved_config_fingerprint,
+            "behavior_versions": behavior_versions(),
+            "source_control": source_control_provenance(),
             "checkpoint_config_fingerprint": (
                 self._config.checkpoint_fingerprint()
             ),
@@ -1960,12 +1961,15 @@ class MultiPlatformTrainer:
     ) -> None:
         """Restore trainer-local state into fresh runtime components."""
 
+        if type(checkpoint) is not TrainerCheckpoint:
+            raise TypeError("checkpoint must be TrainerCheckpoint")
+        _validate_trainer_checkpoint_schema(
+            checkpoint.schema_version
+        )
         if self.episode_active or self._flta.episode_active:
             raise RuntimeError(
                 "cannot load a checkpoint during an episode"
             )
-        if type(checkpoint) is not TrainerCheckpoint:
-            raise TypeError("checkpoint must be TrainerCheckpoint")
         if checkpoint.config_fingerprint not in (
             self._config.checkpoint_compatible_fingerprints()
         ):
@@ -1975,6 +1979,10 @@ class MultiPlatformTrainer:
         ) != frozenset(self._platform_ids):
             raise ValueError(
                 "trainer checkpoint participant set differs"
+            )
+        for platform_id in self._platform_ids:
+            self._agents[platform_id].validate_checkpoint_state(
+                checkpoint.ddqn_states_by_platform[platform_id]
             )
         if self._config.flta_mode.federation_enabled:
             if (
@@ -2083,6 +2091,9 @@ class MultiPlatformTrainer:
             raise TypeError(
                 "file does not contain a TrainerCheckpoint"
             )
+        _validate_trainer_checkpoint_schema(
+            checkpoint.schema_version
+        )
         return checkpoint
 
     @staticmethod
@@ -2539,6 +2550,16 @@ def _nested_values_equal(left: object, right: object) -> bool:
             )
         )
     return bool(left == right)
+
+
+def _validate_trainer_checkpoint_schema(
+    schema_version: object,
+) -> None:
+    if (
+        type(schema_version) is not int
+        or schema_version != _TRAINER_CHECKPOINT_SCHEMA_VERSION
+    ):
+        raise ValueError("unsupported trainer checkpoint schema")
 
 
 def _require_sha256(name: str, value: str) -> None:

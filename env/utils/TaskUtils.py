@@ -122,7 +122,10 @@ class PartitionManifest:
     def __post_init__(self) -> None:
         if not self.dataset_name or not self.algorithm_version:
             raise ValueError("manifest identity fields must be non-empty")
-        if self.schema_version != _MANIFEST_SCHEMA_VERSION:
+        if (
+            type(self.schema_version) is not int
+            or self.schema_version != _MANIFEST_SCHEMA_VERSION
+        ):
             raise ValueError("unsupported manifest schema version")
         if self.algorithm_version != _PARTITION_ALGORITHM_VERSION:
             raise ValueError("unsupported partition algorithm version")
@@ -251,6 +254,12 @@ class PartitionManifest:
         header = json.loads(lines[0])
         if header.get("record_type") != "header":
             raise ValueError("manifest header is missing")
+        schema_version = header.get("schema_version")
+        if (
+            type(schema_version) is not int
+            or schema_version != _MANIFEST_SCHEMA_VERSION
+        ):
+            raise ValueError("unsupported manifest schema version")
         entries: list[ManifestEntry] = []
         for line_number, line in enumerate(lines[1:], start=2):
             payload = json.loads(line)
@@ -278,7 +287,7 @@ class PartitionManifest:
         if int(header.get("entry_count", -1)) != len(entries):
             raise ValueError("manifest entry count does not match header")
         return cls(
-            schema_version=int(header["schema_version"]),
+            schema_version=schema_version,
             algorithm_version=header["algorithm_version"],
             dataset_name=header["dataset_name"],
             master_seed=int(header["master_seed"]),

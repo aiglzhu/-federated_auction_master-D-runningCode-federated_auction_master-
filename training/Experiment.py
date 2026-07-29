@@ -13,6 +13,11 @@ from tempfile import NamedTemporaryFile
 from types import MappingProxyType
 from typing import Any, Mapping, TextIO
 
+from artifact_schema import (
+    EXPERIMENT_MANIFEST_SCHEMA_VERSION,
+    behavior_versions,
+    source_control_provenance,
+)
 from baseline.Greedy import (
     GreedyLocalMatcher,
     GreedyParcelPolicy,
@@ -50,9 +55,6 @@ from flta.Privacy import (
 )
 from training.Trainer import MultiPlatformTrainer
 from training.utils.ProgressUtils import JsonlEventLogger, TerminalProgress
-
-
-_EXPERIMENT_MANIFEST_SCHEMA_VERSION = 1
 
 
 class ExperimentMethod(str, Enum):
@@ -946,11 +948,21 @@ def _experiment_manifest(
         for domain in SeedDomain
         for platform_id in (None, *config.platform_ids)
     }
+    resolved_config_fingerprint = config.snapshot_fingerprint()
     payload: dict[str, Any] = {
-        "schema_version": _EXPERIMENT_MANIFEST_SCHEMA_VERSION,
+        "schema_version": EXPERIMENT_MANIFEST_SCHEMA_VERSION,
         "method": runtime.method.value,
         "mode": summary.mode.value,
-        "config_fingerprint": config.snapshot_fingerprint(),
+        "config_fingerprint": resolved_config_fingerprint,
+        "resolved_config_fingerprint": resolved_config_fingerprint,
+        "behavior_versions": behavior_versions(),
+        "source_control": source_control_provenance(),
+        "data_split": {
+            "status": "not_configured",
+            "role": "unspecified",
+            "held_out": False,
+            "partition_fingerprint": partition.fingerprint,
+        },
         "config": config.to_snapshot_dict(),
         "partition": {
             "fingerprint": partition.fingerprint,

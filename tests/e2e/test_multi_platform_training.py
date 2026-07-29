@@ -231,11 +231,43 @@ def test_greedy_eval_writes_config_partition_seed_and_model_manifest(
             encoding="utf-8"
         )
     )
+    resolved_config_fingerprint = (
+        tiny_file_backed_config.snapshot_fingerprint()
+    )
+    assert payload["schema_version"] == 2
     assert payload["method"] == "greedy"
     assert payload["mode"] == "eval"
+    assert payload["config_fingerprint"] == (
+        resolved_config_fingerprint
+    )
+    assert payload["resolved_config_fingerprint"] == (
+        resolved_config_fingerprint
+    )
     assert payload["config"] == (
         tiny_file_backed_config.to_snapshot_dict()
     )
+    assert payload["behavior_versions"] == {
+        "auction_mechanism": "paper-reverse-vickrey-v1",
+        "reward_schema": 1,
+        "authorized_fl_feature_schema": 1,
+        "ddqn_checkpoint_schema": 1,
+        "experiment_manifest_schema": 2,
+        "trainer_manifest_schema": 2,
+    }
+    assert set(payload["source_control"]) == {"commit", "dirty"}
+    commit = payload["source_control"]["commit"]
+    assert commit is None or (
+        isinstance(commit, str)
+        and len(commit) == 40
+        and all(character in "0123456789abcdef" for character in commit)
+    )
+    assert payload["source_control"]["dirty"] in (True, False, None)
+    assert payload["data_split"] == {
+        "status": "not_configured",
+        "role": "unspecified",
+        "held_out": False,
+        "partition_fingerprint": runtime.partition_fingerprint,
+    }
     assert payload["partition"]["fingerprint"] == (
         runtime.partition_fingerprint
     )
