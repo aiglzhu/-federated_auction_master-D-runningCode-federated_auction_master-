@@ -12,6 +12,10 @@ from config import (
     RandomMode,
 )
 from env.Domain import (
+    CandidateAction,
+    CandidateParticipationDecision,
+    CandidateParticipationObservation,
+    CandidateParticipationPolicy,
     DecisionFrameRef,
     GeoPoint,
     OwnReleaseTruthView,
@@ -90,6 +94,104 @@ def _identity_mechanism() -> object:
         platform_id="P2",
         random_provider=HMACPrivateRandomProvider(b"i" * 32),
     )
+
+
+class _RecordingParticipationPolicy:
+    def __init__(
+        self,
+        *,
+        platform_id: str,
+        action: CandidateAction,
+    ) -> None:
+        self.platform_id = platform_id
+        self.action = action
+        self.observation_batches: list[
+            tuple[CandidateParticipationObservation, ...]
+        ] = []
+
+    def decide_batch(
+        self,
+        observations: tuple[
+            CandidateParticipationObservation, ...
+        ],
+    ) -> tuple[CandidateParticipationDecision, ...]:
+        self.observation_batches.append(observations)
+        return tuple(
+            CandidateParticipationDecision(
+                frame=observation.frame,
+                platform_id=self.platform_id,
+                parcel_token=(
+                    observation.public_descriptor.parcel_token
+                ),
+                action=self.action,
+            )
+            for observation in observations
+        )
+
+
+def _candidate_bidder_fixture(
+    *,
+    platform_id: str = "P2",
+    participation_policy: CandidateParticipationPolicy | None = None,
+) -> tuple[
+    PaperCrossBidder,
+    PrivacyAccountant,
+    SanitizedPublicSnapshot,
+    PlatformPlanningSnapshot,
+]:
+    regions = RegionIndex(
+        regions=(
+            Region(
+                region_id="R1",
+                node_ids=frozenset(("n1",)),
+            ),
+        ),
+        graph_node_ids=("n1",),
+    )
+    accountant = PrivacyAccountant(platform_id=platform_id)
+    bidder = PaperCrossBidder(
+        platform_id=platform_id,
+        supported_region_ids=frozenset(("R1",)),
+        region_index=regions,
+        auction_config=AuctionConfig(
+            potential_quality_weight=0.5,
+            historical_quality_weight=0.5,
+        ),
+        bid_mechanism=LaplaceBidMechanism(
+            platform_id=platform_id,
+            config=PrivacyConfig(),
+            random_provider=HMACPrivateRandomProvider(b"c" * 32),
+            accountant=accountant,
+        ),
+        own_token_registry=PrivateParcelTokenRegistry(
+            platform_id=platform_id
+        ),
+        participation_policy=participation_policy,
+    )
+    snapshot = SanitizedPublicSnapshot(
+        frame=_frame(),
+        descriptors=tuple(
+            PaperReleaseSanitizer.public_descriptor(
+                parcel_token=f"foreign-{index}",
+                obfuscated_region_id="R1",
+                fare_amount=10.0 + index,
+                decision_frame_id="frame-1",
+            )
+            for index in range(2)
+        ),
+    )
+    planning = PlatformPlanningSnapshot(
+        frame=_frame(),
+        platform_id=platform_id,
+        vehicles=(
+            replace(
+                _vehicle(),
+                vehicle_id=f"{platform_id}-EV1",
+                platform_id=platform_id,
+            ),
+        ),
+    )
+    return bidder, accountant, snapshot, planning
 
 
 def _runtime_dp_sample(runtime_randomness: object) -> tuple[object, ...]:
@@ -409,3 +511,215 @@ def test_paper_cross_bidder_rejects_ambiguous_mechanism_configuration() -> None:
             bid_mechanism=mechanism,
             own_token_registry=registry,
         )
+
+
+def test_candidate_policy_can_skip_p2_while_p3_bids_from_safe_batches() -> None:
+    p2_policy = _RecordingParticipationPolicy(
+        platform_id="P2",
+        action=CandidateAction.SKIP,
+    )
+    p3_policy = _RecordingParticipationPolicy(
+        platform_id="P3",
+        action=CandidateAction.BID,
+    )
+    p2, _, p2_snapshot, p2_planning = _candidate_bidder_fixture(
+        platform_id="P2",
+        participation_policy=p2_policy,
+    )
+    p3, _, p3_snapshot, p3_planning = _candidate_bidder_fixture(
+        platform_id="P3",
+        participation_policy=p3_policy,
+    )
+
+    p2_intents = p2.build_intents(p2_snapshot, p2_planning)
+    p3_intents = p3.build_intents(p3_snapshot, p3_planning)
+
+    assert p2_intents == ()
+    assert len(p3_intents) == 2
+    assert len(p2_policy.observation_batches) == 1
+    assert len(p3_policy.observation_batches) == 1
+    observation = p2_policy.observation_batches[0][0]
+    assert observation.platform_id == "P2"
+    assert observation.total_available_vehicle_count == 1
+    assert observation.regional_available_vehicle_count == 1
+    assert not hasattr(observation, "foreign_road_node_id")
+    assert not hasattr(observation, "foreign_location")
+    assert not hasattr(observation.public_descriptor, "road_node_id")
+    assert not hasattr(observation.public_descriptor, "deadline_s")
+
+
+def test_candidate_skip_has_zero_privacy_and_query_index_cost() -> None:
+    policy = _RecordingParticipationPolicy(
+        platform_id="P2",
+        action=CandidateAction.SKIP,
+    )
+    bidder, accountant, snapshot, planning = _candidate_bidder_fixture(
+        participation_policy=policy,
+    )
+    before = accountant.snapshot()
+
+    assert bidder.build_intents(snapshot, planning) == ()
+
+    assert accountant.snapshot() == before
+    assert bidder.generated_intent_count == 0
+    assert tuple(
+        record.decision.action
+        for record in bidder.participation_evidence_for(snapshot.frame)
+    ) == (CandidateAction.SKIP, CandidateAction.SKIP)
+
+
+def test_candidate_decision_barrier_rejects_invalid_batches_atomically() -> None:
+    invalid_cases = (
+        "missing",
+        "duplicate",
+        "wrong_platform",
+        "stale_frame",
+    )
+    for invalid_case in invalid_cases:
+        class _InvalidPolicy:
+            platform_id = "P2"
+
+            def decide_batch(
+                self,
+                observations: tuple[
+                    CandidateParticipationObservation, ...
+                ],
+            ) -> tuple[CandidateParticipationDecision, ...]:
+                decisions = tuple(
+                    CandidateParticipationDecision(
+                        frame=observation.frame,
+                        platform_id="P2",
+                        parcel_token=(
+                            observation.public_descriptor.parcel_token
+                        ),
+                        action=CandidateAction.BID,
+                    )
+                    for observation in observations
+                )
+                if invalid_case == "missing":
+                    return decisions[:-1]
+                if invalid_case == "duplicate":
+                    return (decisions[0], decisions[0])
+                if invalid_case == "wrong_platform":
+                    return (
+                        replace(decisions[0], platform_id="P3"),
+                        decisions[1],
+                    )
+                return (
+                    replace(
+                        decisions[0],
+                        frame=replace(
+                            decisions[0].frame,
+                            decision_frame_id="stale-frame",
+                        ),
+                    ),
+                    decisions[1],
+                )
+
+        bidder, accountant, snapshot, planning = (
+            _candidate_bidder_fixture(
+                participation_policy=_InvalidPolicy(),
+            )
+        )
+        before = accountant.snapshot()
+
+        with pytest.raises(ValueError, match="participation"):
+            bidder.build_intents(snapshot, planning)
+
+        assert accountant.snapshot() == before
+        assert bidder.generated_intent_count == 0
+        with pytest.raises(ValueError, match="no participation evidence"):
+            bidder.participation_evidence_for(snapshot.frame)
+
+
+def test_default_candidate_policy_matches_explicit_always_bid_baseline() -> None:
+    default, _, default_snapshot, default_planning = (
+        _candidate_bidder_fixture()
+    )
+    explicit_policy = _RecordingParticipationPolicy(
+        platform_id="P2",
+        action=CandidateAction.BID,
+    )
+    explicit, _, explicit_snapshot, explicit_planning = (
+        _candidate_bidder_fixture(
+            participation_policy=explicit_policy,
+        )
+    )
+
+    default_intents = default.build_intents(
+        default_snapshot,
+        default_planning,
+    )
+    explicit_intents = explicit.build_intents(
+        explicit_snapshot,
+        explicit_planning,
+    )
+
+    assert tuple(
+        bundle.server_payload for bundle in default_intents
+    ) == tuple(
+        bundle.server_payload for bundle in explicit_intents
+    )
+    assert tuple(
+        (
+            bundle.private_receipt.true_potential_component,
+            bundle.private_receipt.true_beta,
+            bundle.private_receipt.private_candidate_vehicle_ids,
+        )
+        for bundle in default_intents
+    ) == tuple(
+        (
+            bundle.private_receipt.true_potential_component,
+            bundle.private_receipt.true_beta,
+            bundle.private_receipt.private_candidate_vehicle_ids,
+        )
+        for bundle in explicit_intents
+    )
+    assert default.generated_intent_count == 2
+    assert explicit.generated_intent_count == 2
+
+
+def test_candidate_decision_evidence_is_immutable_and_frame_bound() -> None:
+    policy = _RecordingParticipationPolicy(
+        platform_id="P2",
+        action=CandidateAction.SKIP,
+    )
+    bidder, _, snapshot, planning = _candidate_bidder_fixture(
+        participation_policy=policy,
+    )
+    bidder.build_intents(snapshot, planning)
+
+    evidence = bidder.participation_evidence_for(snapshot.frame)
+
+    assert isinstance(evidence, tuple)
+    with pytest.raises(AttributeError):
+        evidence[0].decision.action = CandidateAction.BID
+    next_frame = replace(
+        snapshot.frame,
+        decision_frame_id="frame-2",
+        current_time_s=101,
+    )
+    with pytest.raises(ValueError, match="another decision frame"):
+        bidder.participation_evidence_for(next_frame)
+
+    next_snapshot = SanitizedPublicSnapshot(
+        frame=next_frame,
+        descriptors=tuple(
+            replace(
+                descriptor,
+                decision_frame_id=next_frame.decision_frame_id,
+            )
+            for descriptor in snapshot.descriptors
+        ),
+    )
+    bidder.build_intents(
+        next_snapshot,
+        replace(planning, frame=next_frame),
+    )
+
+    assert all(
+        record.observation.frame == next_frame
+        for record in bidder.participation_evidence_for(next_frame)
+    )
+    with pytest.raises(ValueError, match="another decision frame"):
+        bidder.participation_evidence_for(snapshot.frame)

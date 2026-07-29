@@ -26,7 +26,12 @@ from config import (
     SeedDomain,
 )
 from env.Domain import (
+    CandidateAction,
     CandidateIntentBundle,
+    CandidateParticipationDecision,
+    CandidateParticipationObservation,
+    CandidateParticipationPolicy,
+    CandidateParticipationRecord,
     CandidatePrivateReceipt,
     DecisionFrameRef,
     GeoPoint,
@@ -1375,7 +1380,7 @@ class IdentityBidMechanism:
 
 
 class PaperCrossBidder:
-    """Automatic non-origin candidate intent builder for one platform."""
+    """Policy-gated non-origin candidate intent builder for one platform."""
 
     __slots__ = (
         "_auction_config",
@@ -1383,6 +1388,9 @@ class PaperCrossBidder:
         "_enabled",
         "_next_query_index",
         "_own_token_registry",
+        "_participation_evidence",
+        "_participation_evidence_frame",
+        "_participation_policy",
         "_region_index",
         "_supported_region_ids",
         "platform_id",
@@ -1398,6 +1406,7 @@ class PaperCrossBidder:
         own_token_registry: PrivateParcelTokenRegistry,
         bid_mechanism: BidMechanism | None = None,
         laplace_mechanism: BidMechanism | None = None,
+        participation_policy: CandidateParticipationPolicy | None = None,
         enabled: bool = True,
     ) -> None:
         _require_id("platform_id", platform_id)
@@ -1416,6 +1425,13 @@ class PaperCrossBidder:
             raise ValueError("bid mechanism belongs to another platform")
         if own_token_registry.platform_id != platform_id:
             raise ValueError("token registry belongs to another platform")
+        if (
+            participation_policy is not None
+            and participation_policy.platform_id != platform_id
+        ):
+            raise ValueError(
+                "participation policy belongs to another platform"
+            )
         if not isinstance(supported_region_ids, frozenset):
             supported_region_ids = frozenset(supported_region_ids)
         if not supported_region_ids or any(
@@ -1435,6 +1451,11 @@ class PaperCrossBidder:
         self._auction_config = auction_config
         self._bid_mechanism = resolved_mechanism
         self._own_token_registry = own_token_registry
+        self._participation_policy = participation_policy
+        self._participation_evidence_frame: DecisionFrameRef | None = None
+        self._participation_evidence: tuple[
+            CandidateParticipationRecord, ...
+        ] = ()
         self._enabled = enabled
         self._next_query_index = 0
 
@@ -1458,6 +1479,20 @@ class PaperCrossBidder:
     def generated_intent_count(self) -> int:
         return self._next_query_index
 
+    def participation_evidence_for(
+        self,
+        frame: DecisionFrameRef,
+    ) -> tuple[CandidateParticipationRecord, ...]:
+        if self._participation_evidence_frame is None:
+            raise ValueError(
+                "no participation evidence has been recorded"
+            )
+        if frame != self._participation_evidence_frame:
+            raise ValueError(
+                "participation evidence belongs to another decision frame"
+            )
+        return self._participation_evidence
+
     def build_intents(
         self,
         public_snapshot: SanitizedPublicSnapshot,
@@ -1468,6 +1503,10 @@ class PaperCrossBidder:
         if own_planning_state.frame != public_snapshot.frame:
             raise ValueError("public and private snapshots use different frames")
         if not self._enabled:
+            self._record_participation_evidence(
+                frame=public_snapshot.frame,
+                records=(),
+            )
             return ()
         candidates = tuple(
             sorted(
@@ -1479,8 +1518,6 @@ class PaperCrossBidder:
                 key=lambda vehicle: vehicle.vehicle_id,
             )
         )
-        if not candidates:
-            return ()
         regional_counts: dict[str, int] = {}
         for vehicle in candidates:
             region_id = self._region_index.region_id_for_node(
@@ -1490,25 +1527,63 @@ class PaperCrossBidder:
                 regional_counts.get(region_id, 0) + 1
             )
 
-        bundles: list[CandidateIntentBundle] = []
-        for descriptor in sorted(
-            public_snapshot.descriptors,
-            key=lambda item: item.parcel_token,
-        ):
+        eligible_descriptors = tuple(
+            descriptor
+            for descriptor in sorted(
+                public_snapshot.descriptors,
+                key=lambda item: item.parcel_token,
+            )
             if (
-                self._own_token_registry.owns(
+                candidates
+                and not self._own_token_registry.owns(
                     descriptor.parcel_token
                 )
-                or descriptor.obfuscated_region_id
-                not in self._supported_region_ids
-            ):
-                continue
-            potential_quality = potential_service_quality(
-                available_evs_in_region=regional_counts.get(
+                and descriptor.obfuscated_region_id
+                in self._supported_region_ids
+            )
+        )
+        observations = tuple(
+            CandidateParticipationObservation(
+                frame=public_snapshot.frame,
+                platform_id=self.platform_id,
+                public_descriptor=descriptor,
+                total_available_vehicle_count=len(candidates),
+                regional_available_vehicle_count=regional_counts.get(
                     descriptor.obfuscated_region_id,
                     0,
                 ),
-                total_available_evs=len(candidates),
+            )
+            for descriptor in eligible_descriptors
+        )
+        decisions = self._participation_decisions(
+            frame=public_snapshot.frame,
+            observations=observations,
+        )
+        records = tuple(
+            CandidateParticipationRecord(
+                observation=observation,
+                decision=decision,
+            )
+            for observation, decision in zip(
+                observations,
+                decisions,
+                strict=True,
+            )
+        )
+
+        bundles: list[CandidateIntentBundle] = []
+        for record in records:
+            if record.decision.action is CandidateAction.SKIP:
+                continue
+            observation = record.observation
+            descriptor = observation.public_descriptor
+            potential_quality = potential_service_quality(
+                available_evs_in_region=(
+                    observation.regional_available_vehicle_count
+                ),
+                total_available_evs=(
+                    observation.total_available_vehicle_count
+                ),
             )
             true_potential_component = (
                 self._auction_config.potential_quality_weight
@@ -1562,7 +1637,81 @@ class PaperCrossBidder:
                     ),
                 )
             )
+        self._record_participation_evidence(
+            frame=public_snapshot.frame,
+            records=records,
+        )
         return tuple(bundles)
+
+    def _participation_decisions(
+        self,
+        *,
+        frame: DecisionFrameRef,
+        observations: tuple[
+            CandidateParticipationObservation, ...
+        ],
+    ) -> tuple[CandidateParticipationDecision, ...]:
+        if self._participation_policy is None:
+            supplied = tuple(
+                CandidateParticipationDecision(
+                    frame=frame,
+                    platform_id=self.platform_id,
+                    parcel_token=(
+                        observation.public_descriptor.parcel_token
+                    ),
+                    action=CandidateAction.BID,
+                )
+                for observation in observations
+            )
+        else:
+            supplied = tuple(
+                self._participation_policy.decide_batch(observations)
+            )
+
+        decisions_by_token: dict[
+            str, CandidateParticipationDecision
+        ] = {}
+        for decision in supplied:
+            if type(decision) is not CandidateParticipationDecision:
+                raise TypeError(
+                    "participation policy returned an invalid decision"
+                )
+            if decision.platform_id != self.platform_id:
+                raise ValueError(
+                    "participation decision belongs to another platform"
+                )
+            if decision.frame != frame:
+                raise ValueError(
+                    "participation decision belongs to another frame"
+                )
+            if decision.parcel_token in decisions_by_token:
+                raise ValueError(
+                    "duplicate participation decision for parcel token"
+                )
+            decisions_by_token[decision.parcel_token] = decision
+
+        expected_tokens = tuple(
+            observation.public_descriptor.parcel_token
+            for observation in observations
+        )
+        if frozenset(decisions_by_token) != frozenset(expected_tokens):
+            raise ValueError(
+                "participation decisions must cover exactly the "
+                "eligible observation batch"
+            )
+        return tuple(
+            decisions_by_token[parcel_token]
+            for parcel_token in expected_tokens
+        )
+
+    def _record_participation_evidence(
+        self,
+        *,
+        frame: DecisionFrameRef,
+        records: tuple[CandidateParticipationRecord, ...],
+    ) -> None:
+        self._participation_evidence_frame = frame
+        self._participation_evidence = records
 
 
 def _encode_rng_context(

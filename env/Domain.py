@@ -52,6 +52,11 @@ class ParcelAction(IntEnum):
     RELEASE = 2
 
 
+class CandidateAction(str, Enum):
+    SKIP = "skip"
+    BID = "bid"
+
+
 class DecisionOutcomeCode(str, Enum):
     LOCAL_COMMITTED = "local_committed"
     CROSS_COMMITTED = "cross_committed"
@@ -827,6 +832,89 @@ class PublicParcelDescriptor:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class CandidateParticipationObservation:
+    """Privacy-safe candidate view for one sanitized auction lot."""
+
+    frame: DecisionFrameRef
+    platform_id: str
+    public_descriptor: PublicParcelDescriptor
+    total_available_vehicle_count: int
+    regional_available_vehicle_count: int
+
+    def __post_init__(self) -> None:
+        _require_id("platform_id", self.platform_id)
+        if type(self.public_descriptor) is not PublicParcelDescriptor:
+            raise TypeError(
+                "public_descriptor must be exactly PublicParcelDescriptor"
+            )
+        if (
+            self.public_descriptor.decision_frame_id
+            != self.frame.decision_frame_id
+        ):
+            raise ValueError(
+                "candidate observation descriptor belongs to another frame"
+            )
+        _require_positive_int(
+            "total_available_vehicle_count",
+            self.total_available_vehicle_count,
+        )
+        _require_nonnegative_int(
+            "regional_available_vehicle_count",
+            self.regional_available_vehicle_count,
+        )
+        if (
+            self.regional_available_vehicle_count
+            > self.total_available_vehicle_count
+        ):
+            raise ValueError(
+                "regional vehicle count exceeds total available vehicles"
+            )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CandidateParticipationDecision:
+    frame: DecisionFrameRef
+    platform_id: str
+    parcel_token: str
+    action: CandidateAction
+
+    def __post_init__(self) -> None:
+        _require_ids(
+            platform_id=self.platform_id,
+            parcel_token=self.parcel_token,
+        )
+        if not isinstance(self.action, CandidateAction):
+            raise ValueError("candidate action must be a CandidateAction")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CandidateParticipationRecord:
+    observation: CandidateParticipationObservation
+    decision: CandidateParticipationDecision
+
+    def __post_init__(self) -> None:
+        if type(self.observation) is not CandidateParticipationObservation:
+            raise TypeError(
+                "observation must be exactly "
+                "CandidateParticipationObservation"
+            )
+        if type(self.decision) is not CandidateParticipationDecision:
+            raise TypeError(
+                "decision must be exactly CandidateParticipationDecision"
+            )
+        if (
+            self.observation.frame != self.decision.frame
+            or self.observation.platform_id
+            != self.decision.platform_id
+            or self.observation.public_descriptor.parcel_token
+            != self.decision.parcel_token
+        ):
+            raise ValueError(
+                "candidate participation record mixes identities"
+            )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class OpaqueAuctionLot:
     parcel_token: str
     fare_amount: float
@@ -1587,6 +1675,16 @@ class CrossBidder(Protocol):
         public_snapshot: SanitizedPublicSnapshot,
         own_planning_state: PlatformPlanningSnapshot,
     ) -> tuple[CandidateIntentBundle, ...]: ...
+
+class CandidateParticipationPolicy(Protocol):
+    platform_id: str
+
+    def decide_batch(
+        self,
+        observations: tuple[
+            CandidateParticipationObservation, ...
+        ],
+    ) -> tuple[CandidateParticipationDecision, ...]: ...
 
 
 class Auctioneer(Protocol):
