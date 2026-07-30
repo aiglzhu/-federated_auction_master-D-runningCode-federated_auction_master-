@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum
 from hashlib import blake2b, sha256
@@ -73,7 +74,11 @@ from training.Trainer import (
     MultiPlatformTrainer,
     TrainerCheckpoint,
 )
-from training.utils.ProgressUtils import JsonlEventLogger, TerminalProgress
+from training.utils.ProgressUtils import (
+    JsonlEventLogger,
+    StageReporter,
+    TerminalProgress,
+)
 from utility import (
     add_platform_profit_breakdowns,
     platform_profit_total,
@@ -92,14 +97,15 @@ class RunMode(str, Enum):
 
     TRAIN = "train"
     EVAL = "eval"
+    TEST = "test"
 
 
 def _dataset_split_for_mode(mode: RunMode) -> DatasetSplit:
-    return (
-        DatasetSplit.TRAIN
-        if mode is RunMode.TRAIN
-        else DatasetSplit.VALIDATION
-    )
+    if mode is RunMode.TRAIN:
+        return DatasetSplit.TRAIN
+    if mode is RunMode.EVAL:
+        return DatasetSplit.VALIDATION
+    return DatasetSplit.TEST
 
 
 _RUNTIME_RANDOMNESS_AUDIT_SCHEMA_VERSION = 1
@@ -562,11 +568,12 @@ def _build_candidate_agents(
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _DetachedValidationRunner:
-    """Rebuild a validation-only mutable stack for one selection snapshot."""
+    """Rebuild a held-out mutable stack for one frozen checkpoint."""
 
     config: ExperimentConfig
     prepared_splits: PreparedEnvironmentSplits
     config_resolution: ResolvedExperimentConfig
+    dataset_split: DatasetSplit = DatasetSplit.VALIDATION
 
     def __call__(
         self,
@@ -584,7 +591,11 @@ class _DetachedValidationRunner:
             raise ValueError(
                 "validation selection checkpoint config differs"
             )
-        prepared = self.prepared_splits.validation
+        if self.dataset_split is DatasetSplit.TRAIN:
+            raise ValueError(
+                "detached evaluation cannot use the training split"
+            )
+        prepared = self.prepared_splits.by_split[self.dataset_split]
         randomness = _build_runtime_randomness(self.config)
         services = _build_environment_services(
             config=self.config,
@@ -686,7 +697,7 @@ class _DetachedValidationRunner:
             config_resolution=self.config_resolution,
             data_splits_manifest=(
                 self.prepared_splits.to_manifest_dict(
-                    active_role=DatasetSplit.VALIDATION,
+                    active_role=self.dataset_split,
                 )
             ),
         )
@@ -703,6 +714,7 @@ def build_experiment_runtime(
     method: ExperimentMethod | str,
     checkpoint_path: Path | None = None,
     config_resolution: ResolvedExperimentConfig | None = None,
+    stage_reporter: StageReporter | None = None,
 ) -> ExperimentRuntime:
     """Build a complete runtime without reading legacy JSON settings."""
     resolved_method = ExperimentMethod(method)
@@ -730,7 +742,12 @@ def build_experiment_runtime(
     config.prepare_output_directories()
     runtime_randomness = _build_runtime_randomness(config)
     prepared_splits = (
-        Environment.prepare_split_bundle_from_config(config)
+        Environment.prepare_split_bundle_from_config(
+            config,
+            stage_reporter=stage_reporter,
+        )
+        if stage_reporter is not None
+        else Environment.prepare_split_bundle_from_config(config)
     )
     prepared = prepared_splits.train
     services = _build_environment_services(
@@ -859,6 +876,7 @@ def build_experiment_runtime(
             prepared_splits=prepared_splits,
             config_resolution=resolution,
         ),
+        stage_reporter=stage_reporter,
     )
     if checkpoint is not None:
         trainer.load_checkpoint_state(
@@ -889,9 +907,16 @@ def execute_experiment(
     runtime: ExperimentRuntime,
     mode: RunMode | str,
     progress_stream: TextIO | None = None,
+    stage_reporter: StageReporter | None = None,
+    allow_final_test: bool = False,
 ) -> ExperimentRunSummary:
     """Execute one configured run and write partition/experiment manifests."""
     resolved_mode = RunMode(mode)
+    if resolved_mode is RunMode.TEST and not allow_final_test:
+        raise PermissionError(
+            "final test requires allow_final_test=True after "
+            "configuration and checkpoint are frozen"
+        )
     config = runtime.config
     active_split = _dataset_split_for_mode(resolved_mode)
     active_prepared = runtime.prepared_splits.by_split[active_split]
@@ -934,21 +959,35 @@ def execute_experiment(
         full_data_splits_manifest,
     )
 
-    totals = (
-        _execute_flta(
-            runtime=runtime,
-            mode=resolved_mode,
-            artifact_stem=artifact_stem,
-            progress_stream=progress_stream,
-        )
-        if runtime.method is ExperimentMethod.FLTA
-        else _execute_greedy(
-            runtime=runtime,
-            mode=resolved_mode,
-            artifact_stem=artifact_stem,
-            progress_stream=progress_stream,
+    stage_id = (
+        "episode_train"
+        if resolved_mode is RunMode.TRAIN
+        else "episode_evaluate"
+    )
+    scope = (
+        nullcontext()
+        if stage_reporter is None
+        else stage_reporter.stage(
+            stage_id,
+            method=runtime.method.value,
         )
     )
+    with scope:
+        totals = (
+            _execute_flta(
+                runtime=runtime,
+                mode=resolved_mode,
+                artifact_stem=artifact_stem,
+                progress_stream=progress_stream,
+            )
+            if runtime.method is ExperimentMethod.FLTA
+            else _execute_greedy(
+                runtime=runtime,
+                mode=resolved_mode,
+                artifact_stem=artifact_stem,
+                progress_stream=progress_stream,
+            )
+        )
     manifest_path = (
         config.paths.manifest_dir
         / f"{artifact_stem}-experiment.json"
@@ -1307,6 +1346,7 @@ def _execute_flta(
         config=config,
         prepared_splits=runtime.prepared_splits,
         config_resolution=runtime.config_resolution,
+        dataset_split=_dataset_split_for_mode(mode),
     )
     with JsonlEventLogger(event_log_path) as event_log:
         with TerminalProgress(
@@ -1318,7 +1358,13 @@ def _execute_flta(
         ) as progress:
             result = validation_runner(
                 trainer.checkpoint_state(),
-                config.derive_seed(SeedDomain.EVALUATION),
+                config.derive_seed(
+                    (
+                        SeedDomain.FINAL_TEST
+                        if mode is RunMode.TEST
+                        else SeedDomain.EVALUATION
+                    )
+                ),
             )
             event_log.emit(
                 "evaluation_completed",
@@ -1363,7 +1409,9 @@ def _execute_greedy(
         environment = runtime.environment
         policies = runtime.greedy_policies
     else:
-        prepared = runtime.prepared_splits.validation
+        prepared = runtime.prepared_splits.by_split[
+            _dataset_split_for_mode(mode)
+        ]
         randomness = _build_runtime_randomness(config)
         services = _build_environment_services(
             config=config,
@@ -1430,7 +1478,11 @@ def _execute_greedy(
                 domain = (
                     SeedDomain.TRAIN_SHUFFLE
                     if mode is RunMode.TRAIN
-                    else SeedDomain.EVALUATION
+                    else (
+                        SeedDomain.FINAL_TEST
+                        if mode is RunMode.TEST
+                        else SeedDomain.EVALUATION
+                    )
                 )
                 (
                     steps,
@@ -1513,7 +1565,7 @@ def _execute_greedy(
             episode_count if mode is RunMode.TRAIN else 0
         ),
         evaluation_episode_count=(
-            1 if mode is RunMode.EVAL else 0
+            0 if mode is RunMode.TRAIN else 1
         ),
         global_step_count=total_steps,
         platform_profit_totals=profit_totals,

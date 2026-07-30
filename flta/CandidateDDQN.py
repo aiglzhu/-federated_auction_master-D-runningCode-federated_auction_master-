@@ -392,7 +392,9 @@ class CandidateDDQNAgent:
             platform_id=platform_id,
             config=experiment_config.ddqn,
             simulation_end_time_s=experiment_config.simulation.end_time_s,
-            fleet_size=experiment_config.ev.vehicles_per_platform,
+            fleet_size=experiment_config.ev.for_platform(
+                platform_id
+            ).vehicles_per_platform,
             fare_scale=experiment_config.parcel.pickup_fare_amount,
             federated_input_dim=(
                 experiment_config.federated.shared_input_dim
@@ -1015,11 +1017,10 @@ def _batch_tensor(
     *,
     device: torch.device,
 ) -> torch.Tensor:
-    return torch.tensor(
-        tuple(tuple(float(value) for value in row) for row in rows),
-        dtype=torch.float32,
-        device=device,
-    )
+    array = np.asarray(tuple(rows), dtype=np.float32)
+    if array.ndim != 2:
+        raise ValueError("candidate features must form a dense matrix")
+    return torch.from_numpy(array).to(device=device)
 
 
 def _pad_or_trim(

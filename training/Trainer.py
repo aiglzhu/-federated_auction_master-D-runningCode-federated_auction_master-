@@ -8,6 +8,7 @@ history, and episode-boundary learning.
 from __future__ import annotations
 
 from collections import deque
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
@@ -69,6 +70,7 @@ from flta.FederatedLearning import (
 )
 from training.utils.ProgressUtils import (
     JsonlEventLogger,
+    StageReporter,
     TensorBoardMetricLogger,
     TerminalProgress,
 )
@@ -1214,6 +1216,7 @@ class MultiPlatformTrainer:
         "_global_training_steps",
         "_histories",
         "_platform_ids",
+        "_stage_reporter",
         "_validation_runner",
     )
 
@@ -1229,6 +1232,7 @@ class MultiPlatformTrainer:
         config_resolution: ResolvedExperimentConfig | None = None,
         data_splits_manifest: Mapping[str, Any] | None = None,
         validation_runner: ValidationEpisodeRunner | None = None,
+        stage_reporter: StageReporter | None = None,
     ) -> None:
         config.validate()
         resolution = (
@@ -1286,6 +1290,13 @@ class MultiPlatformTrainer:
             validation_runner
         ):
             raise TypeError("validation_runner must be callable")
+        if (
+            stage_reporter is not None
+            and not isinstance(stage_reporter, StageReporter)
+        ):
+            raise TypeError(
+                "stage_reporter must be a StageReporter"
+            )
         self._config = config
         self._config_resolution = resolution
         self._data_splits_manifest = _freeze_data_splits_manifest(
@@ -1296,6 +1307,7 @@ class MultiPlatformTrainer:
         self._platform_ids = platform_ids
         self._agents = agents
         self._validation_runner = validation_runner
+        self._stage_reporter = stage_reporter
         self._federated_server = federated_server
         self._federated_clients = clients
         self._histories = {
@@ -2211,6 +2223,18 @@ class MultiPlatformTrainer:
     def run_federation_round(self) -> FederationRoundResult:
         """Run one synchronous round without advancing environment time."""
 
+        scope = (
+            nullcontext()
+            if self._stage_reporter is None
+            else self._stage_reporter.stage(
+                "federation_round",
+                after_episode=self._completed_training_episodes,
+            )
+        )
+        with scope:
+            return self._run_federation_round()
+
+    def _run_federation_round(self) -> FederationRoundResult:
         if self.episode_active or self._flta.episode_active:
             raise RuntimeError(
                 "federation is only allowed between episodes"
@@ -2487,23 +2511,35 @@ class MultiPlatformTrainer:
         )
 
     def save_checkpoint(self, path: Path) -> None:
-        checkpoint = self.checkpoint_state()
         target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        temporary: Path | None = None
-        try:
-            with NamedTemporaryFile(
-                dir=target.parent,
-                prefix=f".{target.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as stream:
-                temporary = Path(stream.name)
-            torch.save(checkpoint, temporary)
-            temporary.replace(target)
-        finally:
-            if temporary is not None and temporary.exists():
-                temporary.unlink()
+        scope = (
+            nullcontext()
+            if self._stage_reporter is None
+            else self._stage_reporter.stage(
+                "checkpoint_save",
+                path=str(target),
+            )
+        )
+        with scope:
+            checkpoint = self.checkpoint_state()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary: Path | None = None
+            try:
+                with NamedTemporaryFile(
+                    dir=target.parent,
+                    prefix=f".{target.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as stream:
+                    temporary = Path(stream.name)
+                torch.save(checkpoint, temporary)
+                temporary.replace(target)
+            finally:
+                if (
+                    temporary is not None
+                    and temporary.exists()
+                ):
+                    temporary.unlink()
 
     def load_checkpoint_state(
         self,

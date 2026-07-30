@@ -728,7 +728,13 @@ class DeadlineAwareLocationObfuscator:
                 .location_obfuscation_time_threshold_s
             ),
             max_travel_speed_km_per_s=(
-                experiment_config.ev.speed_km_per_s
+                max(
+                    experiment_config.ev.for_platform(
+                        platform_id
+                    ).speed_km_per_s
+                    for platform_id
+                    in experiment_config.platform_ids
+                )
             ),
         )
 

@@ -7,6 +7,7 @@ exists only for an interactive TTY; structured details always go to JSONL.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 import json
 from math import fsum, isclose, isfinite
 from pathlib import Path
@@ -17,6 +18,107 @@ from typing import Any, TextIO
 from tqdm import tqdm
 
 from env.Domain import PlatformProfitBreakdown
+
+
+STAGE_IDS = frozenset(
+    {
+        "config_resolve",
+        "graph_load",
+        "region_build",
+        "station_build",
+        "dataset_parse",
+        "split_build",
+        "platform_partition",
+        "fleet_init",
+        "runtime_assemble",
+        "episode_train",
+        "episode_evaluate",
+        "federation_round",
+        "checkpoint_save",
+        "finalize",
+    }
+)
+
+
+class StageReporter:
+    """Single stage-level terminal and JSONL reporting boundary."""
+
+    __slots__ = ("_clock", "_enabled", "_event_log", "_stream")
+
+    def __init__(
+        self,
+        *,
+        enabled: bool,
+        stream: TextIO | None = None,
+        event_log: JsonlEventLogger | None = None,
+        clock: Callable[[], float] = monotonic,
+    ) -> None:
+        if not isinstance(enabled, bool):
+            raise TypeError("stage reporter enabled must be bool")
+        if not callable(clock):
+            raise TypeError("stage reporter clock must be callable")
+        self._enabled = enabled
+        self._stream = sys.stderr if stream is None else stream
+        self._event_log = event_log
+        self._clock = clock
+
+    @contextmanager
+    def stage(
+        self,
+        stage_id: str,
+        **details: Any,
+    ) -> Any:
+        if stage_id not in STAGE_IDS:
+            raise ValueError(f"unknown stage ID: {stage_id}")
+        if not self._enabled:
+            yield
+            return
+        started = float(self._clock())
+        self._emit("START", stage_id, 0.0, details)
+        try:
+            yield
+        except BaseException as error:
+            elapsed = float(self._clock()) - started
+            self._emit(
+                "FAIL",
+                stage_id,
+                elapsed,
+                {
+                    **details,
+                    "exception_type": type(error).__name__,
+                },
+            )
+            raise
+        elapsed = float(self._clock()) - started
+        self._emit("DONE", stage_id, elapsed, details)
+
+    def _emit(
+        self,
+        status: str,
+        stage_id: str,
+        elapsed_s: float,
+        details: Mapping[str, Any],
+    ) -> None:
+        if not isfinite(elapsed_s) or elapsed_s < 0:
+            raise ValueError("stage elapsed time must be finite")
+        rendered_details = " ".join(
+            f"{key}={value}"
+            for key, value in sorted(details.items())
+        )
+        suffix = f" {rendered_details}" if rendered_details else ""
+        self._stream.write(
+            f"[{status}] {stage_id} elapsed_s={elapsed_s:.6f}"
+            f"{suffix}\n"
+        )
+        self._stream.flush()
+        if self._event_log is not None:
+            self._event_log.emit(
+                "stage",
+                stage_id=stage_id,
+                status=status.lower(),
+                elapsed_s=elapsed_s,
+                **dict(details),
+            )
 
 
 class TerminalProgress:

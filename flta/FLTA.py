@@ -204,6 +204,7 @@ class ConfiguredLocalObservationEncoder:
             config=self._config,
         )
         vehicles = observation.vehicles
+        fleet = self._config.ev.for_platform(self.platform_id)
         vehicle_count = len(vehicles)
         idle_fraction = _fraction(
             sum(
@@ -258,14 +259,14 @@ class ConfiguredLocalObservationEncoder:
         base = (
             *time_features,
             _normalized_pickup_fare(pickup, self._config),
-            pickup.capacity_units / self._config.ev.vehicle_capacity,
+            pickup.capacity_units / fleet.vehicle_capacity,
             len(observation.waiting_pickups)
             / max(
                 1,
                 self._config.dataset.pickup_count_per_platform,
             ),
             vehicle_count
-            / self._config.ev.vehicles_per_platform,
+            / fleet.vehicles_per_platform,
             idle_fraction,
             returning_fraction,
             mean_load_fraction,
@@ -367,7 +368,9 @@ class ConfiguredLocalObservationEncoder:
                 < _insertion_priority(best_option)
             ):
                 best_option = vehicle_best
-        distance_scale = self._config.ev.service_radius_km
+        distance_scale = self._config.ev.for_platform(
+            self.platform_id
+        ).service_radius_km
         deadline_scale = self._config.parcel.pickup_deadline_max_s
         features = (
             float(bool(ranked_vehicles)),
@@ -503,8 +506,12 @@ class ConfiguredAuthorizedFeatureEncoder:
                 if route_features is None
                 else _unit_interval(
                     route_features[4]
-                    * self._config.ev.service_radius_km
-                    / self._config.ev.speed_km_per_s
+                    * self._config.ev.for_platform(
+                        self.platform_id
+                    ).service_radius_km
+                    / self._config.ev.for_platform(
+                        self.platform_id
+                    ).speed_km_per_s
                     / self._config.parcel.pickup_deadline_max_s
                 )
             ),
