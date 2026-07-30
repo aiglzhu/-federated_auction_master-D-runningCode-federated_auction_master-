@@ -1054,7 +1054,7 @@ Commit：`CP-804 perf: batch replay collation and ddqn updates`
 
 | Commit ID | 建议消息 | 状态 |
 |---|---|---|
-| CP-801 | `perf: reuse trusted route projection evidence` | `PLANNED` |
+| CP-801 | `perf: reuse trusted route projection evidence` | `DONE`（待本次提交回填 SHA） |
 | CP-802 | `perf: prune cross candidates with safe lower bounds` | `PLANNED` |
 | CP-803 | `perf: batch private ddqn action selection` | `DONE`（`2dcd350be72067d0af5d5cd94059c4209028078f`） |
 | CP-804 | `perf: batch replay collation and ddqn updates` | `PLANNED` |
@@ -1166,7 +1166,7 @@ Commit：`CP-804 perf: batch replay collation and ddqn updates`
 | CHG-007 | shadow resource decisions | `FLTA.py`, `Domain.py` | conflict/e2e/bench | CP-621~622 | `PLANNED` | — |
 | CHG-008 | secure/research RNG | `config.py`, `Privacy.py`, `Experiment.py` | reproduce/checkpoint | CP-204 | `DONE` | `02bf27d91326…`；secure runtime 使用 OS entropy，research 模式按 domain/platform 可复现且 artifact 不含 secret |
 | CHG-009 | StageReporter | `ProgressUtils.py`, `Experiment.py` | TTY/non-TTY/JSONL | CP-704 | `PLANNED` | — |
-| CHG-010 | projection/preflight/shortlist | `RouteUtils.py`, `Environment.py` | feasibility/equivalence | CP-801~802 | `PLANNED` | — |
+| CHG-010 | projection/preflight/shortlist | `RouteUtils.py`, `Environment.py` | feasibility/equivalence | CP-801~802 | `IN_PROGRESS` | 同一 frame/parcel 的 DDQN 与 FL 路由摘要已复用；CP-802 安全剪枝待 benchmark |
 | CHG-011 | batch inference/replay/GPU | `DDQN.py`, `FLTA.py` | CPU/CUDA equivalence/bench | CP-803~805 | `IN_PROGRESS` | CP-803 已完成同平台批量推理并保持 serial RNG 语义；replay/GPU benchmark 待收口 |
 | CHG-012 | workload 与论文实验 | `benchmark_environment.py`, experiment configs | perf/artifact/statistical | CP-003、CP-901~904 | `PLANNED` | — |
 | CHG-013 | 无效 routing 参数 | `config.py`, `RouteUtils.py` | config/pruning | CP-705、CP-802 | `PLANNED` | — |

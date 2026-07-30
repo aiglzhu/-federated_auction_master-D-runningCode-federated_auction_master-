@@ -148,6 +148,8 @@ class ConfiguredLocalObservationEncoder:
         "_config",
         "_planner",
         "_projector",
+        "_route_cache_frame_id",
+        "_route_features_by_parcel_id",
         "_road_node_ids",
         "platform_id",
     )
@@ -180,6 +182,10 @@ class ConfiguredLocalObservationEncoder:
         )
         self._projector = RouteProjector(road_network)
         self._road_node_ids = road_network.node_id_set
+        self._route_cache_frame_id: str | None = None
+        self._route_features_by_parcel_id: dict[
+            str, tuple[float, float, float, float, float, float]
+        ] = {}
 
     def encode(
         self,
@@ -285,6 +291,15 @@ class ConfiguredLocalObservationEncoder:
         pickup: ParcelDecisionObservation,
         observation: PlatformObservation,
     ) -> tuple[float, float, float, float, float, float]:
+        frame_id = observation.frame.decision_frame_id
+        if frame_id != self._route_cache_frame_id:
+            self._route_cache_frame_id = frame_id
+            self._route_features_by_parcel_id.clear()
+        cached = self._route_features_by_parcel_id.get(
+            pickup.parcel_id
+        )
+        if cached is not None:
+            return cached
         if pickup.road_node_id not in self._road_node_ids:
             raise ValueError("pickup road node is outside the road network")
         ranked_vehicles: list[
@@ -354,7 +369,7 @@ class ConfiguredLocalObservationEncoder:
                 best_option = vehicle_best
         distance_scale = self._config.ev.service_radius_km
         deadline_scale = self._config.parcel.pickup_deadline_max_s
-        return (
+        features = (
             float(bool(ranked_vehicles)),
             (
                 ranked_vehicles[0][0] / distance_scale
@@ -381,6 +396,10 @@ class ConfiguredLocalObservationEncoder:
                 else 0.0
             ),
         )
+        self._route_features_by_parcel_id[
+            pickup.parcel_id
+        ] = features
+        return features
 
 
 class ConfiguredAuthorizedFeatureEncoder:

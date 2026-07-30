@@ -22,7 +22,7 @@ FL 已落地；环境 adapter、剩余路由/GPU 优化和论文多 seed 实验�
 | 累计合作贡献正向影响获胜概率 | 已实现显式 experimental `contribution_aware_v1`；默认 paper baseline 不变，Monte Carlo 留待 CP-403 |
 | 独立 train/validation/test 输入与 fleet | 已实现显式 held-out source、prepared env、detached validation 和 manifest |
 | 数据/地图/Region/Station/fleet adapter 与阶段输出 | 计划中，尚未实施 |
-| 路由去重、批量 DDQN 和端到端 GPU 优化 | origin DDQN 批量推理已实现；其余优化待 benchmark |
+| 路由去重、批量 DDQN 和端到端 GPU 优化 | 单帧路由摘要复用与 origin DDQN 批量推理已实现；其余优化待 benchmark |
 | 多 seed、held-out 论文实验 | 尚未开始 |
 
 实施顺序固定为：不变量与基线仪表 → 完整收益报告 → 配置/划分/复现 → 累计合作
