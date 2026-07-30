@@ -218,6 +218,12 @@ EV、parcel、route、queue、动作、bid 或 ID-level history。
 Manifest 和 JSONL 日志不得保存 pairwise shared secret、DP private RNG key 或
 其他 runtime capability。
 
+Task-level FL feature schema v2 只允许归一化 deadline slack、本平台可行 EV
+比例、本平台最小增量距离/时间摘要、origin/candidate role，以及本平台相似历史的
+success/return 摘要。类型不提供 exact node、坐标、route、parcel ID 或其他平台
+状态字段；candidate 无法获得的项目编码为 `0`，并由独立 availability mask 区分
+“不可用”和真实零值。前 8 个业务特征固定，随后是 6 个逐字段 mask，剩余维度只补零。
+
 ## 10. 配置、公式与可复现性
 
 所有新路径参数只在 `config.py` 定义。主要 section：

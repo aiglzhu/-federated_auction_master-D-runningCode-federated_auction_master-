@@ -10,20 +10,19 @@
 当前代码基线的完整审查见 [0729 代码审查](docs/0729_review.md)，按依赖顺序组织的实施计划
 见 [0729 修改与完善计划](docs/0729_update.md)。
 
-实施状态：Phase 0 和 Phase 1 已通过质量门，当前进入 Phase 2 的严格配置、held-out
-划分与复现地基；下表中的业务能力只有在对应测试门和 commit 台账完成后才会更新为
-“已实现”。
+实施状态：Phase 0–6 的核心收益、划分、累计贡献、候选侧 RL、WAIT 奖励和任务级
+FL 已落地；环境 adapter、剩余路由/GPU 优化和论文多 seed 实验仍按计划推进。
 
 | 项目 | 当前状态 |
 |---|---|
 | 环境全局时钟、action barrier、影子状态和原子发布 | 已实现并有测试保护 |
 | 完整 origin/serving 收益报告 | 已实现；七分量 ledger 与动作 reward 分开输出 |
 | strict JSON 完整配置与 resolved-config 审计 | 已实现；未知/未生效字段 fail-fast |
-| candidate-side `BID/SKIP` RL | 计划中，留待 Phase 5 |
+| candidate-side `BID/SKIP` RL | 已实现每平台独立二动作 DDQN、终止样本归因、replay 与 checkpoint |
 | 累计合作贡献正向影响获胜概率 | 已实现显式 experimental `contribution_aware_v1`；默认 paper baseline 不变，Monte Carlo 留待 CP-403 |
-| 独立 train/validation/test 输入与 fleet | 已实现显式 held-out source、prepared env 和 manifest；独立执行留待 CP-203 |
+| 独立 train/validation/test 输入与 fleet | 已实现显式 held-out source、prepared env、detached validation 和 manifest |
 | 数据/地图/Region/Station/fleet adapter 与阶段输出 | 计划中，尚未实施 |
-| 路由去重、批量 DDQN 和端到端 GPU 优化 | 计划中，尚未实施 |
+| 路由去重、批量 DDQN 和端到端 GPU 优化 | origin DDQN 批量推理已实现；其余优化待 benchmark |
 | 多 seed、held-out 论文实验 | 尚未开始 |
 
 实施顺序固定为：不变量与基线仪表 → 完整收益报告 → 配置/划分/复现 → 累计合作
@@ -256,7 +255,7 @@ queue、parcel 坐标、动作、bid 或 ID-level history。
 
 1. 四个平台共享物理 frame/barrier，但各自编码和选择动作；
 2. 环境统一结算后，各平台只写自己的 replay；
-3. 各平台 DDQN 分别 optimize，互不共享完整模型参数；
+3. 各平台 origin DDQN 与候选侧 `BID/SKIP` DDQN 分别 optimize，互不共享完整模型参数；
 4. 达到联邦间隔时，仅在 episode boundary 训练/上传 shared cross-value
    delta；
 5. readiness barrier 完整后执行 clear 或 pairwise-masked aggregation；
@@ -496,7 +495,7 @@ IR。该机制仍为 experimental；DP 胜率 Monte Carlo 与置信区间属于 
 | `federated.participant_platform_ids` | `P1...P4` | 必须与生成的平台 ID 完全一致 |
 | `federated.round_interval_episodes` | `10` | episode-boundary 联邦间隔 |
 | `federated.local_epochs` | `1` | cross-value 本地训练轮数 |
-| `federated.shared_input_dim` | `8` | shared cross-value 输入维度 |
+| `federated.shared_input_dim` | `14` | 带角色与可用性掩码的任务级 shared 输入维度 |
 | `federated.shared_hidden_dims` | `(64,)` | shared backbone 隐层 |
 | `federated.shared_embedding_dim` | `16` | shared 输出维度，须等于 DDQN 联邦维度 |
 | `federated.authorized_time_bucket_size_s` | `300` | 授权公共时间桶 |
@@ -582,11 +581,10 @@ writer 从下一个 episode 设置 `purge_step`，会隐藏 checkpoint 之后的
 
 `platform_profit_total` 是论文与经营报告主指标，等于 local、origin-cross、
 serving-cross、drop-off operational utility 以及三类 penalty 的权威 ledger
-总和。`action_reward` 是当前 `LOCAL / WAIT / RELEASE` origin DDQN 的可归因训练
-信号；它不包含当前 origin action 无法控制的 serving-cross 或 drop-off utility。
-serving 收益现在会出现在 episode、run、JSONL、TensorBoard 和 manifest 的完整 profit
-报告中，但不会被广播给无关 origin replay transition。候选平台对 serving 收益的可控
-信用归因要等 Phase 5 的独立 `BID/SKIP` policy。
+总和。`action_reward` 是可归因训练信号：包含 `LOCAL / WAIT / RELEASE`
+origin DDQN 收益，并在启用 `contribution_aware_v1` 时加入同平台候选
+`BID/SKIP` 动作获得的 serving utility；不会把 serving 收益广播给无关 origin
+replay transition。drop-off 等不可直接归因项仍只进入完整 profit ledger。
 
 JSON artifact 使用 `profit_report_schema_version=1`，稳定字段为
 `platform_profit_totals`、`platform_profit_breakdowns` 和
@@ -643,7 +641,7 @@ provenance，避免把无关的显式环境 ID 当作迁移 lineage 接受。对
 `environment:<20 位小写十六进制>` 自动 ID。每次加载都会重新校验 schema、
 ID、fingerprint、episode counter 和 provenance marker，不能依赖 pickle
 绕过构造期验证。
-Checkpoint 包含环境、各平台 DDQN/replay、release history 和联邦数值状态，
+Checkpoint 包含环境、各平台 origin/candidate DDQN 与 replay、release history 和联邦数值状态，
 但不持久化 runtime 私钥。
 
 `secure_runtime` 每次装配都从操作系统熵创建 DP 和安全聚合密钥；
