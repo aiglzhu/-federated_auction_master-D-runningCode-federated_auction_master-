@@ -1054,7 +1054,7 @@ Commit：`CP-804 perf: batch replay collation and ddqn updates`
 
 | Commit ID | 建议消息 | 状态 |
 |---|---|---|
-| CP-801 | `perf: reuse trusted route projection evidence` | `DONE`（待本次提交回填 SHA） |
+| CP-801 | `perf: reuse trusted route projection evidence` | `DONE`（`44a267a`） |
 | CP-802 | `perf: prune cross candidates with safe lower bounds` | `PLANNED` |
 | CP-803 | `perf: batch private ddqn action selection` | `DONE`（`2dcd350be72067d0af5d5cd94059c4209028078f`） |
 | CP-804 | `perf: batch replay collation and ddqn updates` | `PLANNED` |
