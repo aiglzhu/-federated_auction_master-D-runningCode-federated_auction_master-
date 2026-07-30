@@ -354,6 +354,7 @@ class ExperimentRunSummary:
     ]
     action_reward_totals: Mapping[str, float]
     process_audit: Mapping[str, Any]
+    cooperation_metrics: Mapping[str, Any]
 
     def __post_init__(self) -> None:
         for name in (
@@ -452,6 +453,18 @@ class ExperimentRunSummary:
             "process_audit",
             MappingProxyType(audit_copy),
         )
+        cooperation_copy = json.loads(
+            json.dumps(
+                dict(self.cooperation_metrics),
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+        object.__setattr__(
+            self,
+            "cooperation_metrics",
+            MappingProxyType(cooperation_copy),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -494,6 +507,9 @@ class ExperimentRunSummary:
                 "platform_reward_totals": "action_reward_totals"
             },
             "process_audit": dict(self.process_audit),
+            "cooperation_metrics": dict(
+                self.cooperation_metrics
+            ),
         }
 
     @property
@@ -514,6 +530,7 @@ class _ExecutionTotals:
     ]
     action_reward_totals: Mapping[str, float]
     process_audit: Mapping[str, Any]
+    cooperation_metrics: Mapping[str, Any]
 
 
 def _build_candidate_agents(
@@ -959,6 +976,7 @@ def execute_experiment(
         ),
         action_reward_totals=totals.action_reward_totals,
         process_audit=totals.process_audit,
+        cooperation_metrics=totals.cooperation_metrics,
     )
     _write_json_atomic(
         manifest_path,
@@ -1280,6 +1298,9 @@ def _execute_flta(
             ),
             action_reward_totals=result.action_reward_totals,
             process_audit=trainer.audit_snapshot.to_dict(),
+            cooperation_metrics=(
+                runtime.environment.serving_quality.to_dict()
+            ),
         )
 
     validation_runner = _DetachedValidationRunner(
@@ -1304,6 +1325,9 @@ def _execute_flta(
                 episode_id=result.episode_id,
                 global_steps=result.global_step_count,
                 **result.profit_report_dict(),
+                cooperation_metrics=dict(
+                    result.cooperation_metrics
+                ),
             )
             progress.advance(
                 postfix={
@@ -1323,6 +1347,7 @@ def _execute_flta(
         ),
         action_reward_totals=result.action_reward_totals,
         process_audit=trainer.audit_snapshot.to_dict(),
+        cooperation_metrics=result.cooperation_metrics,
     )
 
 
@@ -1467,6 +1492,9 @@ def _execute_greedy(
                             episode_action_rewards
                         ),
                     ),
+                    cooperation_metrics=(
+                        environment.serving_quality.to_dict()
+                    ),
                 )
                 progress.advance(
                     postfix={
@@ -1501,6 +1529,7 @@ def _execute_greedy(
             "outcome_counts": outcome_counts,
             "lifecycle_counts": lifecycle_counts,
         },
+        cooperation_metrics=environment.serving_quality.to_dict(),
     )
 
 

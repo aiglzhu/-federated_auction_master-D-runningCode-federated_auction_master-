@@ -858,6 +858,9 @@ class EpisodeTrainingResult:
     final_federated_round_id: int
     final_federated_model_version: int
     federation_result: FederationRoundResult | None
+    cooperation_metrics: Mapping[str, Any] = field(
+        default_factory=dict
+    )
 
     def __post_init__(self) -> None:
         _require_id("episode_id", self.episode_id)
@@ -922,6 +925,18 @@ class EpisodeTrainingResult:
             self,
             "action_reward_totals",
             rewards,
+        )
+        cooperation = json.loads(
+            json.dumps(
+                dict(self.cooperation_metrics),
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+        object.__setattr__(
+            self,
+            "cooperation_metrics",
+            MappingProxyType(cooperation),
         )
 
     @property
@@ -1520,6 +1535,9 @@ class MultiPlatformTrainer:
                                 last_training.global_step_count
                             ),
                             **last_training.profit_report_dict(),
+                            cooperation_metrics=dict(
+                                last_training.cooperation_metrics
+                            ),
                             federated_round_id=(
                                 last_training.final_federated_round_id
                             ),
@@ -1547,6 +1565,9 @@ class MultiPlatformTrainer:
                             federated_model_version=(
                                 last_training
                                 .final_federated_model_version
+                            ),
+                            cooperation_metrics=(
+                                last_training.cooperation_metrics
                             ),
                         )
 
@@ -1600,6 +1621,9 @@ class MultiPlatformTrainer:
                                     last_evaluation.episode_id
                                 ),
                                 **last_evaluation.profit_report_dict(),
+                                cooperation_metrics=dict(
+                                    last_evaluation.cooperation_metrics
+                                ),
                             )
                             tensorboard.log_evaluation_episode(
                                 after_episode=(
@@ -1616,6 +1640,9 @@ class MultiPlatformTrainer:
                                 ),
                                 action_reward_totals=(
                                     last_evaluation.action_reward_totals
+                                ),
+                                cooperation_metrics=(
+                                    last_evaluation.cooperation_metrics
                                 ),
                             )
 
@@ -1871,18 +1898,31 @@ class MultiPlatformTrainer:
             ).encode_states(next_builds[platform_id].context)
             for platform_id in self._platform_ids
         }
-        transitions = self._preview_transitions(
+        raw_transitions = self._preview_transitions(
             action_batches=action_batches,
             current_states=current_states,
             next_states=next_states,
             previews=previews,
             joint_result=joint_result,
         )
+        transitions = {
+            platform_id: tuple(
+                replace(
+                    transition,
+                    reward_amount=normalize_decision_reward(
+                        transition.reward_amount,
+                        self._config.reward.normalization_scale,
+                    ),
+                )
+                for transition in raw_transitions[platform_id]
+            )
+            for platform_id in self._platform_ids
+        }
         samples = self._preview_cross_samples(
             release_evidence=release_evidence,
             previews=previews,
         )
-        candidate_transitions = {
+        raw_candidate_transitions = {
             platform_id: (
                 ()
                 if platform_id not in self._flta.candidate_agents
@@ -1896,6 +1936,19 @@ class MultiPlatformTrainer:
                         platform_id
                     ].serving_assignment_receipts,
                 )
+            )
+            for platform_id in self._platform_ids
+        }
+        candidate_transitions = {
+            platform_id: tuple(
+                replace(
+                    transition,
+                    reward_amount=normalize_decision_reward(
+                        transition.reward_amount,
+                        self._config.reward.normalization_scale,
+                    ),
+                )
+                for transition in raw_candidate_transitions[platform_id]
             )
             for platform_id in self._platform_ids
         }
@@ -1969,7 +2022,7 @@ class MultiPlatformTrainer:
                     ),
                     *(
                         transition.reward_amount
-                        for transition in candidate_transitions[
+                        for transition in raw_candidate_transitions[
                             platform_id
                         ]
                     ),
@@ -2111,6 +2164,9 @@ class MultiPlatformTrainer:
                 else behavior_lock.federated_model_version
             ),
             federation_result=federation_result,
+            cooperation_metrics=_cooperation_metrics(
+                self._environment
+            ),
         )
         metrics = self._environment.metrics
         if frozenset(metrics.ledger_totals_by_platform) != frozenset(
@@ -3123,6 +3179,19 @@ def _nested_values_equal(left: object, right: object) -> bool:
             )
         )
     return bool(left == right)
+
+
+def _cooperation_metrics(environment: object) -> Mapping[str, Any]:
+    snapshot = getattr(environment, "serving_quality", None)
+    serializer = getattr(snapshot, "to_dict", None)
+    if not callable(serializer):
+        return {}
+    payload = serializer()
+    if not isinstance(payload, Mapping):
+        raise TypeError(
+            "serving quality serializer must return a mapping"
+        )
+    return payload
 
 
 def _validate_trainer_checkpoint_schema(

@@ -737,14 +737,21 @@ class _PlatformPlanningService(RoutePlanningService):
         if (
             own_planning_state.platform_id != self.platform_id
             or own_planning_state.frame != self._frame
-            or own_planning_state.vehicles != self._vehicles
+            or {
+                vehicle.vehicle_id
+                for vehicle in own_planning_state.vehicles
+            }
+            != {
+                vehicle.vehicle_id
+                for vehicle in self._vehicles
+            }
         ):
             raise ValueError("matcher supplied a foreign planning snapshot")
         if getattr(parcel, "origin_platform_id", None) != self.platform_id:
             raise ValueError("local planning request belongs to another platform")
         options = tuple(
             option
-            for vehicle in self._vehicles
+            for vehicle in own_planning_state.vehicles
             for option in self._planner.enumerate_feasible(
                 parcel=parcel,
                 vehicle=vehicle,

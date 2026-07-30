@@ -326,6 +326,7 @@ class TensorBoardMetricLogger:
         ],
         action_reward_totals: Mapping[str, float],
         federated_model_version: int,
+        cooperation_metrics: Mapping[str, Any] | None = None,
     ) -> None:
         writer = self._log_profit_report(
             prefix="train",
@@ -333,6 +334,7 @@ class TensorBoardMetricLogger:
             platform_profit_totals=platform_profit_totals,
             platform_profit_breakdowns=platform_profit_breakdowns,
             action_reward_totals=action_reward_totals,
+            cooperation_metrics=cooperation_metrics,
         )
         if writer is None:
             return
@@ -357,6 +359,7 @@ class TensorBoardMetricLogger:
             PlatformProfitBreakdown,
         ],
         action_reward_totals: Mapping[str, float],
+        cooperation_metrics: Mapping[str, Any] | None = None,
     ) -> None:
         self._log_profit_report(
             prefix="eval",
@@ -364,6 +367,7 @@ class TensorBoardMetricLogger:
             platform_profit_totals=platform_profit_totals,
             platform_profit_breakdowns=platform_profit_breakdowns,
             action_reward_totals=action_reward_totals,
+            cooperation_metrics=cooperation_metrics,
         )
 
     def _log_profit_report(
@@ -377,6 +381,7 @@ class TensorBoardMetricLogger:
             PlatformProfitBreakdown,
         ],
         action_reward_totals: Mapping[str, float],
+        cooperation_metrics: Mapping[str, Any] | None,
     ) -> Any | None:
         writer = self._active_writer()
         if writer is None:
@@ -444,6 +449,28 @@ class TensorBoardMetricLogger:
                 reward,
                 step,
             )
+        if cooperation_metrics is not None:
+            for metric_name in (
+                "shared_out_committed_counts_by_platform_id",
+                "served_for_others_awarded_counts_by_platform_id",
+                "served_for_others_completed_counts_by_platform_id",
+                "service_opportunity_counts_by_platform_id",
+                "service_reliability_by_platform_id",
+                "normalized_contributions_by_platform_id",
+                "bounded_contributions_by_platform_id",
+            ):
+                values = cooperation_metrics.get(metric_name, {})
+                if not isinstance(values, Mapping):
+                    raise TypeError(
+                        "cooperation metric must map platform IDs"
+                    )
+                for platform_id, value in sorted(values.items()):
+                    writer.add_scalar(
+                        f"{prefix}/cooperation/{metric_name}/"
+                        f"{platform_id}",
+                        float(value),
+                        step,
+                    )
         return writer
 
     def __exit__(

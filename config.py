@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-CONFIG_SCHEMA_VERSION = 13
+CONFIG_SCHEMA_VERSION = 14
 CHECKPOINT_CONFIG_SCHEMA_VERSION = 1
 CONFIG_RESOLUTION_SCHEMA_VERSION = 1
 
@@ -504,9 +504,9 @@ class AuctionConfig:
     revenue_sharing_ratio: float = 0.7
     potential_quality_weight: float = 0.5
     historical_quality_weight: float = 0.5
-    contribution_aware_quality_weight: float = 0.4
-    contribution_aware_reliability_weight: float = 0.3
-    contribution_aware_contribution_weight: float = 0.3
+    contribution_aware_quality_weight: float = 0.1
+    contribution_aware_reliability_weight: float = 0.1
+    contribution_aware_contribution_weight: float = 0.1
     min_service_reliability: float = 0.5
     serving_quality_window_size: int = 100
     serving_quality_cold_start: float = 0.5

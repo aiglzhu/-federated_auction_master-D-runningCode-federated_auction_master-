@@ -112,7 +112,7 @@ def test_auction_mechanism_config_is_closed_validated_and_round_trips() -> None:
         AuctionConfig().mechanism
         is config_module.AuctionMechanism.PAPER_BASELINE
     )
-    assert snapshot["schema_version"] == 13
+    assert snapshot["schema_version"] == 14
     assert (
         snapshot["auction"]["mechanism"]
         == "contribution_aware_v1"
@@ -393,7 +393,7 @@ def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
 
     assert restored == config
     assert restored.greedy == config.greedy
-    assert snapshot["schema_version"] == 13
+    assert snapshot["schema_version"] == 14
     assert restored.flta_mode is FLTAMode.PRIVATE_DP_FL_MASKED
     assert isinstance(restored.paths.dataset_root, Path)
     assert isinstance(restored.paths.training_log_path, Path)

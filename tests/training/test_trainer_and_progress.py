@@ -1016,6 +1016,7 @@ def test_trainer_collects_all_actions_then_steps_once_and_enqueues_all() -> None
     assert all(
         transition.done
         and transition.next_action_mask == (False, False, False)
+        and transition.reward_amount == pytest.approx(-0.5)
         for agent in agents.values()
         for transition in agent.remembered
     )

@@ -444,9 +444,9 @@ print(summary.to_dict())
 | `auction.revenue_sharing_ratio` | `0.7` | origin/serving 收益分成参数 |
 | `auction.potential_quality_weight` | `0.5` | 当前 potential serving quality 权重 |
 | `auction.historical_quality_weight` | `0.5` | 历史 serving quality 权重；两者总和 ≤ 1 |
-| `auction.contribution_aware_quality_weight` | `0.4` | 新机制候选质量 bonus 权重 |
-| `auction.contribution_aware_reliability_weight` | `0.3` | 新机制公开服务可靠性 bonus 权重 |
-| `auction.contribution_aware_contribution_weight` | `0.3` | 新机制有界累计贡献 bonus 权重；三项总和 ≤ 1 |
+| `auction.contribution_aware_quality_weight` | `0.1` | 新机制候选质量 bonus 权重 |
+| `auction.contribution_aware_reliability_weight` | `0.1` | 新机制公开服务可靠性 bonus 权重 |
+| `auction.contribution_aware_contribution_weight` | `0.1` | 新机制有界累计贡献 bonus 权重；三项总和 ≤ 1 |
 | `auction.min_service_reliability` | `0.5` | 新机制候选最低公开服务可靠性 |
 | `auction.serving_quality_window_size` | `100` | 历史质量滑窗 |
 | `auction.serving_quality_cold_start` | `0.5` | 无历史时质量 |

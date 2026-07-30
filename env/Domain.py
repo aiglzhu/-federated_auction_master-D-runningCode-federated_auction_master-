@@ -1185,6 +1185,33 @@ class ServingQualitySnapshot:
             MappingProxyType(scores),
         )
 
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "ledger_version": self.ledger_version,
+            "scores_by_platform_id": dict(self.scores_by_platform_id),
+            "shared_out_committed_counts_by_platform_id": dict(
+                self.shared_out_committed_counts_by_platform_id
+            ),
+            "served_for_others_awarded_counts_by_platform_id": dict(
+                self.served_for_others_awarded_counts_by_platform_id
+            ),
+            "served_for_others_completed_counts_by_platform_id": dict(
+                self.served_for_others_completed_counts_by_platform_id
+            ),
+            "service_opportunity_counts_by_platform_id": dict(
+                self.service_opportunity_counts_by_platform_id
+            ),
+            "service_reliability_by_platform_id": dict(
+                self.service_reliability_by_platform_id
+            ),
+            "normalized_contributions_by_platform_id": dict(
+                self.normalized_contributions_by_platform_id
+            ),
+            "bounded_contributions_by_platform_id": dict(
+                self.bounded_contributions_by_platform_id
+            ),
+        }
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SanitizedPublicSnapshot:

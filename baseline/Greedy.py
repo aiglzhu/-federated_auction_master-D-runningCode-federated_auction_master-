@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from math import isfinite
 
 from config import ExperimentConfig, GreedyConfig, RoutingConfig
@@ -22,6 +23,7 @@ from env.Domain import (
     PolicyDecisionContext,
     RouteInsertionOption,
     RoutePlanningService,
+    VehicleStatus,
 )
 from env.utils.GraphUtils import RoadNetwork
 from env.utils.RouteUtils import InsertionPlanner, RouteProjector
@@ -207,6 +209,7 @@ class GreedyLocalMatcher(LocalMatcher):
         ):
             raise ValueError("greedy matcher received a foreign platform state")
         proposals: list[LocalAssignmentProposal] = []
+        shadow_state = own_shadow_state
         for request in sorted(
             local_actions.local_pickups,
             key=lambda item: (
@@ -218,7 +221,7 @@ class GreedyLocalMatcher(LocalMatcher):
             best_option = min(
                 planning.feasible_insertions(
                     request,
-                    own_shadow_state,
+                    shadow_state,
                 ),
                 key=_option_priority,
                 default=None,
@@ -237,6 +240,21 @@ class GreedyLocalMatcher(LocalMatcher):
                     vehicle_id=best_option.vehicle_id,
                     insertion=best_option,
                 )
+            )
+            shadow_state = PlatformPlanningSnapshot(
+                frame=shadow_state.frame,
+                platform_id=self.platform_id,
+                vehicles=tuple(
+                    replace(
+                        vehicle,
+                        status=VehicleStatus.EN_ROUTE,
+                        route_stops=best_option.proposed_route_stops,
+                        route_version=vehicle.route_version + 1,
+                    )
+                    if vehicle.vehicle_id == best_option.vehicle_id
+                    else vehicle
+                    for vehicle in shadow_state.vehicles
+                ),
             )
         return tuple(proposals)
 
