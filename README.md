@@ -10,17 +10,19 @@
 当前代码基线的完整审查见 [0729 代码审查](docs/0729_review.md)，按依赖顺序组织的实施计划
 见 [0729 修改与完善计划](docs/0729_update.md)。
 
-实施状态：已获授权并进入 Phase 0；下表中的业务能力只有在对应测试门和 commit 台账完成后
-才会更新为“已实现”。
+实施状态：Phase 0–6 的核心收益、划分、累计贡献、候选侧 RL、WAIT 奖励和任务级
+FL 已落地；环境 adapter、剩余路由/GPU 优化和论文多 seed 实验仍按计划推进。
 
 | 项目 | 当前状态 |
 |---|---|
 | 环境全局时钟、action barrier、影子状态和原子发布 | 已实现并有测试保护 |
-| 完整 origin/serving 收益报告与 candidate-side RL | 计划中，尚未实施 |
-| 累计合作贡献正向影响获胜概率 | 计划中；当前实现的确定性方向相反 |
-| 独立 train/validation/test 与研究复现模式 | 计划中，尚未实施 |
+| 完整 origin/serving 收益报告 | 已实现；七分量 ledger 与动作 reward 分开输出 |
+| strict JSON 完整配置与 resolved-config 审计 | 已实现；未知/未生效字段 fail-fast |
+| candidate-side `BID/SKIP` RL | 已实现每平台独立二动作 DDQN、终止样本归因、replay 与 checkpoint |
+| 累计合作贡献正向影响获胜概率 | 已实现显式 experimental `contribution_aware_v1`；默认 paper baseline 不变，Monte Carlo 留待 CP-403 |
+| 独立 train/validation/test 输入与 fleet | 已实现显式 held-out source、prepared env、detached validation 和 manifest |
 | 数据/地图/Region/Station/fleet adapter 与阶段输出 | 计划中，尚未实施 |
-| 路由去重、批量 DDQN 和端到端 GPU 优化 | 计划中，尚未实施 |
+| 路由去重、批量 DDQN 和端到端 GPU 优化 | 单帧路由摘要复用与 origin DDQN 批量推理已实现；其余优化待 benchmark |
 | 多 seed、held-out 论文实验 | 尚未开始 |
 
 实施顺序固定为：不变量与基线仪表 → 完整收益报告 → 配置/划分/复现 → 累计合作
@@ -50,7 +52,7 @@ baseline/Greedy.py                greedy 对比算法
 flta/DDQN.py                      每平台私有 Double-DQN
 flta/FLTA.py                      三动作策略和本地/跨平台编排
 flta/Privacy.py                   位置混淆、DP bid、签名和 masking
-flta/Auction.py                   opaque reverse-Vickrey auction
+flta/Auction.py                   版本化 baseline / contribution-aware auction
 flta/FederatedLearning.py         cross-value 联邦学习与安全聚合
 training/Experiment.py            实验装配、train/eval 和产物
 training/Trainer.py               同步多平台训练与 episode barrier
@@ -89,11 +91,14 @@ Chengdu 原始订单不会提交到 Git。默认目录必须为：
 
 ```text
 dataset/Didichuxing/Chengdu/dataset/
-├── order_20161101
-├── order_20161102
-├── order_20161118                 smoke profile 必需
-└── ...
+├── order_20161101 ... order_20161110   train
+├── order_20161111 ... order_20161120   validation
+└── order_20161121 ... order_20161130   test
 ```
+
+正式默认配置要求以上 30 个精确文件；smoke 配置只读取
+`order_20161118`（train）、`order_20161101`（validation）和
+`order_20161102`（test）。
 
 默认还使用以下已跟踪道路数据：
 
@@ -146,8 +151,8 @@ episode；它用于安装验证，不代表论文正式实验规模。
 
 1. 读取有向 GraphML；
 2. 加载全局 Region 和物理 Station；
-3. 读取统一订单池并生成互斥平台数据；
-4. 为每个平台独立生成 EV；
+3. 按显式文件集合读取 train/validation/test，并分别生成互斥平台数据；
+4. 为三个 split、每个平台分别生成 EV；
 5. 构建一个共享物理世界及各平台私有 `PlatformEnvironment`；
 6. 注入 greedy 或 FLTA 所需的 matcher、privacy、auction 和 trainer。
 
@@ -211,14 +216,22 @@ Chengdu `order_*` 每行必须恰好七列：
 
 读取和分割规则：
 
-1. GCJ-02 坐标先转换为 WGS84，再匹配到有向道路节点。
-2. 超过 `max_map_match_distance_m` 的记录不进入候选池。
-3. 用内容语义 hash 生成稳定 canonical ID，并进行确定性去重/截取。
-4. 所有平台先独立选择稀疏活跃 Region，再从一个全局候选池分配。
-5. 同一个 canonical order 最多属于一个平台且只作为一种 parcel type。
-6. 每个平台得到独立 pickup/drop-off tuple；manifest 保存来源和 fingerprint。
-7. Pickup deadline 在分割完成后按 `ParcelConfig` 生成，不能影响数据归属。
-8. Drop-off 根据目的 Region 落到对应全局 Station 的平台私有队列。
+1. `train_source_files`、`validation_source_files`、`test_source_files` 必须是
+   非空、互斥的精确文件名；缺失文件或跨 split 复用立即失败，不使用 glob 或回退。
+2. 只保留配置时间窗内的严格七列记录，GCJ-02 坐标转换为 WGS84；忽略的 trip-end
+   不参与 ID。
+3. 内容语义 hash 不含源文件名，用于跨文件、跨 split 泄漏检查；canonical ID
+   额外带源文件名，用于来源审计。
+4. 每个 split 独立按语义 hash 确定性截取至 `max_source_records`。该 cap 发生在
+   map-match 前；随后才剔除超过 `max_map_match_distance_m` 的记录。
+5. 每个 split 使用独立 partition seed 和 fleet seed，分别生成 task partition、
+   EV fleet 与 prepared fingerprint；validation/test 不会回退到 train。
+6. split 内所有平台先独立选择稀疏活跃 Region，再从该 split 的全局候选池无放回分配；
+   同一个 canonical order 最多属于一个平台且只作为一种 parcel type。
+7. Pickup deadline 在分割完成后按 `ParcelConfig` 生成；Drop-off 根据目的 Region
+   落到全局 Station 的平台私有队列。
+8. 当前 CP-202 运行时只激活 train；validation/final-test 的隔离执行与审计由
+   CP-203 完成。三个 split 的 source/ID/fingerprint 已写入 data-splits sidecar。
 
 修改 seed 会改变确定性分割；相同输入、配置和 seed 必须得到相同 partition
 fingerprint。若候选数量、活跃 Region 或可地图匹配记录不足，构建会明确失败，
@@ -242,7 +255,7 @@ queue、parcel 坐标、动作、bid 或 ID-level history。
 
 1. 四个平台共享物理 frame/barrier，但各自编码和选择动作；
 2. 环境统一结算后，各平台只写自己的 replay；
-3. 各平台 DDQN 分别 optimize，互不共享完整模型参数；
+3. 各平台 origin DDQN 与候选侧 `BID/SKIP` DDQN 分别 optimize，互不共享完整模型参数；
 4. 达到联邦间隔时，仅在 episode boundary 训练/上传 shared cross-value
    delta；
 5. readiness barrier 完整后执行 clear 或 pairwise-masked aggregation；
@@ -259,8 +272,39 @@ queue、parcel 坐标、动作、bid 或 ID-level history。
 
 ## 8. 如何修改配置
 
-`config.py` 是唯一配置源；当前 CLI 不读取旧 JSON。运行级修改推荐在自定义入口
-中使用 `dataclasses.replace`，不要在模块之间复制常量：
+`config.py` 是配置 schema 的唯一真相源。CLI 可通过 `--config PATH` 读取一份完整的
+schema 10 JSON 快照，但不会读取旧 `rl_settings.json` 等历史配置。先从 typed 默认值
+导出完整快照，再修改需要的字段：
+
+```python
+from pathlib import Path
+
+from config import ExperimentConfig
+
+Path("experiment.json").write_text(
+    ExperimentConfig().to_json() + "\n",
+    encoding="utf-8",
+)
+```
+
+```bash
+python run_experiment.py \
+  --mode train \
+  --method flta \
+  --config experiment.json \
+  --output-root output/experiment-01 \
+  --master-seed 20260727 \
+  --tensorboard
+```
+
+外部 JSON 必须包含完整快照，且字段名、基础类型和枚举值必须精确匹配；未知字段、
+缺失字段、重复 key、非有限数以及尚未实现的公开选项会立即失败。`--config` 与
+`--smoke` 互斥。只有显式给出的 `--master-seed`、`--output-root`、
+`--tensorboard` 或 `--no-tensorboard` 才覆盖 JSON 值；experiment/trainer
+manifest 的 `config_resolution` 会保存源文件内容 SHA-256、resolved config
+fingerprint 和逐字段 override，不保存本机源文件路径。
+
+程序化运行仍可使用 `dataclasses.replace`，不要在模块之间复制常量：
 
 ```python
 from dataclasses import replace
@@ -322,6 +366,7 @@ print(summary.to_dict())
 | 参数 | 默认值 | 意义/约束 |
 |---|---:|---|
 | `master_seed` | `20260717` | 所有 graph/data/EV/DDQN/FL 随机流的根 seed |
+| `random_mode` | `secure_runtime` | OS 熵；复现实验显式改为 `research_reproducible` |
 | `flta_mode` | masked FL | 选择上表四个封闭隐私/联邦组合 |
 | `paths.dataset_root` | Chengdu dataset | 原始 `order_*` 根目录 |
 | `paths.graph_path` | `chengdu.graphml` | 有向道路图 |
@@ -339,15 +384,17 @@ print(summary.to_dict())
 
 `regions.generation_method`、`regions.bounds` 和
 `stations.generation_method` 保留了未来生成方式的 schema，但当前生产装配只
-读取 `precomputed` / `precomputed_region_centers` 文件；修改其他枚举不会构建
-对应生成器。
+读取 `precomputed` / `null` / `precomputed_region_centers`。strict JSON
+加载器会拒绝其他值，避免配置被静默忽略。
 
 ### 9.2 数据、Parcel、EV 与仿真
 
 | 参数 | 默认值 | 意义/约束 |
 |---|---:|---|
 | `regions.region_count` / `stations.station_count` | `50 / 50` | 必须与预计算文件一致 |
-| `dataset.source_glob` | `order_*` | 输入文件选择 |
+| `dataset.train_source_files` | `order_20161101…10` | train 精确源文件集合 |
+| `dataset.validation_source_files` | `order_20161111…20` | validation 精确源文件集合 |
+| `dataset.test_source_files` | `order_20161121…30` | test 精确源文件集合 |
 | `dataset.max_source_records` | `100000` | 确定性候选池上限 |
 | `dataset.pickup_count_per_platform` | `1000` | 每平台 pickup 数 |
 | `dataset.dropoff_count_per_platform` | `1500` | 每平台 drop-off 数 |
@@ -374,9 +421,8 @@ print(summary.to_dict())
 | `simulation.start_time_s/end_time_s` | `25200 / 27000` | 默认 07:00–07:30 |
 | `simulation.step_size_s` | `20` | 每次联合 step 推进秒数 |
 
-`dataset.schema_name/source_crs/graph_crs/coordinate_transform/reference_date`
-是固定数据契约和快照元数据；当前只接受 Chengdu v1、GCJ-02→WGS84，不是任意
-转换插件。
+`dataset.schema_name/source_crs/graph_crs/coordinate_transform` 是固定数据契约；
+当前只接受 Chengdu v1、GCJ-02→WGS84，不是任意转换插件。
 
 ### 9.3 路由、Greedy、Reward 与 Auction
 
@@ -387,21 +433,35 @@ print(summary.to_dict())
 | `greedy.min_local_net_utility_amount` | `0` | LOCAL 最低净效用 |
 | `greedy.release_deadline_slack_threshold_s` | `300` | 低 slack 时倾向 RELEASE |
 | `reward.travel_cost_per_km` | `0.1` | 路程成本 |
+| `reward.wait_delay_penalty_amount` | `-0.5` | WAIT 训练 shaping；不进入经营收益，并受折扣安全边界校验 |
 | `reward.local_conflict_penalty_amount` | `-1` | 本地资源冲突惩罚 |
 | `reward.expiry_penalty_amount` | `-10` | pickup 过期惩罚 |
 | `reward.terminal_unserved_penalty_amount` | `-10` | 终局未服务惩罚 |
 | `reward.dropoff_operational_utility_amount` | `0` | drop-off 完成运营效用 |
 | `reward.normalization_scale` | `20` | DDQN/release history 奖励归一化 |
+| `auction.mechanism` | `paper_baseline` | `paper_baseline` 或 experimental `contribution_aware_v1` |
 | `auction.basic_fare_amount` | `2` | 论文 bid 基础 fare |
 | `auction.revenue_sharing_ratio` | `0.7` | origin/serving 收益分成参数 |
 | `auction.potential_quality_weight` | `0.5` | 当前 potential serving quality 权重 |
 | `auction.historical_quality_weight` | `0.5` | 历史 serving quality 权重；两者总和 ≤ 1 |
+| `auction.contribution_aware_quality_weight` | `0.4` | 新机制候选质量 bonus 权重 |
+| `auction.contribution_aware_reliability_weight` | `0.3` | 新机制公开服务可靠性 bonus 权重 |
+| `auction.contribution_aware_contribution_weight` | `0.3` | 新机制有界累计贡献 bonus 权重；三项总和 ≤ 1 |
+| `auction.min_service_reliability` | `0.5` | 新机制候选最低公开服务可靠性 |
 | `auction.serving_quality_window_size` | `100` | 历史质量滑窗 |
 | `auction.serving_quality_cold_start` | `0.5` | 无历史时质量 |
 
+`paper_baseline` 保留原 Eq. (17) 排序与 reverse-Vickrey payment。显式选择
+`contribution_aware_v1` 时，现有 `paper_dp_bid` 仅作为 noisy reserve/cost proxy，
+不解释为精确 EV 路线成本；noisy potential 经 `[0,1]` 后处理后，与公开 reliability
+及 bounded contribution 形成不超过 lot fare 的 bonus，再按 effective cost 升序。
+支付采用受 lot fare 约束的 threshold payment，并保证相对于该 raw proxy 的 serving
+IR。该机制仍为 experimental；DP 胜率 Monte Carlo 与置信区间属于 CP-403，不进入 CI。
+
 `routing.top_k_ev`、`routing.landmark_count` 和
 `routing.enable_lower_bound_pruning` 当前仅保留在配置 schema，生产 matcher
-尚未读取；不要用它们解释实验差异。
+尚未读取。strict JSON 暂时只接受固定值 `3 / 8 / true`，其他值会 fail-fast，
+不得用这些字段解释实验差异。
 
 ### 9.4 Privacy、DDQN 与联邦学习
 
@@ -435,7 +495,7 @@ print(summary.to_dict())
 | `federated.participant_platform_ids` | `P1...P4` | 必须与生成的平台 ID 完全一致 |
 | `federated.round_interval_episodes` | `10` | episode-boundary 联邦间隔 |
 | `federated.local_epochs` | `1` | cross-value 本地训练轮数 |
-| `federated.shared_input_dim` | `8` | shared cross-value 输入维度 |
+| `federated.shared_input_dim` | `14` | 带角色与可用性掩码的任务级 shared 输入维度 |
 | `federated.shared_hidden_dims` | `(64,)` | shared backbone 隐层 |
 | `federated.shared_embedding_dim` | `16` | shared 输出维度，须等于 DDQN 联邦维度 |
 | `federated.authorized_time_bucket_size_s` | `300` | 授权公共时间桶 |
@@ -495,15 +555,21 @@ tensorboard \
 output/tensorboard-smoke/tensorboard/flta-train/events.out.tfevents.*
 ```
 
-当前稳定 scalar tags：
+完整经营收益和动作训练信号使用不同 tags。当前稳定 scalar tags：
 
 ```text
-train/reward_total
-train/reward/P1 ... train/reward/Pn
+train/platform_profit_total
+train/platform_profit/P1 ... train/platform_profit/Pn
+train/platform_profit_breakdown/<component>/P1 ... Pn
+train/action_reward_total
+train/action_reward/P1 ... train/action_reward/Pn
 train/global_steps
 train/federated_model_version
-eval/reward_total
-eval/reward/P1 ... eval/reward/Pn
+eval/platform_profit_total
+eval/platform_profit/P1 ... eval/platform_profit/Pn
+eval/platform_profit_breakdown/<component>/P1 ... Pn
+eval/action_reward_total
+eval/action_reward/P1 ... eval/action_reward/Pn
 ```
 
 TensorBoard 只保存 episode 级可视化指标；JSONL、manifest 和 checkpoint 仍是
@@ -512,6 +578,19 @@ TensorBoard 只保存 episode 级可视化指标；JSONL、manifest 和 checkpoi
 导入或创建 TensorBoard writer。由 checkpoint 恢复到同一 log directory 时，
 writer 从下一个 episode 设置 `purge_step`，会隐藏 checkpoint 之后的陈旧点，
 避免崩溃重跑产生重复 step。
+
+`platform_profit_total` 是论文与经营报告主指标，等于 local、origin-cross、
+serving-cross、drop-off operational utility 以及三类 penalty 的权威 ledger
+总和。`action_reward` 是可归因训练信号：包含 `LOCAL / WAIT / RELEASE`
+origin DDQN 收益，并在启用 `contribution_aware_v1` 时加入同平台候选
+`BID/SKIP` 动作获得的 serving utility；不会把 serving 收益广播给无关 origin
+replay transition。drop-off 等不可直接归因项仍只进入完整 profit ledger。
+
+JSON artifact 使用 `profit_report_schema_version=1`，稳定字段为
+`platform_profit_totals`、`platform_profit_breakdowns` 和
+`action_reward_totals`。兼容字段 `platform_reward_totals` 只是
+`action_reward_totals` 的弃用别名，并由 `deprecated_aliases` 显式声明；不得将其解释
+为完整平台收益。
 
 ## 11. 正式训练、评估与恢复
 
@@ -552,18 +631,22 @@ python run_experiment.py \
 新 checkpoint 使用独立的 behavioral fingerprint。数据输入、平台数、网络
 结构、seed 和会改变仿真/学习的参数必须一致；输出目录、JSONL/TensorBoard
 路径、进度条和 TensorBoard 开关不影响兼容性。因此恢复时可以新增
-`--tensorboard`，也可在 eval 中关闭它。迁移瘦身分支早期的 full-fingerprint
-schema 8 checkpoint 时，可在路径、进度条和 flush 间隔不变的前提下切换
-TensorBoard 开关；schema 7 checkpoint 在其他完整配置一致时也有显式兼容
-fingerprint。加载旧格式后保留原 `environment_id`，确保依赖 frame identity
+`--tensorboard`，也可在 eval 中关闭它。schema 10 将 train 精确源文件集合绑定到
+checkpoint identity；旧通配符输入配置/checkpoint 不承诺自动迁移，应使用明确的
+schema 10 train 文件集合重新验证或生成 checkpoint。加载兼容旧格式后保留原
+`environment_id`，确保依赖 frame identity
 的隐私随机上下文可复现；重存后的环境 checkpoint 会记录 generated-identity
 provenance，避免把无关的显式环境 ID 当作迁移 lineage 接受。对本分支早期
 无 provenance 的 schema 1 重存产物，只兼容规范的
 `environment:<20 位小写十六进制>` 自动 ID。每次加载都会重新校验 schema、
 ID、fingerprint、episode counter 和 provenance marker，不能依赖 pickle
 绕过构造期验证。
-Checkpoint 包含环境、各平台 DDQN/replay、release history 和联邦数值状态，
+Checkpoint 包含环境、各平台 origin/candidate DDQN 与 replay、release history 和联邦数值状态，
 但不持久化 runtime 私钥。
+
+`secure_runtime` 每次装配都从操作系统熵创建 DP 和安全聚合密钥；
+`research_reproducible` 才从 `master_seed`、用途域和平台身份确定性派生。公开
+manifest 只记录模式、provider 名和不可逆 material fingerprint，不包含密钥。
 
 典型产物：
 
@@ -572,6 +655,9 @@ output/experiment-01/
 ├── checkpoints/flta-train/trainer-episode-*.pt
 ├── logs/flta-train.jsonl
 ├── manifests/flta-train-partition.jsonl
+├── manifests/flta-train-validation-partition.jsonl
+├── manifests/flta-train-test-partition.jsonl
+├── manifests/flta-train-data-splits.json
 ├── manifests/flta-train-experiment.json
 ├── manifests/flta-train-trainer.json
 └── tensorboard/flta-train/events.out.tfevents.*
@@ -588,19 +674,36 @@ python -m ruff check \
   config.py utility.py run_experiment.py \
   env baseline flta training tests benchmarks
 
-# 当前环境性能基线
+# tiny-v1：4 平台、12+12 任务/平台、5 EV、2 个训练 episode
 python benchmarks/benchmark_environment.py \
-  --output-root /tmp/flta-benchmark \
-  --report /tmp/flta-benchmark/report.json
+  --profile tiny-v1 \
+  --repetitions 5 \
+  --output-root /tmp/flta-benchmark-tiny \
+  --report /tmp/flta-benchmark-tiny.json
 
-# 与同机基线比较
+# medium-v1：4 平台、24+24 任务/平台、10 EV、4 个训练 episode
 python benchmarks/benchmark_environment.py \
-  --output-root /tmp/flta-benchmark-next \
-  --baseline /tmp/flta-benchmark/report.json
+  --profile medium-v1 \
+  --repetitions 5 \
+  --output-root /tmp/flta-benchmark-medium \
+  --report /tmp/flta-benchmark-medium.json
+
+# 与同机器、同 profile/config/data/software context 的基线比较
+python benchmarks/benchmark_environment.py \
+  --profile tiny-v1 \
+  --repetitions 5 \
+  --output-root /tmp/flta-benchmark-tiny-next \
+  --baseline /tmp/flta-benchmark-tiny.json
 ```
 
-性能报告只能在相同机器、Python/依赖和数据 profile 下比较。基准不会关闭
-deadline、truth revalidation、privacy 或同步 barrier。
+性能报告只允许在相同机器、Python/PyTorch/CUDA、profile、config 和数据
+fingerprint 下比较；context 不一致会直接拒绝，不能把跨机器绝对毫秒数作为
+回归门。报告包含每次运行及 5 次运行的 median/p95、DDQN/route/truth/FL
+调用画像、RSS/CUDA 峰值和 `structural_semantic_fingerprint_v1`。该结构指纹
+验证 workload、partition、全局时钟/barrier 与 FL commit，不包含安全随机
+DP bid、winner、payment、reward 或 masking token；完整轨迹复现要等显式的
+research-reproducible RNG 模式。基准不会关闭 deadline、truth revalidation、
+privacy 或同步 barrier。
 
 ## 13. Legacy 恢复边界
 

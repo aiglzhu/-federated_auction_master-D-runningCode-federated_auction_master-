@@ -7,9 +7,13 @@ from pathlib import Path
 
 import pytest
 
+import config as config_module
 from config import (
     AuctionConfig,
+    ConfigOverride,
+    ConfigSource,
     DatasetConfig,
+    DatasetSplit,
     DDQNConfig,
     EVConfig,
     ExperimentConfig,
@@ -21,13 +25,16 @@ from config import (
     PathConfig,
     PrivacyConfig,
     ProgressConfig,
+    RandomMode,
     RegionConfig,
+    ResolvedExperimentConfig,
     RewardConfig,
     RoutingConfig,
     SeedDomain,
     SimulationConfig,
     StationConfig,
     TrainingConfig,
+    load_experiment_config,
     smoke_experiment_config,
 )
 
@@ -39,6 +46,7 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
 
     assert config.platform_ids == ("P1", "P2", "P3", "P4")
     assert config.flta_mode is FLTAMode.PRIVATE_DP_FL_MASKED
+    assert config.random_mode is RandomMode.SECURE_RUNTIME
     assert config.federated.participant_platform_ids == config.platform_ids
     assert config.parcel.pickup_deadline_policy == "fixed"
     assert config.parcel.pickup_deadline_min_s == 900
@@ -49,6 +57,18 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
     assert config.dataset.source_crs == "GCJ-02"
     assert config.dataset.graph_crs == "EPSG:4326"
     assert config.dataset.coordinate_transform == "gcj02_to_wgs84"
+    assert config.dataset.train_source_files == tuple(
+        f"order_201611{day:02d}" for day in range(1, 11)
+    )
+    assert config.dataset.validation_source_files == tuple(
+        f"order_201611{day:02d}" for day in range(11, 21)
+    )
+    assert config.dataset.test_source_files == tuple(
+        f"order_201611{day:02d}" for day in range(21, 31)
+    )
+    assert config.dataset.source_files_for(DatasetSplit.TRAIN) == (
+        config.dataset.train_source_files
+    )
     assert config.dataset.sparse_sampling_concentration > 0
     assert config.paths.training_log_path.name == "training.jsonl"
     assert config.paths.tensorboard_log_dir.name == "tensorboard"
@@ -68,13 +88,68 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
     assert not hasattr(config.privacy, "max_travel_speed_km_per_s")
 
 
+def test_auction_mechanism_config_is_closed_validated_and_round_trips() -> None:
+    base = ExperimentConfig()
+    enabled = replace(
+        base,
+        auction=replace(
+            base.auction,
+            mechanism=(
+                config_module.AuctionMechanism.CONTRIBUTION_AWARE_V1
+            ),
+            contribution_aware_quality_weight=0.4,
+            contribution_aware_reliability_weight=0.3,
+            contribution_aware_contribution_weight=0.3,
+            min_service_reliability=0.6,
+        ),
+    )
+
+    enabled.validate()
+    snapshot = json.loads(enabled.to_json())
+    restored = ExperimentConfig.from_external_json(enabled.to_json())
+
+    assert (
+        AuctionConfig().mechanism
+        is config_module.AuctionMechanism.PAPER_BASELINE
+    )
+    assert snapshot["schema_version"] == 13
+    assert (
+        snapshot["auction"]["mechanism"]
+        == "contribution_aware_v1"
+    )
+    assert restored == enabled
+    assert (
+        restored.auction.mechanism
+        is config_module.AuctionMechanism.CONTRIBUTION_AWARE_V1
+    )
+
+    invalid_weights = replace(
+        enabled,
+        auction=replace(
+            enabled.auction,
+            contribution_aware_quality_weight=0.5,
+            contribution_aware_reliability_weight=0.4,
+            contribution_aware_contribution_weight=0.2,
+        ),
+    )
+    with pytest.raises(ValueError, match="weights must sum"):
+        invalid_weights.validate()
+
+    unknown = enabled.to_snapshot_dict()
+    unknown["auction"]["mechanism"] = "unknown"
+    with pytest.raises(ValueError, match="auction.mechanism.*unknown"):
+        ExperimentConfig.from_external_json(json.dumps(unknown))
+
+
 def test_smoke_profile_is_bounded_and_keeps_four_platforms(
     tmp_path: Path,
 ) -> None:
     config = smoke_experiment_config(output_root=tmp_path / "smoke")
 
     assert config.platform_ids == ("P1", "P2", "P3", "P4")
-    assert config.dataset.source_glob == "order_20161118"
+    assert config.dataset.train_source_files == ("order_20161118",)
+    assert config.dataset.validation_source_files == ("order_20161101",)
+    assert config.dataset.test_source_files == ("order_20161102",)
     assert config.dataset.pickup_count_per_platform == 12
     assert config.dataset.dropoff_count_per_platform == 12
     assert config.ev.vehicles_per_platform == 5
@@ -318,7 +393,7 @@ def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
 
     assert restored == config
     assert restored.greedy == config.greedy
-    assert snapshot["schema_version"] == 8
+    assert snapshot["schema_version"] == 13
     assert restored.flta_mode is FLTAMode.PRIVATE_DP_FL_MASKED
     assert isinstance(restored.paths.dataset_root, Path)
     assert isinstance(restored.paths.training_log_path, Path)
@@ -330,6 +405,362 @@ def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
     assert len(config.snapshot_fingerprint()) == 64
     for forbidden in ("private_key", "shared_secret", "rng_key", "key_material"):
         assert forbidden not in serialized.lower()
+
+
+def test_random_mode_is_closed_and_research_mode_round_trips() -> None:
+    research = replace(
+        ExperimentConfig(),
+        random_mode=RandomMode.RESEARCH_REPRODUCIBLE,
+    )
+
+    research.validate()
+
+    restored = ExperimentConfig.from_external_json(research.to_json())
+    assert restored.random_mode is RandomMode.RESEARCH_REPRODUCIBLE
+    invalid = research.to_snapshot_dict()
+    invalid["random_mode"] = "unknown"
+    with pytest.raises(ValueError, match="random_mode.*unknown"):
+        ExperimentConfig.from_external_json(json.dumps(invalid))
+
+
+def test_external_json_round_trip_is_strict_and_preserves_snapshot() -> None:
+    config = ExperimentConfig()
+
+    restored = ExperimentConfig.from_external_json(config.to_json())
+
+    assert restored == config
+    assert restored.to_snapshot_dict() == config.to_snapshot_dict()
+
+
+def test_external_json_round_trip_preserves_supported_nondefault_values() -> None:
+    base = ExperimentConfig()
+    config = replace(
+        base,
+        master_seed=41,
+        routing=replace(
+            base.routing,
+            candidate_ev_limit=1,
+        ),
+        training=replace(
+            base.training,
+            tensorboard_enabled=True,
+        ),
+    )
+    config.validate()
+
+    restored = ExperimentConfig.from_external_json(config.to_json())
+
+    assert restored == config
+    assert restored.to_snapshot_dict() == config.to_snapshot_dict()
+
+
+@pytest.mark.parametrize(
+    "dataset",
+    (
+        DatasetConfig(train_source_files=()),
+        DatasetConfig(validation_source_files=("",)),
+        DatasetConfig(test_source_files=("../order_20161130",)),
+        DatasetConfig(
+            train_source_files=("order_20161101",),
+            validation_source_files=("order_20161101",),
+        ),
+        DatasetConfig(
+            test_source_files=("order_20161130", "order_20161130"),
+        ),
+    ),
+)
+def test_dataset_split_source_files_are_explicit_safe_and_disjoint(
+    dataset: DatasetConfig,
+) -> None:
+    with pytest.raises(ValueError, match="source|split|partition|file"):
+        dataset.validate()
+
+
+def test_json_file_load_binds_config_to_exact_source_bytes(
+    tmp_path: Path,
+) -> None:
+    config_path = tmp_path / "experiment.json"
+    source_bytes = (
+        json.dumps(
+            ExperimentConfig().to_snapshot_dict(),
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n"
+    ).encode("utf-8")
+    config_path.write_bytes(source_bytes)
+
+    loaded = load_experiment_config(config_path)
+
+    assert loaded.config == ExperimentConfig()
+    assert loaded.source_path == config_path.resolve()
+    assert loaded.source_sha256 == sha256(source_bytes).hexdigest()
+    assert loaded.to_config_source() == ConfigSource(
+        kind="json",
+        content_sha256=sha256(source_bytes).hexdigest(),
+    )
+
+
+@pytest.mark.parametrize(
+    "serialized",
+    (
+        '{"schema_version":8,"schema_version":8}',
+        '{"schema_version":8,"paths":{"dataset_root":"a",'
+        '"dataset_root":"b"}}',
+        '{"schema_version":8,"master_seed":NaN}',
+        '{"schema_version":8,"master_seed":Infinity}',
+    ),
+)
+def test_external_json_rejects_duplicate_keys_and_nonfinite_constants(
+    serialized: str,
+) -> None:
+    with pytest.raises(ValueError, match="duplicate|finite"):
+        ExperimentConfig.from_external_json(serialized)
+
+
+def test_external_json_rejects_overflowed_finite_number() -> None:
+    snapshot = ExperimentConfig().to_snapshot_dict()
+    serialized = ExperimentConfig().to_json().replace(
+        '"speed_km_per_s":0.02',
+        '"speed_km_per_s":1e400',
+    )
+    assert "speed_km_per_s" in snapshot["ev"]
+
+    with pytest.raises(ValueError, match="finite"):
+        ExperimentConfig.from_external_json(serialized)
+
+
+@pytest.mark.parametrize(
+    ("field_path", "mutate", "message"),
+    (
+        (
+            "root.typo",
+            lambda snapshot: snapshot.__setitem__("typo", 1),
+            "unknown",
+        ),
+        (
+            "ev.typo",
+            lambda snapshot: snapshot["ev"].__setitem__("typo", 1),
+            "unknown",
+        ),
+        (
+            "root.master_seed",
+            lambda snapshot: snapshot.pop("master_seed"),
+            "missing",
+        ),
+        (
+            "ev.vehicle_capacity",
+            lambda snapshot: snapshot["ev"].pop("vehicle_capacity"),
+            "missing",
+        ),
+    ),
+)
+def test_external_json_rejects_unknown_and_missing_fields(
+    field_path: str,
+    mutate: object,
+    message: str,
+) -> None:
+    del field_path
+    snapshot = ExperimentConfig().to_snapshot_dict()
+    mutate(snapshot)  # type: ignore[operator]
+
+    with pytest.raises(ValueError, match=message):
+        ExperimentConfig.from_external_json(json.dumps(snapshot))
+
+
+@pytest.mark.parametrize(
+    ("section", "field_name", "invalid_value"),
+    (
+        (None, "master_seed", True),
+        (None, "master_seed", "20260717"),
+        ("simulation", "platform_num", False),
+        ("simulation", "platform_num", "4"),
+        ("training", "tensorboard_enabled", 1),
+        ("ev", "speed_km_per_s", True),
+        ("ddqn", "hidden_dims", "64,64"),
+        ("federated", "participant_platform_ids", {"P1": 1}),
+        ("training", "max_steps_per_episode", False),
+        ("paths", "dataset_root", 123),
+    ),
+)
+def test_external_json_rejects_incorrect_primitive_types(
+    section: str | None,
+    field_name: str,
+    invalid_value: object,
+) -> None:
+    snapshot = ExperimentConfig().to_snapshot_dict()
+    target = snapshot if section is None else snapshot[section]
+    target[field_name] = invalid_value
+
+    with pytest.raises(ValueError, match="type|integer|number|array|string"):
+        ExperimentConfig.from_external_json(json.dumps(snapshot))
+
+
+def test_external_json_rejects_unknown_flta_mode() -> None:
+    snapshot = ExperimentConfig().to_snapshot_dict()
+    snapshot["flta_mode"] = "custom"
+
+    with pytest.raises(ValueError, match="flta_mode"):
+        ExperimentConfig.from_external_json(json.dumps(snapshot))
+
+
+@pytest.mark.parametrize(
+    ("section", "field_name", "unsupported_value"),
+    (
+        ("regions", "generation_method", "grid"),
+        ("regions", "bounds", [0.0, 0.0, 1.0, 1.0]),
+        ("stations", "generation_method", "region_centroid"),
+        ("routing", "top_k_ev", 2),
+        ("routing", "landmark_count", 4),
+        ("routing", "enable_lower_bound_pruning", False),
+    ),
+)
+def test_external_json_rejects_public_fields_not_implemented_by_runtime(
+    section: str,
+    field_name: str,
+    unsupported_value: object,
+) -> None:
+    snapshot = ExperimentConfig().to_snapshot_dict()
+    snapshot[section][field_name] = unsupported_value
+
+    with pytest.raises(ValueError, match="not configurable|not implemented"):
+        ExperimentConfig.from_external_json(json.dumps(snapshot))
+
+
+@pytest.mark.parametrize(
+    ("section", "field_name", "unsupported_value"),
+    (
+        ("regions", "generation_method", "grid"),
+        ("regions", "bounds", (0.0, 0.0, 1.0, 1.0)),
+        ("stations", "generation_method", "region_centroid"),
+        ("routing", "top_k_ev", 2),
+        ("routing", "landmark_count", 4),
+        ("routing", "enable_lower_bound_pruning", False),
+    ),
+)
+def test_programmatic_config_rejects_public_fields_not_implemented_by_runtime(
+    section: str,
+    field_name: str,
+    unsupported_value: object,
+) -> None:
+    base = ExperimentConfig()
+    section_config = replace(
+        getattr(base, section),
+        **{field_name: unsupported_value},
+    )
+    config = replace(base, **{section: section_config})
+
+    with pytest.raises(ValueError, match="not configurable|not implemented"):
+        config.validate()
+
+
+def test_resolved_config_manifest_is_json_safe_and_omits_source_path() -> None:
+    source_hash = "a" * 64
+    override = ConfigOverride(
+        option="--tensorboard",
+        field_path="training.tensorboard_enabled",
+        previous_value=False,
+        resolved_value=True,
+    )
+    resolved = ResolvedExperimentConfig(
+        config=ExperimentConfig(),
+        source=ConfigSource(
+            kind="json",
+            content_sha256=source_hash,
+        ),
+        overrides=(override,),
+    )
+
+    manifest = resolved.to_manifest_dict()
+    serialized = json.dumps(manifest, sort_keys=True)
+
+    assert manifest["schema_version"] == 1
+    assert manifest["source"] == {
+        "kind": "json",
+        "content_sha256": source_hash,
+    }
+    assert manifest["overrides"] == [
+        {
+            "option": "--tensorboard",
+            "field_path": "training.tensorboard_enabled",
+            "previous_value": False,
+            "resolved_value": True,
+        }
+    ]
+    assert (
+        manifest["resolved_config_fingerprint"]
+        == ExperimentConfig().snapshot_fingerprint()
+    )
+    assert manifest["resolved_config"] == ExperimentConfig().to_snapshot_dict()
+    assert "source_path" not in serialized
+
+
+@pytest.mark.parametrize(
+    ("kind", "content_sha256"),
+    (
+        ("json", None),
+        ("default", "a" * 64),
+        ("unknown", None),
+        ("json", "not-a-sha"),
+    ),
+)
+def test_config_source_validation_rejects_inconsistent_provenance(
+    kind: str,
+    content_sha256: str | None,
+) -> None:
+    source = ConfigSource(  # type: ignore[arg-type]
+        kind=kind,
+        content_sha256=content_sha256,
+    )
+
+    with pytest.raises(ValueError):
+        source.validate()
+
+
+@pytest.mark.parametrize(
+    ("option", "field_path", "previous_value", "resolved_value"),
+    (
+        (
+            "",
+            "training.tensorboard_enabled",
+            False,
+            True,
+        ),
+        (
+            "--tensorboard",
+            "",
+            False,
+            True,
+        ),
+        (
+            "--value",
+            "training.value",
+            float("nan"),
+            1.0,
+        ),
+        (
+            "--value",
+            "training.value",
+            {"mutable": True},
+            1.0,
+        ),
+    ),
+)
+def test_config_override_validation_requires_immutable_json_scalars(
+    option: str,
+    field_path: str,
+    previous_value: object,
+    resolved_value: object,
+) -> None:
+    override = ConfigOverride(  # type: ignore[arg-type]
+        option=option,
+        field_path=field_path,
+        previous_value=previous_value,
+        resolved_value=resolved_value,
+    )
+
+    with pytest.raises(ValueError):
+        override.validate()
 
 
 def test_checkpoint_fingerprint_excludes_output_and_monitoring(
@@ -370,6 +801,14 @@ def test_checkpoint_fingerprint_excludes_output_and_monitoring(
             min_interval_s=1.0,
         ),
     )
+    held_out_changed = replace(
+        base,
+        dataset=replace(
+            base.dataset,
+            validation_source_files=("validation-alternate",),
+            test_source_files=("test-alternate",),
+        ),
+    )
 
     assert base.snapshot_fingerprint() != (
         monitored.snapshot_fingerprint()
@@ -377,6 +816,19 @@ def test_checkpoint_fingerprint_excludes_output_and_monitoring(
     assert base.checkpoint_fingerprint() == (
         monitored.checkpoint_fingerprint()
     )
+    assert base.snapshot_fingerprint() != (
+        held_out_changed.snapshot_fingerprint()
+    )
+    assert base.checkpoint_fingerprint() == (
+        held_out_changed.checkpoint_fingerprint()
+    )
+    assert base.checkpoint_fingerprint() != replace(
+        base,
+        dataset=replace(
+            base.dataset,
+            train_source_files=("train-alternate",),
+        ),
+    ).checkpoint_fingerprint()
     assert base.checkpoint_fingerprint() != replace(
         base,
         ev=replace(base.ev, vehicle_capacity=19),

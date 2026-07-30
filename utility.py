@@ -7,10 +7,14 @@ Callers pass already-sanitized scalar values and receive deterministic results.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from math import exp, isfinite
+from math import exp, fsum, isfinite
 from typing import TYPE_CHECKING
 
-from env.Domain import DecisionOutcomeCode, PlatformLedgerDelta
+from env.Domain import (
+    DecisionOutcomeCode,
+    PlatformLedgerDelta,
+    PlatformProfitBreakdown,
+)
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -114,6 +118,126 @@ def paper_dp_bid(
         basic_fare_amount
         + quality * revenue_sharing_ratio * parcel_fare_amount
     )
+
+
+def contribution_aware_cost_v1(
+    *,
+    origin_budget_amount: float,
+    noisy_candidate_cost_amount: float,
+    potential_quality: float,
+    service_reliability: float,
+    bounded_contribution: float,
+    potential_quality_weight: float,
+    reliability_weight: float,
+    contribution_weight: float,
+) -> tuple[float, float]:
+    """Return bounded bonus and effective cost for contribution-aware v1.
+
+    The three weights are non-negative monetary bonus coefficients. The total
+    bonus and the noise-adjusted effective cost are both projected into the
+    origin budget interval. This is a new pure scoring formula; it does not
+    alter the paper-baseline bid or payment formulas.
+    """
+
+    _require_nonnegative("origin_budget_amount", origin_budget_amount)
+    _require_finite(
+        "noisy_candidate_cost_amount",
+        noisy_candidate_cost_amount,
+    )
+    for name, value in (
+        ("potential_quality", potential_quality),
+        ("service_reliability", service_reliability),
+        ("bounded_contribution", bounded_contribution),
+    ):
+        _require_probability(name, value)
+    weighted_signals = (
+        (
+            potential_quality,
+            potential_quality_weight,
+            "potential_quality_weight",
+        ),
+        (
+            service_reliability,
+            reliability_weight,
+            "reliability_weight",
+        ),
+        (
+            bounded_contribution,
+            contribution_weight,
+            "contribution_weight",
+        ),
+    )
+    for _, weight, name in weighted_signals:
+        _require_nonnegative(name, weight)
+    bonus_amount = 0.0
+    for signal, weight, _ in weighted_signals:
+        remaining_budget = origin_budget_amount - bonus_amount
+        bonus_amount += min(remaining_budget, signal * weight)
+        if bonus_amount == origin_budget_amount:
+            break
+    effective_cost_amount = min(
+        origin_budget_amount,
+        max(0.0, noisy_candidate_cost_amount - bonus_amount),
+    )
+    return bonus_amount, effective_cost_amount
+
+
+def contribution_aware_threshold_payment_v1(
+    *,
+    winner_raw_cost_amount: float,
+    winner_bonus_amount: float,
+    runner_up_effective_cost_amount: float | None,
+    origin_budget_amount: float,
+) -> float:
+    """Return the IR- and budget-bounded threshold payment for v1.
+
+    Multiple bidders use the runner-up effective cost plus the winner's bonus.
+    A single bidder uses the origin budget as its reserve threshold.
+    """
+
+    _require_nonnegative(
+        "winner_raw_cost_amount",
+        winner_raw_cost_amount,
+    )
+    _require_nonnegative(
+        "winner_bonus_amount",
+        winner_bonus_amount,
+    )
+    _require_nonnegative(
+        "origin_budget_amount",
+        origin_budget_amount,
+    )
+    if winner_raw_cost_amount > origin_budget_amount:
+        raise ValueError("winner raw cost exceeds origin budget")
+    if winner_bonus_amount > origin_budget_amount:
+        raise ValueError("winner bonus exceeds origin budget")
+    if runner_up_effective_cost_amount is None:
+        return origin_budget_amount
+
+    _require_nonnegative(
+        "runner_up_effective_cost_amount",
+        runner_up_effective_cost_amount,
+    )
+    winner_effective_cost_amount = max(
+        0.0,
+        winner_raw_cost_amount - winner_bonus_amount,
+    )
+    if (
+        runner_up_effective_cost_amount
+        < winner_effective_cost_amount
+    ):
+        raise ValueError(
+            "runner-up effective cost is below winner effective cost"
+        )
+    payment_amount = min(
+        origin_budget_amount,
+        runner_up_effective_cost_amount + winner_bonus_amount,
+    )
+    if payment_amount < winner_raw_cost_amount:
+        raise ValueError(
+            "threshold payment violates winner individual rationality"
+        )
+    return payment_amount
 
 
 def reverse_vickrey_payment(
@@ -260,6 +384,7 @@ def decision_attributable_reward(
     *,
     local_utility_amount: float,
     origin_cross_utility_amount: float,
+    wait_delay_penalty_amount: float,
     local_conflict_penalty_amount: float,
     expiry_penalty_amount: float,
     terminal_unserved_penalty_amount: float,
@@ -270,12 +395,14 @@ def decision_attributable_reward(
     for name, value in (
         ("local_utility_amount", local_utility_amount),
         ("origin_cross_utility_amount", origin_cross_utility_amount),
+        ("wait_delay_penalty_amount", wait_delay_penalty_amount),
         ("local_conflict_penalty_amount", local_conflict_penalty_amount),
         ("expiry_penalty_amount", expiry_penalty_amount),
         ("terminal_unserved_penalty_amount", terminal_unserved_penalty_amount),
     ):
         _require_finite(name, value)
     for name, value in (
+        ("wait_delay_penalty_amount", wait_delay_penalty_amount),
         ("local_conflict_penalty_amount", local_conflict_penalty_amount),
         ("expiry_penalty_amount", expiry_penalty_amount),
         ("terminal_unserved_penalty_amount", terminal_unserved_penalty_amount),
@@ -287,8 +414,9 @@ def decision_attributable_reward(
         return local_utility_amount
     if outcome_code is DecisionOutcomeCode.CROSS_COMMITTED:
         return origin_cross_utility_amount
+    if outcome_code is DecisionOutcomeCode.WAIT_CONTINUES:
+        return wait_delay_penalty_amount
     if outcome_code in {
-        DecisionOutcomeCode.WAIT_CONTINUES,
         DecisionOutcomeCode.NO_VALID_BIDDER,
         DecisionOutcomeCode.PRIVACY_ENCODING_FAILED,
     }:
@@ -300,6 +428,40 @@ def decision_attributable_reward(
     if outcome_code is DecisionOutcomeCode.TERMINAL_UNSERVED:
         return terminal_unserved_penalty_amount
     raise AssertionError(f"unhandled decision outcome: {outcome_code}")
+
+
+def discounted_wait_then_terminal_return(
+    *,
+    wait_steps: int,
+    wait_delay_penalty_amount: float,
+    terminal_unserved_penalty_amount: float,
+    gamma: float,
+) -> float:
+    """Return the discounted reward for waiting before terminal failure."""
+    _require_nonnegative_int("wait_steps", wait_steps)
+    _require_finite(
+        "wait_delay_penalty_amount",
+        wait_delay_penalty_amount,
+    )
+    _require_finite(
+        "terminal_unserved_penalty_amount",
+        terminal_unserved_penalty_amount,
+    )
+    _require_probability("gamma", gamma)
+    if gamma >= 1:
+        raise ValueError("gamma must be less than 1")
+    if wait_delay_penalty_amount > 0:
+        raise ValueError(
+            "wait_delay_penalty_amount must be non-positive"
+        )
+    if terminal_unserved_penalty_amount > 0:
+        raise ValueError(
+            "terminal_unserved_penalty_amount must be non-positive"
+        )
+    return fsum(
+        gamma**step * wait_delay_penalty_amount
+        for step in range(wait_steps)
+    ) + gamma**wait_steps * terminal_unserved_penalty_amount
 
 
 def normalize_decision_reward(
@@ -359,13 +521,32 @@ def release_policy_change(
 def decision_attributable_ledger_total(
     ledger_delta: PlatformLedgerDelta,
 ) -> float:
-    """Raw utility causally attributable to origin pickup decisions."""
+    """Origin pickup action attribution, not complete platform profit."""
     return (
         ledger_delta.local_utility_amount
         + ledger_delta.origin_cross_utility_amount
         + ledger_delta.expiry_penalty_amount
         + ledger_delta.conflict_penalty_amount
         + ledger_delta.terminal_unserved_penalty_amount
+    )
+
+
+def platform_profit_breakdown(
+    ledger_delta: PlatformLedgerDelta,
+) -> PlatformProfitBreakdown:
+    """Return the complete platform-profit components for one ledger delta."""
+    return PlatformProfitBreakdown(
+        local_utility_amount=ledger_delta.local_utility_amount,
+        origin_cross_utility_amount=ledger_delta.origin_cross_utility_amount,
+        serving_cross_utility_amount=ledger_delta.serving_cross_utility_amount,
+        dropoff_operational_utility_amount=(
+            ledger_delta.dropoff_operational_utility_amount
+        ),
+        expiry_penalty_amount=ledger_delta.expiry_penalty_amount,
+        conflict_penalty_amount=ledger_delta.conflict_penalty_amount,
+        terminal_unserved_penalty_amount=(
+            ledger_delta.terminal_unserved_penalty_amount
+        ),
     )
 
 
@@ -377,10 +558,32 @@ def nondecision_ledger_total(ledger_delta: PlatformLedgerDelta) -> float:
     )
 
 
+def platform_profit_total(
+    breakdown: PlatformProfitBreakdown,
+) -> float:
+    """Return the authoritative total for a complete profit breakdown."""
+    return fsum(breakdown.to_dict().values())
+
+
+def add_platform_profit_breakdowns(
+    left: PlatformProfitBreakdown,
+    right: PlatformProfitBreakdown,
+) -> PlatformProfitBreakdown:
+    """Add two complete breakdowns without losing component identity."""
+    left_values = left.to_dict()
+    right_values = right.to_dict()
+    return PlatformProfitBreakdown(
+        **{
+            name: fsum((left_values[name], right_values[name]))
+            for name in left_values
+        }
+    )
+
+
 def platform_ledger_total(ledger_delta: PlatformLedgerDelta) -> float:
-    return decision_attributable_ledger_total(
-        ledger_delta
-    ) + nondecision_ledger_total(ledger_delta)
+    return platform_profit_total(
+        platform_profit_breakdown(ledger_delta)
+    )
 
 
 def _validate_bid_public_inputs(

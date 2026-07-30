@@ -11,15 +11,17 @@ canonical state only after the complete working-copy step succeeds.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
-from hashlib import blake2b
+from dataclasses import asdict, dataclass, replace
+from hashlib import blake2b, sha256
 import heapq
+import json
 from math import ceil, fsum, isfinite
 from types import MappingProxyType
 
 import numpy as np
 
-from config import ExperimentConfig, SeedDomain
+from artifact_schema import DATA_SPLIT_MANIFEST_SCHEMA_VERSION
+from config import DatasetSplit, ExperimentConfig, SeedDomain
 from env.Domain import (
     Assignment,
     Auctioneer,
@@ -55,6 +57,7 @@ from env.Domain import (
     RoutePlanningService,
     SanitizedPublicSnapshot,
     ServingAssignmentReceipt,
+    ServingQualityLedgerState,
     ServingQualityTracker,
     ServingQualitySnapshot,
     SettlementLedger,
@@ -90,18 +93,24 @@ from env.utils.SettlementUtils import (
 )
 from env.utils.TaskUtils import (
     ArrivalStream,
+    CanonicalOrderPool,
     PlatformTaskDataset,
     TaskPartition,
     TaskPartitioner,
-    read_canonical_orders,
+    load_held_out_order_splits,
 )
 
 
 _TIME_TOLERANCE_S = 1e-9
-_ENVIRONMENT_CHECKPOINT_SCHEMA_VERSION = 2
-_SUPPORTED_ENVIRONMENT_CHECKPOINT_SCHEMA_VERSIONS = frozenset((1, 2))
+_ENVIRONMENT_CHECKPOINT_SCHEMA_VERSION = 3
+_SUPPORTED_ENVIRONMENT_CHECKPOINT_SCHEMA_VERSIONS = frozenset(
+    (1, 2, 3)
+)
 _GENERATED_ENVIRONMENT_ID_PREFIX = "environment:"
 _GENERATED_ENVIRONMENT_ID_HEX_LENGTH = 20
+_DATA_SPLIT_ALGORITHM_VERSION = (
+    "source-files-first-semantic-guard-v1"
+)
 _LEDGER_FIELDS = (
     "local_utility_amount",
     "origin_cross_utility_amount",
@@ -134,6 +143,9 @@ class EnvironmentCheckpoint:
     config_fingerprint: str
     episode_counter: int
     generated_environment_identity: bool = False
+    serving_quality_ledger_state: (
+        ServingQualityLedgerState | None
+    ) = None
 
     def __post_init__(self) -> None:
         self._validate_persisted_fields()
@@ -198,12 +210,108 @@ class EnvironmentCheckpoint:
                 "schema-1 environment checkpoints have no "
                 "identity provenance"
             )
+        missing_state = object()
+        ledger_state = getattr(
+            self,
+            "serving_quality_ledger_state",
+            missing_state,
+        )
+        if self.schema_version >= 3:
+            if not isinstance(
+                ledger_state,
+                ServingQualityLedgerState,
+            ):
+                raise ValueError(
+                    "environment checkpoint ledger state is missing"
+                )
+        elif (
+            ledger_state is not missing_state
+            and ledger_state is not None
+        ):
+            raise ValueError(
+                "legacy environment checkpoint cannot contain "
+                "serving-quality ledger state"
+            )
+
+
+def _canonical_fingerprint(value: object) -> str:
+    serialized = json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _require_sha256(name: str, value: object) -> None:
+    if not (
+        type(value) is str
+        and len(value) == 64
+        and all(
+            character in "0123456789abcdef"
+            for character in value
+        )
+    ):
+        raise ValueError(f"{name} must be a lowercase SHA-256 digest")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PreparedSourceAudit:
+    """Exact, path-independent source-pool evidence for one split."""
+
+    split: DatasetSplit
+    source_ids: tuple[str, ...]
+    canonical_order_ids: tuple[str, ...]
+    semantic_order_ids: tuple[str, ...]
+    pool_fingerprint: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.split, DatasetSplit):
+            raise ValueError("source audit split must be a DatasetSplit")
+        for name in (
+            "source_ids",
+            "canonical_order_ids",
+            "semantic_order_ids",
+        ):
+            values = tuple(getattr(self, name))
+            if (
+                not values
+                or values != tuple(sorted(values))
+                or len(values) != len(set(values))
+                or any(type(value) is not str or not value for value in values)
+            ):
+                raise ValueError(
+                    f"source audit {name} must be sorted and unique"
+                )
+            object.__setattr__(self, name, values)
+        _require_sha256(
+            "source audit pool_fingerprint",
+            self.pool_fingerprint,
+        )
+
+    @classmethod
+    def from_pool(
+        cls,
+        pool: CanonicalOrderPool,
+    ) -> PreparedSourceAudit:
+        return cls(
+            split=pool.role,
+            source_ids=pool.source_ids,
+            canonical_order_ids=pool.canonical_order_ids,
+            semantic_order_ids=pool.semantic_order_ids,
+            pool_fingerprint=pool.fingerprint,
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PreparedEnvironment:
-    """Single-load inputs shared by runtime assembly and audit manifests."""
+    """One split's immutable task and fleet inputs."""
 
+    dataset_split: DatasetSplit
+    source_audit: PreparedSourceAudit
+    partition_seed: int
+    fleet_seeds_by_platform: Mapping[str, int]
     road_network: RoadNetwork
     region_index: RegionIndex
     station_index: StationIndex
@@ -211,6 +319,12 @@ class PreparedEnvironment:
     initial_vehicles: Mapping[str, tuple[VehicleSnapshot, ...]]
 
     def __post_init__(self) -> None:
+        if not isinstance(self.dataset_split, DatasetSplit):
+            raise ValueError("prepared split must be a DatasetSplit")
+        if self.source_audit.split is not self.dataset_split:
+            raise ValueError("prepared source audit role differs")
+        if type(self.partition_seed) is not int or self.partition_seed < 0:
+            raise ValueError("prepared partition seed must be non-negative")
         platform_ids = self.task_partition.manifest.platform_ids
         vehicles = dict(self.initial_vehicles)
         if (
@@ -226,6 +340,27 @@ class PreparedEnvironment:
             raise ValueError(
                 "prepared Region and Station counts differ"
             )
+        fleet_seeds = dict(self.fleet_seeds_by_platform)
+        if (
+            frozenset(fleet_seeds) != frozenset(platform_ids)
+            or any(
+                type(seed) is not int or seed < 0
+                for seed in fleet_seeds.values()
+            )
+        ):
+            raise ValueError(
+                "prepared fleet seeds do not match partition platforms"
+            )
+        object.__setattr__(
+            self,
+            "fleet_seeds_by_platform",
+            MappingProxyType(
+                {
+                    platform_id: fleet_seeds[platform_id]
+                    for platform_id in platform_ids
+                }
+            ),
+        )
         object.__setattr__(
             self,
             "initial_vehicles",
@@ -236,6 +371,199 @@ class PreparedEnvironment:
                 }
             ),
         )
+
+    @property
+    def fleet_fingerprint(self) -> str:
+        payload = {
+            "dataset_split": self.dataset_split.value,
+            "fleet_seeds_by_platform": dict(
+                self.fleet_seeds_by_platform
+            ),
+            "vehicles_by_platform": {
+                platform_id: [
+                    asdict(vehicle)
+                    for vehicle in self.initial_vehicles[platform_id]
+                ]
+                for platform_id in self.task_partition.manifest.platform_ids
+            },
+        }
+        return _canonical_fingerprint(payload)
+
+    @property
+    def prepared_fingerprint(self) -> str:
+        return _canonical_fingerprint(
+            {
+                "dataset_split": self.dataset_split.value,
+                "source_pool_fingerprint": (
+                    self.source_audit.pool_fingerprint
+                ),
+                "partition_seed": self.partition_seed,
+                "partition_fingerprint": (
+                    self.task_partition.manifest.fingerprint
+                ),
+                "fleet_fingerprint": self.fleet_fingerprint,
+            }
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PreparedEnvironmentSplits:
+    """Exactly one reproducible prepared input set for every data role."""
+
+    by_split: Mapping[DatasetSplit, PreparedEnvironment]
+
+    def __post_init__(self) -> None:
+        copied = dict(self.by_split)
+        if frozenset(copied) != frozenset(DatasetSplit):
+            raise ValueError(
+                "prepared split bundle must cover train/validation/test"
+            )
+        ordered: dict[DatasetSplit, PreparedEnvironment] = {}
+        for split in DatasetSplit:
+            prepared = copied[split]
+            if prepared.dataset_split is not split:
+                raise ValueError("prepared split bundle key differs")
+            ordered[split] = prepared
+        source_sets = {
+            split: frozenset(prepared.source_audit.source_ids)
+            for split, prepared in ordered.items()
+        }
+        canonical_sets = {
+            split: frozenset(
+                prepared.source_audit.canonical_order_ids
+            )
+            for split, prepared in ordered.items()
+        }
+        semantic_sets = {
+            split: frozenset(
+                prepared.source_audit.semantic_order_ids
+            )
+            for split, prepared in ordered.items()
+        }
+        for left_index, left in enumerate(DatasetSplit):
+            for right in tuple(DatasetSplit)[left_index + 1 :]:
+                if (
+                    source_sets[left] & source_sets[right]
+                    or canonical_sets[left] & canonical_sets[right]
+                    or semantic_sets[left] & semantic_sets[right]
+                ):
+                    raise ValueError(
+                        "prepared data splits contain source leakage"
+                    )
+        object.__setattr__(
+            self,
+            "by_split",
+            MappingProxyType(ordered),
+        )
+
+    @property
+    def train(self) -> PreparedEnvironment:
+        return self.by_split[DatasetSplit.TRAIN]
+
+    @property
+    def validation(self) -> PreparedEnvironment:
+        return self.by_split[DatasetSplit.VALIDATION]
+
+    @property
+    def test(self) -> PreparedEnvironment:
+        return self.by_split[DatasetSplit.TEST]
+
+    @property
+    def fingerprint(self) -> str:
+        return _canonical_fingerprint(
+            {
+                "schema_version": (
+                    DATA_SPLIT_MANIFEST_SCHEMA_VERSION
+                ),
+                "algorithm_version": _DATA_SPLIT_ALGORITHM_VERSION,
+                "prepared_fingerprints": {
+                    split.value: (
+                        self.by_split[split].prepared_fingerprint
+                    )
+                    for split in DatasetSplit
+                },
+            }
+        )
+
+    def to_manifest_dict(
+        self,
+        *,
+        active_role: DatasetSplit = DatasetSplit.TRAIN,
+        include_exact_ids: bool = False,
+        partition_manifest_paths: (
+            Mapping[DatasetSplit, str] | None
+        ) = None,
+    ) -> dict[str, object]:
+        if not isinstance(active_role, DatasetSplit):
+            raise TypeError("active_role must be a DatasetSplit")
+        paths = (
+            {}
+            if partition_manifest_paths is None
+            else dict(partition_manifest_paths)
+        )
+        if paths and frozenset(paths) != frozenset(DatasetSplit):
+            raise ValueError(
+                "split partition paths must cover every data role"
+            )
+        split_payloads: dict[str, dict[str, object]] = {}
+        for split in DatasetSplit:
+            prepared = self.by_split[split]
+            audit = prepared.source_audit
+            payload: dict[str, object] = {
+                "held_out": split is not DatasetSplit.TRAIN,
+                "source_ids": list(audit.source_ids),
+                "source_record_count": len(
+                    audit.canonical_order_ids
+                ),
+                "source_pool_fingerprint": audit.pool_fingerprint,
+                "canonical_order_ids_fingerprint": (
+                    _canonical_fingerprint(
+                        list(audit.canonical_order_ids)
+                    )
+                ),
+                "semantic_order_ids_fingerprint": (
+                    _canonical_fingerprint(
+                        list(audit.semantic_order_ids)
+                    )
+                ),
+                "partition_seed": prepared.partition_seed,
+                "partition_fingerprint": (
+                    prepared.task_partition.manifest.fingerprint
+                ),
+                "selected_task_count": len(
+                    prepared.task_partition.manifest.entries
+                ),
+                "fleet_seeds_by_platform": dict(
+                    prepared.fleet_seeds_by_platform
+                ),
+                "fleet_fingerprint": prepared.fleet_fingerprint,
+                "prepared_fingerprint": (
+                    prepared.prepared_fingerprint
+                ),
+            }
+            if include_exact_ids:
+                payload["canonical_order_ids"] = list(
+                    audit.canonical_order_ids
+                )
+                payload["semantic_order_ids"] = list(
+                    audit.semantic_order_ids
+                )
+            if paths:
+                payload["partition_manifest_path"] = paths[split]
+            split_payloads[split.value] = payload
+        return {
+            "schema_version": DATA_SPLIT_MANIFEST_SCHEMA_VERSION,
+            "algorithm_version": _DATA_SPLIT_ALGORITHM_VERSION,
+            "split_unit": "explicit_source_file",
+            "active_role": active_role.value,
+            "overlap_audit": {
+                "source_id_overlap_count": 0,
+                "canonical_id_overlap_count": 0,
+                "semantic_id_overlap_count": 0,
+            },
+            "splits": split_payloads,
+            "fingerprint": self.fingerprint,
+        }
 
 
 class PlatformEnvironment:
@@ -514,6 +842,7 @@ class Environment:
         "_dynamics",
         "_environment_id",
         "_generated_environment_identity",
+        "_strict_generated_environment_identity",
         "_episode_counter",
         "_episode_id",
         "_frame_sequence",
@@ -551,12 +880,24 @@ class Environment:
         serving_quality_tracker: ServingQualityTracker,
         environment_id: str,
         generated_environment_identity: bool = False,
+        strict_generated_environment_identity: bool = False,
     ) -> None:
         if not environment_id:
             raise ValueError("environment_id must be non-empty")
         if type(generated_environment_identity) is not bool:
             raise ValueError(
                 "generated_environment_identity must be bool"
+            )
+        if type(strict_generated_environment_identity) is not bool:
+            raise ValueError(
+                "strict_generated_environment_identity must be bool"
+            )
+        if (
+            strict_generated_environment_identity
+            and not generated_environment_identity
+        ):
+            raise ValueError(
+                "strict generated identity requires generated identity"
             )
         if (
             generated_environment_identity
@@ -663,6 +1004,9 @@ class Environment:
         self._generated_environment_identity = (
             generated_environment_identity
         )
+        self._strict_generated_environment_identity = (
+            strict_generated_environment_identity
+        )
         self._parcels = parcels
         self._parcels_by_id = MappingProxyType(
             {parcel.parcel_id: parcel for parcel in parcels}
@@ -723,6 +1067,7 @@ class Environment:
         serving_quality_tracker: ServingQualityTracker,
         environment_id: str = "environment",
         generated_environment_identity: bool = False,
+        strict_generated_environment_identity: bool = False,
     ) -> Environment:
         platform_ids = tuple(config.platform_ids)
         cls._validate_platform_mapping(
@@ -770,15 +1115,19 @@ class Environment:
             generated_environment_identity=(
                 generated_environment_identity
             ),
+            strict_generated_environment_identity=(
+                strict_generated_environment_identity
+            ),
             serving_quality_tracker=serving_quality_tracker,
         )
 
     @classmethod
-    def prepare_from_config(
+    def prepare_split_bundle_from_config(
         cls,
         config: ExperimentConfig,
-    ) -> PreparedEnvironment:
-        """Load the graph and source data once, retaining the partition audit."""
+    ) -> PreparedEnvironmentSplits:
+        """Load shared map inputs once and prepare three isolated data roles."""
+
         config.validate()
         graph = load_road_graph(config.paths.graph_path, config.graph)
         road_network = RoadNetwork(
@@ -802,36 +1151,62 @@ class Environment:
             raise ValueError(
                 "loaded Station count differs from configuration"
             )
-        source_paths = tuple(
-            sorted(
-                config.paths.dataset_root.glob(
-                    config.dataset.source_glob
-                ),
-                key=lambda path: (path.name, str(path)),
+        order_pools = load_held_out_order_splits(
+            config.paths.dataset_root,
+            config.dataset,
+        )
+        prepared_by_split: dict[
+            DatasetSplit,
+            PreparedEnvironment,
+        ] = {}
+        for split in DatasetSplit:
+            pool = order_pools[split]
+            partition_seed = _partition_seed_for_split(
+                config,
+                split,
             )
-        )
-        orders = read_canonical_orders(source_paths, config.dataset)
-        partition = TaskPartitioner(
-            road_network=road_network,
-            region_index=region_index,
-            station_index=station_index,
-            dataset_config=config.dataset,
-            parcel_config=config.parcel,
-            master_seed=config.master_seed,
-        ).partition(
-            orders,
-            platform_ids=config.platform_ids,
-        )
-        return PreparedEnvironment(
-            road_network=road_network,
-            region_index=region_index,
-            station_index=station_index,
-            task_partition=partition,
-            initial_vehicles=_generate_initial_vehicles(
-                config=config,
+            partition = TaskPartitioner(
+                road_network=road_network,
+                region_index=region_index,
                 station_index=station_index,
-            ),
+                dataset_config=config.dataset,
+                parcel_config=config.parcel,
+                master_seed=partition_seed,
+            ).partition(
+                pool.orders,
+                platform_ids=config.platform_ids,
+            )
+            fleet_seeds = _fleet_seeds_for_split(
+                config=config,
+                split=split,
+            )
+            prepared_by_split[split] = PreparedEnvironment(
+                dataset_split=split,
+                source_audit=PreparedSourceAudit.from_pool(pool),
+                partition_seed=partition_seed,
+                fleet_seeds_by_platform=fleet_seeds,
+                road_network=road_network,
+                region_index=region_index,
+                station_index=station_index,
+                task_partition=partition,
+                initial_vehicles=_generate_initial_vehicles(
+                    config=config,
+                    station_index=station_index,
+                    fleet_seeds_by_platform=fleet_seeds,
+                ),
+            )
+        return PreparedEnvironmentSplits(
+            by_split=prepared_by_split,
         )
+
+    @classmethod
+    def prepare_from_config(
+        cls,
+        config: ExperimentConfig,
+    ) -> PreparedEnvironment:
+        """Compatibility facade returning train after full split validation."""
+
+        return cls.prepare_split_bundle_from_config(config).train
 
     @classmethod
     def from_prepared(
@@ -865,9 +1240,17 @@ class Environment:
             auctioneer=auctioneer,
             serving_quality_tracker=serving_quality_tracker,
             environment_id=(
-                f"environment:{config.checkpoint_fingerprint()[:20]}"
+                "environment:"
+                + sha256(
+                    (
+                        config.checkpoint_fingerprint()
+                        + "\0"
+                        + prepared.prepared_fingerprint
+                    ).encode("utf-8")
+                ).hexdigest()[:20]
             ),
             generated_environment_identity=True,
+            strict_generated_environment_identity=True,
         )
 
     @classmethod
@@ -937,6 +1320,20 @@ class Environment:
         """Return the already-frozen frame; never release tasks on read."""
         return self.current_observations
 
+    def _serving_quality_checkpoint_state(
+        self,
+    ) -> ServingQualityLedgerState:
+        state = self._serving_quality_tracker.checkpoint_state()
+        if not isinstance(
+            state,
+            ServingQualityLedgerState,
+        ):
+            raise TypeError(
+                "serving-quality tracker returned invalid "
+                "checkpoint state"
+            )
+        return state
+
     def quiescent_checkpoint_state(self) -> EnvironmentCheckpoint:
         """Checkpoint only where the next operation may be ``reset``."""
         if self._world is not None and not self._done:
@@ -950,6 +1347,9 @@ class Environment:
             episode_counter=self._episode_counter,
             generated_environment_identity=(
                 self._generated_environment_identity
+            ),
+            serving_quality_ledger_state=(
+                self._serving_quality_checkpoint_state()
             ),
         )
 
@@ -976,7 +1376,10 @@ class Environment:
             "generated_environment_identity",
             False,
         )
-        if self._generated_environment_identity:
+        if (
+            self._generated_environment_identity
+            and not self._strict_generated_environment_identity
+        ):
             compatible_environment_ids.update(
                 f"environment:{fingerprint[:20]}"
                 for fingerprint in compatible_fingerprints
@@ -985,10 +1388,8 @@ class Environment:
                 checkpoint.config_fingerprint
                 == self._config.checkpoint_fingerprint()
             )
-            generated_id_format_matches = (
-                _is_generated_environment_id(
-                    checkpoint.environment_id
-                )
+            generated_id_format_matches = _is_generated_environment_id(
+                checkpoint.environment_id
             )
             schema_one_generated_fallback = (
                 checkpoint.schema_version == 1
@@ -1005,9 +1406,8 @@ class Environment:
                 schema_one_generated_fallback
                 or provenanced_generated_identity
             ):
-                # A migrated checkpoint carries the behavioral hash but
-                # deliberately retains its legacy frame identity. Schema 1
-                # has no marker, so its fallback is format-restricted.
+                # Compatibility applies only to legacy config-derived IDs.
+                # Prepared split environments use strict data-bound IDs.
                 compatible_environment_ids.add(
                     checkpoint.environment_id
                 )
@@ -1030,6 +1430,27 @@ class Environment:
         # accepted legacy identity keeps resumed trajectories reproducible.
         self._environment_id = checkpoint.environment_id
         self._episode_counter = checkpoint.episode_counter
+        if checkpoint.schema_version >= 3:
+            ledger_state = checkpoint.serving_quality_ledger_state
+            if ledger_state is None:
+                raise ValueError(
+                    "environment checkpoint ledger state is missing"
+                )
+            self._serving_quality_tracker = (
+                self._serving_quality_tracker_template
+                .restore_checkpoint_state(ledger_state)
+            )
+        else:
+            self._serving_quality_tracker = (
+                self._serving_quality_tracker_template.reset()
+            )
+        self._serving_quality = (
+            self._serving_quality_tracker.snapshot()
+        )
+        self._validate_serving_quality_snapshot(
+            self._serving_quality,
+            platform_ids=self._platform_ids,
+        )
 
     def reset(
         self,
@@ -1057,9 +1478,6 @@ class Environment:
             self._initial_runtime_by_vehicle_id
         )
         self._metric_aggregator = EventMetricAggregator()
-        self._serving_quality_tracker = (
-            self._serving_quality_tracker_template.reset()
-        )
         self._validate_serving_quality_snapshot(
             self._serving_quality_tracker.snapshot(),
             platform_ids=self._platform_ids,
@@ -1251,7 +1669,9 @@ class Environment:
                         origin_platform_id=parcel.origin_platform_id,
                         action=ParcelAction.WAIT,
                         outcome_code=DecisionOutcomeCode.WAIT_CONTINUES,
-                        reward_amount=0.0,
+                        reward_amount=(
+                            self._config.reward.wait_delay_penalty_amount
+                        ),
                         done=False,
                     )
                 )
@@ -2737,16 +3157,56 @@ def _normalize_runtime_vehicle(
     )
 
 
+def _partition_seed_for_split(
+    config: ExperimentConfig,
+    split: DatasetSplit,
+) -> int:
+    if split is DatasetSplit.TRAIN:
+        return config.master_seed
+    return config.derive_seed(
+        SeedDomain.DATASET_SPLIT,
+        stream_index=split.stream_index,
+    )
+
+
+def _fleet_seeds_for_split(
+    *,
+    config: ExperimentConfig,
+    split: DatasetSplit,
+) -> Mapping[str, int]:
+    return MappingProxyType(
+        {
+            platform_id: config.derive_seed(
+                SeedDomain.EV_INIT,
+                platform_id,
+                stream_index=split.stream_index,
+            )
+            for platform_id in config.platform_ids
+        }
+    )
+
+
 def _generate_initial_vehicles(
     *,
     config: ExperimentConfig,
     station_index: StationIndex,
+    fleet_seeds_by_platform: Mapping[str, int] | None = None,
 ) -> Mapping[str, tuple[VehicleSnapshot, ...]]:
     stations = station_index.stations
+    fleet_seeds = (
+        _fleet_seeds_for_split(
+            config=config,
+            split=DatasetSplit.TRAIN,
+        )
+        if fleet_seeds_by_platform is None
+        else dict(fleet_seeds_by_platform)
+    )
+    if frozenset(fleet_seeds) != frozenset(config.platform_ids):
+        raise ValueError("fleet seeds do not match configured platforms")
     generated: dict[str, tuple[VehicleSnapshot, ...]] = {}
     for platform_id in config.platform_ids:
         rng = np.random.default_rng(
-            config.derive_seed(SeedDomain.EV_INIT, platform_id)
+            fleet_seeds[platform_id]
         )
         station_ordinals = rng.integers(
             0,

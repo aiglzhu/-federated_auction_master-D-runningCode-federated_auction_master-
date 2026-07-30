@@ -5,7 +5,7 @@
 >
 > 更新日期：2026-07-29  
 > 审查基线：`6e4e30f855256235013046e3b41eb65ddaadf056`  
-> 当前状态：**IN_PROGRESS——用户已授权按本计划修改、测试与提交；当前执行 Phase 0。**  
+> 当前状态：**IN_PROGRESS——Phase 0–6 的核心 RL/FL 闭环已完成；Phase 7–9 的 adapter、剩余性能优化和论文实验待执行。**
 > 直接依据：[0729 代码审查](0729_review.md)  
 > 历史架构依据：[0726 更新计划](0726_update.md)
 
@@ -152,9 +152,9 @@ DEC-007 决定；如果选择的只是训练加速用 potential shaping，它不
 | DEC-007 | WAIT 修复 | 先比较经济 holding cost、time-aware discount、potential shaping | `OPEN` | tiny MDP 枚举和 validation pilot |
 | DEC-008 | FL task-level 空间信息 | 先不加入可逆 location；任何 coarse token 先更新 threat model | `OPEN` | 攻击面和消融 |
 | DEC-009 | 多 parcel 动作 | deadline/价值稳定排序 + 私有 shadow resource state | `OPEN` | 顺序/冲突/吞吐消融 |
-| DEC-010 | split 单位 | 日期/源文件优先，canonical ID 二次防重 | `PLANNED` | 三集合互斥与 fingerprint |
-| DEC-011 | 随机模式 | `secure_runtime` 默认；`research_reproducible` 显式启用 | `PLANNED` | secret 不泄漏、轨迹复现 |
-| DEC-012 | 配置文件格式 | 先只支持 strict JSON，避免引入额外依赖 | `PLANNED` | unknown/ignored field fail-fast |
+| DEC-010 | split 单位 | 日期/源文件优先，canonical ID 二次防重 | `DONE` | CP-202：三集合互斥、独立 fleet 与 fingerprint |
+| DEC-011 | 随机模式 | `secure_runtime` 默认；`research_reproducible` 显式启用 | `DONE` | CP-204：secret 不入 artifact；research DP/pairwise 流可复现 |
+| DEC-012 | 配置文件格式 | 先只支持 strict JSON，避免引入额外依赖 | `DONE` | CP-201：unknown/ignored field fail-fast，resolved config 可审计 |
 | DEC-013 | Adapter 抽象边界 | 只有成都和 tiny synthetic 两个实现后才固定窄 Protocol | `PLANNED` | 同一 contract suite |
 | DEC-014 | GPU 目标 | 以端到端吞吐为准，不以“运行在 CUDA”作为成功 | `PLANNED` | 同机 CPU/CUDA benchmark |
 
@@ -299,9 +299,9 @@ $PYTHON_BIN -m pytest tests/test_utility.py -q --capture=no
 
 | Commit ID | 建议消息 | 内容 | 状态 |
 |---|---|---|---|
-| CP-001 | `test: freeze profit split and experiment invariants` | 收益恒等式、schema 和 contract tests | `PLANNED` |
-| CP-002 | `feat: version experiment behavior and artifacts` | 机制/收益/FL/artifact 版本 | `PLANNED` |
-| CP-003 | `perf: record tiny and medium behavior baselines` | 仪表、profile 和修改前基线 | `PLANNED` |
+| CP-001 | `test: freeze profit split and experiment invariants` | 收益恒等式、schema 和 contract tests | `DONE`（`ebf9c99fa0319e9b61b4645668dc7d7548e21540`） |
+| CP-002 | `feat: version experiment behavior and artifacts` | 机制/收益/FL/artifact 版本 | `DONE`（`28b4662b4a6af72b0f9d4e19e7dcdadbcc9fbbbb`） |
+| CP-003 | `perf: record tiny and medium behavior baselines` | 仪表、profile 和修改前基线 | `DONE`（`f342ea631a24bb841e87ec22171aae8be96644c4`） |
 
 ### 4.5 退出条件
 
@@ -357,8 +357,8 @@ $PYTHON_BIN -m pytest \
 
 | Commit ID | 建议消息 | 内容 | 状态 |
 |---|---|---|---|
-| CP-101 | `feat: report complete platform profit breakdown` | result/summary/JSONL/TensorBoard | `PLANNED` |
-| CP-102 | `docs: distinguish platform profit from action reward` | README 与契约说明 | `PLANNED` |
+| CP-101 | `feat: report complete platform profit breakdown` | result/summary/JSONL/TensorBoard | `DONE`（`904caecc66c6aac6e21d4d1187a78ac468455c55`） |
+| CP-102 | `docs: distinguish platform profit from action reward` | README 与契约说明 | `DONE`（SHA 在下一台账提交回填） |
 
 ### 5.5 退出条件
 
@@ -423,6 +423,14 @@ $PYTHON_BIN -m pytest \
 - evaluation 前后 train environment、replay、optimizer 和 RNG 不变；
 - final test 次数和使用时机有审计记录。
 
+CP-202 当前实现记录：配置 schema 9 已改为显式、互斥的
+`train/validation/test_source_files`；source/canonical/semantic 三层泄漏检查、
+各 split 独立的 bounded source pool、partition/fleet seed、prepared fingerprint、
+三份 partition manifest 与完整 `*-data-splits.json` sidecar 已落地。当前执行角色仍为
+train；validation 隔离和 final-test barrier 明确留在 CP-203。config、task
+partition、artifact、trainer 与 e2e 定向门禁共 `182 passed`（1 个既有 protobuf
+deprecation warning）；提交 SHA 待本提交完成后回填。
+
 #### Task P2.3：安全与研究随机模式
 
 1. 增加显式 `secure_runtime` 与 `research_reproducible`；
@@ -440,10 +448,10 @@ PyTorch 官方说明同一 seed 也不能保证跨 release、跨平台或 CPU/GP
 
 | Commit ID | 建议消息 | 内容 | 状态 |
 |---|---|---|---|
-| CP-201 | `feat: load and persist resolved experiment config` | strict JSON、override、fail-fast | `PLANNED` |
-| CP-202 | `feat: add held-out experiment split manifests` | split、独立 prepared env/fleet | `PLANNED` |
-| CP-203 | `feat: isolate validation and final test execution` | eval/test barrier 和审计 | `PLANNED` |
-| CP-204 | `feat: add explicit research reproducibility mode` | secure/research RNG contract | `PLANNED` |
+| CP-201 | `feat: load and persist resolved experiment config` | strict JSON、override、fail-fast | `DONE`（`2b942082162696e522e4608d30ab26671e19a6ad`） |
+| CP-202 | `feat: add held-out experiment split manifests` | split、独立 prepared env/fleet | `DONE`（`782ca8b80b8c464b71f060bf30234117ab59804b`） |
+| CP-203 | `feat: isolate validation and final test execution` | detached validation stack 与真实 split 审计；final-test one-shot 留在 CP-901 | `DONE`（`02bf27d9132611be4ad5a1723c6bb1c5223f3678`） |
+| CP-204 | `feat: add explicit research reproducibility mode` | secure/research RNG contract | `DONE`（`02bf27d9132611be4ad5a1723c6bb1c5223f3678`） |
 
 ### 6.5 退出条件
 
@@ -502,8 +510,8 @@ PyTorch 官方说明同一 seed 也不能保证跨 release、跨平台或 CPU/GP
 
 | Commit ID | 建议消息 | 内容 | 状态 |
 |---|---|---|---|
-| CP-301 | `feat: persist cumulative cooperation contributions` | ledger、生命周期、幂等性 | `PLANNED` |
-| CP-302 | `feat: report contribution and reliability metrics` | artifacts 与 checkpoint | `PLANNED` |
+| CP-301 | `feat: persist cumulative cooperation contributions` | ledger、生命周期、幂等性 | `DONE`（`b4815f513be561370d0c389e1e53a5e8a5cac8bb`） |
+| CP-302 | `feat: report contribution and reliability metrics` | checkpoint 已完成；训练 artifact 指标接线待收口 | `IN_PROGRESS` |
 
 ### 7.6 退出条件
 
@@ -576,8 +584,8 @@ private cost ↑  => winner priority 不上升
 
 | Commit ID | 建议消息 | 内容 | 状态 |
 |---|---|---|---|
-| CP-401 | `feat: add versioned contribution-aware auction ranking` | 新 score/effective cost，不动 baseline | `PLANNED` |
-| CP-402 | `feat: validate contribution-aware payment boundaries` | payment、IR、budget、tie-break | `PLANNED` |
+| CP-401 | `feat: add versioned contribution-aware auction ranking` | 新 score/effective cost，不动 baseline | `DONE`（`b4815f513be561370d0c389e1e53a5e8a5cac8bb`） |
+| CP-402 | `feat: validate contribution-aware payment boundaries` | payment、IR、budget、tie-break | `DONE`（`b4815f513be561370d0c389e1e53a5e8a5cac8bb`） |
 | CP-403 | `test: verify dp contribution win-rate monotonicity` | paired noise + Monte Carlo 工具 | `PLANNED` |
 
 ### 8.6 退出条件
@@ -683,9 +691,9 @@ Double DQN 用 online network 选择 next action、target network 评估该 acti
 
 | Commit ID | 建议消息 | 内容 | 状态 |
 |---|---|---|---|
-| CP-501 | `feat: add candidate participation domain decisions` | observation/action/barrier/privacy | `PLANNED` |
-| CP-502 | `feat: train private candidate participation policies` | 二动作 DDQN/replay/checkpoint | `PLANNED` |
-| CP-503 | `feat: attribute serving profit to candidate actions` | pending transition 与 local objective | `PLANNED` |
+| CP-501 | `feat: add candidate participation domain decisions` | observation/action/barrier/privacy | `DONE`（`8fbc8cd88c7646a47cecf7f8a48ad85112ec9521`） |
+| CP-502 | `feat: train private candidate participation policies` | 二动作 DDQN/replay/checkpoint | `DONE`（`09de8cd`） |
+| CP-503 | `feat: attribute serving profit to candidate actions` | terminal transition 与 local objective | `DONE`（`09de8cd`） |
 
 ### 9.7 退出条件
 
@@ -735,9 +743,9 @@ Potential-based shaping 在满足特定势函数形式时可以保持最优策�
 
 | Commit ID | 建议消息 | 内容 | 状态 |
 |---|---|---|---|
-| CP-601 | `test: expose discounted terminal wait incentive` | tiny MDP 与尺度 contract | `PLANNED` |
-| CP-602 | `fix: remove discounted wait incentive` | 经 validation 选定的最小方案 | `PLANNED` |
-| CP-603 | `fix: normalize ddqn action rewards consistently` | replay/logging/doc 一致 | `PLANNED` |
+| CP-601 | `test: expose discounted terminal wait incentive` | tiny MDP 与尺度 contract | `DONE`（`c1a4149`） |
+| CP-602 | `fix: remove discounted wait incentive` | 固定 WAIT shaping 并保持 profit 分账 | `DONE`（`c1a4149`） |
+| CP-603 | `fix: normalize ddqn action rewards consistently` | replay/logging/doc 一致 | `IN_PROGRESS` |
 
 ### 10.5 退出条件
 
@@ -788,9 +796,9 @@ FedAvg 的核心是各 client 在本地数据上计算更新、server 聚合更�
 
 | Commit ID | 建议消息 | 内容 | 状态 |
 |---|---|---|---|
-| CP-611 | `feat: version task-level federated feature schema` | schema/threat model/checkpoint | `PLANNED` |
-| CP-612 | `feat: add privacy-safe task-level federation features` | 本地摘要与 role labels | `PLANNED` |
-| CP-613 | `test: add federated knowledge ablation contracts` | constant/no-FL/clear/masked | `PLANNED` |
+| CP-611 | `feat: version task-level federated feature schema` | schema/threat model/checkpoint | `DONE`（`09de8cd`） |
+| CP-612 | `feat: add privacy-safe task-level federation features` | 本地摘要、role labels 与 availability masks | `DONE`（`09de8cd`） |
+| CP-613 | `test: add federated knowledge ablation contracts` | schema/privacy contract 已完成，完整 ablation 待 Phase 9 | `IN_PROGRESS` |
 
 ### 11.5 退出条件
 
@@ -1046,9 +1054,9 @@ Commit：`CP-804 perf: batch replay collation and ddqn updates`
 
 | Commit ID | 建议消息 | 状态 |
 |---|---|---|
-| CP-801 | `perf: reuse trusted route projection evidence` | `PLANNED` |
+| CP-801 | `perf: reuse trusted route projection evidence` | `DONE`（`44a267a`） |
 | CP-802 | `perf: prune cross candidates with safe lower bounds` | `PLANNED` |
-| CP-803 | `perf: batch private ddqn action selection` | `PLANNED` |
+| CP-803 | `perf: batch private ddqn action selection` | `DONE`（`2dcd350be72067d0af5d5cd94059c4209028078f`） |
 | CP-804 | `perf: batch replay collation and ddqn updates` | `PLANNED` |
 | CP-805 | `perf: enable validated cuda training optimizations` | `PLANNED`；仅测量通过后执行 |
 
@@ -1149,17 +1157,17 @@ Commit：`CP-804 perf: batch replay collation and ddqn updates`
 
 | 修改 ID | 计划修改 | 主要文件 | 计划测试 | 计划提交 | 状态 | 实际 SHA/备注 |
 |---|---|---|---|---|---|---|
-| CHG-001 | 完整收益与 candidate 信用归因 | `utility.py`, `Trainer.py`, `Experiment.py`, `DDQN.py` | utility/trainer/e2e | CP-101、CP-501~503 | `PLANNED` | — |
-| CHG-002 | 累计贡献与正向 winner priority | `Auction.py`, `utility.py`, `Privacy.py` | auction/statistical | CP-301~302、CP-401~403 | `PLANNED` | — |
-| CHG-003 | held-out split 与独立 fleet | `TaskUtils.py`, `Experiment.py` | task partition/e2e | CP-202~203 | `PLANNED` | — |
+| CHG-001 | 完整收益与 candidate 信用归因 | `utility.py`, `Trainer.py`, `Experiment.py`, `DDQN.py` | utility/trainer/e2e | CP-101、CP-501~503 | `DONE` | CP-101 完成收益报告；`09de8cd` 完成 candidate terminal transition 与 serving utility 本地归因 |
+| CHG-002 | 累计贡献与正向 winner priority | `Auction.py`, `utility.py`, `Privacy.py` | auction/statistical | CP-301~302、CP-401~403 | `IN_PROGRESS` | CP-301、CP-401/402 已完成；artifact 指标和 CP-403 统计脚本待收口 |
+| CHG-003 | held-out split 与独立 fleet | `TaskUtils.py`, `Experiment.py` | task partition/e2e | CP-202~203 | `IN_PROGRESS` | CP-202 数据准备完成；CP-203 detached validation 已实现，final-test one-shot 在 CP-901 收口 |
 | CHG-004 | preparation adapters | `Preparation.py`, `Environment.py` | adapter/install smoke | CP-701~703 | `PLANNED` | — |
-| CHG-005 | task-level FL | `FLTA.py`, `FederatedLearning.py` | FL/privacy/ablation | CP-611~613 | `PLANNED` | — |
-| CHG-006 | WAIT/reward scale | `utility.py`, `Trainer.py`, `DDQN.py` | reward micro-MDP | CP-601~603 | `PLANNED` | — |
+| CHG-005 | task-level FL | `FLTA.py`, `FederatedLearning.py` | FL/privacy/ablation | CP-611~613 | `IN_PROGRESS` | schema v2、origin/candidate role 与 availability masks 已完成；多 seed ablation 待 Phase 9 |
+| CHG-006 | WAIT/reward scale | `utility.py`, `Trainer.py`, `DDQN.py` | reward micro-MDP | CP-601~603 | `IN_PROGRESS` | `c1a4149` 已消除折扣拖延激励并保持 profit 分账；CP-603 待收口 |
 | CHG-007 | shadow resource decisions | `FLTA.py`, `Domain.py` | conflict/e2e/bench | CP-621~622 | `PLANNED` | — |
-| CHG-008 | secure/research RNG | `config.py`, `Privacy.py`, `Experiment.py` | reproduce/checkpoint | CP-204 | `PLANNED` | — |
+| CHG-008 | secure/research RNG | `config.py`, `Privacy.py`, `Experiment.py` | reproduce/checkpoint | CP-204 | `DONE` | `02bf27d91326…`；secure runtime 使用 OS entropy，research 模式按 domain/platform 可复现且 artifact 不含 secret |
 | CHG-009 | StageReporter | `ProgressUtils.py`, `Experiment.py` | TTY/non-TTY/JSONL | CP-704 | `PLANNED` | — |
-| CHG-010 | projection/preflight/shortlist | `RouteUtils.py`, `Environment.py` | feasibility/equivalence | CP-801~802 | `PLANNED` | — |
-| CHG-011 | batch inference/replay/GPU | `DDQN.py`, `FLTA.py` | CPU/CUDA equivalence/bench | CP-803~805 | `PLANNED` | — |
+| CHG-010 | projection/preflight/shortlist | `RouteUtils.py`, `Environment.py` | feasibility/equivalence | CP-801~802 | `IN_PROGRESS` | 同一 frame/parcel 的 DDQN 与 FL 路由摘要已复用；CP-802 安全剪枝待 benchmark |
+| CHG-011 | batch inference/replay/GPU | `DDQN.py`, `FLTA.py` | CPU/CUDA equivalence/bench | CP-803~805 | `IN_PROGRESS` | CP-803 已完成同平台批量推理并保持 serial RNG 语义；replay/GPU benchmark 待收口 |
 | CHG-012 | workload 与论文实验 | `benchmark_environment.py`, experiment configs | perf/artifact/statistical | CP-003、CP-901~904 | `PLANNED` | — |
 | CHG-013 | 无效 routing 参数 | `config.py`, `RouteUtils.py` | config/pruning | CP-705、CP-802 | `PLANNED` | — |
 
@@ -1169,8 +1177,8 @@ Commit：`CP-804 perf: batch replay collation and ddqn updates`
 
 | Commit ID | 内容 | 当前工作区状态 | 实际 SHA |
 |---|---|---|---|
-| CP-DOC-001 | 新增 `docs/0729_review.md` | `IN_PROGRESS`，纳入文档基线提交 | 待提交后回填 |
-| CP-DOC-002 | 新增本计划并更新 README | `IN_PROGRESS`，纳入文档基线提交 | 待提交后回填 |
+| CP-DOC-001 | 新增 `docs/0729_review.md` | `DONE` | `cfdd1595ea3ddba9c0067e14e51657ee7422a33c` |
+| CP-DOC-002 | 新增本计划并更新 README | `DONE` | `cfdd1595ea3ddba9c0067e14e51657ee7422a33c` |
 
 两份文档和 README 使用一个独立 green 文档提交：
 
@@ -1178,7 +1186,25 @@ Commit：`CP-804 perf: batch replay collation and ddqn updates`
 docs: add 0729 review and remediation plan
 ```
 
-### 18.2 实施 commit 记录规则
+### 18.2 阶段实施记录
+
+| Commit ID | Date | Files | Tests | 状态 | 实际 SHA/备注 |
+|---|---|---|---|---|---|
+| CP-001 | 2026-07-29 | `env/Domain.py`, `utility.py`, `tests/test_utility.py`, `docs/experiment_contracts.md`, `docs/0729_update.md` | 30 targeted / 401 full passed；Ruff、`git diff --check` passed | `DONE` | `ebf9c99fa0319e9b61b4645668dc7d7548e21540` |
+| CP-002 | 2026-07-29 | `artifact_schema.py`, experiment/trainer/DDQN/partition schema 边界及对应测试、`docs/0729_update.md` | 86 targeted / 420 full passed；Ruff、`git diff --check` passed | `DONE` | `28b4662b4a6af72b0f9d4e19e7dcdadbcc9fbbbb` |
+| CP-003 | 2026-07-29 | `benchmarks/benchmark_environment.py`, `tests/test_performance_protection.py`, `README.md`, `docs/0729_update.md` | 14 targeted / 430 full passed；tiny/medium 各 5 次；Ruff、`git diff --check` passed；Phase 0 交叉审查 PASS | `DONE` | `f342ea631a24bb841e87ec22171aae8be96644c4`；干净报告为 `/tmp/flta-0729-phase0/tiny-clean-report.json` 与 `medium-clean-report.json`，均 `dirty=false`；tiny 结构指纹 `9d127395…`、90 steps/1 FL；medium `44a2d690…`、200 steps/2 FL；raw artifact 不提交 |
+| CP-101 | 2026-07-29 | `utility.py`, `artifact_schema.py`, `MetricUtils.py`, `Trainer.py`, `Experiment.py`, `ProgressUtils.py` 及对应 utility/metric/trainer/e2e/schema 测试 | 87 targeted / 435 full passed；Ruff、`git diff --check` passed；规格 PASS、质量 APPROVED；tiny-v1 对 Phase 0 baseline 比较通过 | `DONE` | `904caecc66c6aac6e21d4d1187a78ac468455c55`；serving-only A/B 仅改变 P2 profit，不改变 action reward/replay/action input/update/audit；tiny 结构指纹保持 `9d127395…` |
+| CP-102 | 2026-07-29 | `README.md`, `docs/experiment_contracts.md`, `docs/0729_update.md` | 文档字段与稳定 TensorBoard/JSON schema 对照；`git diff --check` passed | `DONE` | `aa5304412a9126bf8fef25ce7c7d4c0ebd201b8d`；完整 profit、origin action reward 与未来 candidate reward 的边界已明确 |
+| CP-201 | 2026-07-29 | `config.py`, `run_experiment.py`, experiment/trainer manifest、artifact schema、README 及对应 config/CLI/trainer/e2e 测试 | 159 targeted / 482 full passed；Ruff、compileall、`git diff --check` passed；规格复审 PASS、质量 APPROVED | `DONE` | `2b942082162696e522e4608d30ab26671e19a6ad`；strict schema-8 JSON、raw source SHA-256、显式 override 审计和 programmatic/external inert-field fail-fast |
+| CP-202 | 2026-07-29 | held-out source pools、独立 partition/fleet/prepared env、data-splits/partition manifests、README 与 benchmark 数据指纹 | config/task partition/artifact/trainer/e2e：182 passed（1 个既有 protobuf deprecation warning）；Ruff、`git diff --check` passed | `DONE` | `782ca8b80b8c464b71f060bf30234117ab59804b`；CP-203 detached validation 另行完成 |
+| CP-203/204 | 2026-07-29 | detached validation runtime、validation split 执行、secure/research runtime randomness、schema/README | 116 config/random/schema tests + 3 detached-validation e2e passed；Ruff、`git diff --check` passed | `DONE` | `02bf27d9132611be4ad5a1723c6bb1c5223f3678`；final-test one-shot 留在 CP-901 |
+| CP-301/401/402 | 2026-07-29 | campaign contribution ledger/checkpoint、versioned auction、payment boundaries、README | 240 combined targeted + 2 manifest schema tests passed；Ruff、`git diff --check` passed | `DONE` | `b4815f513be561370d0c389e1e53a5e8a5cac8bb`；默认 paper baseline 不变，新机制显式 experimental |
+| CP-501 | 2026-07-29 | candidate BID/SKIP domain、privacy-safe batch barrier、immutable evidence | 16 privacy targeted passed；Ruff、`git diff --check` passed | `DONE` | `8fbc8cd88c7646a47cecf7f8a48ad85112ec9521` |
+| CP-803 | 2026-07-29 | origin DDQN same-platform batch inference 与 serial RNG equivalence | 23 DDQN targeted passed；Ruff、`git diff --check` passed | `DONE` | `2dcd350be72067d0af5d5cd94059c4209028078f` |
+| CP-601/602 | 2026-07-30 | WAIT shaping、reward config/schema、tiny discounted MDP | 152 targeted passed | `DONE` | `c1a414905705c2b97fc83d2d76e62856c0f25fa6`；WAIT shaping 不进入经营 profit ledger |
+| CP-502/503/611/612 | 2026-07-30 | candidate DDQN/replay/checkpoint、serving reward 归因、task-level FL schema v2 与 threat model | 9 feature/candidate tests、1 contribution-aware e2e、113 config/schema tests；Ruff、compile、`git diff --check` passed | `DONE` | `09de8cd`；完整 FL ablation 留待 CP-613/Phase 9 |
+
+### 18.3 实施 commit 记录规则
 
 每次实施后填写：
 
@@ -1225,7 +1251,7 @@ docs: add 0729 review and remediation plan
   - ...
 ```
 
-当前没有业务实现完成记录。
+业务实现与验证记录见 18.2 的实际 commit 台账；未完成项保留 `PLANNED/IN_PROGRESS`，不作为已验证论文结论。
 
 ## 20. 证据快速核验
 

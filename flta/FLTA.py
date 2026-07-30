@@ -12,7 +12,7 @@ from math import fsum, isfinite
 from types import MappingProxyType
 from typing import Mapping, Protocol
 
-from config import ExperimentConfig, FLTAMode
+from config import AuctionMechanism, ExperimentConfig, FLTAMode
 from env.Domain import (
     Auctioneer,
     CrossBidder,
@@ -35,7 +35,12 @@ from env.Domain import (
     VehicleStatus,
 )
 from flta.DDQN import EncodedDecisionState
+from flta.CandidateDDQN import CandidateDDQNAgent
 from flta.FederatedLearning import neutral_federated_embedding
+from flta.FederatedFeatures import (
+    TaskFederatedFeatureInput,
+    TaskRole,
+)
 from env.utils.GraphUtils import RoadNetwork
 from env.utils.RouteUtils import InsertionPlanner, RouteProjector
 
@@ -143,6 +148,8 @@ class ConfiguredLocalObservationEncoder:
         "_config",
         "_planner",
         "_projector",
+        "_route_cache_frame_id",
+        "_route_features_by_parcel_id",
         "_road_node_ids",
         "platform_id",
     )
@@ -175,6 +182,10 @@ class ConfiguredLocalObservationEncoder:
         )
         self._projector = RouteProjector(road_network)
         self._road_node_ids = road_network.node_id_set
+        self._route_cache_frame_id: str | None = None
+        self._route_features_by_parcel_id: dict[
+            str, tuple[float, float, float, float, float, float]
+        ] = {}
 
     def encode(
         self,
@@ -280,6 +291,15 @@ class ConfiguredLocalObservationEncoder:
         pickup: ParcelDecisionObservation,
         observation: PlatformObservation,
     ) -> tuple[float, float, float, float, float, float]:
+        frame_id = observation.frame.decision_frame_id
+        if frame_id != self._route_cache_frame_id:
+            self._route_cache_frame_id = frame_id
+            self._route_features_by_parcel_id.clear()
+        cached = self._route_features_by_parcel_id.get(
+            pickup.parcel_id
+        )
+        if cached is not None:
+            return cached
         if pickup.road_node_id not in self._road_node_ids:
             raise ValueError("pickup road node is outside the road network")
         ranked_vehicles: list[
@@ -349,7 +369,7 @@ class ConfiguredLocalObservationEncoder:
                 best_option = vehicle_best
         distance_scale = self._config.ev.service_radius_km
         deadline_scale = self._config.parcel.pickup_deadline_max_s
-        return (
+        features = (
             float(bool(ranked_vehicles)),
             (
                 ranked_vehicles[0][0] / distance_scale
@@ -376,6 +396,10 @@ class ConfiguredLocalObservationEncoder:
                 else 0.0
             ),
         )
+        self._route_features_by_parcel_id[
+            pickup.parcel_id
+        ] = features
+        return features
 
 
 class ConfiguredAuthorizedFeatureEncoder:
@@ -386,15 +410,16 @@ class ConfiguredAuthorizedFeatureEncoder:
     future region-aware encoder must implement the same private interface.
     """
 
-    __slots__ = ("_config", "platform_id")
+    __slots__ = ("_config", "_local_encoder", "platform_id")
 
-    _BASE_FEATURE_COUNT = 8
+    _BASE_FEATURE_COUNT = 14
 
     def __init__(
         self,
         *,
         platform_id: str,
         config: ExperimentConfig,
+        local_encoder: ConfiguredLocalObservationEncoder | None = None,
     ) -> None:
         _require_id("platform_id", platform_id)
         config.validate()
@@ -412,6 +437,7 @@ class ConfiguredAuthorizedFeatureEncoder:
             )
         self.platform_id = platform_id
         self._config = config
+        self._local_encoder = local_encoder
 
     def encode(
         self,
@@ -436,62 +462,64 @@ class ConfiguredAuthorizedFeatureEncoder:
             raise ValueError(
                 "release history dimension differs from configuration"
             )
-        vehicles = observation.vehicles
-        idle_fraction = _fraction(
-            sum(
-                vehicle.status is VehicleStatus.IDLE
-                for vehicle in vehicles
-            ),
-            len(vehicles),
-        )
-        mean_spare_fraction = _mean(
-            tuple(
-                (
-                    vehicle.max_capacity - vehicle.load_count
-                )
-                / vehicle.max_capacity
-                for vehicle in vehicles
+        route_features = (
+            None
+            if self._local_encoder is None
+            else self._local_encoder._route_features(
+                pickup=pickup,
+                observation=observation,
             )
         )
-        history_mean = _mean(
-            own_release_history.normalized_features
+        bucket_size = (
+            self._config.federated.authorized_time_bucket_size_s
         )
-        queue_total = sum(
-            queue.queued_dropoff_count
-            for queue in observation.station_queues
+        bucket_time_s = self._config.simulation.start_time_s + (
+            (
+                observation.frame.current_time_s
+                - self._config.simulation.start_time_s
+            )
+            // bucket_size
+            * bucket_size
         )
-        nonempty_queue_fraction = _fraction(
-            sum(
-                queue.queued_dropoff_count > 0
-                for queue in observation.station_queues
+        history = own_release_history.normalized_features
+        return TaskFederatedFeatureInput(
+            role=TaskRole.ORIGIN,
+            normalized_deadline_slack=_unit_interval(
+                (pickup.deadline_s - bucket_time_s)
+                / self._config.parcel.pickup_deadline_max_s
             ),
-            len(observation.station_queues),
-        )
-        base = (
-            _authorized_time_bucket(
-                observation,
-                self._config,
+            local_feasible_ev_ratio=(
+                None
+                if route_features is None
+                else _unit_interval(route_features[2])
             ),
-            _normalized_pickup_fare(pickup, self._config),
-            len(observation.waiting_pickups)
-            / max(
-                1,
-                self._config.dataset.pickup_count_per_platform,
+            normalized_local_min_incremental_distance=(
+                None
+                if route_features is None
+                else _unit_interval(route_features[4])
             ),
-            idle_fraction,
-            mean_spare_fraction,
-            queue_total
-            / max(
-                1,
-                self._config.dataset.dropoff_count_per_platform,
+            normalized_local_min_incremental_time=(
+                None
+                if route_features is None
+                else _unit_interval(
+                    route_features[4]
+                    * self._config.ev.service_radius_km
+                    / self._config.ev.speed_km_per_s
+                    / self._config.parcel.pickup_deadline_max_s
+                )
             ),
-            nonempty_queue_fraction,
-            history_mean,
-        )
-        return _pad_features(
-            base,
-            self._config.federated.shared_input_dim,
-            name="authorized federated features",
+            own_similar_history_success_rate=(
+                _unit_interval(history[1])
+                if len(history) > 1
+                else None
+            ),
+            normalized_own_similar_history_return=(
+                _unit_interval(0.5 + 0.5 * history[5])
+                if len(history) > 5
+                else None
+            ),
+        ).encode(
+            self._config.federated.shared_input_dim
         )
 
 
@@ -788,15 +816,46 @@ class FLTAPlatformPolicy:
         lock = self._require_context_lock(context)
         observation = context.raw_environment_observation
         states = self.encode_states(context)
-        decisions: list[ParcelDecision] = []
-        for parcel_id, state in states.items():
-            action = self._agent.select_action(
-                local_observation=state.local_observation,
-                own_release_history=state.own_release_history,
-                federated_embedding=state.federated_embedding,
-                action_mask=state.action_mask,
-                explore=lock.explore,
+        ordered_states = tuple(states.items())
+        batch_selector = getattr(
+            self._agent,
+            "select_actions_batch",
+            None,
+        )
+        if callable(batch_selector):
+            actions = tuple(
+                batch_selector(
+                    tuple(state for _, state in ordered_states),
+                    explore=lock.explore,
+                )
             )
+            if (
+                len(actions) != len(ordered_states)
+                or any(
+                    not isinstance(action, ParcelAction)
+                    for action in actions
+                )
+            ):
+                raise TypeError(
+                    "DDQN batch selector returned invalid actions"
+                )
+        else:
+            actions = tuple(
+                self._agent.select_action(
+                    local_observation=state.local_observation,
+                    own_release_history=state.own_release_history,
+                    federated_embedding=state.federated_embedding,
+                    action_mask=state.action_mask,
+                    explore=lock.explore,
+                )
+                for _, state in ordered_states
+            )
+        decisions: list[ParcelDecision] = []
+        for (parcel_id, _), action in zip(
+            ordered_states,
+            actions,
+            strict=True,
+        ):
             if not isinstance(action, ParcelAction):
                 raise TypeError("DDQN agent returned an invalid action")
             decisions.append(
@@ -932,6 +991,7 @@ class FLTA:
     __slots__ = (
         "_active_lock",
         "_authorized_feature_encoders",
+        "_candidate_agents",
         "_config",
         "_ddqn_agents",
         "_environment_services",
@@ -957,6 +1017,9 @@ class FLTA:
             FederatedKnowledgeClient,
         ],
         environment_services: FLTAEnvironmentServices,
+        candidate_agents: Mapping[
+            str, CandidateDDQNAgent
+        ] | None = None,
     ) -> None:
         config.validate()
         platform_ids = config.platform_ids
@@ -974,6 +1037,23 @@ class FLTA:
             ddqn_agents,
             platform_ids,
         )
+        candidate_enabled = (
+            config.auction.mechanism
+            is AuctionMechanism.CONTRIBUTION_AWARE_V1
+        )
+        supplied_candidate_agents = candidate_agents or {}
+        if candidate_enabled:
+            candidates = _freeze_platform_components(
+                "candidate DDQN agents",
+                supplied_candidate_agents,
+                platform_ids,
+            )
+        else:
+            if supplied_candidate_agents:
+                raise ValueError(
+                    "paper baseline cannot receive candidate DDQN agents"
+                )
+            candidates = MappingProxyType({})
         encoders = _freeze_platform_components(
             "local observation encoders",
             local_observation_encoders,
@@ -1017,6 +1097,7 @@ class FLTA:
             authorized_encoders = MappingProxyType({})
         self._config = config
         self._ddqn_agents = agents
+        self._candidate_agents = candidates
         self._authorized_feature_encoders = authorized_encoders
         self._federated_clients = clients
         self._environment_services = environment_services
@@ -1052,6 +1133,12 @@ class FLTA:
         except KeyError as error:
             raise KeyError(f"unknown platform {platform_id!r}") from error
 
+    @property
+    def candidate_agents(
+        self,
+    ) -> Mapping[str, CandidateDDQNAgent]:
+        return self._candidate_agents
+
     def begin_episode(
         self,
         *,
@@ -1075,6 +1162,14 @@ class FLTA:
         )
         for agent in self._ddqn_agents.values():
             agent.activate_federated_version(
+                federated_round_id=round_id,
+                federated_model_version=model_version,
+            )
+        for agent in self._candidate_agents.values():
+            agent.begin_episode(
+                environment_id=environment_id,
+                episode_id=episode_id,
+                explore=explore,
                 federated_round_id=round_id,
                 federated_model_version=model_version,
             )
@@ -1206,6 +1301,8 @@ class FLTA:
             raise ValueError("episode identity differs")
         for policy in self._policies.values():
             policy._deactivate(episode_id)
+        for agent in self._candidate_agents.values():
+            agent.end_episode(episode_id)
         self._active_lock = None
 
     def _prepare_behavior_version(self) -> tuple[int, int]:
@@ -1428,6 +1525,10 @@ def _authorized_time_bucket(
 
 def _fraction(numerator: int, denominator: int) -> float:
     return 0.0 if denominator == 0 else numerator / denominator
+
+
+def _unit_interval(value: float) -> float:
+    return min(1.0, max(0.0, float(value)))
 
 
 def _mean(values: tuple[float, ...]) -> float:

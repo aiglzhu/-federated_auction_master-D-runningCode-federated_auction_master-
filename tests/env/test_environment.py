@@ -7,6 +7,7 @@ from typing import Mapping
 import networkx as nx
 import pytest
 
+import env.Domain as domain_module
 from config import EVConfig, ExperimentConfig, SimulationConfig
 from env.Domain import (
     CandidateIntentBundle,
@@ -37,7 +38,9 @@ from env.Domain import (
 from env.Environment import Environment, EnvironmentCheckpoint
 from env.utils.GraphUtils import RoadNetwork, StationIndex
 from env.utils.TaskUtils import PlatformTaskDataset
-from flta.Auction import ServingQualityLedger
+from flta.Auction import (
+    ServingQualityLedger,
+)
 
 
 class RecordingMatcher:
@@ -222,6 +225,43 @@ class RecordingAuctioneer:
         )
 
 
+class _ProtocolQualityTracker:
+    """Non-Auction concrete wrapper proving Environment uses its Protocol."""
+
+    def __init__(self, ledger: ServingQualityLedger) -> None:
+        self._ledger = ledger
+
+    def reset(self) -> _ProtocolQualityTracker:
+        return _ProtocolQualityTracker(self._ledger.reset())
+
+    def snapshot(self) -> ServingQualitySnapshot:
+        return self._ledger.snapshot()
+
+    def advance(
+        self,
+        *,
+        assignments: tuple[object, ...],
+        lifecycle_events: tuple[object, ...],
+    ) -> _ProtocolQualityTracker:
+        return _ProtocolQualityTracker(
+            self._ledger.advance(
+                assignments=assignments,  # type: ignore[arg-type]
+                lifecycle_events=lifecycle_events,  # type: ignore[arg-type]
+            )
+        )
+
+    def checkpoint_state(self) -> object:
+        return self._ledger.export_state()
+
+    def restore_checkpoint_state(
+        self,
+        state: object,
+    ) -> _ProtocolQualityTracker:
+        return _ProtocolQualityTracker(
+            ServingQualityLedger.from_state(state)  # type: ignore[arg-type]
+        )
+
+
 @pytest.fixture
 def road_network(directed_road_graph: nx.MultiDiGraph) -> RoadNetwork:
     return RoadNetwork(directed_road_graph, source_cache_size=8)
@@ -386,6 +426,7 @@ def _environment(
     tensorboard_flush_secs: int = 10,
     environment_id: str = "test-environment",
     generated_environment_identity: bool = False,
+    serving_quality_tracker: object | None = None,
 ) -> tuple[
     Environment,
     Mapping[str, RecordingMatcher],
@@ -455,9 +496,13 @@ def _environment(
         release_sanitizers=sanitizers,
         cross_bidders=bidders,
         auctioneer=auctioneer,
-        serving_quality_tracker=ServingQualityLedger.from_config(
-            platform_ids=config.platform_ids,
-            config=config.auction,
+        serving_quality_tracker=(
+            ServingQualityLedger.from_config(
+                platform_ids=config.platform_ids,
+                config=config.auction,
+            )
+            if serving_quality_tracker is None
+            else serving_quality_tracker
         ),
         environment_id=environment_id,
         generated_environment_identity=(
@@ -498,6 +543,26 @@ def _actions(
         if reverse
         else batches
     )
+
+
+def _run_cross_episode(
+    environment: Environment,
+    *,
+    seed: int,
+) -> None:
+    environment.reset(seed=seed)
+    result = environment.step(
+        _actions(
+            environment,
+            p1=(
+                ParcelDecision(
+                    parcel_id="pickup-1",
+                    action=ParcelAction.RELEASE,
+                ),
+            ),
+        )
+    )
+    assert result.done
 
 
 def test_action_barrier_fails_before_protocol_calls_or_state_mutation(
@@ -919,7 +984,7 @@ def test_environment_checkpoint_requires_an_episode_boundary(
     )
     initial = environment.quiescent_checkpoint_state()
     assert isinstance(initial, EnvironmentCheckpoint)
-    assert initial.schema_version == 2
+    assert initial.schema_version == 3
     assert initial.episode_counter == 0
     assert initial.generated_environment_identity is False
     with pytest.raises(ValueError, match="marker must be bool"):
@@ -929,6 +994,7 @@ def test_environment_checkpoint_requires_an_episode_boundary(
             initial,
             schema_version=1,
             generated_environment_identity=True,
+            serving_quality_ledger_state=None,
         )
 
     environment.reset(seed=3)
@@ -943,7 +1009,7 @@ def test_environment_checkpoint_requires_an_episode_boundary(
 @pytest.mark.parametrize(
     ("updates", "message"),
     (
-        ({"schema_version": 3}, "unsupported.*schema"),
+        ({"schema_version": 4}, "unsupported.*schema"),
         ({"episode_counter": -1}, "counter must be non-negative"),
         ({"episode_counter": True}, "counter must be non-negative"),
         (
@@ -1022,6 +1088,132 @@ def test_environment_checkpoint_restores_next_episode_identity_and_state(
         fresh.load_quiescent_checkpoint_state(mismatched)
 
 
+def test_serving_quality_campaign_accumulates_across_episode_resets(
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+) -> None:
+    environment, _, _, _, auctioneer = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        p1_pickups=(_pickup("pickup-1"),),
+        end_time_s=20,
+    )
+
+    _run_cross_episode(environment, seed=1)
+    first = environment.serving_quality
+    assert first.shared_out_committed_counts_by_platform_id["P1"] == 1
+    assert (
+        first.served_for_others_awarded_counts_by_platform_id["P2"]
+        == 1
+    )
+
+    environment.reset(seed=2)
+
+    assert environment.serving_quality == first
+    auctioneer.barrier_log.clear()
+    assert environment.step(
+        _actions(
+            environment,
+            p1=(
+                ParcelDecision(
+                    parcel_id="pickup-1",
+                    action=ParcelAction.RELEASE,
+                ),
+            ),
+        )
+    ).done
+    assert (
+        environment.serving_quality
+        .served_for_others_awarded_counts_by_platform_id["P2"]
+        == 2
+    )
+
+
+def test_environment_checkpoint_round_trips_campaign_ledger_state(
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+) -> None:
+    tracker = _ProtocolQualityTracker(
+        ServingQualityLedger(
+            platform_ids=("P1", "P2"),
+            window_size=100,
+            cold_start_score=0.5,
+        )
+    )
+    source, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        p1_pickups=(_pickup("pickup-1"),),
+        end_time_s=20,
+        serving_quality_tracker=tracker,
+    )
+    _run_cross_episode(source, seed=3)
+    checkpoint = source.quiescent_checkpoint_state()
+
+    assert isinstance(
+        checkpoint.serving_quality_ledger_state,
+        domain_module.ServingQualityLedgerState,
+    )
+    restored, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        p1_pickups=(_pickup("pickup-1"),),
+        end_time_s=20,
+        serving_quality_tracker=tracker,
+    )
+    restored.load_quiescent_checkpoint_state(
+        pickle.loads(pickle.dumps(checkpoint))
+    )
+
+    assert restored.serving_quality == source.serving_quality
+    assert (
+        restored.quiescent_checkpoint_state()
+        .serving_quality_ledger_state
+        == checkpoint.serving_quality_ledger_state
+    )
+    restored.reset(seed=4)
+    assert restored.serving_quality == source.serving_quality
+
+
+def test_legacy_environment_checkpoint_restores_cold_start_ledger(
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+) -> None:
+    source, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        p1_pickups=(_pickup("pickup-1"),),
+        end_time_s=20,
+    )
+    _run_cross_episode(source, seed=5)
+    current = source.quiescent_checkpoint_state()
+    legacy = replace(
+        current,
+        schema_version=2,
+        serving_quality_ledger_state=None,
+    )
+    restored, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        p1_pickups=(_pickup("pickup-1"),),
+        end_time_s=20,
+    )
+
+    restored.load_quiescent_checkpoint_state(legacy)
+
+    assert restored.serving_quality.scores_by_platform_id == {
+        "P1": 0.5,
+        "P2": 0.5,
+    }
+    assert (
+        restored.serving_quality
+        .served_for_others_awarded_counts_by_platform_id["P2"]
+        == 0
+    )
+    with pytest.raises(ValueError, match="ledger state is missing"):
+        replace(current, serving_quality_ledger_state=None)
+
+
 def test_environment_checkpoint_allows_monitoring_toggle(
     road_network: RoadNetwork,
     station_index: StationIndex,
@@ -1063,6 +1255,7 @@ def test_environment_checkpoint_allows_monitoring_toggle(
         ),
         config_fingerprint=source_config.snapshot_fingerprint(),
         generated_environment_identity=False,
+        serving_quality_ledger_state=None,
     )
     prebehavioral_restored, *_ = _environment(
         road_network=road_network,
@@ -1121,6 +1314,7 @@ def test_environment_checkpoint_allows_monitoring_toggle(
         migrated_checkpoint,
         schema_version=1,
         generated_environment_identity=False,
+        serving_quality_ledger_state=None,
     )
     schema_one_target, *_ = _environment(
         road_network=road_network,
@@ -1206,6 +1400,7 @@ def test_environment_checkpoint_allows_monitoring_toggle(
         ),
         config_fingerprint=legacy_fingerprint,
         generated_environment_identity=False,
+        serving_quality_ledger_state=None,
     )
     legacy_restored, *_ = _environment(
         road_network=road_network,

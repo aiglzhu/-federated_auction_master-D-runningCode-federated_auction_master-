@@ -15,6 +15,7 @@ import torch
 from torch import nn
 from torch.nn import functional as functional
 
+from artifact_schema import DDQN_CHECKPOINT_SCHEMA_VERSION
 from config import DDQNConfig, ExperimentConfig, SeedDomain
 from env.Domain import (
     BoundaryTransitionAdjustment,
@@ -676,6 +677,113 @@ class PrivateDDQNAgent:
             )
         return ParcelAction(selected)
 
+    def select_actions_batch(
+        self,
+        states: tuple[EncodedDecisionState, ...],
+        *,
+        explore: bool,
+    ) -> tuple[ParcelAction, ...]:
+        """Select one platform's frame actions with at most one Q forward."""
+
+        copied = tuple(states)
+        if not copied:
+            return ()
+        masks: list[tuple[bool, bool, bool]] = []
+        selected: list[ParcelAction | None] = [None] * len(copied)
+        greedy_indices: list[int] = []
+        for index, state in enumerate(copied):
+            if (
+                type(state) is not EncodedDecisionState
+                or state.platform_id != self.platform_id
+            ):
+                raise ValueError(
+                    "batched decision state belongs to another platform"
+                )
+            self._validate_feature_dimensions(
+                local_observation=state.local_observation,
+                own_release_history=state.own_release_history,
+                federated_embedding=state.federated_embedding,
+            )
+            mask = _validated_action_mask(state.action_mask)
+            masks.append(mask)
+            legal_actions = np.flatnonzero(
+                np.asarray(mask, dtype=np.bool_)
+            )
+            if legal_actions.size == 0:
+                raise ValueError("at least one action must be legal")
+            epsilon = self.epsilon
+            if explore:
+                self._environment_steps += 1
+            if (
+                explore
+                and self._exploration_rng.random() < epsilon
+            ):
+                action_index = int(
+                    legal_actions[
+                        int(
+                            self._exploration_rng.integers(
+                                0,
+                                legal_actions.size,
+                            )
+                        )
+                    ]
+                )
+                selected[index] = ParcelAction(action_index)
+            else:
+                greedy_indices.append(index)
+
+        if greedy_indices:
+            with torch.no_grad():
+                q_values = self.online_network(
+                    _batch_tensor(
+                        (
+                            copied[index].local_observation
+                            for index in greedy_indices
+                        ),
+                        device=self._device,
+                    ),
+                    _batch_tensor(
+                        (
+                            copied[index].own_release_history
+                            for index in greedy_indices
+                        ),
+                        device=self._device,
+                    ),
+                    _batch_tensor(
+                        (
+                            copied[index].federated_embedding
+                            for index in greedy_indices
+                        ),
+                        device=self._device,
+                    ),
+                )
+                mask_tensor = torch.tensor(
+                    tuple(masks[index] for index in greedy_indices),
+                    dtype=torch.bool,
+                    device=self._device,
+                )
+                action_indices = (
+                    q_values.masked_fill(~mask_tensor, -torch.inf)
+                    .argmax(dim=1)
+                    .detach()
+                    .cpu()
+                    .tolist()
+                )
+            for index, action_index in zip(
+                greedy_indices,
+                action_indices,
+                strict=True,
+            ):
+                selected[index] = ParcelAction(int(action_index))
+
+        if any(action is None for action in selected):
+            raise AssertionError("batched action selection is incomplete")
+        return tuple(
+            action
+            for action in selected
+            if action is not None
+        )
+
     def remember(self, transition: DDQNTransition) -> None:
         self.validate_transition(transition)
         self._replay.append(transition)
@@ -863,6 +971,7 @@ class PrivateDDQNAgent:
 
     def checkpoint_state(self) -> dict[str, Any]:
         return {
+            "schema_version": DDQN_CHECKPOINT_SCHEMA_VERSION,
             "platform_id": self.platform_id,
             "config": asdict(self._config),
             "online_network": self.online_network.state_dict(),
@@ -914,11 +1023,7 @@ class PrivateDDQNAgent:
     def load_checkpoint_state(self, state: Mapping[str, Any]) -> None:
         """Restore an already-loaded private checkpoint mapping."""
 
-        if (
-            state.get("platform_id") != self.platform_id
-            or state.get("config") != asdict(self._config)
-        ):
-            raise ValueError("DDQN checkpoint identity or config differs")
+        self.validate_checkpoint_state(state)
         self.online_network.load_state_dict(state["online_network"])
         self.target_network.load_state_dict(state["target_network"])
         self.target_network.requires_grad_(False)
@@ -936,6 +1041,24 @@ class PrivateDDQNAgent:
         self._active_federated_model_version = int(
             state["active_federated_model_version"]
         )
+
+    def validate_checkpoint_state(
+        self,
+        state: Mapping[str, Any],
+    ) -> None:
+        """Validate checkpoint identity without mutating agent state."""
+
+        schema_version = state.get("schema_version")
+        if (
+            type(schema_version) is not int
+            or schema_version != DDQN_CHECKPOINT_SCHEMA_VERSION
+        ):
+            raise ValueError("unsupported DDQN checkpoint schema")
+        if (
+            state.get("platform_id") != self.platform_id
+            or state.get("config") != asdict(self._config)
+        ):
+            raise ValueError("DDQN checkpoint identity or config differs")
 
     def _validate_feature_dimensions(
         self,

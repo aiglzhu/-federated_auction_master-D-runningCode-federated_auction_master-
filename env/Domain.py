@@ -52,6 +52,11 @@ class ParcelAction(IntEnum):
     RELEASE = 2
 
 
+class CandidateAction(str, Enum):
+    SKIP = "skip"
+    BID = "bid"
+
+
 class DecisionOutcomeCode(str, Enum):
     LOCAL_COMMITTED = "local_committed"
     CROSS_COMMITTED = "cross_committed"
@@ -827,6 +832,89 @@ class PublicParcelDescriptor:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class CandidateParticipationObservation:
+    """Privacy-safe candidate view for one sanitized auction lot."""
+
+    frame: DecisionFrameRef
+    platform_id: str
+    public_descriptor: PublicParcelDescriptor
+    total_available_vehicle_count: int
+    regional_available_vehicle_count: int
+
+    def __post_init__(self) -> None:
+        _require_id("platform_id", self.platform_id)
+        if type(self.public_descriptor) is not PublicParcelDescriptor:
+            raise TypeError(
+                "public_descriptor must be exactly PublicParcelDescriptor"
+            )
+        if (
+            self.public_descriptor.decision_frame_id
+            != self.frame.decision_frame_id
+        ):
+            raise ValueError(
+                "candidate observation descriptor belongs to another frame"
+            )
+        _require_positive_int(
+            "total_available_vehicle_count",
+            self.total_available_vehicle_count,
+        )
+        _require_nonnegative_int(
+            "regional_available_vehicle_count",
+            self.regional_available_vehicle_count,
+        )
+        if (
+            self.regional_available_vehicle_count
+            > self.total_available_vehicle_count
+        ):
+            raise ValueError(
+                "regional vehicle count exceeds total available vehicles"
+            )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CandidateParticipationDecision:
+    frame: DecisionFrameRef
+    platform_id: str
+    parcel_token: str
+    action: CandidateAction
+
+    def __post_init__(self) -> None:
+        _require_ids(
+            platform_id=self.platform_id,
+            parcel_token=self.parcel_token,
+        )
+        if not isinstance(self.action, CandidateAction):
+            raise ValueError("candidate action must be a CandidateAction")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CandidateParticipationRecord:
+    observation: CandidateParticipationObservation
+    decision: CandidateParticipationDecision
+
+    def __post_init__(self) -> None:
+        if type(self.observation) is not CandidateParticipationObservation:
+            raise TypeError(
+                "observation must be exactly "
+                "CandidateParticipationObservation"
+            )
+        if type(self.decision) is not CandidateParticipationDecision:
+            raise TypeError(
+                "decision must be exactly CandidateParticipationDecision"
+            )
+        if (
+            self.observation.frame != self.decision.frame
+            or self.observation.platform_id
+            != self.decision.platform_id
+            or self.observation.public_descriptor.parcel_token
+            != self.decision.parcel_token
+        ):
+            raise ValueError(
+                "candidate participation record mixes identities"
+            )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class OpaqueAuctionLot:
     parcel_token: str
     fare_amount: float
@@ -995,13 +1083,102 @@ class VerifiedSealedIntent:
 class ServingQualitySnapshot:
     ledger_version: int
     scores_by_platform_id: Mapping[str, float]
+    shared_out_committed_counts_by_platform_id: Mapping[
+        str, int
+    ] = field(default_factory=dict)
+    served_for_others_awarded_counts_by_platform_id: Mapping[
+        str, int
+    ] = field(default_factory=dict)
+    served_for_others_completed_counts_by_platform_id: Mapping[
+        str, int
+    ] = field(default_factory=dict)
+    service_opportunity_counts_by_platform_id: Mapping[
+        str, int
+    ] = field(default_factory=dict)
+    service_reliability_by_platform_id: Mapping[
+        str, float
+    ] = field(default_factory=dict)
+    normalized_contributions_by_platform_id: Mapping[
+        str, float
+    ] = field(default_factory=dict)
+    bounded_contributions_by_platform_id: Mapping[
+        str, float
+    ] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _require_nonnegative_int("ledger_version", self.ledger_version)
-        scores = dict(self.scores_by_platform_id)
+        scores = {
+            platform_id: float(score)
+            for platform_id, score in self.scores_by_platform_id.items()
+        }
         for platform_id, score in scores.items():
             _require_id("serving quality platform ID", platform_id)
             _require_probability("serving quality score", score)
+        platform_ids = frozenset(scores)
+
+        for field_name in (
+            "shared_out_committed_counts_by_platform_id",
+            "served_for_others_awarded_counts_by_platform_id",
+            "served_for_others_completed_counts_by_platform_id",
+            "service_opportunity_counts_by_platform_id",
+        ):
+            raw_counts = dict(getattr(self, field_name))
+            counts = (
+                raw_counts
+                if raw_counts
+                else {platform_id: 0 for platform_id in scores}
+            )
+            if frozenset(counts) != platform_ids:
+                raise ValueError(
+                    f"{field_name} must cover every serving platform"
+                )
+            for platform_id, count in counts.items():
+                _require_nonnegative_int(
+                    f"{field_name}[{platform_id}]",
+                    count,
+                )
+            object.__setattr__(
+                self,
+                field_name,
+                MappingProxyType(counts),
+            )
+
+        for field_name, defaults in (
+            ("service_reliability_by_platform_id", scores),
+            (
+                "normalized_contributions_by_platform_id",
+                {platform_id: 0.0 for platform_id in scores},
+            ),
+            (
+                "bounded_contributions_by_platform_id",
+                {platform_id: 0.0 for platform_id in scores},
+            ),
+        ):
+            raw_values = dict(getattr(self, field_name))
+            values = {
+                platform_id: float(value)
+                for platform_id, value in (
+                    raw_values if raw_values else defaults
+                ).items()
+            }
+            if frozenset(values) != platform_ids:
+                raise ValueError(
+                    f"{field_name} must cover every serving platform"
+                )
+            for platform_id, value in values.items():
+                _require_probability(
+                    f"{field_name}[{platform_id}]",
+                    value,
+                )
+            object.__setattr__(
+                self,
+                field_name,
+                MappingProxyType(values),
+            )
+        if self.service_reliability_by_platform_id != scores:
+            raise ValueError(
+                "serving quality scores and reliability must match"
+            )
         object.__setattr__(
             self,
             "scores_by_platform_id",
@@ -1221,6 +1398,48 @@ class PlatformLedgerDelta:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class PlatformProfitBreakdown:
+    local_utility_amount: float = 0.0
+    origin_cross_utility_amount: float = 0.0
+    serving_cross_utility_amount: float = 0.0
+    dropoff_operational_utility_amount: float = 0.0
+    expiry_penalty_amount: float = 0.0
+    conflict_penalty_amount: float = 0.0
+    terminal_unserved_penalty_amount: float = 0.0
+
+    def __post_init__(self) -> None:
+        for name in (
+            "local_utility_amount",
+            "origin_cross_utility_amount",
+            "serving_cross_utility_amount",
+            "dropoff_operational_utility_amount",
+            "expiry_penalty_amount",
+            "conflict_penalty_amount",
+            "terminal_unserved_penalty_amount",
+        ):
+            _require_finite(name, getattr(self, name))
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "local_utility_amount": float(self.local_utility_amount),
+            "origin_cross_utility_amount": float(
+                self.origin_cross_utility_amount
+            ),
+            "serving_cross_utility_amount": float(
+                self.serving_cross_utility_amount
+            ),
+            "dropoff_operational_utility_amount": float(
+                self.dropoff_operational_utility_amount
+            ),
+            "expiry_penalty_amount": float(self.expiry_penalty_amount),
+            "conflict_penalty_amount": float(self.conflict_penalty_amount),
+            "terminal_unserved_penalty_amount": float(
+                self.terminal_unserved_penalty_amount
+            ),
+        }
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class SettlementLedger:
     frame: DecisionFrameRef
     entries: tuple[PlatformLedgerDelta, ...]
@@ -1254,6 +1473,47 @@ class ParcelLifecycleEvent:
         )
         if (self.serving_platform_id is None) != (self.vehicle_id is None):
             raise ValueError("event serving platform and vehicle must appear together")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ServingQualityAwardState:
+    assignment_id: str
+    parcel_id: str
+    completed: bool = False
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ServingQualityPlatformState:
+    platform_id: str
+    rolling_awards: tuple[ServingQualityAwardState, ...]
+    shared_out_committed_count: int
+    served_for_others_awarded_count: int
+    served_for_others_completed_count: int
+    service_opportunity_count: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ServingQualityLedgerState:
+    """Algorithm-neutral, typed campaign checkpoint contract."""
+
+    schema_version: int
+    ledger_version: int
+    window_size: int
+    cold_start_score: float
+    contribution_cap: int
+    platform_states: tuple[ServingQualityPlatformState, ...]
+    assignments: tuple[Assignment, ...]
+    active_assignment_id_by_parcel_id: tuple[
+        tuple[str, str], ...
+    ]
+    completed_assignment_ids: tuple[str, ...]
+
+    @property
+    def seen_assignment_ids(self) -> tuple[str, ...]:
+        return tuple(
+            assignment.assignment_id
+            for assignment in self.assignments
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1416,6 +1676,16 @@ class CrossBidder(Protocol):
         own_planning_state: PlatformPlanningSnapshot,
     ) -> tuple[CandidateIntentBundle, ...]: ...
 
+class CandidateParticipationPolicy(Protocol):
+    platform_id: str
+
+    def decide_batch(
+        self,
+        observations: tuple[
+            CandidateParticipationObservation, ...
+        ],
+    ) -> tuple[CandidateParticipationDecision, ...]: ...
+
 
 class Auctioneer(Protocol):
     def settle(
@@ -1432,6 +1702,13 @@ class ServingQualityTracker(Protocol):
     def reset(self) -> ServingQualityTracker: ...
 
     def snapshot(self) -> ServingQualitySnapshot: ...
+
+    def checkpoint_state(self) -> ServingQualityLedgerState: ...
+
+    def restore_checkpoint_state(
+        self,
+        state: ServingQualityLedgerState,
+    ) -> ServingQualityTracker: ...
 
     def advance(
         self,

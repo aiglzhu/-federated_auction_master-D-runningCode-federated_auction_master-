@@ -25,6 +25,9 @@ from flta.DDQN import (
 from utility import double_dqn_target
 
 
+_MISSING = object()
+
+
 def _config(**changes: object) -> DDQNConfig:
     base = DDQNConfig(
         local_feature_dim=4,
@@ -218,6 +221,87 @@ def test_target_network_has_no_gradient_and_legal_argmax_masks_actions() -> None
     assert all(
         parameter.requires_grad is False and parameter.grad is None
         for parameter in agent.target_network.parameters()
+    )
+
+
+def test_batch_action_selection_matches_serial_and_uses_one_forward() -> None:
+    batch_agent = _agent()
+    serial_agent = _agent(seed_offset=99)
+    serial_agent.load_checkpoint_state(batch_agent.checkpoint_state())
+    states = (
+        _state(value=0.0),
+        _state(value=0.5, action_mask=(True, False, True)),
+        _state(value=1.0, action_mask=(False, True, True)),
+    )
+    forward_calls = 0
+
+    def count_forward(
+        _module: torch.nn.Module,
+        _inputs: tuple[torch.Tensor, ...],
+        _output: torch.Tensor,
+    ) -> None:
+        nonlocal forward_calls
+        forward_calls += 1
+
+    handle = batch_agent.online_network.register_forward_hook(
+        count_forward
+    )
+    try:
+        batched = batch_agent.select_actions_batch(
+            states,
+            explore=False,
+        )
+    finally:
+        handle.remove()
+    serial = tuple(
+        serial_agent.select_action(
+            local_observation=state.local_observation,
+            own_release_history=state.own_release_history,
+            federated_embedding=state.federated_embedding,
+            action_mask=state.action_mask,
+            explore=False,
+        )
+        for state in states
+    )
+
+    assert batched == serial
+    assert forward_calls == 1
+
+
+def test_batch_exploration_consumes_the_same_per_item_rng_stream_as_serial() -> None:
+    config = _config(
+        epsilon_start=0.8,
+        epsilon_end=0.2,
+        epsilon_decay_steps=20,
+    )
+    batch_agent = _agent(config=config)
+    serial_agent = _agent(config=config, seed_offset=99)
+    serial_agent.load_checkpoint_state(batch_agent.checkpoint_state())
+    states = tuple(
+        _state(
+            value=index / 10,
+            action_mask=(True, index % 2 == 0, True),
+        )
+        for index in range(8)
+    )
+
+    batched = batch_agent.select_actions_batch(states, explore=True)
+    serial = tuple(
+        serial_agent.select_action(
+            local_observation=state.local_observation,
+            own_release_history=state.own_release_history,
+            federated_embedding=state.federated_embedding,
+            action_mask=state.action_mask,
+            explore=True,
+        )
+        for state in states
+    )
+
+    assert batched == serial
+    assert batch_agent.environment_steps == serial_agent.environment_steps
+    assert (
+        batch_agent.exploration_rng.bit_generator.state
+        == serial_agent.exploration_rng.bit_generator.state
     )
 
 
@@ -522,6 +606,7 @@ def test_fixed_seeds_reproduce_actions_updates_and_checkpoint(
     first_stats = first.optimize()
     second_stats = second.optimize()
     checkpoint = tmp_path / "p1-ddqn.pt"
+    assert first.checkpoint_state()["schema_version"] == 1
     first.save_checkpoint(checkpoint)
     restored = _agent(config=config, seed_offset=999)
     restored.load_checkpoint(checkpoint)
@@ -539,6 +624,57 @@ def test_fixed_seeds_reproduce_actions_updates_and_checkpoint(
     assert restored.optimization_steps == first.optimization_steps
     assert restored.environment_steps == first.environment_steps
     assert len(restored.replay) == len(first.replay)
+
+
+@pytest.mark.parametrize(
+    "invalid_schema_version",
+    (_MISSING, True, 0, 2),
+    ids=("missing", "bool", "zero", "unknown"),
+)
+def test_ddqn_checkpoint_schema_is_rejected_before_state_mutation(
+    invalid_schema_version: object,
+) -> None:
+    source = _agent()
+    source.remember(_transition())
+    source.select_action(
+        local_observation=(0.0,) * 4,
+        own_release_history=(0.0,) * 2,
+        federated_embedding=(0.0,) * 3,
+        action_mask=(True, True, True),
+        explore=True,
+    )
+    source.activate_federated_version(
+        federated_round_id=7,
+        federated_model_version=8,
+    )
+    state = source.checkpoint_state()
+    if invalid_schema_version is _MISSING:
+        del state["schema_version"]
+    else:
+        state["schema_version"] = invalid_schema_version
+
+    target = _agent(seed_offset=999)
+    online_before = _parameters(target.online_network)
+    target_before = _parameters(target.target_network)
+    rng_before = str(target.exploration_rng.bit_generator.state)
+
+    with pytest.raises(ValueError, match="checkpoint schema"):
+        target.load_checkpoint_state(state)
+
+    _assert_parameters_equal(
+        online_before,
+        _parameters(target.online_network),
+    )
+    _assert_parameters_equal(
+        target_before,
+        _parameters(target.target_network),
+    )
+    assert str(target.exploration_rng.bit_generator.state) == rng_before
+    assert target.environment_steps == 0
+    assert target.optimization_steps == 0
+    assert target.active_federated_round_id == 0
+    assert target.active_federated_model_version == 0
+    assert len(target.replay) == 0
 
 
 def test_from_experiment_config_uses_separate_seed_domains() -> None:

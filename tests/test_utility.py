@@ -1,12 +1,19 @@
 from __future__ import annotations
 
+import json
 import math
 
 import pytest
 import torch
 
-from env.Domain import DecisionOutcomeCode, PlatformLedgerDelta
+import utility as utility_module
+from env.Domain import (
+    DecisionOutcomeCode,
+    PlatformLedgerDelta,
+    PlatformProfitBreakdown,
+)
 from utility import (
+    add_platform_profit_breakdowns,
     adaptive_fusion_weight,
     auction_social_welfare,
     decision_attributable_ledger_total,
@@ -22,6 +29,8 @@ from utility import (
     origin_platform_utility,
     paper_dp_bid,
     paper_private_bid,
+    platform_profit_breakdown,
+    platform_profit_total,
     platform_ledger_total,
     potential_service_quality,
     reverse_vickrey_payment,
@@ -125,6 +134,154 @@ def test_reverse_vickrey_requires_nonempty_sorted_finite_bids() -> None:
         reverse_vickrey_payment((4.0, math.nan))
 
 
+@pytest.mark.parametrize(
+    ("noisy_cost", "expected_bonus", "expected_effective_cost"),
+    (
+        (10.0, 6.0, 4.0),
+        (-5.0, 6.0, 0.0),
+        (100.0, 6.0, 20.0),
+    ),
+)
+def test_contribution_aware_cost_v1_has_bounded_hand_calculated_outputs(
+    noisy_cost: float,
+    expected_bonus: float,
+    expected_effective_cost: float,
+) -> None:
+    bonus, effective_cost = utility_module.contribution_aware_cost_v1(
+        origin_budget_amount=20.0,
+        noisy_candidate_cost_amount=noisy_cost,
+        potential_quality=0.5,
+        service_reliability=0.5,
+        bounded_contribution=0.5,
+        potential_quality_weight=4.0,
+        reliability_weight=6.0,
+        contribution_weight=2.0,
+    )
+
+    assert bonus == pytest.approx(expected_bonus)
+    assert effective_cost == pytest.approx(expected_effective_cost)
+    assert 0.0 <= bonus <= 20.0
+    assert 0.0 <= effective_cost <= 20.0
+
+
+@pytest.mark.parametrize(
+    "increased_field",
+    (
+        "potential_quality",
+        "service_reliability",
+        "bounded_contribution",
+    ),
+)
+def test_contribution_aware_cost_v1_is_monotone_in_positive_signals(
+    increased_field: str,
+) -> None:
+    inputs = {
+        "origin_budget_amount": 20.0,
+        "noisy_candidate_cost_amount": 12.0,
+        "potential_quality": 0.25,
+        "service_reliability": 0.25,
+        "bounded_contribution": 0.25,
+        "potential_quality_weight": 4.0,
+        "reliability_weight": 4.0,
+        "contribution_weight": 4.0,
+    }
+    _, baseline = utility_module.contribution_aware_cost_v1(**inputs)
+    inputs[increased_field] = 0.75
+
+    _, improved = utility_module.contribution_aware_cost_v1(**inputs)
+
+    assert improved <= baseline
+
+
+def test_contribution_aware_cost_v1_is_monotone_in_noisy_cost() -> None:
+    effective_costs = tuple(
+        utility_module.contribution_aware_cost_v1(
+            origin_budget_amount=20.0,
+            noisy_candidate_cost_amount=noisy_cost,
+            potential_quality=0.5,
+            service_reliability=0.5,
+            bounded_contribution=0.5,
+            potential_quality_weight=4.0,
+            reliability_weight=6.0,
+            contribution_weight=2.0,
+        )[1]
+        for noisy_cost in (-5.0, 5.0, 10.0, 30.0)
+    )
+
+    assert effective_costs == tuple(sorted(effective_costs))
+
+
+def test_contribution_aware_threshold_payment_v1_handles_bidder_counts() -> None:
+    single_bidder = (
+        utility_module.contribution_aware_threshold_payment_v1(
+            winner_raw_cost_amount=8.0,
+            winner_bonus_amount=3.0,
+            runner_up_effective_cost_amount=None,
+            origin_budget_amount=20.0,
+        )
+    )
+    multiple_bidders = (
+        utility_module.contribution_aware_threshold_payment_v1(
+            winner_raw_cost_amount=8.0,
+            winner_bonus_amount=3.0,
+            runner_up_effective_cost_amount=7.0,
+            origin_budget_amount=20.0,
+        )
+    )
+
+    assert single_bidder == pytest.approx(20.0)
+    assert multiple_bidders == pytest.approx(10.0)
+    for payment in (single_bidder, multiple_bidders):
+        assert math.isfinite(payment)
+        assert 8.0 <= payment <= 20.0
+
+
+def test_contribution_aware_v1_rejects_invalid_mechanism_inputs() -> None:
+    with pytest.raises(ValueError, match="weight must be non-negative"):
+        utility_module.contribution_aware_cost_v1(
+            origin_budget_amount=20.0,
+            noisy_candidate_cost_amount=10.0,
+            potential_quality=0.5,
+            service_reliability=0.5,
+            bounded_contribution=0.5,
+            potential_quality_weight=-1.0,
+            reliability_weight=1.0,
+            contribution_weight=1.0,
+        )
+    with pytest.raises(ValueError, match="weight must be non-negative"):
+        utility_module.contribution_aware_cost_v1(
+            origin_budget_amount=20.0,
+            noisy_candidate_cost_amount=10.0,
+            potential_quality=1.0,
+            service_reliability=0.5,
+            bounded_contribution=0.5,
+            potential_quality_weight=20.0,
+            reliability_weight=1.0,
+            contribution_weight=-1.0,
+        )
+    with pytest.raises(ValueError, match="winner raw cost exceeds origin budget"):
+        utility_module.contribution_aware_threshold_payment_v1(
+            winner_raw_cost_amount=21.0,
+            winner_bonus_amount=3.0,
+            runner_up_effective_cost_amount=None,
+            origin_budget_amount=20.0,
+        )
+    with pytest.raises(ValueError, match="runner-up effective cost"):
+        utility_module.contribution_aware_threshold_payment_v1(
+            winner_raw_cost_amount=8.0,
+            winner_bonus_amount=3.0,
+            runner_up_effective_cost_amount=4.0,
+            origin_budget_amount=20.0,
+        )
+    with pytest.raises(ValueError, match="must be finite"):
+        utility_module.contribution_aware_threshold_payment_v1(
+            winner_raw_cost_amount=8.0,
+            winner_bonus_amount=math.nan,
+            runner_up_effective_cost_amount=7.0,
+            origin_budget_amount=20.0,
+        )
+
+
 def test_adaptive_fusion_weight_matches_threshold_and_is_monotone() -> None:
     low_distance = adaptive_fusion_weight(0.0, beta=2.0, delta=1.0)
     at_threshold = adaptive_fusion_weight(1.0, beta=2.0, delta=1.0)
@@ -195,7 +352,7 @@ def test_double_dqn_rejects_nonterminal_state_without_legal_action() -> None:
     (
         (DecisionOutcomeCode.LOCAL_COMMITTED, 8.0),
         (DecisionOutcomeCode.CROSS_COMMITTED, 4.9),
-        (DecisionOutcomeCode.WAIT_CONTINUES, 0.0),
+        (DecisionOutcomeCode.WAIT_CONTINUES, -0.5),
         (DecisionOutcomeCode.NO_VALID_BIDDER, 0.0),
         (DecisionOutcomeCode.PRIVACY_ENCODING_FAILED, 0.0),
         (DecisionOutcomeCode.LOCAL_RESOURCE_CONFLICT, -1.0),
@@ -211,12 +368,30 @@ def test_decision_reward_mapping(
         outcome_code,
         local_utility_amount=8.0,
         origin_cross_utility_amount=4.9,
+        wait_delay_penalty_amount=-0.5,
         local_conflict_penalty_amount=-1.0,
         expiry_penalty_amount=-10.0,
         terminal_unserved_penalty_amount=-10.0,
     )
 
     assert reward == pytest.approx(expected)
+
+
+def test_wait_shaping_reward_is_not_part_of_platform_profit_ledger() -> None:
+    wait_reward = decision_attributable_reward(
+        DecisionOutcomeCode.WAIT_CONTINUES,
+        local_utility_amount=0.0,
+        origin_cross_utility_amount=0.0,
+        wait_delay_penalty_amount=-0.5,
+        local_conflict_penalty_amount=-1.0,
+        expiry_penalty_amount=-10.0,
+        terminal_unserved_penalty_amount=-10.0,
+    )
+
+    assert wait_reward == pytest.approx(-0.5)
+    assert decision_attributable_ledger_total(
+        PlatformLedgerDelta(platform_id="P1")
+    ) == 0.0
 
 
 def test_decision_and_nondecision_ledgers_reconcile_exactly() -> None:
@@ -240,6 +415,97 @@ def test_decision_and_nondecision_ledgers_reconcile_exactly() -> None:
     assert sum(normalized_rewards) * 20.0 == pytest.approx(
         decision_attributable_ledger_total(ledger)
     )
+
+
+def test_platform_profit_breakdown_has_stable_json_safe_zero_schema() -> None:
+    breakdown = platform_profit_breakdown(
+        PlatformLedgerDelta(platform_id="P1")
+    )
+    expected = {
+        "local_utility_amount": 0.0,
+        "origin_cross_utility_amount": 0.0,
+        "serving_cross_utility_amount": 0.0,
+        "dropoff_operational_utility_amount": 0.0,
+        "expiry_penalty_amount": 0.0,
+        "conflict_penalty_amount": 0.0,
+        "terminal_unserved_penalty_amount": 0.0,
+    }
+
+    assert isinstance(breakdown, PlatformProfitBreakdown)
+    assert type(breakdown.to_dict()) is dict
+    assert breakdown.to_dict() == expected
+    assert json.loads(json.dumps(breakdown.to_dict())) == expected
+    assert platform_ledger_total(
+        PlatformLedgerDelta(platform_id="P1")
+    ) == pytest.approx(0.0)
+
+
+def test_platform_profit_breakdown_preserves_all_amounts_and_precision() -> None:
+    ledger = PlatformLedgerDelta(
+        platform_id="P1",
+        local_utility_amount=8.125000000000002,
+        origin_cross_utility_amount=-0.25,
+        serving_cross_utility_amount=0.9000000000000001,
+        dropoff_operational_utility_amount=0.625,
+        expiry_penalty_amount=-1.5,
+        conflict_penalty_amount=-0.125,
+        terminal_unserved_penalty_amount=-2.0,
+    )
+
+    breakdown = platform_profit_breakdown(ledger)
+
+    assert breakdown.local_utility_amount == ledger.local_utility_amount
+    assert breakdown.origin_cross_utility_amount == -0.25
+    assert breakdown.serving_cross_utility_amount == 0.9000000000000001
+    assert breakdown.dropoff_operational_utility_amount == 0.625
+    assert breakdown.expiry_penalty_amount == -1.5
+    assert breakdown.conflict_penalty_amount == -0.125
+    assert breakdown.terminal_unserved_penalty_amount == -2.0
+    assert platform_ledger_total(ledger) == pytest.approx(
+        8.125000000000002
+        - 0.25
+        + 0.9000000000000001
+        + 0.625
+        - 1.5
+        - 0.125
+        - 2.0
+    )
+
+
+def test_platform_profit_breakdowns_add_componentwise_with_one_total() -> None:
+    combined = add_platform_profit_breakdowns(
+        PlatformProfitBreakdown(
+            local_utility_amount=1.5,
+            serving_cross_utility_amount=2.0,
+        ),
+        PlatformProfitBreakdown(
+            local_utility_amount=0.5,
+            expiry_penalty_amount=-1.0,
+        ),
+    )
+
+    assert combined.to_dict() == {
+        "local_utility_amount": 2.0,
+        "origin_cross_utility_amount": 0.0,
+        "serving_cross_utility_amount": 2.0,
+        "dropoff_operational_utility_amount": 0.0,
+        "expiry_penalty_amount": -1.0,
+        "conflict_penalty_amount": 0.0,
+        "terminal_unserved_penalty_amount": 0.0,
+    }
+    assert platform_profit_total(combined) == pytest.approx(3.0)
+
+
+@pytest.mark.parametrize(
+    "value",
+    (math.nan, math.inf, -math.inf),
+    ids=("nan", "positive-infinity", "negative-infinity"),
+)
+def test_platform_profit_breakdown_rejects_nonfinite_amounts(
+    value: float,
+) -> None:
+    with pytest.raises(ValueError, match="local_utility_amount must be finite"):
+        PlatformProfitBreakdown(local_utility_amount=value)
 
 
 def test_release_target_normalization_is_explicit_and_finite() -> None:

@@ -8,7 +8,14 @@ import json
 from pathlib import Path
 from typing import Sequence
 
-from config import ExperimentConfig, smoke_experiment_config
+from config import (
+    ConfigOverride,
+    ConfigSource,
+    ExperimentConfig,
+    ResolvedExperimentConfig,
+    load_experiment_config,
+    smoke_experiment_config,
+)
 from training.Experiment import (
     ExperimentMethod,
     RunMode,
@@ -39,7 +46,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Explicitly override config.py's master seed.",
     )
-    parser.add_argument(
+    config_source = parser.add_mutually_exclusive_group()
+    config_source.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Load one complete strict schema-versioned JSON config.",
+    )
+    config_source.add_argument(
         "--smoke",
         action="store_true",
         help="Use config.py's bounded four-platform real-data profile.",
@@ -58,54 +72,117 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--tensorboard",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help=(
-            "Enable episode metrics below the configured TensorBoard "
-            "log directory."
+            "Explicitly enable or disable episode TensorBoard metrics."
         ),
     )
     return parser
 
 
-def build_cli_config(args: argparse.Namespace) -> ExperimentConfig:
-    """Apply only explicit CLI overrides to the typed Python config."""
-    config = (
-        smoke_experiment_config(output_root=args.output_root)
-        if args.smoke
-        else ExperimentConfig()
-    )
+def resolve_cli_config(
+    args: argparse.Namespace,
+) -> ResolvedExperimentConfig:
+    """Resolve one explicit base and audit only user-supplied overrides."""
+
+    config_path = getattr(args, "config", None)
+    if config_path is not None:
+        loaded = load_experiment_config(config_path)
+        config = loaded.config
+        source = loaded.to_config_source()
+    elif args.smoke:
+        config = smoke_experiment_config()
+        source = ConfigSource(kind="smoke")
+    else:
+        config = ExperimentConfig()
+        source = ConfigSource(kind="default")
+    overrides: list[ConfigOverride] = []
+
     if args.master_seed is not None:
+        previous = config.master_seed
         config = replace(config, master_seed=args.master_seed)
-    if args.output_root is not None and not args.smoke:
-        output_root = args.output_root.resolve()
-        config = replace(
-            config,
-            paths=replace(
-                config.paths,
-                output_root=output_root,
-                checkpoint_dir=output_root / "checkpoints",
-                manifest_dir=output_root / "manifests",
-                training_log_path=(
-                    output_root / "logs" / "training.jsonl"
-                ),
-                tensorboard_log_dir=output_root / "tensorboard",
-            ),
+        overrides.append(
+            ConfigOverride(
+                option="--master-seed",
+                field_path="master_seed",
+                previous_value=previous,
+                resolved_value=config.master_seed,
+            )
         )
-    if args.tensorboard:
+    if args.output_root is not None:
+        previous_paths = config.paths
+        output_root = args.output_root.resolve()
+        resolved_paths = replace(
+            config.paths,
+            output_root=output_root,
+            checkpoint_dir=output_root / "checkpoints",
+            manifest_dir=output_root / "manifests",
+            training_log_path=(
+                output_root / "logs" / "training.jsonl"
+            ),
+            tensorboard_log_dir=output_root / "tensorboard",
+        )
+        config = replace(config, paths=resolved_paths)
+        for field_name in (
+            "output_root",
+            "checkpoint_dir",
+            "manifest_dir",
+            "training_log_path",
+            "tensorboard_log_dir",
+        ):
+            overrides.append(
+                ConfigOverride(
+                    option="--output-root",
+                    field_path=f"paths.{field_name}",
+                    previous_value=str(
+                        getattr(previous_paths, field_name)
+                    ),
+                    resolved_value=str(
+                        getattr(resolved_paths, field_name)
+                    ),
+                )
+            )
+    if args.tensorboard is not None:
+        previous = config.training.tensorboard_enabled
         config = replace(
             config,
             training=replace(
                 config.training,
-                tensorboard_enabled=True,
+                tensorboard_enabled=args.tensorboard,
             ),
         )
+        overrides.append(
+            ConfigOverride(
+                option=(
+                    "--tensorboard"
+                    if args.tensorboard
+                    else "--no-tensorboard"
+                ),
+                field_path="training.tensorboard_enabled",
+                previous_value=previous,
+                resolved_value=config.training.tensorboard_enabled,
+            )
+        )
     config.validate()
-    return config
+    resolved = ResolvedExperimentConfig(
+        config=config,
+        source=source,
+        overrides=tuple(overrides),
+    )
+    resolved.validate()
+    return resolved
+
+
+def build_cli_config(args: argparse.Namespace) -> ExperimentConfig:
+    """Compatibility wrapper returning only the resolved typed config."""
+    return resolve_cli_config(args).config
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    config = build_cli_config(args)
+    config_resolution = resolve_cli_config(args)
+    config = config_resolution.config
     checkpoint_path = args.checkpoint
     if (
         checkpoint_path is None
@@ -127,6 +204,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         config=config,
         method=ExperimentMethod(args.method),
         checkpoint_path=checkpoint_path,
+        config_resolution=config_resolution,
     )
     summary = execute_experiment(
         runtime=runtime,
