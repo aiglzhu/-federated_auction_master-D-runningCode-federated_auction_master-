@@ -1,17 +1,18 @@
 # Federated Auction Simulation
 
-面向多平台 EV 取派任务的同步仿真与训练框架。当前唯一支持的学习路径采用
-`LOCAL / WAIT / RELEASE` 三动作私有 DDQN：平台只能观察本地状态、自己的历史
-以及联邦 cross-value 模型生成的知识表示；只有 `RELEASE` 包裹进入统一隐私
-拍卖。
+面向多平台 EV 取派任务的同步仿真与训练框架。每个平台独立训练
+`LOCAL / WAIT / RELEASE` origin DDQN；在 contribution-aware 机制中还独立训练
+`BID / SKIP` candidate DDQN。平台只能观察本地状态、自己的历史和联邦
+cross-value 知识表示；只有 `RELEASE` 包裹进入统一隐私拍卖。
 
 ## 0. 2026-07-29 审查与改造状态
 
 当前代码基线的完整审查见 [0729 代码审查](docs/0729_review.md)，按依赖顺序组织的实施计划
 见 [0729 修改与完善计划](docs/0729_update.md)。
 
-实施状态：Phase 0–6 的核心收益、划分、累计贡献、候选侧 RL、WAIT 奖励和任务级
-FL 已落地；环境 adapter、剩余路由/GPU 优化和论文多 seed 实验仍按计划推进。
+实施状态：Phase 0–8 的代码闭环已完成；Phase 9 已提供可复现实验矩阵、artifact
+完整性门禁和 final-test 隔离。真实多 seed 论文结果仍必须由正式算力运行后填写，
+当前文档不把 synthetic/smoke 结果写成论文结论。
 
 | 项目 | 当前状态 |
 |---|---|
@@ -19,11 +20,11 @@ FL 已落地；环境 adapter、剩余路由/GPU 优化和论文多 seed 实验�
 | 完整 origin/serving 收益报告 | 已实现；七分量 ledger 与动作 reward 分开输出 |
 | strict JSON 完整配置与 resolved-config 审计 | 已实现；未知/未生效字段 fail-fast |
 | candidate-side `BID/SKIP` RL | 已实现每平台独立二动作 DDQN、终止样本归因、replay 与 checkpoint |
-| 累计合作贡献正向影响获胜概率 | 已实现显式 experimental `contribution_aware_v1`；默认 paper baseline 不变，Monte Carlo 留待 CP-403 |
-| 独立 train/validation/test 输入与 fleet | 已实现显式 held-out source、prepared env、detached validation 和 manifest |
-| 数据/地图/Region/Station/fleet adapter 与阶段输出 | 计划中，尚未实施 |
-| 路由去重、批量 DDQN 和端到端 GPU 优化 | 单帧路由摘要复用与 origin DDQN 批量推理已实现；其余优化待 benchmark |
-| 多 seed、held-out 论文实验 | 尚未开始 |
+| 累计合作贡献正向影响获胜概率 | `contribution_aware_v1` 已实现；10k paired-DP 分析呈单调上升，默认仍保留 paper baseline |
+| 独立 train/validation/test 输入与 fleet | 已实现 held-out source、独立 fleet、detached validation、显式 one-shot final-test |
+| 数据/地图/Region/Station/fleet adapter 与阶段输出 | 成都与 synthetic adapter、异构平台 fleet、统一 StageReporter 已实现 |
+| 路由去重、批量 DDQN 和端到端 GPU 优化 | 路由证据复用、batch action、batch replay collate 已实现；当前机器无 CUDA，激进 CUDA 优化未启用 |
+| 多 seed、held-out 论文实验 | runner 与 artifact gate 已实现；真实正式运行和论文统计仍待执行 |
 
 实施顺序固定为：不变量与基线仪表 → 完整收益报告 → 配置/划分/复现 → 累计合作
 ledger → 版本化拍卖 → candidate-side RL → reward/FL/资源耦合 → 环境参数化与阶段输出
@@ -38,6 +39,7 @@ utility.py                        效用、bid、payment、reward、DDQN target 
 run_experiment.py                 唯一命令行入口
 
 env/
+├── Preparation.py                成都/synthetic 环境准备 adapter
 ├── Environment.py                唯一物理世界、全局时钟和同步 step
 ├── Domain.py                     实体、观测、动作和结果契约
 └── utils/
@@ -57,6 +59,7 @@ flta/FederatedLearning.py         cross-value 联邦学习与安全聚合
 training/Experiment.py            实验装配、train/eval 和产物
 training/Trainer.py               同步多平台训练与 episode barrier
 training/utils/ProgressUtils.py   单行 tqdm、JSONL、TensorBoard
+experiments/run_paper_matrix.py   多 seed RL/FL 对照矩阵与 artifact 门禁
 ```
 
 旧 FA2C 入口、小写 `flta` 模块及其专属测试/基准已从 Git 跟踪树移除。本机保留
@@ -129,35 +132,64 @@ Get-ChildItem 'dataset/Didichuxing/Chengdu/dataset/order_*' |
 
 ## 3. 最简运行命令
 
-先用真实数据的有界 smoke profile 验证闭环：
+没有成都数据时，先运行不读取任何外部输入的 synthetic 全闭环：
 
 ```bash
-# Greedy 对照
-python run_experiment.py --mode train --method greedy --smoke
+# 两个平台、2 个 episode；包含 origin/candidate DDQN、FL、checkpoint 和 validation
+python run_experiment.py \
+  --mode train \
+  --method flta \
+  --synthetic \
+  --output-root output/synthetic-run
 
-# DDQN + privacy auction + masked federated learning
+# 使用训练 checkpoint，在 validation split 上无探索评估
+python run_experiment.py \
+  --mode eval \
+  --method flta \
+  --synthetic \
+  --output-root output/synthetic-run
+```
+
+准备好成都数据后运行四平台真实数据 smoke：
+
+```bash
+python run_experiment.py --mode train --method greedy --smoke
 python run_experiment.py --mode train --method flta --smoke
 
 # 自动读取上一条命令生成的 smoke checkpoint
 python run_experiment.py --mode eval --method flta --smoke
 ```
 
-Smoke profile 仍使用四个平台和真实道路/订单，但只取少量任务、EV 和两个训练
-episode；它用于安装验证，不代表论文正式实验规模。
+`--synthetic`、`--smoke` 和 `--config PATH` 互斥。Synthetic 用于安装、
+CI 和流程演示；smoke 使用真实道路/订单但只取少量任务、EV 和两个 episode；
+二者都不代表论文正式实验规模。阶段信息写 stderr，唯一最终 JSON 写 stdout。
 
 ## 4. 环境构建与 `step` 逻辑
 
 `training.Experiment.build_experiment_runtime()` 依次完成：
 
-1. 读取有向 GraphML；
-2. 加载全局 Region 和物理 Station；
-3. 按显式文件集合读取 train/validation/test，并分别生成互斥平台数据；
-4. 为三个 split、每个平台分别生成 EV；
+1. 根据 `dataset.adapter` 显式选择 `chengdu` 或 `synthetic`；
+2. 构建有向路网、全局 Region 和物理 Station；
+3. 读取/生成 train、validation、test 三个互斥任务池；
+4. 为每个 split 独立分区，并按平台默认值或 `ev.platform_overrides` 生成 EV；
 5. 构建一个共享物理世界及各平台私有 `PlatformEnvironment`；
 6. 注入 greedy 或 FLTA 所需的 matcher、privacy、auction 和 trainer。
 
 环境本身与算法解耦，也可通过
 `Environment.prepare_from_config()` 和 `Environment.from_prepared()` 独立构建。
+成都 adapter 保留 GraphML、七列订单、CRS 转换和预计算 Region/Station 契约；
+synthetic adapter 生成 tiny directed graph 和确定性任务池。两者只负责准备不可变输入，
+都不持有或推进全局时钟。
+
+CLI 统一输出以下阶段的 `[START] / [DONE] / [FAIL]` 事件，并将同一 schema 写入
+`logs/stages.jsonl`：
+
+```text
+config_resolve → graph_load → region_build → station_build
+→ dataset_parse → split_build → platform_partition → fleet_init
+→ runtime_assemble → episode_train/episode_evaluate
+→ federation_round → checkpoint_save → finalize
+```
 
 一次联合决策由以下 barrier 组成：
 
@@ -165,8 +197,9 @@ episode；它用于安装验证，不代表论文正式实验规模。
 冻结同一 frame
   → 所有平台基于各自私有 observation 同时决策
   → 校验完整 action barrier
-  → 本地 proposal 独立生成、按确定顺序统一提交
-  → 汇总所有 RELEASE，统一 privacy filter 与 auction
+  → 每个平台按 deadline/价值稳定顺序在私有 shadow fleet 上生成本地 proposal
+  → 校验完整 action barrier，并按确定顺序统一提交本地 proposal
+  → 汇总所有 RELEASE，候选平台作 BID/SKIP，再统一 privacy filter 与 auction
   → 移动全部 EV，处理取件、派送、返站、卸载和装载
   → 释放下一时刻到货、处理 deadline/terminal 边界
   → 原子发布各平台私有结果
@@ -177,6 +210,24 @@ episode；它用于安装验证，不代表论文正式实验规模。
 同一个 frame。函数先在 world、station inventory、arrival stream 和 EV
 runtime 的工作副本上结算；只有整个 frame 成功才替换 canonical state，因此
 不会向部分平台发布半完成结果。
+
+训练层只在 `Environment.step()` 返回权威结果后写 replay 和更新网络：
+
+```text
+origin state/action
+  → 联合环境 step
+  → origin action-attributable reward
+  → 归一化后写本平台 origin replay
+
+candidate sanitized state + BID/SKIP
+  → auction/atomic settlement
+  → serving receipt（未中标为 0）
+  → 归一化后写本平台 candidate replay
+
+每个平台分别 optimize online network
+  → 按间隔同步 target network
+  → episode 结束后才允许 FL round / validation / checkpoint
+```
 
 三动作含义固定：
 
@@ -230,8 +281,9 @@ Chengdu `order_*` 每行必须恰好七列：
    同一个 canonical order 最多属于一个平台且只作为一种 parcel type。
 7. Pickup deadline 在分割完成后按 `ParcelConfig` 生成；Drop-off 根据目的 Region
    落到全局 Station 的平台私有队列。
-8. 当前 CP-202 运行时只激活 train；validation/final-test 的隔离执行与审计由
-   CP-203 完成。三个 split 的 source/ID/fingerprint 已写入 data-splits sidecar。
+8. `train` 只激活 train；`eval` 重建隔离的 validation mutable stack；`test`
+   只有显式 `--allow-final-test` 才能激活，且同一 method/output root 已存在 test
+   manifest 时拒绝重复执行。三个 split 的 source/ID/fingerprint 均写入 sidecar。
 
 修改 seed 会改变确定性分割；相同输入、配置和 seed 必须得到相同 partition
 fingerprint。若候选数量、活跃 Region 或可地图匹配记录不足，构建会明确失败，
@@ -251,15 +303,39 @@ RNG。DDQN 的输入为：
 knowledge embedding 不是其他平台的实时状态。平台看不到其他平台 EV、路线、
 queue、parcel 坐标、动作、bid 或 ID-level history。
 
+平台数量由 `simulation.platform_num` 决定。所有平台处在同一个全局时钟和物理
+frame 中，但网络、optimizer、replay、探索 RNG 与 RELEASE history 均按平台私有。
+每个平台的学习目标是最大化自己的 action-attributable local return：
+
+```text
+origin DDQN return
+  = 本平台 LOCAL / WAIT / RELEASE 可归因 reward
+
+candidate DDQN return
+  = 本平台 BID / SKIP 可归因 serving reward
+
+经营报告 platform_profit_total
+  = local + origin-cross + serving-cross + operational - penalties
+```
+
+因此“本地收益”包含该平台作为合作方获得的 serving 收益，但 candidate 收益只进入
+做出该 `BID/SKIP` 的本平台 replay，不会广播到所有 origin transition。经营金额保留
+原单位；写入 DDQN replay 前统一除以 `reward.normalization_scale`。
+
 一个训练 episode 中：
 
 1. 四个平台共享物理 frame/barrier，但各自编码和选择动作；
 2. 环境统一结算后，各平台只写自己的 replay；
 3. 各平台 origin DDQN 与候选侧 `BID/SKIP` DDQN 分别 optimize，互不共享完整模型参数；
-4. 达到联邦间隔时，仅在 episode boundary 训练/上传 shared cross-value
-   delta；
-5. readiness barrier 完整后执行 clear 或 pairwise-masked aggregation；
-6. 新联邦版本在下一 episode 开始统一激活，episode 内版本不变化。
+4. 每次跨平台结果生成本平台的 cross-value sample；不上传 EV、路线、精确坐标、
+   parcel ID 或完整 DDQN；
+5. 达到联邦间隔时，仅在 episode boundary 本地训练 shared cross-value 模型并
+   上传 delta；
+6. readiness barrier 完整后执行 clear 或 pairwise-masked aggregation；
+7. 聚合知识以 task role、deadline slack、可用性 mask、本地可行 EV 比例、局部
+   增量距离/时间和本平台相似历史为输入，作为下一 episode 的全局知识补充；
+8. 新联邦版本在下一 episode 开始统一激活，episode 内版本不变化；过旧 replay
+   按 `ddqn.max_replay_version_age` 丢弃。
 
 默认 `flta_mode=PRIVATE_DP_FL_MASKED`。四个封闭消融模式为：
 
@@ -298,8 +374,8 @@ python run_experiment.py \
 ```
 
 外部 JSON 必须包含完整快照，且字段名、基础类型和枚举值必须精确匹配；未知字段、
-缺失字段、重复 key、非有限数以及尚未实现的公开选项会立即失败。`--config` 与
-`--smoke` 互斥。只有显式给出的 `--master-seed`、`--output-root`、
+缺失字段、重复 key、非有限数以及尚未实现的公开选项会立即失败。`--config`、
+`--smoke` 与 `--synthetic` 互斥。只有显式给出的 `--master-seed`、`--output-root`、
 `--tensorboard` 或 `--no-tensorboard` 才覆盖 JSON 值；experiment/trainer
 manifest 的 `config_resolution` 会保存源文件内容 SHA-256、resolved config
 fingerprint 和逐字段 override，不保存本机源文件路径。
@@ -392,6 +468,7 @@ print(summary.to_dict())
 | 参数 | 默认值 | 意义/约束 |
 |---|---:|---|
 | `regions.region_count` / `stations.station_count` | `50 / 50` | 必须与预计算文件一致 |
+| `dataset.adapter` / `schema_name` | `chengdu` / `didi_chengdu_order_v1` | 也可成对选择 `synthetic` / `synthetic_order_v1` |
 | `dataset.train_source_files` | `order_20161101…10` | train 精确源文件集合 |
 | `dataset.validation_source_files` | `order_20161111…20` | validation 精确源文件集合 |
 | `dataset.test_source_files` | `order_20161121…30` | test 精确源文件集合 |
@@ -417,12 +494,16 @@ print(summary.to_dict())
 | `ev.vehicle_capacity` | `20` | 最大占用单位 |
 | `ev.service_radius_km` | `30` | pickup 本地/跨平台服务范围 |
 | `ev.dropoff_load_target` | `15` | 到站 FCFS 装载目标，不得超过容量 |
+| `ev.initial_distribution` | `uniform_station` | 也可用 `weighted_hotspot` 并提供 `station_weights` |
+| `ev.platform_overrides` | `()` | 按平台完整覆盖数量、容量、速度、半径、装载目标和初始分布 |
 | `simulation.platform_num` | `4` | 至少 2；决定 `P1...Pn` |
 | `simulation.start_time_s/end_time_s` | `25200 / 27000` | 默认 07:00–07:30 |
 | `simulation.step_size_s` | `20` | 每次联合 step 推进秒数 |
 
-`dataset.schema_name/source_crs/graph_crs/coordinate_transform` 是固定数据契约；
-当前只接受 Chengdu v1、GCJ-02→WGS84，不是任意转换插件。
+成都 adapter 的 `schema_name/source_crs/graph_crs/coordinate_transform` 固定为
+Chengdu v1、GCJ-02→WGS84；synthetic adapter 不读取这些路径。weighted hotspot
+的权重个数必须与实际 Station 数相同。平台 override 会同时作用于 EV snapshot、
+路线服务约束、origin 特征归一化和 candidate fleet 特征。
 
 ### 9.3 路由、Greedy、Reward 与 Auction
 
@@ -444,9 +525,9 @@ print(summary.to_dict())
 | `auction.revenue_sharing_ratio` | `0.7` | origin/serving 收益分成参数 |
 | `auction.potential_quality_weight` | `0.5` | 当前 potential serving quality 权重 |
 | `auction.historical_quality_weight` | `0.5` | 历史 serving quality 权重；两者总和 ≤ 1 |
-| `auction.contribution_aware_quality_weight` | `0.4` | 新机制候选质量 bonus 权重 |
-| `auction.contribution_aware_reliability_weight` | `0.3` | 新机制公开服务可靠性 bonus 权重 |
-| `auction.contribution_aware_contribution_weight` | `0.3` | 新机制有界累计贡献 bonus 权重；三项总和 ≤ 1 |
+| `auction.contribution_aware_quality_weight` | `0.1` | 新机制候选质量 bonus 权重 |
+| `auction.contribution_aware_reliability_weight` | `0.1` | 新机制公开服务可靠性 bonus 权重 |
+| `auction.contribution_aware_contribution_weight` | `0.1` | 新机制有界累计贡献 bonus 权重；三项总和 ≤ 1 |
 | `auction.min_service_reliability` | `0.5` | 新机制候选最低公开服务可靠性 |
 | `auction.serving_quality_window_size` | `100` | 历史质量滑窗 |
 | `auction.serving_quality_cold_start` | `0.5` | 无历史时质量 |
@@ -456,12 +537,15 @@ print(summary.to_dict())
 不解释为精确 EV 路线成本；noisy potential 经 `[0,1]` 后处理后，与公开 reliability
 及 bounded contribution 形成不超过 lot fare 的 bonus，再按 effective cost 升序。
 支付采用受 lot fare 约束的 threshold payment，并保证相对于该 raw proxy 的 serving
-IR。该机制仍为 experimental；DP 胜率 Monte Carlo 与置信区间属于 CP-403，不进入 CI。
+IR。该机制仍为 experimental；`benchmarks/analyze_auction_monotonicity.py`
+使用 common-random-number Laplace draws 输出贡献分桶胜率与 Wilson 95% CI。
+10,000 次本机分析验证了当前默认权重下胜率随有界贡献单调上升，但不替代 held-out
+多 seed 收益实验。
 
-`routing.top_k_ev`、`routing.landmark_count` 和
-`routing.enable_lower_bound_pruning` 当前仅保留在配置 schema，生产 matcher
-尚未读取。strict JSON 暂时只接受固定值 `3 / 8 / true`，其他值会 fail-fast，
-不得用这些字段解释实验差异。
+旧的 `routing.top_k_ev`、`routing.landmark_count` 和
+`routing.enable_lower_bound_pruning` 未进入生产 matcher，已从 schema 16 删除；
+旧 JSON 必须删除这些字段后重新冻结。当前有效的公开路由边界只有
+`candidate_ev_limit` 和 `insertion_candidate_limit`。
 
 ### 9.4 Privacy、DDQN 与联邦学习
 
@@ -594,46 +678,98 @@ JSON artifact 使用 `profit_report_schema_version=1`，稳定字段为
 
 ## 11. 正式训练、评估与恢复
 
-使用 `config.py` 默认正式规模：
+正式实验推荐先导出并冻结一份完整 schema-16 JSON，再用同一文件训练、验证和
+最终测试：
 
 ```bash
+python - <<'PY'
+from pathlib import Path
+from config import ExperimentConfig
+Path("experiment.json").write_text(
+    ExperimentConfig().to_json() + "\n",
+    encoding="utf-8",
+)
+PY
+
 python run_experiment.py \
   --mode train \
   --method flta \
-  --master-seed 20260717 \
+  --config experiment.json \
   --tensorboard \
   --output-root output/experiment-01
 ```
 
-指定 checkpoint 继续未完成训练：
+训练会在一个共享全局时钟下运行配置数量的平台；每个平台独立更新 origin/candidate
+DDQN，按 episode 间隔进行 FL、validation 和 checkpoint。指定 checkpoint 可继续训练：
 
 ```bash
 python run_experiment.py \
   --mode train \
   --method flta \
-  --master-seed 20260717 \
+  --config experiment.json \
   --tensorboard \
   --output-root output/experiment-01 \
   --checkpoint output/experiment-01/checkpoints/flta-train/trainer-episode-000500.pt
 ```
 
-评估：
+冻结 checkpoint 后在 validation 上评估：
 
 ```bash
 python run_experiment.py \
   --mode eval \
   --method flta \
-  --master-seed 20260717 \
+  --config experiment.json \
   --output-root output/experiment-01 \
   --checkpoint output/experiment-01/checkpoints/flta-train/trainer-episode-001000.pt
 ```
 
+只有 reward、机制、FL feature、超参数和 checkpoint 全部冻结后才运行 test：
+
+```bash
+python run_experiment.py \
+  --mode test \
+  --method flta \
+  --config experiment.json \
+  --output-root output/experiment-01 \
+  --checkpoint output/experiment-01/checkpoints/flta-train/trainer-episode-001000.pt \
+  --allow-final-test
+```
+
+`--mode test` 缺少 unlock 会失败；同一 method/output root 已存在
+`*-test-experiment.json` 时也会拒绝重复测试。若是新的预注册研究，应使用新的
+output root，而不是覆盖旧 test artifact。
+
+多 seed、RL/FL/auction 对照矩阵：
+
+```bash
+# 先检查 run IDs 和尚未实现的预注册消融，不训练
+python -m experiments.run_paper_matrix \
+  --synthetic \
+  --output-root output/paper-matrix \
+  --dry-run
+
+# 正式成都 profile 可改为 --config experiment.json
+python -m experiments.run_paper_matrix \
+  --config experiment.json \
+  --output-root output/paper-matrix \
+  --seeds 20260717,20260718,20260719,20260720,20260721 \
+  --flta-modes region_non_dp_no_fl,private_dp_fl_clear,private_dp_fl_masked \
+  --mechanisms paper_baseline,contribution_aware_v1
+```
+
+其中 FLTA + `paper_baseline` 是 origin-only DDQN，FLTA +
+`contribution_aware_v1` 启用 candidate `BID/SKIP` DDQN；no-FL、clear FL 和
+masked FL 由 `flta_mode` 控制。Runner 对每个 manifest 检查 config/data/code/
+metric schema，并在 `matrix-summary.json` 保存 run ID、artifact fingerprint、
+收益和合作指标。尚无生产实现的 random policy、constant embedding、旧不安全
+WAIT reward 和 independent selector 会明确列为 unsupported，不会用近似实现冒充。
+
 新 checkpoint 使用独立的 behavioral fingerprint。数据输入、平台数、网络
 结构、seed 和会改变仿真/学习的参数必须一致；输出目录、JSONL/TensorBoard
 路径、进度条和 TensorBoard 开关不影响兼容性。因此恢复时可以新增
-`--tensorboard`，也可在 eval 中关闭它。schema 10 将 train 精确源文件集合绑定到
-checkpoint identity；旧通配符输入配置/checkpoint 不承诺自动迁移，应使用明确的
-schema 10 train 文件集合重新验证或生成 checkpoint。加载兼容旧格式后保留原
+`--tensorboard`，也可在 eval 中关闭它。schema 16 将 adapter、异构 fleet 和
+train 精确源文件集合绑定到 checkpoint identity；旧配置/checkpoint 不承诺自动迁移，
+应使用当前完整 schema 重新验证或生成 checkpoint。加载兼容旧格式后保留原
 `environment_id`，确保依赖 frame identity
 的隐私随机上下文可复现；重存后的环境 checkpoint 会记录 generated-identity
 provenance，避免把无关的显式环境 ID 当作迁移 lineage 接受。对本分支早期
@@ -654,6 +790,7 @@ manifest 只记录模式、provider 名和不可逆 material fingerprint，不�
 output/experiment-01/
 ├── checkpoints/flta-train/trainer-episode-*.pt
 ├── logs/flta-train.jsonl
+├── logs/stages.jsonl
 ├── manifests/flta-train-partition.jsonl
 ├── manifests/flta-train-validation-partition.jsonl
 ├── manifests/flta-train-test-partition.jsonl
@@ -672,7 +809,7 @@ python -m pytest tests -q --capture=no
 # 静态检查
 python -m ruff check \
   config.py utility.py run_experiment.py \
-  env baseline flta training tests benchmarks
+  env baseline flta training experiments tests benchmarks
 
 # tiny-v1：4 平台、12+12 任务/平台、5 EV、2 个训练 episode
 python benchmarks/benchmark_environment.py \

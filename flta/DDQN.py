@@ -1110,11 +1110,10 @@ def _batch_tensor(
     *,
     device: torch.device,
 ) -> torch.Tensor:
-    return torch.tensor(
-        tuple(values),
-        dtype=torch.float32,
-        device=device,
-    )
+    array = np.asarray(tuple(values), dtype=np.float32)
+    if array.ndim != 2:
+        raise ValueError("batched features must form a dense matrix")
+    return torch.from_numpy(array).to(device=device)
 
 
 def _validated_action_mask(

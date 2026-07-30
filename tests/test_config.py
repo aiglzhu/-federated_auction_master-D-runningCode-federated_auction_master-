@@ -23,6 +23,7 @@ from config import (
     GreedyConfig,
     ParcelConfig,
     PathConfig,
+    PlatformEVConfig,
     PrivacyConfig,
     ProgressConfig,
     RandomMode,
@@ -36,6 +37,7 @@ from config import (
     TrainingConfig,
     load_experiment_config,
     smoke_experiment_config,
+    synthetic_experiment_config,
 )
 
 
@@ -112,7 +114,7 @@ def test_auction_mechanism_config_is_closed_validated_and_round_trips() -> None:
         AuctionConfig().mechanism
         is config_module.AuctionMechanism.PAPER_BASELINE
     )
-    assert snapshot["schema_version"] == 13
+    assert snapshot["schema_version"] == 16
     assert (
         snapshot["auction"]["mechanism"]
         == "contribution_aware_v1"
@@ -161,6 +163,47 @@ def test_smoke_profile_is_bounded_and_keeps_four_platforms(
     assert config.paths.tensorboard_log_dir == (
         tmp_path / "smoke" / "tensorboard"
     ).resolve()
+
+
+def test_platform_fleet_overrides_are_strict_and_round_trip() -> None:
+    base = ExperimentConfig()
+    override = PlatformEVConfig(
+        platform_id="P2",
+        vehicles_per_platform=7,
+        speed_km_per_s=0.03,
+        vehicle_capacity=9,
+        service_radius_km=12.0,
+        dropoff_load_target=4,
+        initial_distribution="weighted_hotspot",
+        station_weights=(3.0,) + (1.0,) * 49,
+    )
+    config = replace(
+        base,
+        ev=replace(base.ev, platform_overrides=(override,)),
+    )
+
+    config.validate()
+    restored = ExperimentConfig.from_external_json(config.to_json())
+
+    assert restored == config
+    assert restored.ev.for_platform("P2") == override
+    assert (
+        restored.ev.for_platform("P1").vehicles_per_platform
+        == base.ev.vehicles_per_platform
+    )
+
+
+def test_synthetic_profile_requires_no_input_files(
+    tmp_path: Path,
+) -> None:
+    config = synthetic_experiment_config(
+        output_root=tmp_path / "synthetic"
+    )
+
+    assert config.dataset.adapter == "synthetic"
+    assert config.platform_ids == ("P1", "P2")
+    assert config.training.total_episodes == 2
+    config.validate()
 
 
 @pytest.mark.parametrize(
@@ -393,7 +436,7 @@ def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
 
     assert restored == config
     assert restored.greedy == config.greedy
-    assert snapshot["schema_version"] == 13
+    assert snapshot["schema_version"] == 16
     assert restored.flta_mode is FLTAMode.PRIVATE_DP_FL_MASKED
     assert isinstance(restored.paths.dataset_root, Path)
     assert isinstance(restored.paths.training_log_path, Path)
@@ -610,9 +653,6 @@ def test_external_json_rejects_unknown_flta_mode() -> None:
         ("regions", "generation_method", "grid"),
         ("regions", "bounds", [0.0, 0.0, 1.0, 1.0]),
         ("stations", "generation_method", "region_centroid"),
-        ("routing", "top_k_ev", 2),
-        ("routing", "landmark_count", 4),
-        ("routing", "enable_lower_bound_pruning", False),
     ),
 )
 def test_external_json_rejects_public_fields_not_implemented_by_runtime(
@@ -633,9 +673,6 @@ def test_external_json_rejects_public_fields_not_implemented_by_runtime(
         ("regions", "generation_method", "grid"),
         ("regions", "bounds", (0.0, 0.0, 1.0, 1.0)),
         ("stations", "generation_method", "region_centroid"),
-        ("routing", "top_k_ev", 2),
-        ("routing", "landmark_count", 4),
-        ("routing", "enable_lower_bound_pruning", False),
     ),
 )
 def test_programmatic_config_rejects_public_fields_not_implemented_by_runtime(

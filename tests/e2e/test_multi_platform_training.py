@@ -501,6 +501,30 @@ def test_greedy_eval_writes_config_partition_seed_and_model_manifest(
         )
 
 
+def test_final_test_requires_unlock_and_uses_test_split(
+    tiny_file_backed_config: ExperimentConfig,
+) -> None:
+    runtime = build_experiment_runtime(
+        config=tiny_file_backed_config,
+        method=ExperimentMethod.GREEDY,
+    )
+
+    with pytest.raises(PermissionError, match="final test"):
+        execute_experiment(runtime=runtime, mode=RunMode.TEST)
+
+    summary = execute_experiment(
+        runtime=runtime,
+        mode=RunMode.TEST,
+        allow_final_test=True,
+    )
+    payload = json.loads(
+        summary.experiment_manifest_path.read_text(encoding="utf-8")
+    )
+
+    assert payload["mode"] == "test"
+    assert payload["data_split"]["role"] == "test"
+
+
 def test_flta_train_uses_private_ddqn_per_platform_and_supports_eval(
     tiny_file_backed_config: ExperimentConfig,
 ) -> None:
@@ -715,11 +739,12 @@ def test_real_chengdu_smoke_closes_four_platform_ddqn_auction_fl_loop(
         for agent in runtime.ddqn_agents.values()
     )
     assert all(
-        client.active_model_version == 1
+        client.active_model_version == 0
+        and client.pending_model_version == 1
         for client in runtime.federated_clients.values()
     )
     assert all(
-        agent.active_federated_model_version == 1
+        agent.active_federated_model_version == 0
         for agent in runtime.ddqn_agents.values()
     )
     assert observations_are_platform_private(

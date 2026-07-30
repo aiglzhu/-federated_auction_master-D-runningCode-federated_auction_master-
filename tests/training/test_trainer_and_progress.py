@@ -61,7 +61,11 @@ from training.Trainer import (
     ReleaseDecisionEvidence,
     TrainerCheckpoint,
 )
-from training.utils.ProgressUtils import JsonlEventLogger, TerminalProgress
+from training.utils.ProgressUtils import (
+    JsonlEventLogger,
+    StageReporter,
+    TerminalProgress,
+)
 
 
 _MISSING = object()
@@ -252,7 +256,7 @@ class _AuthorizedEncoder:
     platform_id = "P1"
 
     def encode(self, **_: object) -> tuple[float, ...]:
-        return tuple(float(index) for index in range(8))
+        return tuple(float(index) for index in range(14))
 
 
 class _KnowledgeClient:
@@ -313,7 +317,7 @@ def test_context_build_returns_exact_authorized_feature_evidence() -> None:
     evidence = built.authorized_features_by_parcel_id["parcel-1"]
     assert isinstance(evidence, AuthorizedFederatedFeatures)
     assert evidence.frame == observation.frame
-    assert evidence.values == tuple(float(index) for index in range(8))
+    assert evidence.values == tuple(float(index) for index in range(14))
     assert (
         built.context.federated_knowledge
         .embedding_for("parcel-1")
@@ -1016,6 +1020,7 @@ def test_trainer_collects_all_actions_then_steps_once_and_enqueues_all() -> None
     assert all(
         transition.done
         and transition.next_action_mask == (False, False, False)
+        and transition.reward_amount == pytest.approx(-0.5)
         for agent in agents.values()
         for transition in agent.remembered
     )
@@ -1558,7 +1563,7 @@ def test_trainer_checkpoint_round_trip_restores_next_episode_sequence(
 
 @pytest.mark.parametrize(
     "invalid_schema_version",
-    (True, 2),
+    (True, 3),
     ids=("bool", "unknown"),
 )
 def test_trainer_checkpoint_revalidates_schema_before_state_mutation(
@@ -1584,7 +1589,7 @@ def test_trainer_checkpoint_revalidates_schema_before_state_mutation(
 
 @pytest.mark.parametrize(
     "invalid_schema_version",
-    (True, 2),
+    (True, 3),
     ids=("bool", "unknown"),
 )
 def test_trainer_checkpoint_file_revalidates_deserialized_schema(
@@ -2166,6 +2171,39 @@ def test_non_tty_disables_live_bar(
         progress.advance()
 
     assert progress.current == 2
+
+
+def test_stage_reporter_emits_ordered_terminal_and_jsonl_events(
+    tmp_path: Path,
+) -> None:
+    stream = _NonTTYBuffer()
+    log_path = tmp_path / "stages.jsonl"
+    times = iter((10.0, 10.25))
+
+    with JsonlEventLogger(log_path) as event_log:
+        reporter = StageReporter(
+            enabled=True,
+            stream=stream,
+            event_log=event_log,
+            clock=lambda: next(times),
+        )
+        with reporter.stage("graph_load", nodes=3):
+            pass
+
+    lines = stream.getvalue().splitlines()
+    records = tuple(
+        json.loads(line)
+        for line in log_path.read_text(
+            encoding="utf-8"
+        ).splitlines()
+    )
+    assert lines[0].startswith("[START] graph_load")
+    assert lines[1].startswith("[DONE] graph_load elapsed_s=0.250000")
+    assert tuple(record["status"] for record in records) == (
+        "start",
+        "done",
+    )
+    assert all(record["stage_id"] == "graph_load" for record in records)
 
 
 def test_exception_path_final_refreshes_and_closes_bar(

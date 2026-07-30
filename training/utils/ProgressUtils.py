@@ -7,6 +7,7 @@ exists only for an interactive TTY; structured details always go to JSONL.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 import json
 from math import fsum, isclose, isfinite
 from pathlib import Path
@@ -17,6 +18,107 @@ from typing import Any, TextIO
 from tqdm import tqdm
 
 from env.Domain import PlatformProfitBreakdown
+
+
+STAGE_IDS = frozenset(
+    {
+        "config_resolve",
+        "graph_load",
+        "region_build",
+        "station_build",
+        "dataset_parse",
+        "split_build",
+        "platform_partition",
+        "fleet_init",
+        "runtime_assemble",
+        "episode_train",
+        "episode_evaluate",
+        "federation_round",
+        "checkpoint_save",
+        "finalize",
+    }
+)
+
+
+class StageReporter:
+    """Single stage-level terminal and JSONL reporting boundary."""
+
+    __slots__ = ("_clock", "_enabled", "_event_log", "_stream")
+
+    def __init__(
+        self,
+        *,
+        enabled: bool,
+        stream: TextIO | None = None,
+        event_log: JsonlEventLogger | None = None,
+        clock: Callable[[], float] = monotonic,
+    ) -> None:
+        if not isinstance(enabled, bool):
+            raise TypeError("stage reporter enabled must be bool")
+        if not callable(clock):
+            raise TypeError("stage reporter clock must be callable")
+        self._enabled = enabled
+        self._stream = sys.stderr if stream is None else stream
+        self._event_log = event_log
+        self._clock = clock
+
+    @contextmanager
+    def stage(
+        self,
+        stage_id: str,
+        **details: Any,
+    ) -> Any:
+        if stage_id not in STAGE_IDS:
+            raise ValueError(f"unknown stage ID: {stage_id}")
+        if not self._enabled:
+            yield
+            return
+        started = float(self._clock())
+        self._emit("START", stage_id, 0.0, details)
+        try:
+            yield
+        except BaseException as error:
+            elapsed = float(self._clock()) - started
+            self._emit(
+                "FAIL",
+                stage_id,
+                elapsed,
+                {
+                    **details,
+                    "exception_type": type(error).__name__,
+                },
+            )
+            raise
+        elapsed = float(self._clock()) - started
+        self._emit("DONE", stage_id, elapsed, details)
+
+    def _emit(
+        self,
+        status: str,
+        stage_id: str,
+        elapsed_s: float,
+        details: Mapping[str, Any],
+    ) -> None:
+        if not isfinite(elapsed_s) or elapsed_s < 0:
+            raise ValueError("stage elapsed time must be finite")
+        rendered_details = " ".join(
+            f"{key}={value}"
+            for key, value in sorted(details.items())
+        )
+        suffix = f" {rendered_details}" if rendered_details else ""
+        self._stream.write(
+            f"[{status}] {stage_id} elapsed_s={elapsed_s:.6f}"
+            f"{suffix}\n"
+        )
+        self._stream.flush()
+        if self._event_log is not None:
+            self._event_log.emit(
+                "stage",
+                stage_id=stage_id,
+                status=status.lower(),
+                elapsed_s=elapsed_s,
+                **dict(details),
+            )
 
 
 class TerminalProgress:
@@ -326,6 +428,7 @@ class TensorBoardMetricLogger:
         ],
         action_reward_totals: Mapping[str, float],
         federated_model_version: int,
+        cooperation_metrics: Mapping[str, Any] | None = None,
     ) -> None:
         writer = self._log_profit_report(
             prefix="train",
@@ -333,6 +436,7 @@ class TensorBoardMetricLogger:
             platform_profit_totals=platform_profit_totals,
             platform_profit_breakdowns=platform_profit_breakdowns,
             action_reward_totals=action_reward_totals,
+            cooperation_metrics=cooperation_metrics,
         )
         if writer is None:
             return
@@ -357,6 +461,7 @@ class TensorBoardMetricLogger:
             PlatformProfitBreakdown,
         ],
         action_reward_totals: Mapping[str, float],
+        cooperation_metrics: Mapping[str, Any] | None = None,
     ) -> None:
         self._log_profit_report(
             prefix="eval",
@@ -364,6 +469,7 @@ class TensorBoardMetricLogger:
             platform_profit_totals=platform_profit_totals,
             platform_profit_breakdowns=platform_profit_breakdowns,
             action_reward_totals=action_reward_totals,
+            cooperation_metrics=cooperation_metrics,
         )
 
     def _log_profit_report(
@@ -377,6 +483,7 @@ class TensorBoardMetricLogger:
             PlatformProfitBreakdown,
         ],
         action_reward_totals: Mapping[str, float],
+        cooperation_metrics: Mapping[str, Any] | None,
     ) -> Any | None:
         writer = self._active_writer()
         if writer is None:
@@ -444,6 +551,28 @@ class TensorBoardMetricLogger:
                 reward,
                 step,
             )
+        if cooperation_metrics is not None:
+            for metric_name in (
+                "shared_out_committed_counts_by_platform_id",
+                "served_for_others_awarded_counts_by_platform_id",
+                "served_for_others_completed_counts_by_platform_id",
+                "service_opportunity_counts_by_platform_id",
+                "service_reliability_by_platform_id",
+                "normalized_contributions_by_platform_id",
+                "bounded_contributions_by_platform_id",
+            ):
+                values = cooperation_metrics.get(metric_name, {})
+                if not isinstance(values, Mapping):
+                    raise TypeError(
+                        "cooperation metric must map platform IDs"
+                    )
+                for platform_id, value in sorted(values.items()):
+                    writer.add_scalar(
+                        f"{prefix}/cooperation/{metric_name}/"
+                        f"{platform_id}",
+                        float(value),
+                        step,
+                    )
         return writer
 
     def __exit__(

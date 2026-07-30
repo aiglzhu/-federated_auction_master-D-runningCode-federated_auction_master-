@@ -411,6 +411,16 @@ def test_local_matcher_uses_injected_planning_and_stable_tie_breaks(
         "urgent",
         "later",
     )
+    later_shadow = planning.calls[1][1]
+    updated_vehicle = next(
+        vehicle
+        for vehicle in later_shadow.vehicles
+        if vehicle.vehicle_id == "P1-EV1"
+    )
+    assert updated_vehicle.route_version == 1
+    assert updated_vehicle.route_stops == (
+        proposals[0].insertion.proposed_route_stops
+    )
     assert not hasattr(matcher, "environment")
 
 

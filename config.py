@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-CONFIG_SCHEMA_VERSION = 13
+CONFIG_SCHEMA_VERSION = 16
 CHECKPOINT_CONFIG_SCHEMA_VERSION = 1
 CONFIG_RESOLUTION_SCHEMA_VERSION = 1
 
@@ -59,6 +59,7 @@ class SeedDomain(str, Enum):
     FEDERATED_INIT = "federated-init"
     TRAIN_SHUFFLE = "train-shuffle"
     EVALUATION = "evaluation"
+    FINAL_TEST = "final-test"
 
 
 class FLTAMode(str, Enum):
@@ -146,6 +147,9 @@ class PathConfig:
             raise FileNotFoundError(
                 f"station_centers_path is not a file: {self.station_centers_path}"
             )
+        self.validate_outputs()
+
+    def validate_outputs(self) -> None:
         for path in (
             self.output_root,
             self.checkpoint_dir,
@@ -229,7 +233,11 @@ class DatasetConfig:
     """Mutually exclusive platform partition and sparse-demand settings."""
 
     name: str = "chengdu"
-    schema_name: Literal["didi_chengdu_order_v1"] = "didi_chengdu_order_v1"
+    adapter: Literal["chengdu", "synthetic"] = "chengdu"
+    schema_name: Literal[
+        "didi_chengdu_order_v1",
+        "synthetic_order_v1",
+    ] = "didi_chengdu_order_v1"
     train_source_files: tuple[str, ...] = tuple(
         f"order_201611{day:02d}" for day in range(1, 11)
     )
@@ -290,9 +298,17 @@ class DatasetConfig:
                     "dataset split source files must be mutually exclusive"
                 )
             seen_source_files.update(source_files)
-        if self.schema_name != "didi_chengdu_order_v1":
-            raise ValueError("unsupported dataset schema")
         if (
+            self.adapter,
+            self.schema_name,
+        ) not in {
+            ("chengdu", "didi_chengdu_order_v1"),
+            ("synthetic", "synthetic_order_v1"),
+        }:
+            raise ValueError(
+                "dataset adapter and schema are incompatible"
+            )
+        if self.adapter == "chengdu" and (
             self.source_crs,
             self.graph_crs,
             self.coordinate_transform,
@@ -381,24 +397,139 @@ class ParcelConfig:
         )
 
 
+def _validate_fleet_values(
+    *,
+    prefix: str,
+    vehicles_per_platform: int,
+    speed_km_per_s: float,
+    vehicle_capacity: int,
+    service_radius_km: float,
+    dropoff_load_target: int,
+    initial_distribution: str,
+    station_weights: tuple[float, ...],
+) -> None:
+    _require_positive(
+        f"{prefix}.vehicles_per_platform",
+        vehicles_per_platform,
+    )
+    _require_positive(f"{prefix}.speed_km_per_s", speed_km_per_s)
+    _require_positive(f"{prefix}.vehicle_capacity", vehicle_capacity)
+    _require_positive(
+        f"{prefix}.service_radius_km",
+        service_radius_km,
+    )
+    _require_nonnegative(
+        f"{prefix}.dropoff_load_target",
+        dropoff_load_target,
+    )
+    if dropoff_load_target > vehicle_capacity:
+        raise ValueError("dropoff load target exceeds vehicle capacity")
+    if initial_distribution not in {
+        "uniform_station",
+        "weighted_hotspot",
+    }:
+        raise ValueError("unsupported EV initial distribution")
+    if initial_distribution == "uniform_station":
+        if station_weights:
+            raise ValueError(
+                "uniform EV distribution cannot define station weights"
+            )
+    elif (
+        not station_weights
+        or any(
+            not isfinite(float(weight)) or weight < 0
+            for weight in station_weights
+        )
+        or sum(station_weights) <= 0
+    ):
+        raise ValueError(
+            "weighted EV distribution requires non-negative weights"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PlatformEVConfig:
+    """Complete fleet override for one platform."""
+
+    platform_id: str
+    vehicles_per_platform: int
+    speed_km_per_s: float
+    vehicle_capacity: int
+    service_radius_km: float
+    dropoff_load_target: int
+    initial_distribution: Literal[
+        "uniform_station",
+        "weighted_hotspot",
+    ] = "uniform_station"
+    station_weights: tuple[float, ...] = ()
+
+    def validate(self) -> None:
+        if not self.platform_id:
+            raise ValueError("platform EV override requires an ID")
+        _validate_fleet_values(
+            prefix=f"ev.platform_overrides.{self.platform_id}",
+            vehicles_per_platform=self.vehicles_per_platform,
+            speed_km_per_s=self.speed_km_per_s,
+            vehicle_capacity=self.vehicle_capacity,
+            service_radius_km=self.service_radius_km,
+            dropoff_load_target=self.dropoff_load_target,
+            initial_distribution=self.initial_distribution,
+            station_weights=self.station_weights,
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class EVConfig:
-    """Per-platform EV fleet and capacity parameters."""
+    """Default EV fleet with optional complete platform overrides."""
 
     vehicles_per_platform: int = 100
     speed_km_per_s: float = 0.02
     vehicle_capacity: int = 20
     service_radius_km: float = 30.0
     dropoff_load_target: int = 15
+    initial_distribution: Literal[
+        "uniform_station",
+        "weighted_hotspot",
+    ] = "uniform_station"
+    station_weights: tuple[float, ...] = ()
+    platform_overrides: tuple[PlatformEVConfig, ...] = ()
 
     def validate(self) -> None:
-        _require_positive("ev.vehicles_per_platform", self.vehicles_per_platform)
-        _require_positive("ev.speed_km_per_s", self.speed_km_per_s)
-        _require_positive("ev.vehicle_capacity", self.vehicle_capacity)
-        _require_positive("ev.service_radius_km", self.service_radius_km)
-        _require_nonnegative("ev.dropoff_load_target", self.dropoff_load_target)
-        if self.dropoff_load_target > self.vehicle_capacity:
-            raise ValueError("dropoff load target exceeds vehicle capacity")
+        _validate_fleet_values(
+            prefix="ev",
+            vehicles_per_platform=self.vehicles_per_platform,
+            speed_km_per_s=self.speed_km_per_s,
+            vehicle_capacity=self.vehicle_capacity,
+            service_radius_km=self.service_radius_km,
+            dropoff_load_target=self.dropoff_load_target,
+            initial_distribution=self.initial_distribution,
+            station_weights=self.station_weights,
+        )
+        platform_ids: set[str] = set()
+        for override in self.platform_overrides:
+            if not isinstance(override, PlatformEVConfig):
+                raise ValueError(
+                    "ev.platform_overrides must contain PlatformEVConfig"
+                )
+            override.validate()
+            if override.platform_id in platform_ids:
+                raise ValueError("duplicate platform EV override")
+            platform_ids.add(override.platform_id)
+
+    def for_platform(self, platform_id: str) -> PlatformEVConfig:
+        for override in self.platform_overrides:
+            if override.platform_id == platform_id:
+                return override
+        return PlatformEVConfig(
+            platform_id=platform_id,
+            vehicles_per_platform=self.vehicles_per_platform,
+            speed_km_per_s=self.speed_km_per_s,
+            vehicle_capacity=self.vehicle_capacity,
+            service_radius_km=self.service_radius_km,
+            dropoff_load_target=self.dropoff_load_target,
+            initial_distribution=self.initial_distribution,
+            station_weights=self.station_weights,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -406,29 +537,13 @@ class RoutingConfig:
     """Exact insertion search and safe shortlist bounds."""
 
     candidate_ev_limit: int = 10
-    top_k_ev: int = 3
     insertion_candidate_limit: int = 64
-    landmark_count: int = 8
-    enable_lower_bound_pruning: bool = True
 
     def validate(self) -> None:
         _require_positive("routing.candidate_ev_limit", self.candidate_ev_limit)
         _require_positive(
             "routing.insertion_candidate_limit", self.insertion_candidate_limit
         )
-        if type(self.top_k_ev) is not int or self.top_k_ev != 3:
-            raise ValueError(
-                "routing.top_k_ev is not configurable until implemented"
-            )
-        if type(self.landmark_count) is not int or self.landmark_count != 8:
-            raise ValueError(
-                "routing.landmark_count is not configurable until implemented"
-            )
-        if self.enable_lower_bound_pruning is not True:
-            raise ValueError(
-                "routing.enable_lower_bound_pruning is not configurable "
-                "until implemented"
-            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -504,9 +619,9 @@ class AuctionConfig:
     revenue_sharing_ratio: float = 0.7
     potential_quality_weight: float = 0.5
     historical_quality_weight: float = 0.5
-    contribution_aware_quality_weight: float = 0.4
-    contribution_aware_reliability_weight: float = 0.3
-    contribution_aware_contribution_weight: float = 0.3
+    contribution_aware_quality_weight: float = 0.1
+    contribution_aware_reliability_weight: float = 0.1
+    contribution_aware_contribution_weight: float = 0.1
     min_service_reliability: float = 0.5
     serving_quality_window_size: int = 100
     serving_quality_cold_start: float = 0.5
@@ -809,11 +924,23 @@ class ProgressConfig:
 class ConfigSource:
     """Public provenance for the configuration selected by the caller."""
 
-    kind: Literal["default", "smoke", "json", "programmatic"]
+    kind: Literal[
+        "default",
+        "smoke",
+        "synthetic",
+        "json",
+        "programmatic",
+    ]
     content_sha256: str | None = None
 
     def validate(self) -> None:
-        if self.kind not in {"default", "smoke", "json", "programmatic"}:
+        if self.kind not in {
+            "default",
+            "smoke",
+            "synthetic",
+            "json",
+            "programmatic",
+        }:
             raise ValueError(f"unknown configuration source kind: {self.kind}")
         if self.kind == "json":
             if not _is_sha256(self.content_sha256):
@@ -911,7 +1038,6 @@ class ExperimentConfig:
         if not isinstance(self.flta_mode, FLTAMode):
             raise ValueError("flta_mode must be a FLTAMode")
         for section in (
-            self.paths,
             self.graph,
             self.regions,
             self.stations,
@@ -930,6 +1056,10 @@ class ExperimentConfig:
             self.progress,
         ):
             section.validate()
+        if self.dataset.adapter == "chengdu":
+            self.paths.validate()
+        else:
+            self.paths.validate_outputs()
         wait_penalty_upper_bound = (
             (1.0 - self.ddqn.gamma)
             * self.reward.terminal_unserved_penalty_amount
@@ -957,8 +1087,15 @@ class ExperimentConfig:
             raise ValueError(
                 "privacy landmark count must equal the global Region count"
             )
-        if self.routing.candidate_ev_limit > self.ev.vehicles_per_platform:
-            raise ValueError("routing candidate EV limit exceeds fleet size")
+        unknown_fleet_platforms = {
+            override.platform_id
+            for override in self.ev.platform_overrides
+        } - set(self.platform_ids)
+        if unknown_fleet_platforms:
+            raise ValueError(
+                "EV override references unknown platforms: "
+                f"{sorted(unknown_fleet_platforms)}"
+            )
         requested_records = self.simulation.platform_num * (
             self.dataset.pickup_count_per_platform
             + self.dataset.dropoff_count_per_platform
@@ -1226,7 +1363,9 @@ class ExperimentConfig:
             parcel=ParcelConfig(
                 **_require_mapping(payload.pop("parcel"), "parcel")
             ),
-            ev=EVConfig(**_require_mapping(payload.pop("ev"), "ev")),
+            ev=_ev_config_from_snapshot(
+                _require_mapping(payload.pop("ev"), "ev")
+            ),
             routing=RoutingConfig(
                 **_require_mapping(payload.pop("routing"), "routing")
             ),
@@ -1385,7 +1524,6 @@ def smoke_experiment_config(
         routing=replace(
             base.routing,
             candidate_ev_limit=5,
-            top_k_ev=3,
             insertion_candidate_limit=32,
         ),
         simulation=replace(
@@ -1422,6 +1560,103 @@ def smoke_experiment_config(
     return config
 
 
+def synthetic_experiment_config(
+    *,
+    output_root: Path | None = None,
+) -> ExperimentConfig:
+    """Return a bounded no-input profile for training/CI examples."""
+
+    base = ExperimentConfig()
+    resolved_output_root = (
+        base.paths.output_root / "synthetic"
+        if output_root is None
+        else Path(output_root).resolve()
+    )
+    config = replace(
+        base,
+        paths=replace(
+            base.paths,
+            output_root=resolved_output_root,
+            checkpoint_dir=resolved_output_root / "checkpoints",
+            manifest_dir=resolved_output_root / "manifests",
+            training_log_path=(
+                resolved_output_root / "logs" / "training.jsonl"
+            ),
+            tensorboard_log_dir=(
+                resolved_output_root / "tensorboard"
+            ),
+        ),
+        regions=replace(base.regions, region_count=2),
+        stations=replace(base.stations, station_count=2),
+        dataset=replace(
+            base.dataset,
+            name="synthetic",
+            adapter="synthetic",
+            schema_name="synthetic_order_v1",
+            train_source_files=("synthetic-train",),
+            validation_source_files=("synthetic-validation",),
+            test_source_files=("synthetic-test",),
+            max_source_records=100,
+            pickup_count_per_platform=2,
+            dropoff_count_per_platform=2,
+            active_regions_per_platform=1,
+            pickup_window_start_s=0,
+            pickup_window_duration_s=60,
+            dropoff_window_start_s=0,
+            dropoff_window_duration_s=60,
+        ),
+        parcel=replace(
+            base.parcel,
+            pickup_deadline_min_s=60,
+            pickup_deadline_max_s=60,
+        ),
+        ev=replace(
+            base.ev,
+            vehicles_per_platform=2,
+            vehicle_capacity=3,
+            dropoff_load_target=1,
+        ),
+        routing=replace(
+            base.routing,
+            candidate_ev_limit=2,
+            insertion_candidate_limit=16,
+        ),
+        simulation=replace(
+            base.simulation,
+            platform_num=2,
+            start_time_s=0,
+            end_time_s=180,
+            step_size_s=30,
+        ),
+        privacy=replace(
+            base.privacy,
+            location_landmark_count=2,
+        ),
+        ddqn=replace(
+            base.ddqn,
+            batch_size=4,
+            replay_capacity=128,
+            warmup_transitions=4,
+            target_sync_interval_steps=5,
+        ),
+        federated=replace(
+            base.federated,
+            participant_platform_ids=("P1", "P2"),
+            round_interval_episodes=2,
+            secure_min_contributors=2,
+        ),
+        training=replace(
+            base.training,
+            total_episodes=2,
+            max_steps_per_episode=6,
+            checkpoint_interval_episodes=2,
+            evaluation_interval_episodes=2,
+        ),
+    )
+    config.validate()
+    return config
+
+
 def _nearest_existing_ancestor(path: Path) -> Path:
     candidate = path
     while not candidate.exists() and candidate != candidate.parent:
@@ -1433,6 +1668,26 @@ def _require_mapping(value: Any, name: str) -> Mapping[str, Any]:
     if not isinstance(value, Mapping):
         raise TypeError(f"{name} must be a mapping")
     return value
+
+
+def _ev_config_from_snapshot(
+    value: Mapping[str, Any],
+) -> EVConfig:
+    payload = dict(value)
+    payload["station_weights"] = tuple(
+        payload.get("station_weights", ())
+    )
+    overrides = []
+    for item in payload.get("platform_overrides", ()):
+        override = dict(
+            _require_mapping(item, "ev.platform_overrides item")
+        )
+        override["station_weights"] = tuple(
+            override.get("station_weights", ())
+        )
+        overrides.append(PlatformEVConfig(**override))
+    payload["platform_overrides"] = tuple(overrides)
+    return EVConfig(**payload)
 
 
 def _strict_json_loads(serialized: str) -> dict[str, Any]:
@@ -1503,6 +1758,40 @@ def _validate_external_snapshot(
         if value is None:
             return
         _validate_json_integer(value, path)
+        return
+    if path == "ev.platform_overrides":
+        if type(value) is not list:
+            raise ValueError(
+                "ev.platform_overrides must have array type"
+            )
+        override_schema = _json_safe(
+            asdict(
+                PlatformEVConfig(
+                    platform_id="P1",
+                    vehicles_per_platform=1,
+                    speed_km_per_s=1.0,
+                    vehicle_capacity=1,
+                    service_radius_km=1.0,
+                    dropoff_load_target=0,
+                )
+            )
+        )
+        for index, item in enumerate(value):
+            _validate_external_snapshot(
+                item,
+                override_schema,
+                path=f"ev.platform_overrides.{index}",
+            )
+        return
+    if path == "ev.station_weights" or path.endswith(
+        ".station_weights"
+    ):
+        if type(value) is not list:
+            raise ValueError(
+                f"{field_path} must have array type"
+            )
+        for item in value:
+            _validate_json_number(item, field_path)
         return
     if isinstance(expected, Enum):
         if type(value) is not str:

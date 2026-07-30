@@ -6,6 +6,7 @@ import argparse
 from dataclasses import replace
 import json
 from pathlib import Path
+import sys
 from typing import Sequence
 
 from config import (
@@ -15,12 +16,17 @@ from config import (
     ResolvedExperimentConfig,
     load_experiment_config,
     smoke_experiment_config,
+    synthetic_experiment_config,
 )
 from training.Experiment import (
     ExperimentMethod,
     RunMode,
     build_experiment_runtime,
     execute_experiment,
+)
+from training.utils.ProgressUtils import (
+    JsonlEventLogger,
+    StageReporter,
 )
 
 
@@ -58,6 +64,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Use config.py's bounded four-platform real-data profile.",
     )
+    config_source.add_argument(
+        "--synthetic",
+        action="store_true",
+        help="Use the bounded no-input two-platform synthetic profile.",
+    )
     parser.add_argument(
         "--output-root",
         type=Path,
@@ -69,6 +80,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Resume FLTA numeric state from a trainer checkpoint.",
+    )
+    parser.add_argument(
+        "--allow-final-test",
+        action="store_true",
+        help=(
+            "Explicitly unlock the held-out test split after the "
+            "configuration and checkpoint are frozen."
+        ),
     )
     parser.add_argument(
         "--tensorboard",
@@ -94,6 +113,9 @@ def resolve_cli_config(
     elif args.smoke:
         config = smoke_experiment_config()
         source = ConfigSource(kind="smoke")
+    elif getattr(args, "synthetic", False):
+        config = synthetic_experiment_config()
+        source = ConfigSource(kind="synthetic")
     else:
         config = ExperimentConfig()
         source = ConfigSource(kind="default")
@@ -183,11 +205,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     config_resolution = resolve_cli_config(args)
     config = config_resolution.config
+    if (
+        args.mode == RunMode.TEST.value
+        and not args.allow_final_test
+    ):
+        raise PermissionError(
+            "--mode test requires --allow-final-test"
+        )
+    if (
+        args.allow_final_test
+        and args.mode != RunMode.TEST.value
+    ):
+        raise ValueError(
+            "--allow-final-test is only valid with --mode test"
+        )
+    if args.mode == RunMode.TEST.value:
+        final_manifest = config.paths.manifest_dir / (
+            f"{args.method}-test-experiment.json"
+        )
+        if final_manifest.exists():
+            raise FileExistsError(
+                "final test already exists for this method/output root; "
+                "use a new frozen output root for another study"
+            )
     checkpoint_path = args.checkpoint
     if (
         checkpoint_path is None
-        and args.smoke
-        and args.mode == RunMode.EVAL.value
+        and (args.smoke or args.synthetic)
+        and args.mode in {
+            RunMode.EVAL.value,
+            RunMode.TEST.value,
+        }
         and args.method == ExperimentMethod.FLTA.value
     ):
         checkpoint_path = (
@@ -197,19 +245,42 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if not checkpoint_path.is_file():
             raise FileNotFoundError(
-                "smoke evaluation requires the preceding FLTA smoke "
+                "profile evaluation requires the preceding FLTA "
                 f"training checkpoint: {checkpoint_path}"
             )
-    runtime = build_experiment_runtime(
-        config=config,
-        method=ExperimentMethod(args.method),
-        checkpoint_path=checkpoint_path,
-        config_resolution=config_resolution,
+    stage_log_path = (
+        config.paths.training_log_path.parent / "stages.jsonl"
     )
-    summary = execute_experiment(
-        runtime=runtime,
-        mode=RunMode(args.mode),
-    )
+    with JsonlEventLogger(stage_log_path) as stage_log:
+        reporter = StageReporter(
+            enabled=config.progress.enabled,
+            stream=sys.stderr,
+            event_log=stage_log,
+        )
+        with reporter.stage(
+            "config_resolve",
+            source=config_resolution.source.kind,
+        ):
+            pass
+        with reporter.stage(
+            "runtime_assemble",
+            method=args.method,
+        ):
+            runtime = build_experiment_runtime(
+                config=config,
+                method=ExperimentMethod(args.method),
+                checkpoint_path=checkpoint_path,
+                config_resolution=config_resolution,
+                stage_reporter=reporter,
+            )
+        summary = execute_experiment(
+            runtime=runtime,
+            mode=RunMode(args.mode),
+            stage_reporter=reporter,
+            allow_final_test=args.allow_final_test,
+        )
+        with reporter.stage("finalize"):
+            pass
     # The entry owns the sole final console summary; components stay silent.
     print(
         json.dumps(

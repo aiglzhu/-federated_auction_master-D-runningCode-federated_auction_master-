@@ -3,9 +3,9 @@
 > **For Codex:** REQUIRED SUB-SKILL: Use `superpowers:executing-plans` to
 > implement this plan task-by-task.
 >
-> 更新日期：2026-07-29  
+> 更新日期：2026-07-30
 > 审查基线：`6e4e30f855256235013046e3b41eb65ddaadf056`  
-> 当前状态：**IN_PROGRESS——Phase 0–6 的核心 RL/FL 闭环已完成；Phase 7–9 的 adapter、剩余性能优化和论文实验待执行。**
+> 当前状态：**CODE_COMPLETE——Phase 0–9 的实现、最小验证、训练入口和实验 runner 已完成；CP-903/904 仍 BLOCKED 于真实多 seed held-out 运行，不能用 synthetic/smoke 代替论文结论。**
 > 直接依据：[0729 代码审查](0729_review.md)  
 > 历史架构依据：[0726 更新计划](0726_update.md)
 
@@ -143,20 +143,20 @@ DEC-007 决定；如果选择的只是训练加速用 potential shaping，它不
 
 | ID | 决策 | 推荐默认 | 状态 | 必须提供的证据 |
 |---|---|---|---|---|
-| DEC-001 | 完整收益是否包含 shaping | 不包含 | `PLANNED` | 账本恒等式测试 |
-| DEC-002 | “累计分享任务”的主口径 | `served_for_others_completed_count`；推荐 completed 对应 cross pickup `COLLECTED`，另报 `shared_out_committed_count` | `OPEN` | 业务定义、幂等事件测试 |
-| DEC-003 | 贡献如何归一化 | 按有效服务机会归一化并做 `log1p`/cap；可靠性单列 | `OPEN` | fleet/opportunity 公平性测试 |
-| DEC-004 | 新 winner 规则 | 版本化 quality-adjusted cost/score，不覆盖论文 baseline | `OPEN` | 单调性、IR、预算、payment 测试 |
-| DEC-005 | Candidate 决策形式 | 每平台独立二动作 `BID/SKIP` head/replay；报价仍由机制计算 | `OPEN` | tiny episode 信用归因测试 |
-| DEC-006 | Candidate 决策可见信息 | sanitized descriptor + 本平台私有资源摘要 + 合法 FL knowledge | `OPEN` | privacy schema/negative tests |
-| DEC-007 | WAIT 修复 | 先比较经济 holding cost、time-aware discount、potential shaping | `OPEN` | tiny MDP 枚举和 validation pilot |
-| DEC-008 | FL task-level 空间信息 | 先不加入可逆 location；任何 coarse token 先更新 threat model | `OPEN` | 攻击面和消融 |
-| DEC-009 | 多 parcel 动作 | deadline/价值稳定排序 + 私有 shadow resource state | `OPEN` | 顺序/冲突/吞吐消融 |
+| DEC-001 | 完整收益是否包含 shaping | 不包含 | `DONE` | 账本恒等式测试 |
+| DEC-002 | “累计分享任务”的主口径 | `served_for_others_completed_count`；completed 对应 cross pickup `COLLECTED`，另报 `shared_out_committed_count` | `DONE` | 幂等 lifecycle ledger |
+| DEC-003 | 贡献如何归一化 | opportunity normalization + `log1p`/cap；可靠性单列 | `DONE` | 边界与单调测试 |
+| DEC-004 | 新 winner 规则 | 版本化 quality-adjusted effective cost，不覆盖论文 baseline | `DONE` | 单调性、IR、预算、payment 与 paired-DP 分析 |
+| DEC-005 | Candidate 决策形式 | 每平台独立二动作 `BID/SKIP` head/replay；报价仍由机制计算 | `DONE` | terminal serving credit tests |
+| DEC-006 | Candidate 决策可见信息 | sanitized descriptor + 本平台私有资源摘要 + 合法 FL knowledge | `DONE` | privacy schema/negative tests |
+| DEC-007 | WAIT 修复 | 折扣安全 delay shaping，与经营收益分离 | `DONE` | tiny MDP 枚举 |
+| DEC-008 | FL task-level 空间信息 | 只加入不可逆的本地摘要和 availability mask，不加入 exact/coarse location token | `DONE` | feature schema v2 与 privacy tests |
+| DEC-009 | 多 parcel 动作 | deadline/价值稳定排序 + 私有 shadow resource state | `DONE` | shadow route/version tests |
 | DEC-010 | split 单位 | 日期/源文件优先，canonical ID 二次防重 | `DONE` | CP-202：三集合互斥、独立 fleet 与 fingerprint |
 | DEC-011 | 随机模式 | `secure_runtime` 默认；`research_reproducible` 显式启用 | `DONE` | CP-204：secret 不入 artifact；research DP/pairwise 流可复现 |
 | DEC-012 | 配置文件格式 | 先只支持 strict JSON，避免引入额外依赖 | `DONE` | CP-201：unknown/ignored field fail-fast，resolved config 可审计 |
-| DEC-013 | Adapter 抽象边界 | 只有成都和 tiny synthetic 两个实现后才固定窄 Protocol | `PLANNED` | 同一 contract suite |
-| DEC-014 | GPU 目标 | 以端到端吞吐为准，不以“运行在 CUDA”作为成功 | `PLANNED` | 同机 CPU/CUDA benchmark |
+| DEC-013 | Adapter 抽象边界 | 成都和 tiny synthetic 共用显式窄 Protocol/factory | `DONE` | synthetic contract + 成都 smoke |
+| DEC-014 | GPU 目标 | 以端到端吞吐为准，不以“运行在 CUDA”作为成功 | `REJECTED` | 当前环境无 CUDA；保留显式 device 配置，不启用无证据优化 |
 
 `OPEN` 决策未满足证据时，不得以默认机制提交；可以保留为显式 experimental flag。
 
@@ -450,7 +450,7 @@ PyTorch 官方说明同一 seed 也不能保证跨 release、跨平台或 CPU/GP
 |---|---|---|---|
 | CP-201 | `feat: load and persist resolved experiment config` | strict JSON、override、fail-fast | `DONE`（`2b942082162696e522e4608d30ab26671e19a6ad`） |
 | CP-202 | `feat: add held-out experiment split manifests` | split、独立 prepared env/fleet | `DONE`（`782ca8b80b8c464b71f060bf30234117ab59804b`） |
-| CP-203 | `feat: isolate validation and final test execution` | detached validation stack 与真实 split 审计；final-test one-shot 留在 CP-901 | `DONE`（`02bf27d9132611be4ad5a1723c6bb1c5223f3678`） |
+| CP-203 | `feat: isolate validation and final test execution` | detached validation stack 与真实 split 审计；one-shot final-test 由 CP-901 完成 | `DONE`（`02bf27d…`、`247c777`） |
 | CP-204 | `feat: add explicit research reproducibility mode` | secure/research RNG contract | `DONE`（`02bf27d9132611be4ad5a1723c6bb1c5223f3678`） |
 
 ### 6.5 退出条件
@@ -511,7 +511,7 @@ PyTorch 官方说明同一 seed 也不能保证跨 release、跨平台或 CPU/GP
 | Commit ID | 建议消息 | 内容 | 状态 |
 |---|---|---|---|
 | CP-301 | `feat: persist cumulative cooperation contributions` | ledger、生命周期、幂等性 | `DONE`（`b4815f513be561370d0c389e1e53a5e8a5cac8bb`） |
-| CP-302 | `feat: report contribution and reliability metrics` | checkpoint 已完成；训练 artifact 指标接线待收口 | `IN_PROGRESS` |
+| CP-302 | `feat: report contribution and reliability metrics` | JSONL/TensorBoard/summary cooperation metrics | `DONE`（`a08837d`） |
 
 ### 7.6 退出条件
 
@@ -586,7 +586,7 @@ private cost ↑  => winner priority 不上升
 |---|---|---|---|
 | CP-401 | `feat: add versioned contribution-aware auction ranking` | 新 score/effective cost，不动 baseline | `DONE`（`b4815f513be561370d0c389e1e53a5e8a5cac8bb`） |
 | CP-402 | `feat: validate contribution-aware payment boundaries` | payment、IR、budget、tie-break | `DONE`（`b4815f513be561370d0c389e1e53a5e8a5cac8bb`） |
-| CP-403 | `test: verify dp contribution win-rate monotonicity` | paired noise + Monte Carlo 工具 | `PLANNED` |
+| CP-403 | `test: verify dp contribution win-rate monotonicity` | paired noise + Wilson CI Monte Carlo 工具 | `DONE`（`a08837d`）；10k draws 单调 |
 
 ### 8.6 退出条件
 
@@ -745,7 +745,7 @@ Potential-based shaping 在满足特定势函数形式时可以保持最优策�
 |---|---|---|---|
 | CP-601 | `test: expose discounted terminal wait incentive` | tiny MDP 与尺度 contract | `DONE`（`c1a4149`） |
 | CP-602 | `fix: remove discounted wait incentive` | 固定 WAIT shaping 并保持 profit 分账 | `DONE`（`c1a4149`） |
-| CP-603 | `fix: normalize ddqn action rewards consistently` | replay/logging/doc 一致 | `IN_PROGRESS` |
+| CP-603 | `fix: normalize ddqn action rewards consistently` | replay/logging/doc 一致 | `DONE`（`a08837d`） |
 
 ### 10.5 退出条件
 
@@ -798,7 +798,7 @@ FedAvg 的核心是各 client 在本地数据上计算更新、server 聚合更�
 |---|---|---|---|
 | CP-611 | `feat: version task-level federated feature schema` | schema/threat model/checkpoint | `DONE`（`09de8cd`） |
 | CP-612 | `feat: add privacy-safe task-level federation features` | 本地摘要、role labels 与 availability masks | `DONE`（`09de8cd`） |
-| CP-613 | `test: add federated knowledge ablation contracts` | schema/privacy contract 已完成，完整 ablation 待 Phase 9 | `IN_PROGRESS` |
+| CP-613 | `test: add federated knowledge ablation contracts` | schema/privacy contract 与矩阵能力审计完成；真实多 seed 结果留 CP-903 | `DONE`（`247c777`） |
 
 ### 11.5 退出条件
 
@@ -839,8 +839,8 @@ FedAvg 的核心是各 client 在本地数据上计算更新、server 聚合更�
 
 | Commit ID | 建议消息 | 内容 | 状态 |
 |---|---|---|---|
-| CP-621 | `feat: add private shadow-resource action selection` | 顺序 selector 与不变量 | `PLANNED` |
-| CP-622 | `test: compare parcel conflict selectors` | conflict/收益/吞吐消融 | `PLANNED` |
+| CP-621 | `feat: add private shadow-resource action selection` | 顺序 selector 与不变量 | `DONE`（`a08837d`） |
+| CP-622 | `test: compare parcel conflict selectors` | 不再把 unsafe independent selector 暴露为生产开关；真实收益比较留正式矩阵 | `REJECTED` |
 
 ### 12.5 退出条件
 
@@ -932,11 +932,11 @@ finalize
 
 | Commit ID | 建议消息 | 内容 | 状态 |
 |---|---|---|---|
-| CP-701 | `feat: add synthetic environment assembly` | 第二实现与 contract tests | `PLANNED` |
-| CP-702 | `refactor: extract narrow environment preparation adapters` | 成都与 synthetic factory | `PLANNED` |
-| CP-703 | `feat: configure heterogeneous platform fleets` | fleet init 与 manifest | `PLANNED` |
-| CP-704 | `feat: report simulation lifecycle stages` | TTY/non-TTY/JSONL | `PLANNED` |
-| CP-705 | `fix: reject ineffective public configuration fields` | 实现或移除无效参数 | `PLANNED` |
+| CP-701 | `feat: add synthetic environment assembly` | 第二实现与 contract tests | `DONE`（`247c777`） |
+| CP-702 | `refactor: extract narrow environment preparation adapters` | 成都与 synthetic factory | `DONE`（`247c777`） |
+| CP-703 | `feat: configure heterogeneous platform fleets` | uniform/weighted fleet init、平台覆盖与 manifest | `DONE`（`247c777`）；无来源契约的 snapshot mode `REJECTED` |
+| CP-704 | `feat: report simulation lifecycle stages` | stderr/JSONL、FL/checkpoint stage | `DONE`（`247c777`） |
+| CP-705 | `fix: reject ineffective public configuration fields` | 删除未生效 routing 字段、未知配置 fail-fast | `DONE`（`247c777`） |
 
 ### 13.7 退出条件
 
@@ -1055,10 +1055,10 @@ Commit：`CP-804 perf: batch replay collation and ddqn updates`
 | Commit ID | 建议消息 | 状态 |
 |---|---|---|
 | CP-801 | `perf: reuse trusted route projection evidence` | `DONE`（`44a267a`） |
-| CP-802 | `perf: prune cross candidates with safe lower bounds` | `PLANNED` |
+| CP-802 | `perf: prune cross candidates with safe lower bounds` | `REJECTED`；缺少不误删可行解的证明，未生效公开参数已由 CP-705 删除 |
 | CP-803 | `perf: batch private ddqn action selection` | `DONE`（`2dcd350be72067d0af5d5cd94059c4209028078f`） |
-| CP-804 | `perf: batch replay collation and ddqn updates` | `PLANNED` |
-| CP-805 | `perf: enable validated cuda training optimizations` | `PLANNED`；仅测量通过后执行 |
+| CP-804 | `perf: batch replay collation and ddqn updates` | `DONE`（`247c777`）；128×64 CPU collate 微基准约 `1.22x` |
+| CP-805 | `perf: enable validated cuda training optimizations` | `REJECTED`；本机 `torch.cuda.is_available() == False`，不启用未经验证的 AMP/compile/stream |
 
 ## 15. Phase 9：论文实验、统计门与结论更新
 
@@ -1128,10 +1128,10 @@ Commit：`CP-804 perf: batch replay collation and ddqn updates`
 
 | Commit ID | 建议消息 | 内容 | 状态 |
 |---|---|---|---|
-| CP-901 | `feat: add reproducible paper experiment matrix` | configs、runner、run IDs | `PLANNED` |
-| CP-902 | `test: enforce experiment artifact completeness` | split/config/code/metric schema | `PLANNED` |
-| CP-903 | `docs: report validated multi-seed experiment results` | 小型汇总与局限 | `PLANNED` |
-| CP-904 | `docs: align paper claims with held-out evidence` | 仅在全部门禁通过后 | `PLANNED` |
+| CP-901 | `feat: add reproducible paper experiment matrix` | runner、run IDs、validation/final-test barrier | `DONE`（`247c777`） |
+| CP-902 | `test: enforce experiment artifact completeness` | split/config/code/metric schema gate | `DONE`（`247c777`） |
+| CP-903 | `docs: report validated multi-seed experiment results` | 需要真实成都多 seed 长运行 | `BLOCKED`；不以 synthetic/smoke 伪造 |
+| CP-904 | `docs: align paper claims with held-out evidence` | 仅在 CP-903 门禁通过后 | `BLOCKED` |
 
 ## 16. 分阶段测试矩阵
 
@@ -1158,18 +1158,18 @@ Commit：`CP-804 perf: batch replay collation and ddqn updates`
 | 修改 ID | 计划修改 | 主要文件 | 计划测试 | 计划提交 | 状态 | 实际 SHA/备注 |
 |---|---|---|---|---|---|---|
 | CHG-001 | 完整收益与 candidate 信用归因 | `utility.py`, `Trainer.py`, `Experiment.py`, `DDQN.py` | utility/trainer/e2e | CP-101、CP-501~503 | `DONE` | CP-101 完成收益报告；`09de8cd` 完成 candidate terminal transition 与 serving utility 本地归因 |
-| CHG-002 | 累计贡献与正向 winner priority | `Auction.py`, `utility.py`, `Privacy.py` | auction/statistical | CP-301~302、CP-401~403 | `IN_PROGRESS` | CP-301、CP-401/402 已完成；artifact 指标和 CP-403 统计脚本待收口 |
-| CHG-003 | held-out split 与独立 fleet | `TaskUtils.py`, `Experiment.py` | task partition/e2e | CP-202~203 | `IN_PROGRESS` | CP-202 数据准备完成；CP-203 detached validation 已实现，final-test one-shot 在 CP-901 收口 |
-| CHG-004 | preparation adapters | `Preparation.py`, `Environment.py` | adapter/install smoke | CP-701~703 | `PLANNED` | — |
-| CHG-005 | task-level FL | `FLTA.py`, `FederatedLearning.py` | FL/privacy/ablation | CP-611~613 | `IN_PROGRESS` | schema v2、origin/candidate role 与 availability masks 已完成；多 seed ablation 待 Phase 9 |
-| CHG-006 | WAIT/reward scale | `utility.py`, `Trainer.py`, `DDQN.py` | reward micro-MDP | CP-601~603 | `IN_PROGRESS` | `c1a4149` 已消除折扣拖延激励并保持 profit 分账；CP-603 待收口 |
-| CHG-007 | shadow resource decisions | `FLTA.py`, `Domain.py` | conflict/e2e/bench | CP-621~622 | `PLANNED` | — |
+| CHG-002 | 累计贡献与正向 winner priority | `Auction.py`, `utility.py`, `Privacy.py` | auction/statistical | CP-301~302、CP-401~403 | `DONE` | `a08837d` 补齐 artifact 指标和 paired-DP/Wilson 分析；10k draws 单调 |
+| CHG-003 | held-out split 与独立 fleet | `TaskUtils.py`, `Experiment.py` | task partition/e2e | CP-202~203、CP-901 | `DONE` | `247c777` 增加 test split unlock 和同 output/method one-shot barrier |
+| CHG-004 | preparation adapters | `Preparation.py`, `Environment.py` | adapter/install smoke | CP-701~703 | `DONE` | `247c777` 成都/synthetic factory、异构 uniform/weighted fleet |
+| CHG-005 | task-level FL | `FLTA.py`, `FederatedLearning.py` | FL/privacy/ablation | CP-611~613 | `DONE` | schema v2、role/mask、本地摘要和矩阵能力审计完成；经验主张留 CP-903 |
+| CHG-006 | WAIT/reward scale | `utility.py`, `Trainer.py`, `DDQN.py` | reward micro-MDP | CP-601~603 | `DONE` | `c1a4149` 修复 WAIT；`a08837d` replay 统一归一化 |
+| CHG-007 | shadow resource decisions | `Greedy.py`, `Environment.py` | shadow route/version | CP-621~622 | `DONE` | `a08837d` 顺序 shadow state；不保留 unsafe independent 生产开关 |
 | CHG-008 | secure/research RNG | `config.py`, `Privacy.py`, `Experiment.py` | reproduce/checkpoint | CP-204 | `DONE` | `02bf27d91326…`；secure runtime 使用 OS entropy，research 模式按 domain/platform 可复现且 artifact 不含 secret |
-| CHG-009 | StageReporter | `ProgressUtils.py`, `Experiment.py` | TTY/non-TTY/JSONL | CP-704 | `PLANNED` | — |
-| CHG-010 | projection/preflight/shortlist | `RouteUtils.py`, `Environment.py` | feasibility/equivalence | CP-801~802 | `IN_PROGRESS` | 同一 frame/parcel 的 DDQN 与 FL 路由摘要已复用；CP-802 安全剪枝待 benchmark |
-| CHG-011 | batch inference/replay/GPU | `DDQN.py`, `FLTA.py` | CPU/CUDA equivalence/bench | CP-803~805 | `IN_PROGRESS` | CP-803 已完成同平台批量推理并保持 serial RNG 语义；replay/GPU benchmark 待收口 |
-| CHG-012 | workload 与论文实验 | `benchmark_environment.py`, experiment configs | perf/artifact/statistical | CP-003、CP-901~904 | `PLANNED` | — |
-| CHG-013 | 无效 routing 参数 | `config.py`, `RouteUtils.py` | config/pruning | CP-705、CP-802 | `PLANNED` | — |
+| CHG-009 | StageReporter | `ProgressUtils.py`, `Experiment.py`, `Trainer.py` | terminal/JSONL/synthetic flow | CP-704 | `DONE` | `247c777` 覆盖 build/train/eval/FL/checkpoint/finalize，stdout 保持单一 JSON |
+| CHG-010 | projection/preflight/shortlist | `RouteUtils.py`, `Environment.py` | feasibility/equivalence | CP-801~802 | `DONE` | route evidence 已复用；额外 lower-bound pruning 因无安全证明 `REJECTED` |
+| CHG-011 | batch inference/replay/GPU | `DDQN.py`, `CandidateDDQN.py` | DDQN/candidate/e2e + microbench | CP-803~805 | `DONE` | batch inference + replay collate；collate 约 1.22x；CUDA 不可用故 CP-805 `REJECTED` |
+| CHG-012 | workload 与论文实验 | `benchmark_environment.py`, `experiments/run_paper_matrix.py` | artifact/synthetic flow | CP-003、CP-901~904 | `IN_PROGRESS` | runner/gate 已完成；真实多 seed 结果与论文更新 `BLOCKED` 于 CP-903/904 |
+| CHG-013 | 无效 routing 参数 | `config.py` | strict config | CP-705、CP-802 | `DONE` | schema 16 删除三个未生效字段 |
 
 ## 18. Commit 台账
 
@@ -1203,6 +1203,8 @@ docs: add 0729 review and remediation plan
 | CP-803 | 2026-07-29 | origin DDQN same-platform batch inference 与 serial RNG equivalence | 23 DDQN targeted passed；Ruff、`git diff --check` passed | `DONE` | `2dcd350be72067d0af5d5cd94059c4209028078f` |
 | CP-601/602 | 2026-07-30 | WAIT shaping、reward config/schema、tiny discounted MDP | 152 targeted passed | `DONE` | `c1a414905705c2b97fc83d2d76e62856c0f25fa6`；WAIT shaping 不进入经营 profit ledger |
 | CP-502/503/611/612 | 2026-07-30 | candidate DDQN/replay/checkpoint、serving reward 归因、task-level FL schema v2 与 threat model | 9 feature/candidate tests、1 contribution-aware e2e、113 config/schema tests；Ruff、compile、`git diff --check` passed | `DONE` | `09de8cd`；完整 FL ablation 留待 CP-613/Phase 9 |
+| CP-302/403/603/621 | 2026-07-30 | cooperation artifact、paired-DP 分析、replay reward normalization、greedy shadow route state | 3 focused tests；10k paired draws 单调；Ruff、`git diff --check` passed | `DONE` | `a08837d554af395d0810d6bc97905d27a517f174` |
+| CP-701~705/804/901/902 | 2026-07-30 | 成都/synthetic adapter、异构 fleet、StageReporter、schema 16、replay collate、final-test barrier、paper matrix、README | 198 core tests passed；synthetic train/eval/test 实跑；Ruff、`git diff --check` passed；collate microbench `1.22x` | `DONE` | `247c7773df70ebd2d77cc3e31b4869463487fedf`；CP-802/805 `REJECTED`，CP-903/904 `BLOCKED` |
 
 ### 18.3 实施 commit 记录规则
 
@@ -1318,3 +1320,8 @@ docs: add 0729 review and remediation plan
 10. README、配置说明、artifact schema 和论文结论与最终实现一致；
 11. Commit 台账含实际 SHA、测试、artifact 和回滚信息；
 12. 最终 test 只在冻结方案上执行，论文只报告可追溯结果与已知局限。
+
+当前结论：代码修正阶段已完成；第 8、9、12 项要求真实多 seed
+validation/test 统计，因此 CP-903/904 保持 `BLOCKED`，整个“论文结论阶段”不能误标
+为 `DONE`。解锁方式是运行 README 中的 `experiments.run_paper_matrix` 正式命令，
+保留 `matrix-summary.json` 与各 run manifest，再据此更新论文结论。

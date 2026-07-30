@@ -80,8 +80,6 @@ from env.utils.GraphUtils import (
     RegionIndex,
     RoadNetwork,
     StationIndex,
-    load_precomputed_regions_and_stations,
-    load_road_graph,
 )
 from env.utils.MetricUtils import EventMetricAggregator, MetricSnapshot
 from env.utils.RouteUtils import InsertionPlanner
@@ -96,8 +94,6 @@ from env.utils.TaskUtils import (
     CanonicalOrderPool,
     PlatformTaskDataset,
     TaskPartition,
-    TaskPartitioner,
-    load_held_out_order_splits,
 )
 
 
@@ -317,12 +313,21 @@ class PreparedEnvironment:
     station_index: StationIndex
     task_partition: TaskPartition
     initial_vehicles: Mapping[str, tuple[VehicleSnapshot, ...]]
+    adapter_name: str = "chengdu"
+    adapter_version: str = "chengdu-v1"
+    adapter_input_fingerprint: str = "0" * 64
 
     def __post_init__(self) -> None:
         if not isinstance(self.dataset_split, DatasetSplit):
             raise ValueError("prepared split must be a DatasetSplit")
         if self.source_audit.split is not self.dataset_split:
             raise ValueError("prepared source audit role differs")
+        if not self.adapter_name or not self.adapter_version:
+            raise ValueError("prepared adapter identity must be non-empty")
+        _require_sha256(
+            "prepared adapter input fingerprint",
+            self.adapter_input_fingerprint,
+        )
         if type(self.partition_seed) is not int or self.partition_seed < 0:
             raise ValueError("prepared partition seed must be non-negative")
         platform_ids = self.task_partition.manifest.platform_ids
@@ -402,6 +407,11 @@ class PreparedEnvironment:
                     self.task_partition.manifest.fingerprint
                 ),
                 "fleet_fingerprint": self.fleet_fingerprint,
+                "adapter_name": self.adapter_name,
+                "adapter_version": self.adapter_version,
+                "adapter_input_fingerprint": (
+                    self.adapter_input_fingerprint
+                ),
             }
         )
 
@@ -540,6 +550,13 @@ class PreparedEnvironmentSplits:
                 "prepared_fingerprint": (
                     prepared.prepared_fingerprint
                 ),
+                "adapter": {
+                    "name": prepared.adapter_name,
+                    "version": prepared.adapter_version,
+                    "input_fingerprint": (
+                        prepared.adapter_input_fingerprint
+                    ),
+                },
             }
             if include_exact_ids:
                 payload["canonical_order_ids"] = list(
@@ -737,14 +754,21 @@ class _PlatformPlanningService(RoutePlanningService):
         if (
             own_planning_state.platform_id != self.platform_id
             or own_planning_state.frame != self._frame
-            or own_planning_state.vehicles != self._vehicles
+            or {
+                vehicle.vehicle_id
+                for vehicle in own_planning_state.vehicles
+            }
+            != {
+                vehicle.vehicle_id
+                for vehicle in self._vehicles
+            }
         ):
             raise ValueError("matcher supplied a foreign planning snapshot")
         if getattr(parcel, "origin_platform_id", None) != self.platform_id:
             raise ValueError("local planning request belongs to another platform")
         options = tuple(
             option
-            for vehicle in self._vehicles
+            for vehicle in own_planning_state.vehicles
             for option in self._planner.enumerate_feasible(
                 parcel=parcel,
                 vehicle=vehicle,
@@ -1125,78 +1149,16 @@ class Environment:
     def prepare_split_bundle_from_config(
         cls,
         config: ExperimentConfig,
+        *,
+        stage_reporter: object | None = None,
     ) -> PreparedEnvironmentSplits:
-        """Load shared map inputs once and prepare three isolated data roles."""
+        """Prepare all data roles through one explicit adapter."""
 
-        config.validate()
-        graph = load_road_graph(config.paths.graph_path, config.graph)
-        road_network = RoadNetwork(
-            graph,
-            source_cache_size=(
-                config.graph.shortest_path_source_cache_size
-            ),
-        )
-        region_index, station_index = (
-            load_precomputed_regions_and_stations(
-                region_nodes_path=config.paths.region_nodes_path,
-                station_centers_path=config.paths.station_centers_path,
-                road_network=road_network,
-            )
-        )
-        if len(region_index.regions) != config.regions.region_count:
-            raise ValueError(
-                "loaded Region count differs from configuration"
-            )
-        if len(station_index.stations) != config.stations.station_count:
-            raise ValueError(
-                "loaded Station count differs from configuration"
-            )
-        order_pools = load_held_out_order_splits(
-            config.paths.dataset_root,
-            config.dataset,
-        )
-        prepared_by_split: dict[
-            DatasetSplit,
-            PreparedEnvironment,
-        ] = {}
-        for split in DatasetSplit:
-            pool = order_pools[split]
-            partition_seed = _partition_seed_for_split(
-                config,
-                split,
-            )
-            partition = TaskPartitioner(
-                road_network=road_network,
-                region_index=region_index,
-                station_index=station_index,
-                dataset_config=config.dataset,
-                parcel_config=config.parcel,
-                master_seed=partition_seed,
-            ).partition(
-                pool.orders,
-                platform_ids=config.platform_ids,
-            )
-            fleet_seeds = _fleet_seeds_for_split(
-                config=config,
-                split=split,
-            )
-            prepared_by_split[split] = PreparedEnvironment(
-                dataset_split=split,
-                source_audit=PreparedSourceAudit.from_pool(pool),
-                partition_seed=partition_seed,
-                fleet_seeds_by_platform=fleet_seeds,
-                road_network=road_network,
-                region_index=region_index,
-                station_index=station_index,
-                task_partition=partition,
-                initial_vehicles=_generate_initial_vehicles(
-                    config=config,
-                    station_index=station_index,
-                    fleet_seeds_by_platform=fleet_seeds,
-                ),
-            )
-        return PreparedEnvironmentSplits(
-            by_split=prepared_by_split,
+        from env.Preparation import prepare_environment_splits
+
+        return prepare_environment_splits(
+            config,
+            stage_reporter=stage_reporter,
         )
 
     @classmethod
@@ -2237,10 +2199,6 @@ class Environment:
     ]:
         if target_time_s < start_time_s:
             raise ValueError("movement target precedes start")
-        dispatcher = StationDispatcher(
-            inventory=inventory,
-            dropoff_load_target=self._config.ev.dropoff_load_target,
-        )
         lifecycles = dict(world.lifecycles_by_parcel_id)
         heap: list[tuple[float, str, int, str]] = []
         last_time_by_vehicle = {
@@ -2291,6 +2249,14 @@ class Environment:
 
             if stop.stop_type is StopType.STATION_RETURN:
                 station = self._station_index.station(stop.station_id)
+                dispatcher = StationDispatcher(
+                    inventory=inventory,
+                    dropoff_load_target=(
+                        self._config.ev.for_platform(
+                            runtime.snapshot.platform_id
+                        ).dropoff_load_target
+                    ),
+                )
                 (dispatched,) = dispatcher.dispatch(
                     arrivals=(
                         StationArrival(
@@ -2474,11 +2440,23 @@ class Environment:
         )
         if not arrivals:
             return world, runtime_by_vehicle_id, (), ()
-        dispatcher = StationDispatcher(
-            inventory=inventory,
-            dropoff_load_target=self._config.ev.dropoff_load_target,
+        transitions = tuple(
+            StationDispatcher(
+                inventory=inventory,
+                dropoff_load_target=(
+                    self._config.ev.for_platform(
+                        arrival.vehicle.snapshot.platform_id
+                    ).dropoff_load_target
+                ),
+            ).dispatch(arrivals=(arrival,))[0]
+            for arrival in sorted(
+                arrivals,
+                key=lambda item: (
+                    item.arrival_time_s,
+                    item.vehicle.snapshot.vehicle_id,
+                ),
+            )
         )
-        transitions = dispatcher.dispatch(arrivals=arrivals)
         events = tuple(
             event
             for transition in transitions
@@ -3205,13 +3183,29 @@ def _generate_initial_vehicles(
         raise ValueError("fleet seeds do not match configured platforms")
     generated: dict[str, tuple[VehicleSnapshot, ...]] = {}
     for platform_id in config.platform_ids:
+        fleet = config.ev.for_platform(platform_id)
         rng = np.random.default_rng(
             fleet_seeds[platform_id]
         )
+        station_probabilities: np.ndarray | None = None
+        if fleet.initial_distribution == "weighted_hotspot":
+            if len(fleet.station_weights) != len(stations):
+                raise ValueError(
+                    "EV station weight count must match loaded stations"
+                )
+            weights = np.asarray(
+                fleet.station_weights,
+                dtype=np.float64,
+            )
+            station_probabilities = weights / weights.sum()
         station_ordinals = rng.integers(
             0,
             len(stations),
-            size=config.ev.vehicles_per_platform,
+            size=fleet.vehicles_per_platform,
+        ) if station_probabilities is None else rng.choice(
+            len(stations),
+            size=fleet.vehicles_per_platform,
+            p=station_probabilities,
         )
         generated[platform_id] = tuple(
             VehicleSnapshot(
@@ -3222,9 +3216,9 @@ def _generate_initial_vehicles(
                 current_road_node_id=station.road_node_id,
                 current_location=station.location,
                 status=VehicleStatus.IDLE,
-                max_capacity=config.ev.vehicle_capacity,
-                speed_km_per_s=config.ev.speed_km_per_s,
-                service_radius_km=config.ev.service_radius_km,
+                max_capacity=fleet.vehicle_capacity,
+                speed_km_per_s=fleet.speed_km_per_s,
+                service_radius_km=fleet.service_radius_km,
                 load_count=0,
                 route_version=0,
                 route_stops=(),

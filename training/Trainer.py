@@ -8,6 +8,7 @@ history, and episode-boundary learning.
 from __future__ import annotations
 
 from collections import deque
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
@@ -69,6 +70,7 @@ from flta.FederatedLearning import (
 )
 from training.utils.ProgressUtils import (
     JsonlEventLogger,
+    StageReporter,
     TensorBoardMetricLogger,
     TerminalProgress,
 )
@@ -858,6 +860,9 @@ class EpisodeTrainingResult:
     final_federated_round_id: int
     final_federated_model_version: int
     federation_result: FederationRoundResult | None
+    cooperation_metrics: Mapping[str, Any] = field(
+        default_factory=dict
+    )
 
     def __post_init__(self) -> None:
         _require_id("episode_id", self.episode_id)
@@ -922,6 +927,18 @@ class EpisodeTrainingResult:
             self,
             "action_reward_totals",
             rewards,
+        )
+        cooperation = json.loads(
+            json.dumps(
+                dict(self.cooperation_metrics),
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+        object.__setattr__(
+            self,
+            "cooperation_metrics",
+            MappingProxyType(cooperation),
         )
 
     @property
@@ -1199,6 +1216,7 @@ class MultiPlatformTrainer:
         "_global_training_steps",
         "_histories",
         "_platform_ids",
+        "_stage_reporter",
         "_validation_runner",
     )
 
@@ -1214,6 +1232,7 @@ class MultiPlatformTrainer:
         config_resolution: ResolvedExperimentConfig | None = None,
         data_splits_manifest: Mapping[str, Any] | None = None,
         validation_runner: ValidationEpisodeRunner | None = None,
+        stage_reporter: StageReporter | None = None,
     ) -> None:
         config.validate()
         resolution = (
@@ -1271,6 +1290,13 @@ class MultiPlatformTrainer:
             validation_runner
         ):
             raise TypeError("validation_runner must be callable")
+        if (
+            stage_reporter is not None
+            and not isinstance(stage_reporter, StageReporter)
+        ):
+            raise TypeError(
+                "stage_reporter must be a StageReporter"
+            )
         self._config = config
         self._config_resolution = resolution
         self._data_splits_manifest = _freeze_data_splits_manifest(
@@ -1281,6 +1307,7 @@ class MultiPlatformTrainer:
         self._platform_ids = platform_ids
         self._agents = agents
         self._validation_runner = validation_runner
+        self._stage_reporter = stage_reporter
         self._federated_server = federated_server
         self._federated_clients = clients
         self._histories = {
@@ -1520,6 +1547,9 @@ class MultiPlatformTrainer:
                                 last_training.global_step_count
                             ),
                             **last_training.profit_report_dict(),
+                            cooperation_metrics=dict(
+                                last_training.cooperation_metrics
+                            ),
                             federated_round_id=(
                                 last_training.final_federated_round_id
                             ),
@@ -1547,6 +1577,9 @@ class MultiPlatformTrainer:
                             federated_model_version=(
                                 last_training
                                 .final_federated_model_version
+                            ),
+                            cooperation_metrics=(
+                                last_training.cooperation_metrics
                             ),
                         )
 
@@ -1600,6 +1633,9 @@ class MultiPlatformTrainer:
                                     last_evaluation.episode_id
                                 ),
                                 **last_evaluation.profit_report_dict(),
+                                cooperation_metrics=dict(
+                                    last_evaluation.cooperation_metrics
+                                ),
                             )
                             tensorboard.log_evaluation_episode(
                                 after_episode=(
@@ -1616,6 +1652,9 @@ class MultiPlatformTrainer:
                                 ),
                                 action_reward_totals=(
                                     last_evaluation.action_reward_totals
+                                ),
+                                cooperation_metrics=(
+                                    last_evaluation.cooperation_metrics
                                 ),
                             )
 
@@ -1871,18 +1910,31 @@ class MultiPlatformTrainer:
             ).encode_states(next_builds[platform_id].context)
             for platform_id in self._platform_ids
         }
-        transitions = self._preview_transitions(
+        raw_transitions = self._preview_transitions(
             action_batches=action_batches,
             current_states=current_states,
             next_states=next_states,
             previews=previews,
             joint_result=joint_result,
         )
+        transitions = {
+            platform_id: tuple(
+                replace(
+                    transition,
+                    reward_amount=normalize_decision_reward(
+                        transition.reward_amount,
+                        self._config.reward.normalization_scale,
+                    ),
+                )
+                for transition in raw_transitions[platform_id]
+            )
+            for platform_id in self._platform_ids
+        }
         samples = self._preview_cross_samples(
             release_evidence=release_evidence,
             previews=previews,
         )
-        candidate_transitions = {
+        raw_candidate_transitions = {
             platform_id: (
                 ()
                 if platform_id not in self._flta.candidate_agents
@@ -1896,6 +1948,19 @@ class MultiPlatformTrainer:
                         platform_id
                     ].serving_assignment_receipts,
                 )
+            )
+            for platform_id in self._platform_ids
+        }
+        candidate_transitions = {
+            platform_id: tuple(
+                replace(
+                    transition,
+                    reward_amount=normalize_decision_reward(
+                        transition.reward_amount,
+                        self._config.reward.normalization_scale,
+                    ),
+                )
+                for transition in raw_candidate_transitions[platform_id]
             )
             for platform_id in self._platform_ids
         }
@@ -1969,7 +2034,7 @@ class MultiPlatformTrainer:
                     ),
                     *(
                         transition.reward_amount
-                        for transition in candidate_transitions[
+                        for transition in raw_candidate_transitions[
                             platform_id
                         ]
                     ),
@@ -2111,6 +2176,9 @@ class MultiPlatformTrainer:
                 else behavior_lock.federated_model_version
             ),
             federation_result=federation_result,
+            cooperation_metrics=_cooperation_metrics(
+                self._environment
+            ),
         )
         metrics = self._environment.metrics
         if frozenset(metrics.ledger_totals_by_platform) != frozenset(
@@ -2155,6 +2223,18 @@ class MultiPlatformTrainer:
     def run_federation_round(self) -> FederationRoundResult:
         """Run one synchronous round without advancing environment time."""
 
+        scope = (
+            nullcontext()
+            if self._stage_reporter is None
+            else self._stage_reporter.stage(
+                "federation_round",
+                after_episode=self._completed_training_episodes,
+            )
+        )
+        with scope:
+            return self._run_federation_round()
+
+    def _run_federation_round(self) -> FederationRoundResult:
         if self.episode_active or self._flta.episode_active:
             raise RuntimeError(
                 "federation is only allowed between episodes"
@@ -2431,23 +2511,35 @@ class MultiPlatformTrainer:
         )
 
     def save_checkpoint(self, path: Path) -> None:
-        checkpoint = self.checkpoint_state()
         target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        temporary: Path | None = None
-        try:
-            with NamedTemporaryFile(
-                dir=target.parent,
-                prefix=f".{target.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as stream:
-                temporary = Path(stream.name)
-            torch.save(checkpoint, temporary)
-            temporary.replace(target)
-        finally:
-            if temporary is not None and temporary.exists():
-                temporary.unlink()
+        scope = (
+            nullcontext()
+            if self._stage_reporter is None
+            else self._stage_reporter.stage(
+                "checkpoint_save",
+                path=str(target),
+            )
+        )
+        with scope:
+            checkpoint = self.checkpoint_state()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary: Path | None = None
+            try:
+                with NamedTemporaryFile(
+                    dir=target.parent,
+                    prefix=f".{target.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as stream:
+                    temporary = Path(stream.name)
+                torch.save(checkpoint, temporary)
+                temporary.replace(target)
+            finally:
+                if (
+                    temporary is not None
+                    and temporary.exists()
+                ):
+                    temporary.unlink()
 
     def load_checkpoint_state(
         self,
@@ -3123,6 +3215,19 @@ def _nested_values_equal(left: object, right: object) -> bool:
             )
         )
     return bool(left == right)
+
+
+def _cooperation_metrics(environment: object) -> Mapping[str, Any]:
+    snapshot = getattr(environment, "serving_quality", None)
+    serializer = getattr(snapshot, "to_dict", None)
+    if not callable(serializer):
+        return {}
+    payload = serializer()
+    if not isinstance(payload, Mapping):
+        raise TypeError(
+            "serving quality serializer must return a mapping"
+        )
+    return payload
 
 
 def _validate_trainer_checkpoint_schema(
