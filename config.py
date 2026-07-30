@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-CONFIG_SCHEMA_VERSION = 12
+CONFIG_SCHEMA_VERSION = 13
 CHECKPOINT_CONFIG_SCHEMA_VERSION = 1
 CONFIG_RESOLUTION_SCHEMA_VERSION = 1
 
@@ -671,7 +671,7 @@ class FederatedConfig:
     participant_platform_ids: tuple[str, ...] = ("P1", "P2", "P3", "P4")
     round_interval_episodes: int = 10
     local_epochs: int = 1
-    shared_input_dim: int = 8
+    shared_input_dim: int = 14
     shared_hidden_dims: tuple[int, ...] = (64,)
     shared_embedding_dim: int = 16
     authorized_time_bucket_size_s: int = 300

@@ -11,6 +11,7 @@ import networkx as nx
 import pytest
 
 from config import (
+    AuctionMechanism,
     ConfigOverride,
     ConfigSource,
     DatasetSplit,
@@ -369,7 +370,7 @@ def test_greedy_eval_writes_config_partition_seed_and_model_manifest(
         "auction_mechanism": "versioned-auction-v2",
         "reward_schema": 1,
         "profit_report_schema": 1,
-        "authorized_fl_feature_schema": 1,
+        "authorized_fl_feature_schema": 2,
         "ddqn_checkpoint_schema": 1,
         "data_split_manifest_schema": 1,
         "experiment_manifest_schema": 6,
@@ -588,6 +589,34 @@ def test_flta_train_uses_private_ddqn_per_platform_and_supports_eval(
         train_summary.action_reward_totals
     )
     assert payload["execution"] == train_summary.to_dict()
+
+
+def test_contribution_aware_runtime_trains_candidate_policies(
+    tiny_file_backed_config: ExperimentConfig,
+) -> None:
+    config = replace(
+        tiny_file_backed_config,
+        auction=replace(
+            tiny_file_backed_config.auction,
+            mechanism=AuctionMechanism.CONTRIBUTION_AWARE_V1,
+        ),
+    )
+    runtime = build_experiment_runtime(
+        config=config,
+        method=ExperimentMethod.FLTA,
+    )
+
+    assert runtime.flta is not None
+    assert runtime.trainer is not None
+    assert set(runtime.flta.candidate_agents) == {"P1", "P2"}
+    result = runtime.trainer.run_episode(seed=17)
+    checkpoint = runtime.trainer.checkpoint_state()
+
+    assert result.global_step_count > 0
+    assert set(checkpoint.candidate_ddqn_states_by_platform) == {
+        "P1",
+        "P2",
+    }
 
 
 def test_new_entry_has_no_legacy_json_configuration_dependency() -> None:

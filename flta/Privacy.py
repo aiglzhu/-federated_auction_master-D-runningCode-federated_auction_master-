@@ -1479,6 +1479,24 @@ class PaperCrossBidder:
     def generated_intent_count(self) -> int:
         return self._next_query_index
 
+    def install_participation_policy(
+        self,
+        policy: CandidateParticipationPolicy,
+    ) -> None:
+        """Install one same-platform policy before the first decision frame."""
+        if (
+            self._next_query_index
+            or self._participation_evidence_frame is not None
+        ):
+            raise RuntimeError(
+                "cannot replace participation policy after bidding starts"
+            )
+        if policy.platform_id != self.platform_id:
+            raise ValueError(
+                "participation policy belongs to another platform"
+            )
+        self._participation_policy = policy
+
     def participation_evidence_for(
         self,
         frame: DecisionFrameRef,

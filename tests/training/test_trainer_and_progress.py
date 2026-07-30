@@ -1744,7 +1744,7 @@ def test_manifest_has_complete_deterministic_seed_audit(
         "auction_mechanism": "versioned-auction-v2",
         "reward_schema": 1,
         "profit_report_schema": 1,
-        "authorized_fl_feature_schema": 1,
+        "authorized_fl_feature_schema": 2,
         "ddqn_checkpoint_schema": 1,
         "data_split_manifest_schema": 1,
         "experiment_manifest_schema": 6,
