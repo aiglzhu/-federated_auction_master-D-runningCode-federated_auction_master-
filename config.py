@@ -128,11 +128,21 @@ class PathConfig:
         PROJECT_ROOT
         / "dataset/Didichuxing/Chengdu/roadnetwork/regions/region_centers.data"
     )
-    output_root: Path = PROJECT_ROOT / "output"
-    checkpoint_dir: Path = PROJECT_ROOT / "output/checkpoints"
-    manifest_dir: Path = PROJECT_ROOT / "output/manifests"
-    training_log_path: Path = PROJECT_ROOT / "output/logs/training.jsonl"
-    tensorboard_log_dir: Path = PROJECT_ROOT / "output/tensorboard"
+    output_root: Path = PROJECT_ROOT / "output/chengdu_1h_4platform_50ev"
+    checkpoint_dir: Path = (
+        PROJECT_ROOT / "output/chengdu_1h_4platform_50ev/checkpoints"
+    )
+    manifest_dir: Path = (
+        PROJECT_ROOT / "output/chengdu_1h_4platform_50ev/manifests"
+    )
+    training_log_path: Path = (
+        PROJECT_ROOT
+        / "output/chengdu_1h_4platform_50ev/logs/training.jsonl"
+    )
+    tensorboard_log_dir: Path = (
+        PROJECT_ROOT
+        / "output/chengdu_1h_4platform_50ev/tensorboard"
+    )
 
     def validate(self) -> None:
         if not self.dataset_root.is_dir():
@@ -256,10 +266,10 @@ class DatasetConfig:
     active_regions_per_platform: int = 10
     sparse_sampling_concentration: float = 0.7
     max_source_records: int = 100_000
-    pickup_window_start_s: int = 7 * 60 * 60
-    pickup_window_duration_s: int = 15 * 60
-    dropoff_window_start_s: int = 7 * 60 * 60
-    dropoff_window_duration_s: int = 15 * 60
+    pickup_window_start_s: int = 8 * 60 * 60
+    pickup_window_duration_s: int = 60 * 60
+    dropoff_window_start_s: int = 8 * 60 * 60
+    dropoff_window_duration_s: int = 60 * 60
     timezone: str = "Asia/Shanghai"
 
     def validate(self) -> None:
@@ -482,11 +492,11 @@ class PlatformEVConfig:
 class EVConfig:
     """Default EV fleet with optional complete platform overrides."""
 
-    vehicles_per_platform: int = 100
+    vehicles_per_platform: int = 50
     speed_km_per_s: float = 0.02
-    vehicle_capacity: int = 20
-    service_radius_km: float = 30.0
-    dropoff_load_target: int = 15
+    vehicle_capacity: int = 50
+    service_radius_km: float = 20.0
+    dropoff_load_target: int = 25
     initial_distribution: Literal[
         "uniform_station",
         "weighted_hotspot",
@@ -569,8 +579,8 @@ class SimulationConfig:
     """Shared physical time and number of private platforms."""
 
     platform_num: int = 4
-    start_time_s: int = 7 * 60 * 60
-    end_time_s: int = 7 * 60 * 60 + 30 * 60
+    start_time_s: int = 8 * 60 * 60
+    end_time_s: int = 8 * 60 * 60 + 60 * 60 + 15 * 60
     step_size_s: int = 20
 
     def validate(self) -> None:
@@ -875,8 +885,8 @@ class TrainingConfig:
     max_steps_per_episode: int | None = None
     checkpoint_interval_episodes: int = 50
     evaluation_interval_episodes: int = 50
-    device: str = "cpu"
-    tensorboard_enabled: bool = False
+    device: str = "cuda"
+    tensorboard_enabled: bool = True
     tensorboard_flush_secs: int = 10
 
     def validate(self) -> None:
