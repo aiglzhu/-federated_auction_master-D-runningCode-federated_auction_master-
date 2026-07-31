@@ -304,6 +304,11 @@ class ExperimentRuntime:
             else 0
         )
 
+    def close(self) -> None:
+        """Release runtime-owned worker resources."""
+        if self.trainer is not None:
+            self.trainer.close()
+
 
 def _zero_profit_breakdowns(
     config: ExperimentConfig,

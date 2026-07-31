@@ -146,6 +146,12 @@ def test_performance_report_contains_every_task25_metric() -> None:
     }
     report.validate_semantics()
 
+    with pytest.raises(RuntimeError, match="ddqn_update_time"):
+        replace(
+            report,
+            ddqn_update_time=benchmark.TimingSummary.from_seconds(()),
+        ).validate_semantics()
+
 
 def test_machine_baseline_comparison_flags_only_regressions() -> None:
     benchmark = _benchmark_module()

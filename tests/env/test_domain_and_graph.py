@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError, fields
 import inspect
 import math
@@ -186,6 +187,41 @@ def test_road_network_uses_one_bounded_lru_for_distance_and_path(
         current_size=0,
         max_size=2,
     )
+
+
+def test_road_network_source_cache_is_safe_for_concurrent_queries(
+    directed_road_graph: nx.MultiDiGraph,
+) -> None:
+    road = RoadNetwork(directed_road_graph, source_cache_size=3)
+    queries = (
+        ("station_west", "station_east"),
+        ("dropoff", "station_east"),
+        ("pickup", "station_east"),
+        ("station_west", "pickup"),
+    ) * 16
+
+    assert hasattr(road, "_cache_lock")
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        distances = tuple(
+            executor.map(
+                lambda nodes: road.shortest_distance_m(*nodes),
+                queries,
+            )
+        )
+
+    expected = tuple(
+        {
+            ("station_west", "station_east"): 600.0,
+            ("dropoff", "station_east"): 500.0,
+            ("pickup", "station_east"): 300.0,
+            ("station_west", "pickup"): 300.0,
+        }[query]
+        for query in queries
+    )
+    info = road.cache_info()
+    assert distances == expected
+    assert info.hits + info.misses == len(queries)
+    assert info.current_size <= info.max_size == 3
 
 
 def test_region_index_requires_exact_nonoverlapping_graph_coverage(

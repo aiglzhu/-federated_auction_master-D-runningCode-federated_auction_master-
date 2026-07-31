@@ -9,6 +9,8 @@ from pathlib import Path
 import sys
 from typing import Sequence
 
+import torch
+
 from config import (
     ConfigOverride,
     ConfigSource,
@@ -201,10 +203,26 @@ def build_cli_config(args: argparse.Namespace) -> ExperimentConfig:
     return resolve_cli_config(args).config
 
 
+def _configure_torch_cpu_threads(config: ExperimentConfig) -> None:
+    """Apply config-backed CPU thread limits before tensor work begins."""
+    torch.set_num_threads(config.training.torch_cpu_threads)
+    desired_interop = config.training.torch_interop_threads
+    if torch.get_num_interop_threads() == desired_interop:
+        return
+    try:
+        torch.set_num_interop_threads(desired_interop)
+    except RuntimeError as error:
+        raise RuntimeError(
+            "training.torch_interop_threads must be configured before "
+            "PyTorch parallel work begins"
+        ) from error
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     config_resolution = resolve_cli_config(args)
     config = config_resolution.config
+    _configure_torch_cpu_threads(config)
     if (
         args.mode == RunMode.TEST.value
         and not args.allow_final_test
@@ -273,12 +291,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 config_resolution=config_resolution,
                 stage_reporter=reporter,
             )
-        summary = execute_experiment(
-            runtime=runtime,
-            mode=RunMode(args.mode),
-            stage_reporter=reporter,
-            allow_final_test=args.allow_final_test,
-        )
+        try:
+            summary = execute_experiment(
+                runtime=runtime,
+                mode=RunMode(args.mode),
+                stage_reporter=reporter,
+                allow_final_test=args.allow_final_test,
+            )
+        finally:
+            runtime.close()
         with reporter.stage("finalize"):
             pass
     # The entry owns the sole final console summary; components stay silent.

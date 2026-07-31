@@ -512,34 +512,47 @@ class PerformanceReport:
             raise RuntimeError("insertion candidate cap was exceeded")
         if self.joint_step_count != self.clock_advance_count:
             raise RuntimeError("step barrier and global clock diverged")
-        if (
-            self.shortest_path_cache_hits
-            + self.shortest_path_cache_misses
-            == 0
-            or self.truth_kernel_revalidation_count == 0
-            or not self.truth_revalidation_counts
-            or self.dataset_memory_bytes == 0
-            or self.decision_count == 0
-            or self.transition_count == 0
-            or self.route_projection_count == 0
-            or self.insertion_enumeration_count == 0
-            or self.shortest_distance_query_count == 0
-            or self.process_rss_peak_bytes == 0
-            or self.federation_commit_count == 0
-            or any(
-                summary.sample_count == 0
-                for summary in (
-                    self.step_wall_time,
-                    self.ddqn_inference_time,
-                    self.ddqn_update_time,
-                    self.route_projection_time,
-                    self.federation_serialization_time,
-                    self.federation_masking_time,
-                )
-            )
-        ):
+        required_counts = {
+            "shortest_path_cache_queries": (
+                self.shortest_path_cache_hits
+                + self.shortest_path_cache_misses
+            ),
+            "truth_kernel_revalidation_count": (
+                self.truth_kernel_revalidation_count
+            ),
+            "truth_revalidation_counts": len(self.truth_revalidation_counts),
+            "dataset_memory_bytes": self.dataset_memory_bytes,
+            "decision_count": self.decision_count,
+            "transition_count": self.transition_count,
+            "route_projection_count": self.route_projection_count,
+            "insertion_enumeration_count": self.insertion_enumeration_count,
+            "shortest_distance_query_count": (
+                self.shortest_distance_query_count
+            ),
+            "process_rss_peak_bytes": self.process_rss_peak_bytes,
+            "federation_commit_count": self.federation_commit_count,
+        }
+        required_timings = {
+            "step_wall_time": self.step_wall_time,
+            "ddqn_inference_time": self.ddqn_inference_time,
+            "ddqn_update_time": self.ddqn_update_time,
+            "route_projection_time": self.route_projection_time,
+            "federation_serialization_time": (
+                self.federation_serialization_time
+            ),
+            "federation_masking_time": self.federation_masking_time,
+        }
+        missing_metrics = tuple(
+            name for name, value in required_counts.items() if value == 0
+        ) + tuple(
+            name
+            for name, summary in required_timings.items()
+            if summary.sample_count == 0
+        )
+        if missing_metrics:
             raise RuntimeError(
-                "benchmark workload did not cover every Task-25 metric"
+                "benchmark workload did not cover Task-25 metrics: "
+                + ", ".join(missing_metrics)
             )
 
     def to_dict(self) -> dict[str, Any]:
@@ -717,6 +730,35 @@ class RuntimeProbe(AbstractContextManager["RuntimeProbe"]):
             PrivateDDQNAgent,
             "select_action",
             measured_select_action,
+        )
+
+        original_select_actions_batch = (
+            PrivateDDQNAgent.select_actions_batch
+        )
+
+        def measured_select_actions_batch(
+            agent: PrivateDDQNAgent,
+            states: tuple[Any, ...],
+            *,
+            explore: bool,
+        ) -> Any:
+            started = perf_counter()
+            try:
+                return original_select_actions_batch(
+                    agent,
+                    states,
+                    explore=explore,
+                )
+            finally:
+                probe.ddqn_inference_seconds.append(
+                    perf_counter() - started
+                )
+                probe.decision_count += len(states)
+
+        self._replace(
+            PrivateDDQNAgent,
+            "select_actions_batch",
+            measured_select_actions_batch,
         )
 
         original_remember_batch = PrivateDDQNAgent.remember_batch
@@ -1355,7 +1397,19 @@ def run_benchmark(
         config=config,
         partition_fingerprint=runtime.partition_fingerprint,
     )
-    provenance = safe_provenance()
+    provenance = {
+        **safe_provenance(),
+        "runtime": {
+            "cpu_workers": config.training.cpu_workers,
+            "torch_cpu_threads": config.training.torch_cpu_threads,
+            "torch_interop_threads": (
+                config.training.torch_interop_threads
+            ),
+            "shortest_path_source_cache_size": (
+                config.graph.shortest_path_source_cache_size
+            ),
+        },
+    }
     context_fingerprint = canonical_fingerprint(
         {
             "profile": resolved_profile.to_dict(),
@@ -1371,12 +1425,15 @@ def run_benchmark(
     cache_before = runtime.prepared.road_network.cache_info()
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
-    with RuntimeProbe() as probe:
-        summary = execute_experiment(
-            runtime=runtime,
-            mode=RunMode.TRAIN,
-            progress_stream=StringIO(),
-        )
+    try:
+        with RuntimeProbe() as probe:
+            summary = execute_experiment(
+                runtime=runtime,
+                mode=RunMode.TRAIN,
+                progress_stream=StringIO(),
+            )
+    finally:
+        runtime.close()
     cache_after = runtime.prepared.road_network.cache_info()
     audit = summary.process_audit
     action_counts = audit["action_counts"]

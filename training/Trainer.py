@@ -8,6 +8,7 @@ history, and episode-boundary learning.
 from __future__ import annotations
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -1203,6 +1204,7 @@ class MultiPlatformTrainer:
         "_completed_training_episodes",
         "_config",
         "_config_resolution",
+        "_context_executor",
         "_cross_samples",
         "_data_splits_manifest",
         "_environment",
@@ -1215,6 +1217,7 @@ class MultiPlatformTrainer:
         "_flta",
         "_global_training_steps",
         "_histories",
+        "_is_closed",
         "_platform_ids",
         "_stage_reporter",
         "_validation_runner",
@@ -1305,6 +1308,8 @@ class MultiPlatformTrainer:
         self._environment = environment
         self._flta = flta
         self._platform_ids = platform_ids
+        self._context_executor = None
+        self._is_closed = False
         self._agents = agents
         self._validation_runner = validation_runner
         self._stage_reporter = stage_reporter
@@ -1366,6 +1371,14 @@ class MultiPlatformTrainer:
         self._episode_profit_breakdowns = _zero_profit_breakdowns(
             platform_ids
         )
+        if config.training.cpu_workers > 1:
+            self._context_executor = ThreadPoolExecutor(
+                max_workers=min(
+                    config.training.cpu_workers,
+                    len(platform_ids),
+                ),
+                thread_name_prefix="flta-context",
+            )
 
     @property
     def completed_training_episodes(self) -> int:
@@ -1395,6 +1408,16 @@ class MultiPlatformTrainer:
     @property
     def episode_active(self) -> bool:
         return self._active_episode_id is not None
+
+    def close(self) -> None:
+        """Release trainer-owned worker threads exactly once."""
+        if self._is_closed:
+            return
+        self._is_closed = True
+        executor = self._context_executor
+        self._context_executor = None
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
 
     def release_history(
         self,
@@ -1807,15 +1830,13 @@ class MultiPlatformTrainer:
             self._platform_ids,
         )
         world_revision_before = self._environment.world_revision
-        builds = {
-            platform_id: self._flta.build_context_with_evidence(
-                observation=observations[platform_id],
-                own_release_history=(
-                    histories[platform_id].snapshot()
-                ),
-            )
-            for platform_id in self._platform_ids
-        }
+        builds = self._build_contexts(
+            observations=observations,
+            release_histories={
+                platform_id: histories[platform_id].snapshot()
+                for platform_id in self._platform_ids
+            },
+        )
         self._validate_context_barrier(builds, frame)
         action_batches = {
             platform_id: self._flta.policy_for(
@@ -1885,17 +1906,18 @@ class MultiPlatformTrainer:
             )
             for platform_id in self._platform_ids
         }
-        next_builds = {
-            platform_id: self._flta.build_context_with_evidence(
-                observation=joint_result.platform_results[
+        next_builds = self._build_contexts(
+            observations={
+                platform_id: joint_result.platform_results[
                     platform_id
-                ].next_observation,
-                own_release_history=(
-                    previews[platform_id].next_snapshot
-                ),
-            )
-            for platform_id in self._platform_ids
-        }
+                ].next_observation
+                for platform_id in self._platform_ids
+            },
+            release_histories={
+                platform_id: previews[platform_id].next_snapshot
+                for platform_id in self._platform_ids
+            },
+        )
         next_frame = _validate_observation_barrier(
             {
                 platform_id: build.context.raw_environment_observation
@@ -2792,6 +2814,53 @@ class MultiPlatformTrainer:
                 "policy contexts mix decision frames"
             )
 
+    def _build_contexts(
+        self,
+        *,
+        observations: Mapping[str, PlatformObservation],
+        release_histories: Mapping[
+            str,
+            OwnReleaseHistorySnapshot,
+        ],
+    ) -> dict[str, FLTAContextBuild]:
+        """Build platform-private contexts with deterministic result order."""
+        if self._is_closed:
+            raise RuntimeError("trainer is closed")
+        if (
+            tuple(observations) != self._platform_ids
+            or tuple(release_histories) != self._platform_ids
+        ):
+            raise ValueError(
+                "context inputs must follow canonical platform order"
+            )
+        executor = self._context_executor
+        if executor is None:
+            return {
+                platform_id: self._flta.build_context_with_evidence(
+                    observation=observations[platform_id],
+                    own_release_history=release_histories[platform_id],
+                )
+                for platform_id in self._platform_ids
+            }
+
+        futures = {
+            platform_id: executor.submit(
+                self._flta.build_context_with_evidence,
+                observation=observations[platform_id],
+                own_release_history=release_histories[platform_id],
+            )
+            for platform_id in self._platform_ids
+        }
+        try:
+            return {
+                platform_id: futures[platform_id].result()
+                for platform_id in self._platform_ids
+            }
+        except BaseException:
+            for future in futures.values():
+                future.cancel()
+            raise
+
     def _validate_action_barrier(
         self,
         *,
@@ -3178,7 +3247,7 @@ def _tensor_mappings_equal(
     return (
         left.keys() == right.keys()
         and all(
-            torch.equal(left[name], right[name])
+            _tensors_equal(left[name], right[name])
             for name in left
         )
     )
@@ -3195,7 +3264,7 @@ def _optional_tensor_mappings_equal(
 
 def _nested_values_equal(left: object, right: object) -> bool:
     if isinstance(left, torch.Tensor):
-        return isinstance(right, torch.Tensor) and torch.equal(left, right)
+        return isinstance(right, torch.Tensor) and _tensors_equal(left, right)
     if isinstance(left, Mapping):
         return (
             isinstance(right, Mapping)
@@ -3215,6 +3284,19 @@ def _nested_values_equal(left: object, right: object) -> bool:
             )
         )
     return bool(left == right)
+
+
+def _tensors_equal(left: torch.Tensor, right: torch.Tensor) -> bool:
+    """Compare checkpoint tensors exactly, independent of storage device."""
+    return (
+        left.shape == right.shape
+        and left.dtype == right.dtype
+        and left.layout == right.layout
+        and torch.equal(
+            left.detach().to(device="cpu"),
+            right.detach().to(device="cpu"),
+        )
+    )
 
 
 def _cooperation_metrics(environment: object) -> Mapping[str, Any]:

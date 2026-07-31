@@ -60,6 +60,7 @@ from training.Trainer import (
     OwnReleaseHistoryLedger,
     ReleaseDecisionEvidence,
     TrainerCheckpoint,
+    _nested_values_equal,
 )
 from training.utils.ProgressUtils import (
     JsonlEventLogger,
@@ -69,6 +70,20 @@ from training.utils.ProgressUtils import (
 
 
 _MISSING = object()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="CUDA is required for cross-device checkpoint comparison",
+)
+def test_nested_checkpoint_values_compare_exactly_across_devices() -> None:
+    cpu = torch.tensor((1.0, 2.0), device="cpu")
+    cuda = cpu.to("cuda")
+
+    assert _nested_values_equal(
+        {"optimizer": (cuda,)},
+        {"optimizer": (cpu,)},
+    )
 
 
 def test_release_history_preview_is_immutable_until_commit() -> None:
@@ -844,6 +859,7 @@ def _trainer_stack(
     checkpoint_interval_episodes: int = 50,
     evaluation_interval_episodes: int = 50,
     tensorboard_enabled: bool = False,
+    cpu_workers: int = 1,
     data_splits_manifest: Mapping[str, object] | None = None,
     validation_runner: object | None = None,
 ) -> tuple[
@@ -887,6 +903,7 @@ def _trainer_stack(
                 evaluation_interval_episodes
             ),
             tensorboard_enabled=tensorboard_enabled,
+            cpu_workers=cpu_workers,
         ),
     )
     config.validate()
@@ -955,6 +972,42 @@ def _trainer_stack(
         validation_runner=validation_runner,  # type: ignore[arg-type]
     )
     return trainer, environment, agents, events
+
+
+def test_parallel_context_workers_preserve_same_seed_episode_results() -> None:
+    serial, _, serial_agents, _ = _trainer_stack(
+        terminal_after_steps=2,
+        cpu_workers=1,
+    )
+    parallel, _, parallel_agents, _ = _trainer_stack(
+        terminal_after_steps=2,
+        cpu_workers=2,
+    )
+
+    serial_result = serial.run_episode(
+        seed=101,
+        explore=False,
+        learning=True,
+    )
+    parallel_result = parallel.run_episode(
+        seed=101,
+        explore=False,
+        learning=True,
+    )
+
+    assert serial_result == parallel_result
+    assert {
+        platform_id: agent.remembered
+        for platform_id, agent in serial_agents.items()
+    } == {
+        platform_id: agent.remembered
+        for platform_id, agent in parallel_agents.items()
+    }
+    assert serial._context_executor is None
+    assert parallel._context_executor is not None
+    parallel.close()
+    parallel.close()
+    assert parallel._context_executor is None
 
 
 def test_trainer_collects_all_actions_then_steps_once_and_enqueues_all() -> None:

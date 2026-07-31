@@ -74,7 +74,11 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
     assert config.dataset.sparse_sampling_concentration > 0
     assert config.paths.training_log_path.name == "training.jsonl"
     assert config.paths.tensorboard_log_dir.name == "tensorboard"
-    assert config.training.tensorboard_enabled is False
+    assert config.training.tensorboard_enabled is True
+    assert config.training.cpu_workers == 1
+    assert config.training.torch_cpu_threads == 1
+    assert config.training.torch_interop_threads == 1
+    assert config.graph.shortest_path_source_cache_size == 512
     assert config.training.tensorboard_flush_secs == 10
     assert SeedDomain.DATASET_DEADLINE.value == "dataset-deadline"
     assert (
@@ -114,7 +118,7 @@ def test_auction_mechanism_config_is_closed_validated_and_round_trips() -> None:
         AuctionConfig().mechanism
         is config_module.AuctionMechanism.PAPER_BASELINE
     )
-    assert snapshot["schema_version"] == 16
+    assert snapshot["schema_version"] == 17
     assert (
         snapshot["auction"]["mechanism"]
         == "contribution_aware_v1"
@@ -237,7 +241,7 @@ def test_synthetic_profile_requires_no_input_files(
             ),
         ),
         replace(ExperimentConfig(), ev=EVConfig(vehicle_capacity=0)),
-        replace(ExperimentConfig(), ev=EVConfig(dropoff_load_target=21)),
+        replace(ExperimentConfig(), ev=EVConfig(dropoff_load_target=51)),
         replace(ExperimentConfig(), routing=RoutingConfig(candidate_ev_limit=0)),
         replace(
             ExperimentConfig(),
@@ -363,6 +367,55 @@ def test_tensorboard_config_requires_positive_integer_flush(
         ).validate()
 
 
+@pytest.mark.parametrize(
+    "field_name,invalid_value",
+    (
+        ("cpu_workers", 0),
+        ("cpu_workers", 1.5),
+        ("cpu_workers", True),
+        ("torch_cpu_threads", 0),
+        ("torch_cpu_threads", 1.5),
+        ("torch_cpu_threads", True),
+        ("torch_interop_threads", 0),
+        ("torch_interop_threads", 1.5),
+        ("torch_interop_threads", True),
+    ),
+)
+def test_training_parallelism_requires_positive_integers(
+    field_name: str,
+    invalid_value: object,
+) -> None:
+    default = ExperimentConfig()
+
+    with pytest.raises(ValueError, match=field_name):
+        replace(
+            default,
+            training=replace(
+                default.training,
+                **{field_name: invalid_value},
+            ),
+        ).validate()
+
+
+def test_training_parallelism_round_trips_through_json() -> None:
+    default = ExperimentConfig()
+    configured = replace(
+        default,
+        training=replace(
+            default.training,
+            cpu_workers=4,
+            torch_cpu_threads=1,
+            torch_interop_threads=1,
+        ),
+    )
+
+    restored = ExperimentConfig.from_external_json(configured.to_json())
+
+    assert restored.training.cpu_workers == 4
+    assert restored.training.torch_cpu_threads == 1
+    assert restored.training.torch_interop_threads == 1
+
+
 def test_missing_input_paths_are_rejected(tmp_path: Path) -> None:
     config = replace(
         ExperimentConfig(),
@@ -436,7 +489,7 @@ def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
 
     assert restored == config
     assert restored.greedy == config.greedy
-    assert snapshot["schema_version"] == 16
+    assert snapshot["schema_version"] == 17
     assert restored.flta_mode is FLTAMode.PRIVATE_DP_FL_MASKED
     assert isinstance(restored.paths.dataset_root, Path)
     assert isinstance(restored.paths.training_log_path, Path)
@@ -831,6 +884,9 @@ def test_checkpoint_fingerprint_excludes_output_and_monitoring(
             base.training,
             tensorboard_enabled=True,
             tensorboard_flush_secs=3,
+            cpu_workers=2,
+            torch_cpu_threads=2,
+            torch_interop_threads=2,
         ),
         progress=replace(
             base.progress,
@@ -853,6 +909,13 @@ def test_checkpoint_fingerprint_excludes_output_and_monitoring(
     assert base.checkpoint_fingerprint() == (
         monitored.checkpoint_fingerprint()
     )
+    assert base.checkpoint_fingerprint() == replace(
+        base,
+        graph=replace(
+            base.graph,
+            shortest_path_source_cache_size=64,
+        ),
+    ).checkpoint_fingerprint()
     assert base.snapshot_fingerprint() != (
         held_out_changed.snapshot_fingerprint()
     )

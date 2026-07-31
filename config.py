@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-CONFIG_SCHEMA_VERSION = 16
+CONFIG_SCHEMA_VERSION = 17
 CHECKPOINT_CONFIG_SCHEMA_VERSION = 1
 CONFIG_RESOLUTION_SCHEMA_VERSION = 1
 
@@ -179,7 +179,7 @@ class GraphConfig:
     source_edge_length_attribute: str = "length"
     source_node_x_attribute: str = "x"
     source_node_y_attribute: str = "y"
-    shortest_path_source_cache_size: int = 64
+    shortest_path_source_cache_size: int = 512
 
     def validate(self) -> None:
         if not all(
@@ -888,6 +888,9 @@ class TrainingConfig:
     device: str = "cuda"
     tensorboard_enabled: bool = True
     tensorboard_flush_secs: int = 10
+    cpu_workers: int = 1
+    torch_cpu_threads: int = 1
+    torch_interop_threads: int = 1
 
     def validate(self) -> None:
         _require_positive("training.total_episodes", self.total_episodes)
@@ -917,6 +920,16 @@ class TrainingConfig:
                 "training.tensorboard_flush_secs must be "
                 "a positive integer"
             )
+        for field_name in (
+            "cpu_workers",
+            "torch_cpu_threads",
+            "torch_interop_threads",
+        ):
+            value = getattr(self, field_name)
+            if type(value) is not int or value <= 0:
+                raise ValueError(
+                    f"training.{field_name} must be a positive integer"
+                )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1219,9 +1232,13 @@ class ExperimentConfig:
             "tensorboard_log_dir",
         ):
             paths.pop(field_name)
+        snapshot["graph"].pop("shortest_path_source_cache_size")
         training = snapshot["training"]
         training.pop("tensorboard_enabled")
         training.pop("tensorboard_flush_secs")
+        training.pop("cpu_workers")
+        training.pop("torch_cpu_threads")
+        training.pop("torch_interop_threads")
         dataset = snapshot["dataset"]
         dataset.pop("validation_source_files")
         dataset.pop("test_source_files")

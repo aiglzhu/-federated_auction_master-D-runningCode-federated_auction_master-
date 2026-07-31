@@ -8,6 +8,7 @@ import csv
 from dataclasses import dataclass
 from math import cos, inf, isclose, isfinite, radians
 from pathlib import Path
+from threading import Lock
 from types import MappingProxyType
 from typing import Mapping
 
@@ -91,6 +92,7 @@ class RoadNetwork:
 
     __slots__ = (
         "_cache_hits",
+        "_cache_lock",
         "_cache_misses",
         "_coordinates",
         "_coordinate_tree",
@@ -192,6 +194,7 @@ class RoadNetwork:
         self._reverse_csr = directed_csr.transpose().tocsr()
         self._source_cache_size = source_cache_size
         self._source_cache: OrderedDict[int, _SourceShortestTree] = OrderedDict()
+        self._cache_lock = Lock()
         self._cache_hits = 0
         self._cache_misses = 0
 
@@ -204,18 +207,20 @@ class RoadNetwork:
         return self._node_id_set
 
     def cache_info(self) -> ShortestPathCacheInfo:
-        return ShortestPathCacheInfo(
-            hits=self._cache_hits,
-            misses=self._cache_misses,
-            current_size=len(self._source_cache),
-            max_size=self._source_cache_size,
-        )
+        with self._cache_lock:
+            return ShortestPathCacheInfo(
+                hits=self._cache_hits,
+                misses=self._cache_misses,
+                current_size=len(self._source_cache),
+                max_size=self._source_cache_size,
+            )
 
     def clear_cache(self) -> None:
         """Clear all source trees and reset cache statistics."""
-        self._source_cache.clear()
-        self._cache_hits = 0
-        self._cache_misses = 0
+        with self._cache_lock:
+            self._source_cache.clear()
+            self._cache_hits = 0
+            self._cache_misses = 0
 
     def location(self, node_id: str) -> GeoPoint:
         """Return the normalized graph coordinate for a road node."""
@@ -397,13 +402,14 @@ class RoadNetwork:
 
     def _source_tree(self, source_node_id: str) -> _SourceShortestTree:
         source_position = self._node_position(source_node_id)
-        cached = self._source_cache.pop(source_position, None)
-        if cached is not None:
-            self._cache_hits += 1
-            self._source_cache[source_position] = cached
-            return cached
+        with self._cache_lock:
+            cached = self._source_cache.pop(source_position, None)
+            if cached is not None:
+                self._cache_hits += 1
+                self._source_cache[source_position] = cached
+                return cached
+            self._cache_misses += 1
 
-        self._cache_misses += 1
         distances, predecessors = dijkstra(
             self._directed_csr,
             directed=True,
@@ -418,10 +424,15 @@ class RoadNetwork:
             predecessors=predecessors,
             distances_m=distances,
         )
-        self._source_cache[source_position] = tree
-        if len(self._source_cache) > self._source_cache_size:
-            self._source_cache.popitem(last=False)
-        return tree
+        with self._cache_lock:
+            cached = self._source_cache.pop(source_position, None)
+            if cached is not None:
+                self._source_cache[source_position] = cached
+                return cached
+            self._source_cache[source_position] = tree
+            if len(self._source_cache) > self._source_cache_size:
+                self._source_cache.popitem(last=False)
+            return tree
 
     def _node_position(self, node_id: str) -> int:
         self._require_node(node_id)
