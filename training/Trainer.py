@@ -1460,6 +1460,9 @@ class MultiPlatformTrainer:
         self._context_executor = None
         if executor is not None:
             executor.shutdown(wait=True, cancel_futures=True)
+        close_environment = getattr(self._environment, "close", None)
+        if callable(close_environment):
+            close_environment()
 
     def release_history(
         self,

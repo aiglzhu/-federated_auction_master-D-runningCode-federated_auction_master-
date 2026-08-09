@@ -1158,6 +1158,21 @@ def test_parallel_task_error_propagates_and_close_releases_workers() -> None:
         trainer._run_platform_tasks(lambda platform_id: platform_id)
 
 
+def test_trainer_close_releases_environment_workers_when_supported() -> None:
+    trainer, environment, _, _ = _trainer_stack(cpu_workers=2)
+    close_count = 0
+
+    def close_environment() -> None:
+        nonlocal close_count
+        close_count += 1
+
+    environment.close = close_environment  # type: ignore[attr-defined]
+    trainer.close()
+    trainer.close()
+
+    assert close_count == 1
+
+
 def test_trainer_collects_all_actions_then_steps_once_and_enqueues_all() -> None:
     trainer, environment, agents, events = _trainer_stack()
 

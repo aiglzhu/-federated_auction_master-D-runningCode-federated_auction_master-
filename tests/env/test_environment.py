@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 import pickle
-from typing import Mapping
+import threading
+from typing import Callable, Mapping
 
 import networkx as nx
 import pytest
@@ -173,6 +174,41 @@ class RecordingBidder:
             )
             for descriptor in public_snapshot.descriptors
         )
+
+
+class ThreadRecordingBidder:
+    """Cross bidder test double that exposes worker scheduling."""
+
+    def __init__(
+        self,
+        platform_id: str,
+        *,
+        before_build: Callable[[], None] | None = None,
+        delegate: RecordingBidder | None = None,
+        failure_message: str | None = None,
+    ) -> None:
+        self.platform_id = platform_id
+        self._before_build = before_build
+        self._delegate = delegate
+        self._failure_message = failure_message
+        self.thread_ids: list[int] = []
+
+    def build_intents(
+        self,
+        public_snapshot: SanitizedPublicSnapshot,
+        own_planning_state: PlatformPlanningSnapshot,
+    ) -> tuple[CandidateIntentBundle, ...]:
+        self.thread_ids.append(threading.get_ident())
+        if self._before_build is not None:
+            self._before_build()
+        if self._failure_message is not None:
+            raise RuntimeError(self._failure_message)
+        if self._delegate is not None:
+            return self._delegate.build_intents(
+                public_snapshot,
+                own_planning_state,
+            )
+        return ()
 
 
 class RecordingAuctioneer:
@@ -518,6 +554,88 @@ def _environment(
     )
 
 
+def _cross_bid_environment(
+    *,
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+    bidders: Mapping[str, ThreadRecordingBidder],
+    cpu_workers: int,
+) -> Environment:
+    platform_ids = tuple(bidders)
+    base = _config(end_time_s=20)
+    config = replace(
+        base,
+        simulation=SimulationConfig(
+            platform_num=len(platform_ids),
+            start_time_s=0,
+            end_time_s=20,
+            step_size_s=20,
+        ),
+        training=replace(base.training, cpu_workers=cpu_workers),
+    )
+    assert config.platform_ids == platform_ids
+    return Environment.from_components(
+        config=config,
+        road_network=road_network,
+        station_index=station_index,
+        platform_datasets={
+            platform_id: _dataset(
+                platform_id,
+                pickups=(
+                    (_pickup("pickup-1"),)
+                    if platform_id == "P1"
+                    else ()
+                ),
+            )
+            for platform_id in platform_ids
+        },
+        initial_vehicles={
+            platform_id: (_vehicle(platform_id),)
+            for platform_id in platform_ids
+        },
+        local_matchers={
+            platform_id: RecordingMatcher(platform_id)
+            for platform_id in platform_ids
+        },
+        release_sanitizers={
+            platform_id: RecordingSanitizer(platform_id)
+            for platform_id in platform_ids
+        },
+        cross_bidders=bidders,
+        auctioneer=RecordingAuctioneer(
+            barrier_log=[],
+            expected_bidder_count=0,
+        ),
+        serving_quality_tracker=ServingQualityLedger.from_config(
+            platform_ids=platform_ids,
+            config=config.auction,
+        ),
+    )
+
+
+def _release_cross_bid_actions(
+    environment: Environment,
+) -> Mapping[str, PlatformActionBatch]:
+    frame = environment.current_frame
+    return {
+        platform_id: PlatformActionBatch(
+            frame=frame,
+            platform_id=platform_id,
+            decisions=(
+                (
+                    ParcelDecision(
+                        parcel_id="pickup-1",
+                        action=ParcelAction.RELEASE,
+                    ),
+                )
+                if platform_id == "P1"
+                else ()
+            ),
+        )
+        for platform_id in environment.current_observations
+    }
+
+
 def _actions(
     environment: Environment,
     *,
@@ -678,6 +796,120 @@ def test_release_uses_two_barriers_and_returns_role_safe_results(
         in result.next_platform_observations.items()
         for vehicle in observation.vehicles
     )
+
+
+def test_cross_bid_workers_preserve_canonical_settlement_results(
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+) -> None:
+    platform_ids = ("P1", "P2", "P3", "P4")
+    serial_bidders = {
+        platform_id: ThreadRecordingBidder(
+            platform_id,
+            delegate=RecordingBidder(
+                platform_id,
+                bid=platform_id != "P1",
+                barrier_log=[],
+            ),
+        )
+        for platform_id in platform_ids
+    }
+    parallel_barrier = threading.Barrier(len(platform_ids))
+    parallel_bidders = {
+        platform_id: ThreadRecordingBidder(
+            platform_id,
+            before_build=lambda: parallel_barrier.wait(timeout=3),
+            delegate=RecordingBidder(
+                platform_id,
+                bid=platform_id != "P1",
+                barrier_log=[],
+            ),
+        )
+        for platform_id in platform_ids
+    }
+    serial = _cross_bid_environment(
+        road_network=road_network,
+        station_index=station_index,
+        bidders=serial_bidders,
+        cpu_workers=1,
+    )
+    parallel = _cross_bid_environment(
+        road_network=road_network,
+        station_index=station_index,
+        bidders=parallel_bidders,
+        cpu_workers=4,
+    )
+    try:
+        serial.reset(seed=71)
+        parallel.reset(seed=71)
+
+        serial_result = serial.step(_release_cross_bid_actions(serial))
+        parallel_result = parallel.step(
+            _release_cross_bid_actions(parallel)
+        )
+
+        assert parallel_result == serial_result
+        owner_thread_id = threading.get_ident()
+        assert {
+            thread_id
+            for bidder in serial_bidders.values()
+            for thread_id in bidder.thread_ids
+        } == {owner_thread_id}
+        parallel_thread_ids = {
+            thread_id
+            for bidder in parallel_bidders.values()
+            for thread_id in bidder.thread_ids
+        }
+        assert len(parallel_thread_ids) == len(platform_ids)
+        assert owner_thread_id not in parallel_thread_ids
+    finally:
+        serial.close()
+        parallel.close()
+
+
+def test_cross_bid_worker_error_propagates_without_waiting_for_prior_platform(
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+
+    def block_first_platform() -> None:
+        started.set()
+        assert release.wait(timeout=3)
+
+    def fail_after_first_platform_starts() -> None:
+        assert started.wait(timeout=3)
+
+    bidders = {
+        "P1": ThreadRecordingBidder(
+            "P1",
+            before_build=block_first_platform,
+        ),
+        "P2": ThreadRecordingBidder(
+            "P2",
+            before_build=fail_after_first_platform_starts,
+            failure_message="cross bid worker failed",
+        ),
+    }
+    environment = _cross_bid_environment(
+        road_network=road_network,
+        station_index=station_index,
+        bidders=bidders,
+        cpu_workers=2,
+    )
+    environment.reset(seed=73)
+    try:
+        with pytest.raises(RuntimeError, match="cross bid worker failed"):
+            environment.step(_release_cross_bid_actions(environment))
+        assert started.is_set()
+    finally:
+        release.set()
+        environment.close()
+        environment.close()
+
+    with pytest.raises(RuntimeError, match="environment is closed"):
+        environment.reset(seed=73)
 
 
 def test_local_failure_stays_private_and_does_not_auto_release(

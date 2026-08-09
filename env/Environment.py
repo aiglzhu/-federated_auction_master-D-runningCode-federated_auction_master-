@@ -11,6 +11,7 @@ canonical state only after the complete working-copy step succeeds.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, replace
 from hashlib import blake2b, sha256
 import heapq
@@ -861,6 +862,7 @@ class Environment:
         "_auctioneer",
         "_clock",
         "_config",
+        "_cross_intent_executor",
         "_cross_bidders",
         "_current_observations",
         "_done",
@@ -873,6 +875,7 @@ class Environment:
         "_frame_sequence",
         "_initial_runtime_by_vehicle_id",
         "_inventory",
+        "_is_closed",
         "_local_matchers",
         "_metric_aggregator",
         "_parcels",
@@ -1013,6 +1016,18 @@ class Environment:
         self._cross_bidders = MappingProxyType(
             dict(sorted(cross_bidders.items()))
         )
+        self._cross_intent_executor = (
+            ThreadPoolExecutor(
+                max_workers=min(
+                    config.training.cpu_workers,
+                    len(platform_ids),
+                ),
+                thread_name_prefix="flta-cross-bid",
+            )
+            if config.training.cpu_workers > 1
+            else None
+        )
+        self._is_closed = False
         self._auctioneer = auctioneer
         tracker_template = serving_quality_tracker
         self._validate_serving_quality_snapshot(
@@ -1279,6 +1294,16 @@ class Environment:
     def serving_quality(self) -> ServingQualitySnapshot:
         return self._serving_quality
 
+    def close(self) -> None:
+        """Release environment-owned cross-bid workers exactly once."""
+        if self._is_closed:
+            return
+        self._is_closed = True
+        executor = self._cross_intent_executor
+        self._cross_intent_executor = None
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
+
     def observe(self) -> Mapping[str, PlatformObservation]:
         """Return the already-frozen frame; never release tasks on read."""
         return self.current_observations
@@ -1419,6 +1444,7 @@ class Environment:
         self,
         seed: int | None = None,
     ) -> Mapping[str, PlatformObservation]:
+        self._require_open()
         if seed is not None and (
             not isinstance(seed, int)
             or isinstance(seed, bool)
@@ -1518,6 +1544,7 @@ class Environment:
         self,
         actions: Mapping[str, PlatformActionBatch],
     ) -> JointStepResult:
+        self._require_open()
         world = self._require_world()
         if self._done:
             raise RuntimeError("environment is terminal; call reset")
@@ -2167,8 +2194,13 @@ class Environment:
         world: SettlementWorldState,
         public_snapshot: SanitizedPublicSnapshot,
     ) -> tuple[CandidateIntentBundle, ...]:
-        bundles: list[CandidateIntentBundle] = []
-        for platform_id in self._platform_ids:
+        """Build independent private intents before canonical settlement."""
+
+        self._require_open()
+
+        def build_for_platform(
+            platform_id: str,
+        ) -> tuple[CandidateIntentBundle, ...]:
             planning_state = PlatformPlanningSnapshot(
                 frame=world.frame,
                 platform_id=platform_id,
@@ -2184,12 +2216,45 @@ class Environment:
                     )
                 ),
             )
-            produced = tuple(
+            return tuple(
                 self._cross_bidders[platform_id].build_intents(
                     public_snapshot,
                     planning_state,
                 )
             )
+
+        executor = self._cross_intent_executor
+        if executor is None:
+            produced_by_platform = {
+                platform_id: build_for_platform(platform_id)
+                for platform_id in self._platform_ids
+            }
+        else:
+            futures = {
+                platform_id: executor.submit(
+                    build_for_platform,
+                    platform_id,
+                )
+                for platform_id in self._platform_ids
+            }
+            try:
+                platform_by_future = {
+                    future: platform_id
+                    for platform_id, future in futures.items()
+                }
+                produced_by_platform = {}
+                for future in as_completed(futures.values()):
+                    produced_by_platform[platform_by_future[future]] = (
+                        future.result()
+                    )
+            except BaseException:
+                for future in futures.values():
+                    future.cancel()
+                raise
+
+        bundles: list[CandidateIntentBundle] = []
+        for platform_id in self._platform_ids:
+            produced = produced_by_platform[platform_id]
             if any(
                 bundle.server_payload.bidder_platform_id
                 != platform_id
@@ -3242,6 +3307,10 @@ class Environment:
         if self._world is None:
             raise RuntimeError("environment must be reset first")
         return self._world
+
+    def _require_open(self) -> None:
+        if self._is_closed:
+            raise RuntimeError("environment is closed")
 
     @staticmethod
     def _validate_platform_mapping(
