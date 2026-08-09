@@ -1723,11 +1723,6 @@ def smoke_experiment_config(
             vehicle_capacity=2,
             dropoff_load_target=1,
         ),
-        routing=replace(
-            base.routing,
-            candidate_ev_limit=5,
-            insertion_candidate_limit=32,
-        ),
         simulation=replace(
             base.simulation,
             start_time_s=7 * 60 * 60,

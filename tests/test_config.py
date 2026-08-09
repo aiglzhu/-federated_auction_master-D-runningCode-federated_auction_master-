@@ -199,6 +199,9 @@ def test_smoke_profile_is_bounded_and_keeps_four_platforms(
 ) -> None:
     config = smoke_experiment_config(output_root=tmp_path / "smoke")
 
+    assert config.routing.candidate_ev_limit is None
+    assert config.routing.insertion_candidate_limit is None
+
     assert config.platform_ids == ("P1", "P2", "P3", "P4")
     assert config.dataset.train_source_files == (
         "order_20161101",
