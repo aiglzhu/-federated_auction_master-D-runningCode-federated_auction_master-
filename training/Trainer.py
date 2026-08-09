@@ -1218,6 +1218,7 @@ class MultiPlatformTrainer:
         "_histories",
         "_is_closed",
         "_platform_ids",
+        "_pending_continuation_outcomes",
         "_pending_release_evidence",
         "_stage_reporter",
         "_transition_assemblers",
@@ -1367,6 +1368,10 @@ class MultiPlatformTrainer:
         self._pending_release_evidence: Mapping[
             str,
             dict[str, ReleaseDecisionEvidence],
+        ] | None = None
+        self._pending_continuation_outcomes: Mapping[
+            str,
+            dict[str, DecisionOutcome],
         ] | None = None
         self._transition_assemblers: Mapping[
             str,
@@ -1818,6 +1823,9 @@ class MultiPlatformTrainer:
         self._pending_release_evidence = {
             platform_id: {} for platform_id in self._platform_ids
         }
+        self._pending_continuation_outcomes = {
+            platform_id: {} for platform_id in self._platform_ids
+        }
         self._transition_assemblers = {
             platform_id: ParcelTransitionAssembler(platform_id=platform_id)
             for platform_id in self._platform_ids
@@ -1892,6 +1900,9 @@ class MultiPlatformTrainer:
             platform_id: dict(pending_release_evidence[platform_id])
             for platform_id in self._platform_ids
         }
+        carried_raw_transitions = self._resolve_pending_continuations(
+            current_states=current_states,
+        )
         for platform_id in self._platform_ids:
             for evidence in release_evidence[platform_id]:
                 if evidence.parcel_id in next_pending_release_evidence[
@@ -1956,40 +1967,29 @@ class MultiPlatformTrainer:
             )
             for platform_id in self._platform_ids
         }
-        next_builds = self._build_contexts(
-            observations={
+        _validate_observation_barrier(
+            {
                 platform_id: joint_result.platform_results[
                     platform_id
                 ].next_observation
                 for platform_id in self._platform_ids
             },
-            release_histories={
-                platform_id: previews[platform_id].next_snapshot
-                for platform_id in self._platform_ids
-            },
-        )
-        next_frame = _validate_observation_barrier(
-            {
-                platform_id: build.context.raw_environment_observation
-                for platform_id, build in next_builds.items()
-            },
             self._platform_ids,
         )
-        self._validate_context_barrier(next_builds, next_frame)
-        next_states = {
-            platform_id: self._flta.policy_for(
-                platform_id
-            ).encode_states(next_builds[platform_id].context)
-            for platform_id in self._platform_ids
-        }
-        raw_transitions = self._preview_transitions(
+        current_raw_transitions = self._preview_transitions(
             action_batches=action_batches,
             current_states=current_states,
-            next_states=next_states,
             previews=previews,
             joint_result=joint_result,
             assemblers=self._require_transition_assemblers(),
         )
+        raw_transitions = {
+            platform_id: (
+                carried_raw_transitions[platform_id]
+                + current_raw_transitions[platform_id]
+            )
+            for platform_id in self._platform_ids
+        }
         transitions = {
             platform_id: tuple(
                 replace(
@@ -2056,6 +2056,26 @@ class MultiPlatformTrainer:
                     evidence.parcel_id
                 ]
         self._pending_release_evidence = next_pending_release_evidence
+        next_pending_continuations: dict[
+            str,
+            dict[str, DecisionOutcome],
+        ] = {}
+        for platform_id in self._platform_ids:
+            platform_result = joint_result.platform_results[platform_id]
+            adjusted_parcel_ids = {
+                adjustment.parcel_id
+                for adjustment in platform_result.boundary_adjustments
+            }
+            next_pending_continuations[platform_id] = {
+                outcome.parcel_id: outcome
+                for outcome in platform_result.decision_outcomes
+                if (
+                    not outcome.done
+                    and outcome.action is not ParcelAction.RELEASE
+                    and outcome.parcel_id not in adjusted_parcel_ids
+                )
+            }
+        self._pending_continuation_outcomes = next_pending_continuations
         update_stats: dict[str, DDQNUpdateStats | None] = {
             platform_id: None for platform_id in self._platform_ids
         }
@@ -2223,18 +2243,32 @@ class MultiPlatformTrainer:
                 "cannot finish a nonterminal environment episode"
             )
         pending_evidence = self._require_pending_release_evidence()
+        pending_continuations = (
+            self._require_pending_continuation_outcomes()
+        )
         assemblers = self._require_transition_assemblers()
-        if any(pending_evidence[platform_id] for platform_id in self._platform_ids) or any(
-            assemblers[platform_id].pending_count
-            for platform_id in self._platform_ids
+        if (
+            any(
+                pending_evidence[platform_id]
+                for platform_id in self._platform_ids
+            )
+            or any(
+                pending_continuations[platform_id]
+                for platform_id in self._platform_ids
+            )
+            or any(
+                assemblers[platform_id].pending_count
+                for platform_id in self._platform_ids
+            )
         ):
-            raise RuntimeError("terminal episode retained an unresolved RELEASE")
+            raise RuntimeError("terminal episode retained an unresolved decision")
         learning = self._active_learning
         behavior_lock = self._flta.behavior_lock
         self._flta.end_episode(episode_id=episode_id)
         self._active_episode_id = None
         self._active_histories = None
         self._pending_release_evidence = None
+        self._pending_continuation_outcomes = None
         self._transition_assemblers = None
         self._active_learning = False
         federation_result: FederationRoundResult | None = None
@@ -3054,10 +3088,6 @@ class MultiPlatformTrainer:
             str,
             Mapping[str, EncodedDecisionState],
         ],
-        next_states: Mapping[
-            str,
-            Mapping[str, EncodedDecisionState],
-        ],
         previews: Mapping[str, OwnReleaseHistoryPreview],
         joint_result: JointStepResult,
         assemblers: Mapping[str, ParcelTransitionAssembler],
@@ -3098,33 +3128,19 @@ class MultiPlatformTrainer:
             resolved_parcel_ids: list[str] = []
             for parcel_id in sorted(decisions):
                 outcome = outcomes[parcel_id]
-                if (
-                    outcome.action is ParcelAction.RELEASE
-                    and outcome.outcome_code
-                    is DecisionOutcomeCode.RELEASE_PENDING
-                ):
-                    continue
                 adjustment = adjustments.get(parcel_id)
                 terminal = outcome.done or adjustment is not None
-                if terminal:
-                    next_state = _absorbing_state(
-                        current_states[platform_id][parcel_id],
-                        next_observation=result.next_observation,
-                        next_history=(
-                            previews[
-                                platform_id
-                            ].next_snapshot.normalized_features
-                        ),
-                    )
-                else:
-                    try:
-                        next_state = next_states[
+                if not terminal:
+                    continue
+                next_state = _absorbing_state(
+                    current_states[platform_id][parcel_id],
+                    next_observation=result.next_observation,
+                    next_history=(
+                        previews[
                             platform_id
-                        ][parcel_id]
-                    except KeyError as error:
-                        raise ValueError(
-                            "nonterminal outcome has no next action state"
-                        ) from error
+                        ].next_snapshot.normalized_features
+                    ),
+                )
                 built.append(
                     assembler.preview_resolve(
                         outcome=outcome,
@@ -3152,6 +3168,44 @@ class MultiPlatformTrainer:
                 resolved_parcel_ids.append(resolution.parcel_id)
             assembler.commit_resolutions(tuple(resolved_parcel_ids))
             all_transitions[platform_id] = tuple(built)
+        return MappingProxyType(all_transitions)
+
+    def _resolve_pending_continuations(
+        self,
+        *,
+        current_states: Mapping[
+            str,
+            Mapping[str, EncodedDecisionState],
+        ],
+    ) -> Mapping[str, tuple[DDQNTransition, ...]]:
+        """Close prior nonterminal actions with real next-frame states."""
+
+        pending = self._require_pending_continuation_outcomes()
+        assemblers = self._require_transition_assemblers()
+        all_transitions: dict[str, tuple[DDQNTransition, ...]] = {}
+        for platform_id in self._platform_ids:
+            outcomes = pending[platform_id]
+            missing = frozenset(outcomes).difference(
+                current_states[platform_id]
+            )
+            if missing:
+                raise ValueError(
+                    "pending nonterminal outcome has no real next action state: "
+                    + ", ".join(sorted(missing))
+                )
+            assembler = assemblers[platform_id]
+            parcel_ids = tuple(sorted(outcomes))
+            all_transitions[platform_id] = tuple(
+                assembler.preview_resolve(
+                    outcome=outcomes[parcel_id],
+                    next_state=current_states[platform_id][parcel_id],
+                )
+                for parcel_id in parcel_ids
+            )
+            assembler.commit_resolutions(parcel_ids)
+        self._pending_continuation_outcomes = {
+            platform_id: {} for platform_id in self._platform_ids
+        }
         return MappingProxyType(all_transitions)
 
     def _preview_cross_samples(
@@ -3244,6 +3298,15 @@ class MultiPlatformTrainer:
         if self._pending_release_evidence is None:
             raise RuntimeError("trainer has no active RELEASE evidence")
         return self._pending_release_evidence
+
+    def _require_pending_continuation_outcomes(
+        self,
+    ) -> Mapping[str, dict[str, DecisionOutcome]]:
+        if self._pending_continuation_outcomes is None:
+            raise RuntimeError(
+                "trainer has no active continuation outcomes"
+            )
+        return self._pending_continuation_outcomes
 
     def _require_transition_assemblers(
         self,

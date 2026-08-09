@@ -1335,16 +1335,41 @@ def test_evaluation_does_not_mutate_replay_or_persistent_history() -> None:
     assert trainer.completed_training_episodes == 0
 
 
-def test_nonterminal_next_state_equals_the_next_actual_action_state() -> None:
+def test_nonterminal_next_state_equals_the_next_actual_action_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def reject_synthetic_bootstrap(
+        *_: object,
+        **__: object,
+    ) -> Mapping[str, EncodedDecisionState]:
+        raise AssertionError("trainer must wait for the real next action state")
+
+    monkeypatch.setattr(
+        FLTAPlatformPolicy,
+        "encode_states",
+        reject_synthetic_bootstrap,
+    )
     trainer, _, agents, _ = _trainer_stack(
         terminal_after_steps=2,
     )
 
-    trainer.run_episode(
+    trainer.start_episode(
         seed=11,
         explore=False,
         learning=True,
     )
+    first_step = trainer.step()
+
+    assert all(
+        not first_step.transitions_by_platform[platform_id]
+        for platform_id in agents
+    )
+    assert all(
+        assembler.pending_count == 1
+        for assembler in trainer._require_transition_assemblers().values()
+    )
+
+    second_step = trainer.step()
 
     for agent in agents.values():
         first_transition = agent.remembered[0]
@@ -1366,6 +1391,15 @@ def test_nonterminal_next_state_equals_the_next_actual_action_state() -> None:
             == agent.active_federated_model_version
             == 0
         )
+    assert all(
+        len(second_step.transitions_by_platform[platform_id]) == 2
+        for platform_id in agents
+    )
+    assert all(
+        assembler.pending_count == 0
+        for assembler in trainer._require_transition_assemblers().values()
+    )
+    trainer.finish_episode()
 
 
 def test_trainer_rejects_mixed_context_versions_before_any_action() -> None:
