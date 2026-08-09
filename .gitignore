@@ -25,6 +25,8 @@ dataset/LaDe/Shanghai/roadnetwork/osm_shanghai_drive.graphml
 dataset/Didichuxing/Chengdu/roadnetwork/osm_download/
 dataset/NewYork/roadnetwork/new_york_city_drive.graphml
 
+/paper/
+/AGENTS.md
 # Editor and operating-system files
 .idea/
 .vscode/

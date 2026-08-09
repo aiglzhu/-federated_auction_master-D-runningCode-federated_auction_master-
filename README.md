@@ -5,7 +5,143 @@
 `BID / SKIP` candidate DDQN。平台只能观察本地状态、自己的历史和联邦
 cross-value 知识表示；只有 `RELEASE` 包裹进入统一隐私拍卖。
 
-## 0. 2026-07-29 审查与改造状态
+## 0. 2026-08-09 论文方法对齐与运行说明
+
+本轮以最新方法正文为准，并以 `paper/111.md` 作为状态输入的详细定义。实验段尚未
+同步修改，因此 README 只记录已经落地并通过测试的代码行为，不把 smoke 或单次性能
+验收结果写成论文实验结论。
+
+### 0.1 本轮主要修改
+
+- 四个平台共享道路、Region 和 Station 位置，但使用显式互斥、稳定轮转的数据源映射；
+  各平台独立维护 observation、EV、路线和 step 状态，只在 cross 阶段交互。
+- 所有平台使用同一全局物理时钟和 batch barrier。提前完成的平台等待其余平台，整个
+  联合 step 成功后才统一推进一次时钟。
+- origin DDQN 输入固定为 6 维：5 个顺序本地特征
+  `[T, fare_norm, urgency, mean_urgency, demand_capacity_ratio]` 加 1 个联邦
+  cross-value 标量。包裹按 deadline、arrival、ID 稳定排序，并在 shadow route 上
+  逐个更新容量和可行动作 mask。
+- `LOCAL` 使用精确贪心路线插入；只要车辆容量和 deadline 可行，同一 EV 可以连续插入
+  多个包裹。默认不使用 KM 匹配。
+- `RELEASE` 后包裹立即离开 origin 决策流并进入持久 cross pool；未立即匹配时继续留在
+  池中，完成时回传实际 origin 收益，过期时回传零收益。
+- 联邦模型只学习论文定义的单一 cross-value 标量，主流程使用清文 FedAvg。加密、解密
+  和 DP masking 不属于本轮主流程实现要求，正式默认模式为
+  `region_non_dp_fl_clear`。
+- DDQN replay 单位改为已完成的物理 batch。一个 batch 内的有序状态/动作共享结算收益
+  和下一非空 batch 的首状态；Huber loss 先在 batch 内平均，再在采样 batch 间平均。
+- 四个平台的状态构建、动作推理、DDQN 更新、FL 本地训练和 cross bidder 路线规划均可
+  并行；拍卖验证、结算、结果发布和全局时钟仍按固定平台顺序执行，以保证可复现。
+- 最短路径使用有界共享缓存，并复用路线投影、插入证据和 truth revalidation 结果。
+  `candidate_ev_limit` 与 `insertion_candidate_limit` 默认均为 `None`，即默认执行精确
+  全量搜索；只有显式设置正整数时才启用近似预筛选。
+- 所有正式默认值集中在 `arguments.py`，`config.py` 负责类型、约束、序列化与派生关系；
+  命令行可重复使用 `--set DOTTED.PATH=JSON_VALUE` 覆盖任意已声明字段。
+
+DDQN replay checkpoint 的结构版本已升级为 2。旧版逐包裹 replay checkpoint 会被明确
+拒绝，不能直接恢复到当前批级训练逻辑。
+
+### 0.2 Conda 环境
+
+Windows 上推荐直接使用仓库中的环境定义：
+
+```powershell
+conda env create -f environment.yml
+conda run -n flta-win python -m pytest -q
+```
+
+若环境已经存在，可更新并重新验证：
+
+```powershell
+conda env update -n flta-win -f environment.yml --prune
+conda run -n flta-win python -m pytest -q
+```
+
+本轮最终全量结果为 `598 passed`。
+
+### 0.3 查看最终配置并启动训练
+
+先检查 smoke profile 解析后的完整配置和覆盖审计，不启动训练：
+
+```powershell
+conda run -n flta-win python run_experiment.py `
+  --mode train --method flta --smoke `
+  --print-resolved-config
+```
+
+运行四平台真实数据 smoke：
+
+```powershell
+conda run -n flta-win python run_experiment.py `
+  --mode train --method flta --smoke `
+  --output-root output/smoke-paper-aligned
+```
+
+运行约 500 包裹的初步训练配置（4 平台，每平台 64 pickup、64 drop-off、10 辆 EV，
+总计 512 包裹）：
+
+```powershell
+conda run -n flta-win python run_experiment.py `
+  --mode train --method flta --smoke `
+  --output-root output/acceptance-512 `
+  --set dataset.max_source_records=10240 `
+  --set dataset.pickup_count_per_platform=64 `
+  --set dataset.dropoff_count_per_platform=64 `
+  --set dataset.active_regions_per_platform=10 `
+  --set dataset.pickup_window_duration_s=600 `
+  --set dataset.dropoff_window_duration_s=600 `
+  --set ev.vehicles_per_platform=10 `
+  --set routing.candidate_ev_limit=null `
+  --set routing.insertion_candidate_limit=null `
+  --set simulation.end_time_s=26400 `
+  --set training.total_episodes=1 `
+  --set training.max_steps_per_episode=40 `
+  --set training.evaluation_interval_episodes=1 `
+  --set training.checkpoint_interval_episodes=1 `
+  --set federated.round_interval_episodes=1
+```
+
+恢复训练时显式传入 checkpoint：
+
+```powershell
+conda run -n flta-win python run_experiment.py `
+  --mode train --method flta --smoke `
+  --checkpoint output/smoke-paper-aligned/checkpoints/trainer-episode-000002.pt `
+  --output-root output/smoke-paper-aligned
+```
+
+### 0.4 正式默认设置摘要
+
+| 参数 | 默认值 | 含义 |
+|---|---:|---|
+| `simulation.platform_num` | 4 | 同步训练平台数 |
+| `dataset.pickup_count_per_platform` | 100 | 每平台 pickup 数 |
+| `dataset.dropoff_count_per_platform` | 25 | 每平台 drop-off 数；正式默认合计约 500 包裹 |
+| `ev.vehicles_per_platform` | 10 | 每平台 EV 数 |
+| `ev.vehicle_capacity` | 5 | 单车容量 |
+| `simulation.step_size_s` | 20 | 全局物理时钟步长 |
+| `training.cpu_workers` | 4 | 平台级并行工作线程数 |
+| `training.torch_cpu_threads` | 1 | 每个 Torch CPU 计算线程数 |
+| `ddqn.local_feature_dim` | 5 | 顺序本地状态维度 |
+| `ddqn.release_history_dim` | 0 | RELEASE 历史不进入 Q 网络 |
+| `ddqn.federated_embedding_dim` | 1 | 联邦 cross-value 标量维度 |
+| `ddqn.batch_size` | 64 | 每次均匀采样的已完成物理 batch 数 |
+| `ddqn.replay_capacity` | 100000 | 每平台保存的物理 batch 上限 |
+| `federated.round_interval_episodes` | 10 | FL 聚合间隔 |
+| `federated.local_epochs` | 1 | 每轮本地训练 epoch |
+| `routing.candidate_ev_limit` | `None` | 精确枚举全部 EV |
+| `routing.insertion_candidate_limit` | `None` | 精确枚举全部插入位置 |
+| `training.total_episodes` | 1000 | 正式训练 episode 数 |
+| `training.device` | `cuda` | 正式默认训练设备；无 CUDA 时需通过 `--set` 改为 `cpu` |
+
+本机 512 包裹单轮验收中，40 个 joint step 与 40 次时钟推进完全一致；训练和评估的
+80 次 step 调用总 wall time 约 10.74 秒，平均约 134.29 ms，P95 约 252.43 ms，
+最短路径缓存命中率约 99.956%。该结果只用于确认流程与性能保护，不代表正式论文结果。
+
+默认 `paper_baseline` 不启用可选的 contribution-aware candidate DDQN。该遗留模式的
+延迟 winner 收益归因不属于当前论文主方法，正式实验不要在未单独验证前切换到该模式。
+
+## 0.5 2026-07-29 审查与改造状态
 
 当前代码基线的完整审查见 [0729 代码审查](docs/0729_review.md)，按依赖顺序组织的实施计划
 见 [0729 修改与完善计划](docs/0729_update.md)。
@@ -99,9 +235,9 @@ dataset/Didichuxing/Chengdu/dataset/
 └── order_20161121 ... order_20161130   test
 ```
 
-正式默认配置要求以上 30 个精确文件；smoke 配置只读取
-`order_20161118`（train）、`order_20161101`（validation）和
-`order_20161102`（test）。
+正式默认配置要求以上 30 个精确文件。smoke 仍保持四个平台数据互斥：P1--P4
+分别读取 `01/02/03/04` 作为 train、`11/12/18/14` 作为 validation、
+`21/22/23/24` 作为 test；所有平台共享同一套 Station 和道路位置。
 
 默认还使用以下已跟踪道路数据：
 
@@ -211,23 +347,27 @@ config_resolve → graph_load → region_build → station_build
 runtime 的工作副本上结算；只有整个 frame 成功才替换 canonical state，因此
 不会向部分平台发布半完成结果。
 
-训练层只在 `Environment.step()` 返回权威结果后写 replay 和更新网络：
+训练层只在 `Environment.step()` 返回权威结果后更新批级 replay：
 
 ```text
-origin state/action
+同平台物理 batch 的有序 state/action/mask
   → 联合环境 step
-  → origin action-attributable reward
-  → 归一化后写本平台 origin replay
+  → 计算该 batch 的累计结算收益 R_i,b
+  → 等待下一非空物理 batch 的真实首状态
+  → 将整个已完成 batch 写入本平台 origin replay
+  → 批内动作共享 DDQN target，loss 先批内平均
 
-candidate sanitized state + BID/SKIP
-  → auction/atomic settlement
-  → serving receipt（未中标为 0）
-  → 归一化后写本平台 candidate replay
+RELEASE 的联邦授权 context
+  → 持久 cross pool / auction / 服务完成或过期
+  → 用实际 origin 标量收益或零收益生成 FL 样本
 
 每个平台分别 optimize online network
   → 按间隔同步 target network
   → episode 结束后才允许 FL round / validation / checkpoint
 ```
+
+可选 `contribution_aware_v1` 的 candidate `BID/SKIP` learner 不属于当前论文主流程；
+默认 `paper_baseline` 不创建该 learner。
 
 三动作含义固定：
 
@@ -235,7 +375,7 @@ candidate sanitized state + BID/SKIP
 |---:|---|---|
 | 0 | `LOCAL` | 尝试插入本平台 EV 路线 |
 | 1 | `WAIT` | 本 frame 不分配，下一 frame 重新决策 |
-| 2 | `RELEASE` | 只公开隐私 descriptor，进入跨平台统一拍卖 |
+| 2 | `RELEASE` | 只公开授权 descriptor，进入持久 cross pool 等待匹配与完成 |
 
 ## 5. EV、Station 与路线业务规则
 
