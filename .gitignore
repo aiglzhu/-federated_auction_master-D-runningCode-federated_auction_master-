@@ -27,6 +27,7 @@ dataset/NewYork/roadnetwork/new_york_city_drive.graphml
 
 /paper/
 /AGENTS.md
+docs/
 # Editor and operating-system files
 .idea/
 .vscode/

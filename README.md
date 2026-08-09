@@ -143,8 +143,8 @@ conda run -n flta-win python run_experiment.py `
 
 ## 0.5 2026-07-29 审查与改造状态
 
-当前代码基线的完整审查见 [0729 代码审查](docs/0729_review.md)，按依赖顺序组织的实施计划
-见 [0729 修改与完善计划](docs/0729_update.md)。
+2026-07-29 的历史审查、实施计划和 ADR 保留在本地 `docs/` 目录；该目录从
+2026-08-09 起不再纳入 Git，当前可复现入口与默认设置以本 README 为准。
 
 实施状态：Phase 0–8 的代码闭环已完成；Phase 9 已提供可复现实验矩阵、artifact
 完整性门禁和 final-test 隔离。真实多 seed 论文结果仍必须由正式算力运行后填写，
@@ -165,7 +165,7 @@ conda run -n flta-win python run_experiment.py `
 实施顺序固定为：不变量与基线仪表 → 完整收益报告 → 配置/划分/复现 → 累计合作
 ledger → 版本化拍卖 → candidate-side RL → reward/FL/资源耦合 → 环境参数化与阶段输出
 → 性能优化 → 论文实验。每个阶段的修改点、测试、planned commit、实际 SHA 和回滚信息都在
-`docs/0729_update.md` 的台账中维护；通过对应质量门前，不把计划能力描述为当前能力。
+本地 `docs/0729_update.md` 的台账中维护；通过对应质量门前，不把计划能力描述为当前能力。
 
 ## 1. 当前项目结构
 
@@ -201,10 +201,8 @@ experiments/run_paper_matrix.py   多 seed RL/FL 对照矩阵与 artifact 门禁
 旧 FA2C 入口、小写 `flta` 模块及其专属测试/基准已从 Git 跟踪树移除。本机保留
 在被忽略的 `legacy/` 中，长期恢复以 Git 历史为准。
 
-详细语义见 [仿真环境说明](docs/simulation_environment.md)，历史重构依据和验收记录
-见 [0726 更新计划](docs/0726_update.md)；当前问题与后续执行边界以
-[0729 代码审查](docs/0729_review.md) 和
-[0729 修改与完善计划](docs/0729_update.md) 为准。
+历史仿真说明、重构依据和审查台账仍保存在本地被忽略的 `docs/` 目录；仓库对外说明
+以本 README、`arguments.py` 的正式默认值和 `run_experiment.py --help` 为准。
 
 ## 2. 安装与数据准备
 
