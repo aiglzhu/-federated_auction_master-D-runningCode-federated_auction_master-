@@ -683,11 +683,22 @@ def test_cli_rejects_shared_report_and_baseline_before_overwrite(
 
 def test_runtime_probe_restores_methods_when_measurement_fails() -> None:
     benchmark = _benchmark_module()
-    original = benchmark.MultiPlatformTrainer.step
+    original_step = benchmark.MultiPlatformTrainer.step
+    original_remember_batches = (
+        benchmark.PrivateDDQNAgent.remember_batches
+    )
 
     with pytest.raises(RuntimeError, match="sentinel"):
         with benchmark.RuntimeProbe():
-            assert benchmark.MultiPlatformTrainer.step is not original
+            assert benchmark.MultiPlatformTrainer.step is not original_step
+            assert (
+                benchmark.PrivateDDQNAgent.remember_batches
+                is not original_remember_batches
+            )
             raise RuntimeError("sentinel")
 
-    assert benchmark.MultiPlatformTrainer.step is original
+    assert benchmark.MultiPlatformTrainer.step is original_step
+    assert (
+        benchmark.PrivateDDQNAgent.remember_batches
+        is original_remember_batches
+    )

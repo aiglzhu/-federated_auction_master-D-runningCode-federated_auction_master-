@@ -763,20 +763,22 @@ class RuntimeProbe(AbstractContextManager["RuntimeProbe"]):
             measured_select_actions_batch,
         )
 
-        original_remember_batch = PrivateDDQNAgent.remember_batch
+        original_remember_batches = PrivateDDQNAgent.remember_batches
 
-        def counted_remember_batch(
+        def counted_remember_batches(
             agent: PrivateDDQNAgent,
-            transitions: tuple[Any, ...],
+            batches: tuple[Any, ...],
         ) -> Any:
-            result = original_remember_batch(agent, transitions)
-            probe.transition_count += len(transitions)
+            result = original_remember_batches(agent, batches)
+            probe.transition_count += sum(
+                len(batch.items) for batch in batches
+            )
             return result
 
         self._replace(
             PrivateDDQNAgent,
-            "remember_batch",
-            counted_remember_batch,
+            "remember_batches",
+            counted_remember_batches,
         )
 
         original_optimize = PrivateDDQNAgent.optimize
