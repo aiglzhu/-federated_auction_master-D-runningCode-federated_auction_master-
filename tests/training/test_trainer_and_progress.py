@@ -45,7 +45,8 @@ from flta.FLTA import (
     FLTAPlatformPolicy,
 )
 from flta.DDQN import (
-    DDQNTransition,
+    DDQNDecisionItem,
+    DDQNReplayBatch,
     EncodedDecisionState,
     ParcelTransitionAssembler,
     PrivateDDQNAgent,
@@ -430,25 +431,31 @@ def _ddqn_config() -> DDQNConfig:
     )
 
 
-def _transition(parcel_id: str) -> DDQNTransition:
-    return DDQNTransition(
+def _replay_batch(
+    parcel_id: str,
+    *,
+    frame_id: str,
+    state: EncodedDecisionState | None = None,
+) -> DDQNReplayBatch:
+    behavior_state = state or _encoded_state(
+        value=0.0,
+        frame_id=frame_id,
+    )
+    return DDQNReplayBatch(
         platform_id="P1",
-        parcel_id=parcel_id,
-        local_observation=(0.0, 0.0),
-        own_release_history=(0.0, 0.0),
-        federated_embedding=(0.0,),
-        action=ParcelAction.WAIT,
-        reward_amount=0.0,
-        next_local_observation=(1.0, 1.0),
-        next_own_release_history=(1.0, 1.0),
-        next_federated_embedding=(1.0,),
-        done=False,
-        action_mask=(True, True, True),
-        next_action_mask=(True, True, True),
-        environment_time_s=0,
-        decision_frame_id="frame-1",
+        decision_frame_id=frame_id,
         behavior_federated_round_id=3,
         behavior_federated_model_version=5,
+        items=(
+            DDQNDecisionItem(
+                parcel_id=parcel_id,
+                state=behavior_state,
+                action=ParcelAction.WAIT,
+            ),
+        ),
+        reward_amount=0.0,
+        next_state=_encoded_state(value=1.0, frame_id="next-frame"),
+        done=False,
     )
 
 
@@ -464,18 +471,27 @@ def test_agent_validates_entire_batch_before_replay_mutation() -> None:
         federated_round_id=3,
         federated_model_version=5,
     )
-    valid = _transition("parcel-1")
-    invalid = replace(
-        _transition("parcel-2"),
-        next_local_observation=(1.0,),
+    valid = _replay_batch("parcel-1", frame_id="frame-1")
+    invalid = _replay_batch(
+        "parcel-2",
+        frame_id="frame-2",
+        state=replace(
+            _encoded_state(value=0.0, frame_id="frame-2"),
+            local_observation=(1.0,),
+        ),
     )
 
     with pytest.raises(ValueError, match="local_observation"):
-        agent.remember_batch((valid, invalid))
+        agent.remember_batches((valid, invalid))
 
     assert len(agent.replay) == 0
 
-    agent.remember_batch((valid, _transition("parcel-2")))
+    agent.remember_batches(
+        (
+            valid,
+            _replay_batch("parcel-2", frame_id="frame-2"),
+        )
+    )
 
     assert len(agent.replay) == 2
 
@@ -490,7 +506,7 @@ class _TrainerAgent:
         self.active_federated_round_id = 0
         self.active_federated_model_version = 0
         self.events = events
-        self.remembered: tuple[DDQNTransition, ...] = ()
+        self.remembered: tuple[DDQNReplayBatch, ...] = ()
         self.selected_inputs: list[dict[str, object]] = []
         self.parameter_revision = 0
         self.selection_parameter_revisions: list[int] = []
@@ -521,19 +537,19 @@ class _TrainerAgent:
         )
         return ParcelAction.WAIT
 
-    def validate_transition(
+    def validate_replay_batch(
         self,
-        transition: DDQNTransition,
+        batch: DDQNReplayBatch,
     ) -> None:
-        assert transition.platform_id == self.platform_id
+        assert batch.platform_id == self.platform_id
         self.events.append(f"validate:{self.platform_id}")
 
-    def remember_batch(
+    def remember_batches(
         self,
-        transitions: tuple[DDQNTransition, ...],
+        batches: tuple[DDQNReplayBatch, ...],
     ) -> None:
         self.events.append(f"remember:{self.platform_id}")
-        self.remembered = (*self.remembered, *transitions)
+        self.remembered = (*self.remembered, *batches)
 
     def optimize(self) -> None:
         if self.optimize_barrier is not None:
@@ -544,7 +560,7 @@ class _TrainerAgent:
 
     def checkpoint_state(self) -> dict[str, object]:
         return {
-            "schema_version": 1,
+            "schema_version": 2,
             "platform_id": self.platform_id,
             "remembered": self.remembered,
             "active_round_id": self.active_federated_round_id,
@@ -558,7 +574,7 @@ class _TrainerAgent:
         state: Mapping[str, object],
     ) -> None:
         schema_version = state.get("schema_version")
-        if type(schema_version) is not int or schema_version != 1:
+        if type(schema_version) is not int or schema_version != 2:
             raise ValueError("unsupported DDQN checkpoint schema")
         if state.get("platform_id") != self.platform_id:
             raise ValueError("DDQN checkpoint identity differs")
@@ -658,6 +674,7 @@ class _OneStepEnvironment:
         *,
         terminal_after_steps: int = 1,
         terminal_reward_amount: float = -10.0,
+        parcel_count: int = 1,
         serving_profit_by_platform: Mapping[str, float] | None = None,
         config_fingerprint: str = "0" * 64,
         compatible_config_fingerprints: frozenset[str] | None = None,
@@ -672,6 +689,7 @@ class _OneStepEnvironment:
         self.step_calls = 0
         self._terminal_after_steps = terminal_after_steps
         self._terminal_reward_amount = float(terminal_reward_amount)
+        self._parcel_count = parcel_count
         self._serving_profit_by_platform = {
             platform_id: float(
                 (serving_profit_by_platform or {}).get(platform_id, 0.0)
@@ -712,9 +730,13 @@ class _OneStepEnvironment:
             platform_id: PlatformObservation(
                 frame=frame,
                 platform_id=platform_id,
-                waiting_pickups=(
+                waiting_pickups=tuple(
                     ParcelDecisionObservation(
-                        parcel_id=f"{platform_id}-parcel",
+                        parcel_id=(
+                            f"{platform_id}-parcel"
+                            if self._parcel_count == 1
+                            else f"{platform_id}-parcel-{index}"
+                        ),
                         origin_platform_id=platform_id,
                         road_node_id="node-1",
                         location=GeoPoint(
@@ -726,7 +748,8 @@ class _OneStepEnvironment:
                         deadline_s=100,
                         fare_amount=10.0,
                         status=ParcelStatus.WAITING,
-                    ),
+                    )
+                    for index in range(1, self._parcel_count + 1)
                 ),
                 vehicles=(),
                 station_queues=(),
@@ -797,7 +820,6 @@ class _OneStepEnvironment:
         platform_results = {}
         for platform_id in self._platform_ids:
             batch = actions[platform_id]
-            decision = batch.decisions[0]  # type: ignore[attr-defined]
             next_observation = PlatformObservation(
                 frame=next_frame,
                 platform_id=platform_id,
@@ -847,7 +869,7 @@ class _OneStepEnvironment:
             platform_results[platform_id] = PlatformStepResult(
                 platform_id=platform_id,
                 next_observation=next_observation,
-                decision_outcomes=(
+                decision_outcomes=tuple(
                     DecisionOutcome(
                         parcel_id=decision.parcel_id,
                         origin_platform_id=platform_id,
@@ -863,7 +885,8 @@ class _OneStepEnvironment:
                             else 0.0
                         ),
                         done=terminal,
-                    ),
+                    )
+                    for decision in batch.decisions  # type: ignore[attr-defined]
                 ),
                 boundary_adjustments=(),
                 origin_assignment_receipts=(),
@@ -891,6 +914,7 @@ def _trainer_stack(
     *,
     terminal_after_steps: int = 1,
     terminal_reward_amount: float = -10.0,
+    parcel_count: int = 1,
     serving_profit_by_platform: Mapping[str, float] | None = None,
     total_episodes: int = 1,
     checkpoint_interval_episodes: int = 50,
@@ -998,6 +1022,7 @@ def _trainer_stack(
         events,
         terminal_after_steps=terminal_after_steps,
         terminal_reward_amount=terminal_reward_amount,
+        parcel_count=parcel_count,
         serving_profit_by_platform=serving_profit_by_platform,
         config_fingerprint=config.checkpoint_fingerprint(),
         compatible_config_fingerprints=(
@@ -1194,11 +1219,12 @@ def test_trainer_collects_all_actions_then_steps_once_and_enqueues_all() -> None
         "optimize:P2",
     ]
     assert all(
-        transition.done
-        and transition.next_action_mask == (False, False, False)
-        and transition.reward_amount == pytest.approx(-0.5)
+        batch.done
+        and batch.next_state is None
+        and batch.reward_amount == pytest.approx(0.0)
+        and len(batch.items) == 1
         for agent in agents.values()
-        for transition in agent.remembered
+        for batch in agent.remembered
     )
     assert all(
         agent.selection_parameter_revisions == [0]
@@ -1207,7 +1233,28 @@ def test_trainer_collects_all_actions_then_steps_once_and_enqueues_all() -> None
     )
 
 
-def test_serving_profit_changes_report_without_changing_origin_training() -> None:
+def test_trainer_stores_one_ordered_replay_record_per_physical_batch() -> None:
+    trainer, _, agents, _ = _trainer_stack(
+        terminal_reward_amount=0.0,
+        parcel_count=2,
+        serving_profit_by_platform={"P1": 4.0, "P2": 2.0},
+    )
+
+    trainer.run_episode(seed=7, explore=False, learning=True)
+
+    for platform_id, expected_reward in (("P1", 0.2), ("P2", 0.1)):
+        assert len(agents[platform_id].remembered) == 1
+        replay_batch = agents[platform_id].remembered[0]
+        assert tuple(item.parcel_id for item in replay_batch.items) == (
+            f"{platform_id}-parcel-1",
+            f"{platform_id}-parcel-2",
+        )
+        assert replay_batch.reward_amount == pytest.approx(expected_reward)
+        assert replay_batch.done
+        assert replay_batch.next_state is None
+
+
+def test_serving_profit_enters_the_paper_batch_reward() -> None:
     control, _, control_agents, control_events = _trainer_stack(
         terminal_reward_amount=0.0,
     )
@@ -1249,13 +1296,11 @@ def test_serving_profit_changes_report_without_changing_origin_training() -> Non
     assert serving_result.platform_reward_totals == (
         serving_result.action_reward_totals
     )
-    assert {
-        platform_id: agent.remembered
-        for platform_id, agent in serving_agents.items()
-    } == {
-        platform_id: agent.remembered
-        for platform_id, agent in control_agents.items()
-    }
+    assert serving_agents["P1"].remembered == control_agents["P1"].remembered
+    assert serving_agents["P2"].remembered[0].reward_amount == pytest.approx(
+        3.0 / 20.0
+    )
+    assert control_agents["P2"].remembered[0].reward_amount == 0.0
     assert {
         platform_id: agent.selected_inputs
         for platform_id, agent in serving_agents.items()
@@ -1361,43 +1406,44 @@ def test_nonterminal_next_state_equals_the_next_actual_action_state(
     first_step = trainer.step()
 
     assert all(
-        not first_step.transitions_by_platform[platform_id]
+        not first_step.replay_batches_by_platform[platform_id]
         for platform_id in agents
     )
     assert all(
-        assembler.pending_count == 1
-        for assembler in trainer._require_transition_assemblers().values()
+        batch is not None
+        for batch in trainer._require_pending_ddqn_batches().values()
     )
 
     second_step = trainer.step()
 
     for agent in agents.values():
-        first_transition = agent.remembered[0]
+        first_batch = agent.remembered[0]
+        assert first_batch.next_state is not None
         second_action_input = agent.selected_inputs[1]
         assert (
-            first_transition.next_local_observation
+            first_batch.next_state.local_observation
             == second_action_input["local_observation"]
         )
         assert (
-            first_transition.next_own_release_history
+            first_batch.next_state.own_release_history
             == second_action_input["own_release_history"]
         )
         assert (
-            first_transition.next_federated_embedding
+            first_batch.next_state.federated_embedding
             == second_action_input["federated_embedding"]
         )
         assert (
-            first_transition.behavior_federated_model_version
+            first_batch.behavior_federated_model_version
             == agent.active_federated_model_version
             == 0
         )
     assert all(
-        len(second_step.transitions_by_platform[platform_id]) == 2
+        len(second_step.replay_batches_by_platform[platform_id]) == 2
         for platform_id in agents
     )
     assert all(
-        assembler.pending_count == 0
-        for assembler in trainer._require_transition_assemblers().values()
+        batch is None
+        for batch in trainer._require_pending_ddqn_batches().values()
     )
     trainer.finish_episode()
 
@@ -1853,7 +1899,7 @@ def test_trainer_checkpoint_file_revalidates_deserialized_schema(
 
 @pytest.mark.parametrize(
     "invalid_schema_version",
-    (_MISSING, True, 0, 2),
+    (_MISSING, True, 0, 3),
     ids=("missing", "bool", "zero", "unknown"),
 )
 def test_trainer_preflights_nested_ddqn_schema_before_any_restore(
@@ -1991,7 +2037,7 @@ def test_manifest_has_complete_deterministic_seed_audit(
         "reward_schema": 1,
         "profit_report_schema": 1,
         "authorized_fl_feature_schema": 2,
-        "ddqn_checkpoint_schema": 1,
+        "ddqn_checkpoint_schema": 2,
         "data_split_manifest_schema": 1,
         "experiment_manifest_schema": 6,
         "trainer_manifest_schema": 5,

@@ -50,10 +50,10 @@ from env.Domain import (
 )
 from env.Environment import Environment, EnvironmentCheckpoint
 from flta.DDQN import (
-    DDQNTransition,
+    DDQNDecisionItem,
+    DDQNReplayBatch,
     DDQNUpdateStats,
     EncodedDecisionState,
-    ParcelTransitionAssembler,
     PrivateDDQNAgent,
 )
 from flta.CandidateDDQN import (
@@ -83,13 +83,13 @@ from utility import (
     platform_profit_breakdown,
     platform_profit_total,
     release_policy_change,
+    settled_batch_revenue,
 )
 
 
 _RELEASE_HISTORY_SCHEMA_VERSION = 1
 _RELEASE_HISTORY_BASE_FEATURE_COUNT = 8
 _TRAINER_CHECKPOINT_SCHEMA_VERSION = 2
-_ABSORBING_ACTION_MASK = (False, False, False)
 _DEPRECATED_PROFIT_ALIASES = MappingProxyType(
     {"platform_reward_totals": "action_reward_totals"}
 )
@@ -120,6 +120,39 @@ class ReleaseDecisionEvidence:
                     "authorized_features must contain finite values"
                 )
             object.__setattr__(self, "authorized_features", values)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _PendingDDQNBatch:
+    """A settled physical batch awaiting the next nonempty first state."""
+
+    platform_id: str
+    decision_frame_id: str
+    behavior_federated_round_id: int
+    behavior_federated_model_version: int
+    items: tuple[DDQNDecisionItem, ...]
+    reward_amount: float
+
+    def finalize(
+        self,
+        *,
+        next_state: EncodedDecisionState | None,
+        done: bool,
+    ) -> DDQNReplayBatch:
+        return DDQNReplayBatch(
+            platform_id=self.platform_id,
+            decision_frame_id=self.decision_frame_id,
+            behavior_federated_round_id=(
+                self.behavior_federated_round_id
+            ),
+            behavior_federated_model_version=(
+                self.behavior_federated_model_version
+            ),
+            items=self.items,
+            reward_amount=self.reward_amount,
+            next_state=next_state,
+            done=done,
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -675,9 +708,9 @@ class TrainingStepResult:
 
     joint_result: JointStepResult
     action_batches: Mapping[str, PlatformActionBatch]
-    transitions_by_platform: Mapping[
+    replay_batches_by_platform: Mapping[
         str,
-        tuple[DDQNTransition, ...],
+        tuple[DDQNReplayBatch, ...],
     ]
     update_stats_by_platform: Mapping[
         str,
@@ -714,7 +747,7 @@ class TrainingStepResult:
             )
         for name in (
             "action_batches",
-            "transitions_by_platform",
+            "replay_batches_by_platform",
             "update_stats_by_platform",
             "candidate_transitions_by_platform",
             "candidate_update_stats_by_platform",
@@ -1218,10 +1251,9 @@ class MultiPlatformTrainer:
         "_histories",
         "_is_closed",
         "_platform_ids",
-        "_pending_continuation_outcomes",
+        "_pending_ddqn_batches",
         "_pending_release_evidence",
         "_stage_reporter",
-        "_transition_assemblers",
         "_validation_runner",
     )
 
@@ -1369,13 +1401,9 @@ class MultiPlatformTrainer:
             str,
             dict[str, ReleaseDecisionEvidence],
         ] | None = None
-        self._pending_continuation_outcomes: Mapping[
+        self._pending_ddqn_batches: dict[
             str,
-            dict[str, DecisionOutcome],
-        ] | None = None
-        self._transition_assemblers: Mapping[
-            str,
-            ParcelTransitionAssembler,
+            _PendingDDQNBatch | None,
         ] | None = None
         self._episode_step_count = 0
         self._episode_start_clock_advances = 0
@@ -1823,11 +1851,8 @@ class MultiPlatformTrainer:
         self._pending_release_evidence = {
             platform_id: {} for platform_id in self._platform_ids
         }
-        self._pending_continuation_outcomes = {
-            platform_id: {} for platform_id in self._platform_ids
-        }
-        self._transition_assemblers = {
-            platform_id: ParcelTransitionAssembler(platform_id=platform_id)
+        self._pending_ddqn_batches = {
+            platform_id: None
             for platform_id in self._platform_ids
         }
         self._episode_step_count = 0
@@ -1900,8 +1925,9 @@ class MultiPlatformTrainer:
             platform_id: dict(pending_release_evidence[platform_id])
             for platform_id in self._platform_ids
         }
-        carried_raw_transitions = self._resolve_pending_continuations(
+        completed_replay_batches = self._resolve_pending_ddqn_batches(
             current_states=current_states,
+            action_batches=action_batches,
         )
         for platform_id in self._platform_ids:
             for evidence in release_evidence[platform_id]:
@@ -1976,33 +2002,12 @@ class MultiPlatformTrainer:
             },
             self._platform_ids,
         )
-        current_raw_transitions = self._preview_transitions(
+        replay_batches = self._advance_ddqn_batches(
             action_batches=action_batches,
             current_states=current_states,
-            previews=previews,
             joint_result=joint_result,
-            assemblers=self._require_transition_assemblers(),
+            completed=completed_replay_batches,
         )
-        raw_transitions = {
-            platform_id: (
-                carried_raw_transitions[platform_id]
-                + current_raw_transitions[platform_id]
-            )
-            for platform_id in self._platform_ids
-        }
-        transitions = {
-            platform_id: tuple(
-                replace(
-                    transition,
-                    reward_amount=normalize_decision_reward(
-                        transition.reward_amount,
-                        self._config.reward.normalization_scale,
-                    ),
-                )
-                for transition in raw_transitions[platform_id]
-            )
-            for platform_id in self._platform_ids
-        }
         samples = self._preview_cross_samples(
             release_evidence=resolved_evidence,
             previews=previews,
@@ -2038,9 +2043,9 @@ class MultiPlatformTrainer:
             for platform_id in self._platform_ids
         }
         for platform_id in self._platform_ids:
-            for transition in transitions[platform_id]:
-                self._agents[platform_id].validate_transition(
-                    transition
+            for replay_batch in replay_batches[platform_id]:
+                self._agents[platform_id].validate_replay_batch(
+                    replay_batch
                 )
             candidate_agent = self._flta.candidate_agents.get(
                 platform_id
@@ -2056,26 +2061,6 @@ class MultiPlatformTrainer:
                     evidence.parcel_id
                 ]
         self._pending_release_evidence = next_pending_release_evidence
-        next_pending_continuations: dict[
-            str,
-            dict[str, DecisionOutcome],
-        ] = {}
-        for platform_id in self._platform_ids:
-            platform_result = joint_result.platform_results[platform_id]
-            adjusted_parcel_ids = {
-                adjustment.parcel_id
-                for adjustment in platform_result.boundary_adjustments
-            }
-            next_pending_continuations[platform_id] = {
-                outcome.parcel_id: outcome
-                for outcome in platform_result.decision_outcomes
-                if (
-                    not outcome.done
-                    and outcome.action is not ParcelAction.RELEASE
-                    and outcome.parcel_id not in adjusted_parcel_ids
-                )
-            }
-        self._pending_continuation_outcomes = next_pending_continuations
         update_stats: dict[str, DDQNUpdateStats | None] = {
             platform_id: None for platform_id in self._platform_ids
         }
@@ -2086,8 +2071,8 @@ class MultiPlatformTrainer:
         }
         if self._active_learning:
             for platform_id in self._platform_ids:
-                self._agents[platform_id].remember_batch(
-                    transitions[platform_id]
+                self._agents[platform_id].remember_batches(
+                    replay_batches[platform_id]
                 )
                 candidate_agent = self._flta.candidate_agents.get(
                     platform_id
@@ -2182,7 +2167,7 @@ class MultiPlatformTrainer:
         step_result = TrainingStepResult(
             joint_result=joint_result,
             action_batches=action_batches,
-            transitions_by_platform=transitions,
+            replay_batches_by_platform=replay_batches,
             update_stats_by_platform=update_stats,
             candidate_transitions_by_platform=(
                 candidate_transitions
@@ -2243,21 +2228,14 @@ class MultiPlatformTrainer:
                 "cannot finish a nonterminal environment episode"
             )
         pending_evidence = self._require_pending_release_evidence()
-        pending_continuations = (
-            self._require_pending_continuation_outcomes()
-        )
-        assemblers = self._require_transition_assemblers()
+        pending_ddqn = self._require_pending_ddqn_batches()
         if (
             any(
                 pending_evidence[platform_id]
                 for platform_id in self._platform_ids
             )
             or any(
-                pending_continuations[platform_id]
-                for platform_id in self._platform_ids
-            )
-            or any(
-                assemblers[platform_id].pending_count
+                pending_ddqn[platform_id] is not None
                 for platform_id in self._platform_ids
             )
         ):
@@ -2268,8 +2246,7 @@ class MultiPlatformTrainer:
         self._active_episode_id = None
         self._active_histories = None
         self._pending_release_evidence = None
-        self._pending_continuation_outcomes = None
-        self._transition_assemblers = None
+        self._pending_ddqn_batches = None
         self._active_learning = False
         federation_result: FederationRoundResult | None = None
         if learning:
@@ -3080,7 +3057,39 @@ class MultiPlatformTrainer:
             evidence[platform_id] = tuple(values)
         return MappingProxyType(evidence)
 
-    def _preview_transitions(
+    def _resolve_pending_ddqn_batches(
+        self,
+        *,
+        current_states: Mapping[
+            str,
+            Mapping[str, EncodedDecisionState],
+        ],
+        action_batches: Mapping[str, PlatformActionBatch],
+    ) -> Mapping[str, tuple[DDQNReplayBatch, ...]]:
+        """Bootstrap prior batches from the next real nonempty first state."""
+
+        pending = self._require_pending_ddqn_batches()
+        completed: dict[str, tuple[DDQNReplayBatch, ...]] = {}
+        for platform_id in self._platform_ids:
+            decisions = action_batches[platform_id].decisions
+            pending_batch = pending[platform_id]
+            if pending_batch is None or not decisions:
+                completed[platform_id] = ()
+                continue
+            first_parcel_id = decisions[0].parcel_id
+            try:
+                next_state = current_states[platform_id][first_parcel_id]
+            except KeyError as error:
+                raise ValueError(
+                    "next nonempty batch has no first behavior state"
+                ) from error
+            completed[platform_id] = (
+                pending_batch.finalize(next_state=next_state, done=False),
+            )
+            pending[platform_id] = None
+        return MappingProxyType(completed)
+
+    def _advance_ddqn_batches(
         self,
         *,
         action_batches: Mapping[str, PlatformActionBatch],
@@ -3088,125 +3097,68 @@ class MultiPlatformTrainer:
             str,
             Mapping[str, EncodedDecisionState],
         ],
-        previews: Mapping[str, OwnReleaseHistoryPreview],
         joint_result: JointStepResult,
-        assemblers: Mapping[str, ParcelTransitionAssembler],
-    ) -> Mapping[str, tuple[DDQNTransition, ...]]:
-        all_transitions: dict[
-            str,
-            tuple[DDQNTransition, ...],
-        ] = {}
+        completed: Mapping[str, tuple[DDQNReplayBatch, ...]],
+    ) -> Mapping[str, tuple[DDQNReplayBatch, ...]]:
+        """Attach settled revenue and retain or terminate physical batches."""
+
+        pending = self._require_pending_ddqn_batches()
+        output: dict[str, tuple[DDQNReplayBatch, ...]] = {}
         for platform_id in self._platform_ids:
-            result = joint_result.platform_results[platform_id]
-            outcomes = {
-                outcome.parcel_id: outcome
-                for outcome in result.decision_outcomes
-            }
-            decisions = {
-                decision.parcel_id: decision
-                for decision in action_batches[
-                    platform_id
-                ].decisions
-            }
-            if frozenset(outcomes) != frozenset(decisions):
-                raise ValueError(
-                    "environment outcomes do not match platform actions"
+            built = list(completed[platform_id])
+            decisions = action_batches[platform_id].decisions
+            if decisions:
+                if pending[platform_id] is not None:
+                    raise AssertionError(
+                        "nonempty batch did not resolve its predecessor"
+                    )
+                states = current_states[platform_id]
+                items = tuple(
+                    DDQNDecisionItem(
+                        parcel_id=decision.parcel_id,
+                        state=states[decision.parcel_id],
+                        action=decision.action,
+                    )
+                    for decision in decisions
                 )
-            adjustments = {
-                adjustment.parcel_id: adjustment
-                for adjustment in result.boundary_adjustments
-                if adjustment.parcel_id in outcomes
-            }
-            assembler = assemblers[platform_id]
-            for parcel_id, decision in decisions.items():
-                assembler.begin(
-                    parcel_id=parcel_id,
-                    state=current_states[platform_id][parcel_id],
-                    action=decision.action,
-                )
-            built: list[DDQNTransition] = []
-            resolved_parcel_ids: list[str] = []
-            for parcel_id in sorted(decisions):
-                outcome = outcomes[parcel_id]
-                adjustment = adjustments.get(parcel_id)
-                terminal = outcome.done or adjustment is not None
-                if not terminal:
-                    continue
-                next_state = _absorbing_state(
-                    current_states[platform_id][parcel_id],
-                    next_observation=result.next_observation,
-                    next_history=(
-                        previews[
-                            platform_id
-                        ].next_snapshot.normalized_features
+                first_state = items[0].state
+                current = _PendingDDQNBatch(
+                    platform_id=platform_id,
+                    decision_frame_id=(
+                        action_batches[platform_id].frame.decision_frame_id
+                    ),
+                    behavior_federated_round_id=(
+                        first_state.behavior_federated_round_id
+                    ),
+                    behavior_federated_model_version=(
+                        first_state.behavior_federated_model_version
+                    ),
+                    items=items,
+                    reward_amount=normalize_decision_reward(
+                        settled_batch_revenue(
+                            joint_result.platform_results[
+                                platform_id
+                            ].ledger_delta
+                        ),
+                        self._config.reward.normalization_scale,
                     ),
                 )
+                if joint_result.done:
+                    built.append(
+                        current.finalize(next_state=None, done=True)
+                    )
+                else:
+                    pending[platform_id] = current
+            elif joint_result.done and pending[platform_id] is not None:
                 built.append(
-                    assembler.preview_resolve(
-                        outcome=outcome,
-                        next_state=next_state,
-                        adjustment=adjustment,
+                    pending[platform_id].finalize(
+                        next_state=None,
+                        done=True,
                     )
                 )
-                resolved_parcel_ids.append(parcel_id)
-            for resolution in result.release_resolutions:
-                pending_state = assembler.pending_state(resolution.parcel_id)
-                built.append(
-                    assembler.preview_resolve_release(
-                        resolution=resolution,
-                        next_state=_absorbing_state(
-                            pending_state,
-                            next_observation=result.next_observation,
-                            next_history=(
-                                previews[
-                                    platform_id
-                                ].next_snapshot.normalized_features
-                            ),
-                        ),
-                    )
-                )
-                resolved_parcel_ids.append(resolution.parcel_id)
-            assembler.commit_resolutions(tuple(resolved_parcel_ids))
-            all_transitions[platform_id] = tuple(built)
-        return MappingProxyType(all_transitions)
-
-    def _resolve_pending_continuations(
-        self,
-        *,
-        current_states: Mapping[
-            str,
-            Mapping[str, EncodedDecisionState],
-        ],
-    ) -> Mapping[str, tuple[DDQNTransition, ...]]:
-        """Close prior nonterminal actions with real next-frame states."""
-
-        pending = self._require_pending_continuation_outcomes()
-        assemblers = self._require_transition_assemblers()
-        all_transitions: dict[str, tuple[DDQNTransition, ...]] = {}
-        for platform_id in self._platform_ids:
-            outcomes = pending[platform_id]
-            missing = frozenset(outcomes).difference(
-                current_states[platform_id]
-            )
-            if missing:
-                raise ValueError(
-                    "pending nonterminal outcome has no real next action state: "
-                    + ", ".join(sorted(missing))
-                )
-            assembler = assemblers[platform_id]
-            parcel_ids = tuple(sorted(outcomes))
-            all_transitions[platform_id] = tuple(
-                assembler.preview_resolve(
-                    outcome=outcomes[parcel_id],
-                    next_state=current_states[platform_id][parcel_id],
-                )
-                for parcel_id in parcel_ids
-            )
-            assembler.commit_resolutions(parcel_ids)
-        self._pending_continuation_outcomes = {
-            platform_id: {} for platform_id in self._platform_ids
-        }
-        return MappingProxyType(all_transitions)
+                pending[platform_id] = None
+            output[platform_id] = tuple(built)
+        return MappingProxyType(output)
 
     def _preview_cross_samples(
         self,
@@ -3299,40 +3251,12 @@ class MultiPlatformTrainer:
             raise RuntimeError("trainer has no active RELEASE evidence")
         return self._pending_release_evidence
 
-    def _require_pending_continuation_outcomes(
+    def _require_pending_ddqn_batches(
         self,
-    ) -> Mapping[str, dict[str, DecisionOutcome]]:
-        if self._pending_continuation_outcomes is None:
-            raise RuntimeError(
-                "trainer has no active continuation outcomes"
-            )
-        return self._pending_continuation_outcomes
-
-    def _require_transition_assemblers(
-        self,
-    ) -> Mapping[str, ParcelTransitionAssembler]:
-        if self._transition_assemblers is None:
-            raise RuntimeError("trainer has no active transition assemblers")
-        return self._transition_assemblers
-
-
-def _absorbing_state(
-    state: EncodedDecisionState,
-    *,
-    next_observation: PlatformObservation,
-    next_history: tuple[float, ...],
-) -> EncodedDecisionState:
-    return replace(
-        state,
-        own_release_history=next_history,
-        action_mask=_ABSORBING_ACTION_MASK,
-        environment_time_s=(
-            next_observation.frame.current_time_s
-        ),
-        decision_frame_id=(
-            next_observation.frame.decision_frame_id
-        ),
-    )
+    ) -> dict[str, _PendingDDQNBatch | None]:
+        if self._pending_ddqn_batches is None:
+            raise RuntimeError("trainer has no active DDQN batches")
+        return self._pending_ddqn_batches
 
 
 def _validate_observation_barrier(

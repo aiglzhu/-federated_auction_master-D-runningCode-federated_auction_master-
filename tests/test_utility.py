@@ -32,6 +32,7 @@ from utility import (
     platform_profit_breakdown,
     platform_profit_total,
     platform_ledger_total,
+    settled_batch_revenue,
     potential_service_quality,
     reverse_vickrey_payment,
     travel_cost,
@@ -410,6 +411,7 @@ def test_decision_and_nondecision_ledgers_reconcile_exactly() -> None:
 
     assert decision_attributable_ledger_total(ledger) == pytest.approx(11.9)
     assert nondecision_ledger_total(ledger) == pytest.approx(1.5)
+    assert settled_batch_revenue(ledger) == pytest.approx(14.4)
     assert platform_ledger_total(ledger) == pytest.approx(13.4)
     assert sum(normalized_rewards) == pytest.approx(0.595)
     assert sum(normalized_rewards) * 20.0 == pytest.approx(

@@ -558,6 +558,24 @@ def nondecision_ledger_total(ledger_delta: PlatformLedgerDelta) -> float:
     )
 
 
+def settled_batch_revenue(ledger_delta: PlatformLedgerDelta) -> float:
+    """Paper Eq. (10) revenue settled during one physical batch.
+
+    Expiry, conflict, and terminal bookkeeping penalties are reporting
+    fields, not parcel revenue.  Completed local pickup/drop-off work and
+    completed cross-platform work on either side of the auction are revenue.
+    """
+
+    return fsum(
+        (
+            ledger_delta.local_utility_amount,
+            ledger_delta.origin_cross_utility_amount,
+            ledger_delta.serving_cross_utility_amount,
+            ledger_delta.dropoff_operational_utility_amount,
+        )
+    )
+
+
 def platform_profit_total(
     breakdown: PlatformProfitBreakdown,
 ) -> float:

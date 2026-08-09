@@ -837,7 +837,7 @@ class PrivacyConfig:
 
 @dataclass(frozen=True, slots=True)
 class DDQNConfig:
-    """Private per-platform Double-DQN architecture and optimizer settings."""
+    """Private DDQN settings; replay counts refer to physical batches."""
 
     local_feature_dim: int = arguments.LOCAL_FEATURE_DIM
     release_history_dim: int = arguments.RELEASE_HISTORY_DIM

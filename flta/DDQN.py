@@ -83,6 +83,93 @@ class EncodedDecisionState:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class DDQNDecisionItem:
+    """One parcel's immutable action within a synchronized decision batch."""
+
+    parcel_id: str
+    state: EncodedDecisionState
+    action: ParcelAction
+
+    def __post_init__(self) -> None:
+        _require_id("parcel_id", self.parcel_id)
+        if type(self.state) is not EncodedDecisionState:
+            raise TypeError("state must be an EncodedDecisionState")
+        if not isinstance(self.action, ParcelAction):
+            raise ValueError("action must be a ParcelAction")
+        if not self.state.action_mask[int(self.action)]:
+            raise ValueError("decision item action must be legal")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DDQNReplayBatch:
+    """One physical synchronized platform transition for DDQN replay.
+
+    All parcel actions in a platform-frame share the realized normalized batch
+    reward and successor decision state.  The item tuple intentionally retains
+    the behavior order, which makes replay data reproducible and auditable.
+    """
+
+    platform_id: str
+    decision_frame_id: str
+    behavior_federated_round_id: int
+    behavior_federated_model_version: int
+    items: tuple[DDQNDecisionItem, ...]
+    reward_amount: float
+    next_state: EncodedDecisionState | None
+    done: bool
+
+    def __post_init__(self) -> None:
+        _require_id("platform_id", self.platform_id)
+        _require_id("decision_frame_id", self.decision_frame_id)
+        _require_nonnegative_int(
+            "behavior_federated_round_id",
+            self.behavior_federated_round_id,
+        )
+        _require_nonnegative_int(
+            "behavior_federated_model_version",
+            self.behavior_federated_model_version,
+        )
+        items = tuple(self.items)
+        if not items:
+            raise ValueError("replay batch must contain at least one item")
+        if any(type(item) is not DDQNDecisionItem for item in items):
+            raise TypeError("replay batch items must be DDQNDecisionItem")
+        parcel_ids = tuple(item.parcel_id for item in items)
+        if len(set(parcel_ids)) != len(parcel_ids):
+            raise ValueError("replay batch cannot repeat a parcel")
+        for item in items:
+            state = item.state
+            if (
+                state.platform_id != self.platform_id
+                or state.decision_frame_id != self.decision_frame_id
+                or state.behavior_federated_round_id
+                != self.behavior_federated_round_id
+                or state.behavior_federated_model_version
+                != self.behavior_federated_model_version
+            ):
+                raise ValueError(
+                    "replay batch items must share platform, frame, and version"
+                )
+        if not isfinite(float(self.reward_amount)):
+            raise ValueError("reward_amount must be finite")
+        if not isinstance(self.done, bool):
+            raise ValueError("done must be bool")
+        if self.done:
+            if self.next_state is not None:
+                raise ValueError("terminal replay batch must not have next_state")
+        else:
+            if type(self.next_state) is not EncodedDecisionState:
+                raise ValueError("nonterminal replay batch requires next_state")
+            if self.next_state.platform_id != self.platform_id:
+                raise ValueError("replay batch next_state contradicts platform")
+            if not any(self.next_state.action_mask):
+                raise ValueError(
+                    "nonterminal replay batch requires a legal next action"
+                )
+        object.__setattr__(self, "items", items)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class DDQNTransition:
     """One immutable parcel-decision transition stored exactly as observed."""
 
@@ -226,7 +313,7 @@ class PrivateQNetwork(nn.Module):
 
 
 class ReplayBuffer:
-    """O(1) ring writes with a platform-private deterministic sampler."""
+    """O(1) batch-ring writes with a platform-private deterministic sampler."""
 
     __slots__ = (
         "_capacity",
@@ -250,7 +337,7 @@ class ReplayBuffer:
         _require_nonnegative_int("seed", seed)
         self._platform_id = platform_id
         self._capacity = capacity
-        self._storage: list[DDQNTransition | None] = [None] * capacity
+        self._storage: list[DDQNReplayBatch | None] = [None] * capacity
         self._cursor = 0
         self._size = 0
         self._rng = np.random.default_rng(seed)
@@ -262,14 +349,16 @@ class ReplayBuffer:
     def rng(self) -> np.random.Generator:
         return self._rng
 
-    def append(self, transition: DDQNTransition) -> None:
-        if transition.platform_id != self._platform_id:
-            raise ValueError("transition belongs to another platform")
-        self._storage[self._cursor] = transition
+    def append(self, batch: DDQNReplayBatch) -> None:
+        if type(batch) is not DDQNReplayBatch:
+            raise TypeError("replay entry must be a DDQNReplayBatch")
+        if batch.platform_id != self._platform_id:
+            raise ValueError("replay batch belongs to another platform")
+        self._storage[self._cursor] = batch
         self._cursor = (self._cursor + 1) % self._capacity
         self._size = min(self._size + 1, self._capacity)
 
-    def sample(self, batch_size: int) -> tuple[DDQNTransition, ...]:
+    def sample(self, batch_size: int) -> tuple[DDQNReplayBatch, ...]:
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")
         if batch_size > self._size:
@@ -279,7 +368,7 @@ class ReplayBuffer:
             size=batch_size,
             replace=False,
         )
-        sampled: list[DDQNTransition] = []
+        sampled: list[DDQNReplayBatch] = []
         for position in np.atleast_1d(positions):
             item = self._storage[int(position)]
             if item is None:
@@ -324,7 +413,7 @@ class ReplayBuffer:
         if len(storage) != self._capacity or any(
             item is not None
             and (
-                not isinstance(item, DDQNTransition)
+                type(item) is not DDQNReplayBatch
                 or item.platform_id != self._platform_id
             )
             for item in storage
@@ -342,13 +431,13 @@ class ReplayBuffer:
         self._size = size
         self._rng.bit_generator.state = deepcopy(state["rng_state"])
 
-    def _ordered_items(self) -> tuple[DDQNTransition, ...]:
+    def _ordered_items(self) -> tuple[DDQNReplayBatch, ...]:
         if self._size == 0:
             return ()
         start = (
             0 if self._size < self._capacity else self._cursor
         )
-        ordered: list[DDQNTransition] = []
+        ordered: list[DDQNReplayBatch] = []
         for offset in range(self._size):
             item = self._storage[(start + offset) % self._capacity]
             if item is None:
@@ -840,50 +929,50 @@ class PrivateDDQNAgent:
             if action is not None
         )
 
-    def remember(self, transition: DDQNTransition) -> None:
-        self.validate_transition(transition)
-        self._replay.append(transition)
+    def remember_batch(self, batch: DDQNReplayBatch) -> None:
+        """Admit one completed physical decision batch."""
 
-    def validate_transition(self, transition: DDQNTransition) -> None:
-        """Validate replay admission without changing agent state."""
+        self.validate_replay_batch(batch)
+        self._replay.append(batch)
 
-        if not isinstance(transition, DDQNTransition):
-            raise TypeError("transition must be a DDQNTransition")
-        if transition.platform_id != self.platform_id:
-            raise ValueError("transition belongs to another platform")
+    def remember_batches(
+        self,
+        batches: tuple[DDQNReplayBatch, ...],
+    ) -> None:
+        """Atomically admit completed batches after complete validation."""
+
+        copied = tuple(batches)
+        for batch in copied:
+            self.validate_replay_batch(batch)
+        for batch in copied:
+            self._replay.append(batch)
+
+    def validate_replay_batch(self, batch: DDQNReplayBatch) -> None:
+        """Validate one replay batch without changing learner state."""
+
+        if type(batch) is not DDQNReplayBatch:
+            raise TypeError("batch must be a DDQNReplayBatch")
+        if batch.platform_id != self.platform_id:
+            raise ValueError("replay batch belongs to another platform")
         if (
-            transition.behavior_federated_round_id
+            batch.behavior_federated_round_id
             != self._active_federated_round_id
-            or transition.behavior_federated_model_version
+            or batch.behavior_federated_model_version
             != self._active_federated_model_version
         ):
-            raise ValueError("transition uses an inactive behavior version")
-        self._validate_feature_dimensions(
-            local_observation=transition.local_observation,
-            own_release_history=transition.own_release_history,
-            federated_embedding=transition.federated_embedding,
-        )
-        self._validate_feature_dimensions(
-            local_observation=transition.next_local_observation,
-            own_release_history=(
-                transition.next_own_release_history
-            ),
-            federated_embedding=(
-                transition.next_federated_embedding
-            ),
-        )
-
-    def remember_batch(
-        self,
-        transitions: tuple[DDQNTransition, ...],
-    ) -> None:
-        """Validate the complete batch before performing O(1) ring writes."""
-
-        copied = tuple(transitions)
-        for transition in copied:
-            self.validate_transition(transition)
-        for transition in copied:
-            self._replay.append(transition)
+            raise ValueError("replay batch uses an inactive behavior version")
+        for item in batch.items:
+            self._validate_feature_dimensions(
+                local_observation=item.state.local_observation,
+                own_release_history=item.state.own_release_history,
+                federated_embedding=item.state.federated_embedding,
+            )
+        if batch.next_state is not None:
+            self._validate_feature_dimensions(
+                local_observation=batch.next_state.local_observation,
+                own_release_history=batch.next_state.own_release_history,
+                federated_embedding=batch.next_state.federated_embedding,
+            )
 
     def activate_federated_version(
         self,
@@ -924,48 +1013,62 @@ class PrivateDDQNAgent:
         )
         if len(self._replay) < minimum_size:
             return None
-        batch = self._replay.sample(self._config.batch_size)
+        batches = self._replay.sample(self._config.batch_size)
+        items = tuple(item for batch in batches for item in batch.items)
         local = _batch_tensor(
-            (item.local_observation for item in batch),
+            (item.state.local_observation for item in items),
             device=self._device,
         )
         history = _batch_tensor(
-            (item.own_release_history for item in batch),
+            (item.state.own_release_history for item in items),
             device=self._device,
         )
         embedding = _batch_tensor(
-            (item.federated_embedding for item in batch),
+            (item.state.federated_embedding for item in items),
             device=self._device,
         )
+        # Terminal batches do not own a successor.  Their arbitrary feature
+        # placeholder is masked out by ``done`` before the target is used.
+        successor_states = tuple(
+            batch.next_state
+            if batch.next_state is not None
+            else batch.items[0].state
+            for batch in batches
+        )
         next_local = _batch_tensor(
-            (item.next_local_observation for item in batch),
+            (state.local_observation for state in successor_states),
             device=self._device,
         )
         next_history = _batch_tensor(
-            (item.next_own_release_history for item in batch),
+            (state.own_release_history for state in successor_states),
             device=self._device,
         )
         next_embedding = _batch_tensor(
-            (item.next_federated_embedding for item in batch),
+            (state.federated_embedding for state in successor_states),
             device=self._device,
         )
         actions = torch.tensor(
-            [int(item.action) for item in batch],
+            [int(item.action) for item in items],
             dtype=torch.long,
             device=self._device,
         )
         rewards = torch.tensor(
-            [item.reward_amount for item in batch],
+            [batch.reward_amount for batch in batches],
             dtype=torch.float32,
             device=self._device,
         )
         dones = torch.tensor(
-            [item.done for item in batch],
+            [batch.done for batch in batches],
             dtype=torch.bool,
             device=self._device,
         )
         next_masks = torch.tensor(
-            [item.next_action_mask for item in batch],
+            [
+                (False, False, False)
+                if batch.next_state is None
+                else batch.next_state.action_mask
+                for batch in batches
+            ],
             dtype=torch.bool,
             device=self._device,
         )
@@ -986,7 +1089,7 @@ class PrivateDDQNAgent:
                 next_history,
                 next_embedding,
             )
-            targets = double_dqn_target(
+            batch_targets = double_dqn_target(
                 reward=rewards,
                 done=dones,
                 gamma=self._config.gamma,
@@ -994,7 +1097,26 @@ class PrivateDDQNAgent:
                 target_next_q=next_target_q,
                 next_action_mask=next_masks,
             )
-        loss = functional.smooth_l1_loss(predicted, targets)
+        item_targets = torch.repeat_interleave(
+            batch_targets,
+            torch.tensor(
+                [len(batch.items) for batch in batches],
+                dtype=torch.long,
+                device=self._device,
+            ),
+        )
+        item_losses = functional.smooth_l1_loss(
+            predicted,
+            item_targets,
+            reduction="none",
+        )
+        per_batch_losses = torch.stack(
+            tuple(
+                item_losses[offset : offset + len(batch.items)].mean()
+                for offset, batch in _batch_offsets(batches)
+            )
+        )
+        loss = per_batch_losses.mean()
         self.optimizer.zero_grad(set_to_none=True)
         loss.backward()
         gradient_norm = torch.nn.utils.clip_grad_norm_(
@@ -1013,7 +1135,7 @@ class PrivateDDQNAgent:
         return DDQNUpdateStats(
             optimization_step=self._optimization_steps,
             loss_amount=float(loss.detach().item()),
-            mean_target_amount=float(targets.mean().item()),
+            mean_target_amount=float(batch_targets.mean().item()),
             gradient_norm=float(gradient_norm),
             target_synced=target_synced,
         )
@@ -1170,6 +1292,19 @@ def _batch_tensor(
     if array.ndim != 2:
         raise ValueError("batched features must form a dense matrix")
     return torch.from_numpy(array).to(device=device)
+
+
+def _batch_offsets(
+    batches: tuple[DDQNReplayBatch, ...],
+) -> tuple[tuple[int, DDQNReplayBatch], ...]:
+    """Return contiguous flattened-item offsets for sampled replay batches."""
+
+    offset = 0
+    result: list[tuple[int, DDQNReplayBatch]] = []
+    for batch in batches:
+        result.append((offset, batch))
+        offset += len(batch.items)
+    return tuple(result)
 
 
 def _validated_action_mask(

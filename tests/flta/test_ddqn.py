@@ -16,6 +16,8 @@ from env.Domain import (
     ReleaseResolution,
 )
 from flta.DDQN import (
+    DDQNDecisionItem,
+    DDQNReplayBatch,
     DDQNTransition,
     EncodedDecisionState,
     ParcelTransitionAssembler,
@@ -102,6 +104,54 @@ def _transition(
         decision_frame_id="frame-1",
         behavior_federated_round_id=0,
         behavior_federated_model_version=model_version,
+    )
+
+
+def _item(
+    *,
+    parcel_id: str = "parcel-1",
+    value: float = 0.0,
+    action: ParcelAction = ParcelAction.WAIT,
+    state: EncodedDecisionState | None = None,
+) -> DDQNDecisionItem:
+    return DDQNDecisionItem(
+        parcel_id=parcel_id,
+        state=state or _state(value=value),
+        action=action,
+    )
+
+
+def _replay_batch(
+    *,
+    platform_id: str = "P1",
+    frame_id: str = "frame-1",
+    reward: float = 1.0,
+    done: bool = False,
+    items: tuple[DDQNDecisionItem, ...] | None = None,
+    next_state: EncodedDecisionState | None = None,
+    model_version: int = 0,
+) -> DDQNReplayBatch:
+    copied_items = items or (_item(),)
+    return DDQNReplayBatch(
+        platform_id=platform_id,
+        decision_frame_id=frame_id,
+        behavior_federated_round_id=0,
+        behavior_federated_model_version=model_version,
+        items=copied_items,
+        reward_amount=reward,
+        next_state=(
+            None
+            if done
+            else next_state
+            or _state(
+                platform_id=platform_id,
+                value=1.0,
+                frame_id="frame-2",
+                time_s=20,
+                model_version=model_version,
+            )
+        ),
+        done=done,
     )
 
 
@@ -306,7 +356,7 @@ def test_batch_exploration_consumes_the_same_per_item_rng_stream_as_serial() -> 
     )
 
 
-def test_replay_is_platform_private_and_rejects_foreign_transition() -> None:
+def test_replay_is_platform_private_and_rejects_foreign_batch() -> None:
     p1 = ReplayBuffer(
         platform_id="P1",
         capacity=4,
@@ -318,12 +368,99 @@ def test_replay_is_platform_private_and_rejects_foreign_transition() -> None:
         seed=2,
     )
 
-    p1.append(_transition(platform_id="P1"))
+    p1.append(_replay_batch())
 
     assert len(p1) == 1
     assert len(p2) == 0
     with pytest.raises(ValueError, match="platform"):
-        p2.append(_transition(platform_id="P1"))
+        p2.append(_replay_batch())
+
+
+def test_replay_batch_requires_common_behavior_and_terminal_contract() -> None:
+    with pytest.raises(ValueError, match="must share platform, frame, and version"):
+        _replay_batch(
+            items=(
+                _item(parcel_id="p-1"),
+                _item(
+                    parcel_id="p-2",
+                    state=_state(frame_id="other-frame"),
+                ),
+            ),
+        )
+    with pytest.raises(ValueError, match="terminal replay batch"):
+        DDQNReplayBatch(
+            platform_id="P1",
+            decision_frame_id="frame-1",
+            behavior_federated_round_id=0,
+            behavior_federated_model_version=0,
+            items=(_item(),),
+            reward_amount=0.0,
+            next_state=_state(frame_id="frame-2"),
+            done=True,
+        )
+    with pytest.raises(ValueError, match="nonterminal replay batch requires"):
+        DDQNReplayBatch(
+            platform_id="P1",
+            decision_frame_id="frame-1",
+            behavior_federated_round_id=0,
+            behavior_federated_model_version=0,
+            items=(_item(),),
+            reward_amount=0.0,
+            next_state=None,
+            done=False,
+        )
+
+
+def test_next_state_may_use_the_next_batch_federated_version() -> None:
+    batch = _replay_batch(
+        next_state=_state(
+            frame_id="frame-2",
+            round_id=1,
+            model_version=1,
+        ),
+    )
+
+    assert batch.next_state is not None
+    assert batch.next_state.behavior_federated_model_version == 1
+
+
+def test_optimize_weights_completed_batches_equally_not_items() -> None:
+    agent = _agent(config=_config(batch_size=2, warmup_transitions=0))
+    with torch.no_grad():
+        for parameter in agent.online_network.parameters():
+            parameter.zero_()
+        for parameter in agent.target_network.parameters():
+            parameter.zero_()
+    agent.remember_batches(
+        (
+            _replay_batch(
+                done=True,
+                reward=2.0,
+                items=(
+                    _item(parcel_id="p-1"),
+                    _item(parcel_id="p-2"),
+                ),
+            ),
+            _replay_batch(
+                frame_id="frame-2",
+                done=True,
+                reward=4.0,
+                items=(
+                    _item(
+                        parcel_id="p-3",
+                        state=_state(frame_id="frame-2"),
+                    ),
+                ),
+            ),
+        )
+    )
+
+    stats = agent.optimize()
+
+    assert stats is not None
+    # Huber(0, 2)=1.5 and Huber(0, 4)=3.5; batch means are then averaged.
+    assert stats.loss_amount == pytest.approx(2.5)
+    assert stats.mean_target_amount == pytest.approx(3.0)
 
 
 def test_agents_have_no_network_optimizer_replay_or_rng_alias() -> None:
@@ -354,11 +491,9 @@ def test_p1_update_cannot_change_p2_or_cross_value_parameters() -> None:
     p2_before = _parameters(p2.online_network)
     cross_before = _parameters(cross_value)
     for index in range(4):
-        p1.remember(
-            _transition(
-                platform_id="P1",
-                parcel_id=f"p-{index}",
-                value=float(index),
+        p1.remember_batch(
+            _replay_batch(
+                items=(_item(parcel_id=f"p-{index}", value=float(index)),),
             )
         )
 
@@ -468,7 +603,6 @@ def test_release_transition_waits_for_cross_service_completion() -> None:
         state=_state(),
         action=ParcelAction.RELEASE,
     )
-
     assert assembler.pending_count == 1
     transition = assembler.preview_resolve_release(
         resolution=ReleaseResolution(
@@ -553,14 +687,25 @@ def test_replay_keeps_frozen_embedding_and_prunes_old_versions() -> None:
         seed=3,
     )
     mutable_embedding = [1.0, 2.0, 3.0]
-    transition = replace(
-        _transition(model_version=0),
-        federated_embedding=mutable_embedding,  # type: ignore[arg-type]
+    batch = _replay_batch(
+        items=(
+            _item(
+                state=replace(
+                    _state(),
+                    federated_embedding=mutable_embedding,  # type: ignore[arg-type]
+                )
+            ),
+        ),
     )
-    replay.append(transition)
+    replay.append(batch)
     replay.append(
-        _transition(
-            parcel_id="new",
+        _replay_batch(
+            items=(
+                _item(
+                    parcel_id="new",
+                    state=_state(model_version=2),
+                ),
+            ),
             model_version=2,
         )
     )
@@ -570,17 +715,16 @@ def test_replay_keeps_frozen_embedding_and_prunes_old_versions() -> None:
     sampled = replay.sample(1)[0]
 
     assert len(replay) == 1
-    assert sampled.parcel_id == "new"
-    assert sampled.federated_embedding == (0.0, 0.0, 0.0)
+    assert sampled.items[0].parcel_id == "new"
+    assert sampled.items[0].state.federated_embedding == (0.0, 0.0, 0.0)
 
 
 def test_target_sync_occurs_only_on_configured_optimization_step() -> None:
     agent = _agent(config=_config(target_sync_interval_steps=2))
     for index in range(4):
-        agent.remember(
-            _transition(
-                parcel_id=f"p-{index}",
-                value=float(index),
+        agent.remember_batch(
+            _replay_batch(
+                items=(_item(parcel_id=f"p-{index}", value=float(index)),),
             )
         )
     initial_target = _parameters(agent.target_network)
@@ -628,17 +772,16 @@ def test_fixed_seeds_reproduce_actions_updates_and_checkpoint(
         for _ in range(8)
     )
     for index in range(4):
-        item = _transition(
-            parcel_id=f"p-{index}",
-            value=float(index),
+        item = _replay_batch(
+            items=(_item(parcel_id=f"p-{index}", value=float(index)),),
         )
-        first.remember(item)
-        second.remember(item)
+        first.remember_batch(item)
+        second.remember_batch(item)
 
     first_stats = first.optimize()
     second_stats = second.optimize()
     checkpoint = tmp_path / "p1-ddqn.pt"
-    assert first.checkpoint_state()["schema_version"] == 1
+    assert first.checkpoint_state()["schema_version"] == 2
     first.save_checkpoint(checkpoint)
     restored = _agent(config=config, seed_offset=999)
     restored.load_checkpoint(checkpoint)
@@ -660,14 +803,14 @@ def test_fixed_seeds_reproduce_actions_updates_and_checkpoint(
 
 @pytest.mark.parametrize(
     "invalid_schema_version",
-    (_MISSING, True, 0, 2),
-    ids=("missing", "bool", "zero", "unknown"),
+    (_MISSING, True, 0, 1, 3),
+    ids=("missing", "bool", "zero", "old", "unknown"),
 )
 def test_ddqn_checkpoint_schema_is_rejected_before_state_mutation(
     invalid_schema_version: object,
 ) -> None:
     source = _agent()
-    source.remember(_transition())
+    source.remember_batch(_replay_batch())
     source.select_action(
         local_observation=(0.0,) * 4,
         own_release_history=(0.0,) * 2,
