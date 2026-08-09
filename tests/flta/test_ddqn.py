@@ -13,6 +13,7 @@ from env.Domain import (
     DecisionOutcome,
     DecisionOutcomeCode,
     ParcelAction,
+    ReleaseResolution,
 )
 from flta.DDQN import (
     DDQNTransition,
@@ -384,7 +385,7 @@ def test_p1_update_cannot_change_p2_or_cross_value_parameters() -> None:
     ("action", "outcome_code"),
     (
         (ParcelAction.WAIT, DecisionOutcomeCode.WAIT_CONTINUES),
-        (ParcelAction.RELEASE, DecisionOutcomeCode.NO_VALID_BIDDER),
+        (ParcelAction.RELEASE, DecisionOutcomeCode.RELEASE_PENDING),
     ),
 )
 def test_wait_and_release_no_winner_remain_nonterminal(
@@ -422,7 +423,10 @@ def test_wait_and_release_no_winner_remain_nonterminal(
     ("action", "outcome_code"),
     (
         (ParcelAction.LOCAL, DecisionOutcomeCode.LOCAL_COMMITTED),
-        (ParcelAction.RELEASE, DecisionOutcomeCode.CROSS_COMMITTED),
+        (
+            ParcelAction.RELEASE,
+            DecisionOutcomeCode.CROSS_SERVICE_COMPLETED,
+        ),
     ),
 )
 def test_assignment_outcomes_are_terminal(
@@ -457,15 +461,43 @@ def test_assignment_outcomes_are_terminal(
     assert transition.reward_amount == 3.0
 
 
+def test_release_transition_waits_for_cross_service_completion() -> None:
+    assembler = ParcelTransitionAssembler(platform_id="P1")
+    assembler.begin(
+        parcel_id="parcel-1",
+        state=_state(),
+        action=ParcelAction.RELEASE,
+    )
+
+    assert assembler.pending_count == 1
+    transition = assembler.preview_resolve_release(
+        resolution=ReleaseResolution(
+            parcel_id="parcel-1",
+            origin_platform_id="P1",
+            outcome_code=DecisionOutcomeCode.CROSS_SERVICE_COMPLETED,
+            reward_amount=3.0,
+            resolved_time_s=40,
+            assignment_id="assignment-1",
+        ),
+        next_state=_state(
+            value=1.0,
+            action_mask=(False, False, False),
+            frame_id="frame-3",
+            time_s=40,
+        ),
+    )
+    assembler.commit_resolutions(("parcel-1",))
+
+    assert transition.action is ParcelAction.RELEASE
+    assert transition.done is True
+    assert transition.reward_amount == 3.0
+    assert assembler.pending_count == 0
+
+
 @pytest.mark.parametrize(
     ("action", "adjustment_code", "penalty"),
     (
         (ParcelAction.WAIT, DecisionOutcomeCode.EXPIRED, -10.0),
-        (
-            ParcelAction.RELEASE,
-            DecisionOutcomeCode.TERMINAL_UNSERVED,
-            -7.0,
-        ),
     ),
 )
 def test_boundary_penalty_backfills_original_action_without_fake_action(
@@ -488,7 +520,7 @@ def test_boundary_penalty_backfills_original_action_without_fake_action(
             outcome_code=(
                 DecisionOutcomeCode.WAIT_CONTINUES
                 if action is ParcelAction.WAIT
-                else DecisionOutcomeCode.NO_VALID_BIDDER
+                else DecisionOutcomeCode.RELEASE_PENDING
             ),
             reward_amount=1.0,
             done=False,

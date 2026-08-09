@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 from hashlib import sha256
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -167,6 +168,108 @@ def test_cli_config_source_is_exclusive_and_tensorboard_is_three_state(
         parser.parse_args((*common, "--no-tensorboard")).tensorboard
         is False
     )
+
+
+def test_cli_set_overrides_are_typed_audited_and_do_not_import_torch() -> None:
+    from run_experiment import build_parser, resolve_cli_config
+
+    args = build_parser().parse_args(
+        (
+            "--mode",
+            "train",
+            "--method",
+            "flta",
+            "--synthetic",
+            "--set",
+            "ddqn.batch_size=8",
+            "--set",
+            "ddqn.hidden_dims=[32,16]",
+            "--set",
+            "routing.candidate_ev_limit=3",
+            "--set",
+            "routing.insertion_candidate_limit=null",
+        )
+    )
+
+    resolved = resolve_cli_config(args)
+
+    assert resolved.config.ddqn.batch_size == 8
+    assert resolved.config.ddqn.hidden_dims == (32, 16)
+    assert resolved.config.routing.candidate_ev_limit == 3
+    assert resolved.config.routing.insertion_candidate_limit is None
+    assert [override.field_path for override in resolved.overrides] == [
+        "ddqn.batch_size",
+        "ddqn.hidden_dims",
+        "routing.candidate_ev_limit",
+        "routing.insertion_candidate_limit",
+    ]
+    assert resolved.overrides[1].previous_value == [64, 64]
+    assert resolved.overrides[1].resolved_value == [32, 16]
+
+
+@pytest.mark.parametrize(
+    "set_values,error",
+    (
+        (("unknown.value=1",), "unknown configuration path"),
+        (("ddqn.batch_size=\"8\"",), "invalid --set override"),
+        (("schema_version=19",), "schema_version cannot be overridden"),
+        (("ddqn.batch_size=8", "ddqn.batch_size=16"), "conflicting"),
+    ),
+)
+def test_cli_set_rejects_unknown_schema_type_and_conflicts(
+    set_values: tuple[str, ...],
+    error: str,
+) -> None:
+    from run_experiment import build_parser, resolve_cli_config
+
+    argv = ["--mode", "train", "--method", "flta"]
+    for value in set_values:
+        argv.extend(("--set", value))
+
+    with pytest.raises(ValueError, match=error):
+        resolve_cli_config(build_parser().parse_args(argv))
+
+
+def test_cli_set_rejects_conflict_with_dedicated_override() -> None:
+    from run_experiment import build_parser, resolve_cli_config
+
+    args = build_parser().parse_args(
+        (
+            "--mode",
+            "train",
+            "--method",
+            "flta",
+            "--master-seed",
+            "91",
+            "--set",
+            "master_seed=92",
+        )
+    )
+
+    with pytest.raises(ValueError, match="conflicts with dedicated"):
+        resolve_cli_config(args)
+
+
+def test_cli_can_print_resolved_config_without_loading_training_runtime(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from run_experiment import main
+
+    assert main(
+        (
+            "--mode",
+            "train",
+            "--method",
+            "flta",
+            "--synthetic",
+            "--set",
+            "training.total_episodes=3",
+            "--print-resolved-config",
+        )
+    ) == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["resolved_config"]["training"]["total_episodes"] == 3
+    assert printed["overrides"][-1]["field_path"] == "training.total_episodes"
 
 
 def test_cli_json_config_preserves_values_without_implicit_overrides(

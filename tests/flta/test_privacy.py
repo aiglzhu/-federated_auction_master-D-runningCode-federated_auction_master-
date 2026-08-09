@@ -272,7 +272,10 @@ def test_research_randomness_changes_with_master_seed() -> None:
 
 
 def test_secure_runtime_randomness_uses_fresh_os_entropy() -> None:
-    config = ExperimentConfig()
+    config = replace(
+        ExperimentConfig(),
+        random_mode=RandomMode.SECURE_RUNTIME,
+    )
 
     first = _build_runtime_randomness(config)
     second = _build_runtime_randomness(config)

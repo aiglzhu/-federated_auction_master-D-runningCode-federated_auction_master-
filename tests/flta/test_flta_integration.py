@@ -12,6 +12,7 @@ from env.Domain import (
     DecisionOutcomeCode,
     DecisionFrameRef,
     FrozenFederatedEmbedding,
+    FrozenFederatedKnowledgeBatch,
     GeoPoint,
     OwnReleaseHistorySnapshot,
     Parcel,
@@ -20,6 +21,7 @@ from env.Domain import (
     ParcelStatus,
     ParcelType,
     PlatformObservation,
+    PolicyDecisionContext,
     Station,
     VehicleSnapshot,
     VehicleStatus,
@@ -40,6 +42,8 @@ from flta.FLTA import (
     ConfiguredLocalObservationEncoder,
     FLTA,
     FLTAEnvironmentServices,
+    FLTABehaviorLock,
+    FLTAPlatformPolicy,
 )
 from flta.Privacy import (
     HMACPrivateRandomProvider,
@@ -113,6 +117,15 @@ class _LocalEncoderSpy:
         value = float(self._action_by_parcel_id[pickup.parcel_id])
         return (value,) * self._feature_dimension
 
+    def local_action_feasible(
+        self,
+        *,
+        pickup: ParcelDecisionObservation,
+        observation: PlatformObservation,
+    ) -> bool:
+        del pickup, observation
+        return True
+
 
 class _AuthorizedEncoderSpy:
     def __init__(
@@ -184,7 +197,7 @@ class _FederatedClientSpy:
             parcel_id: FrozenFederatedEmbedding(
                 federated_round_id=self.active_round_id,
                 federated_model_version=self.active_model_version,
-                values=(features[0],) * 16,
+                values=(features[0],),
             )
             for parcel_id, features in sorted(copied.items())
         }
@@ -397,6 +410,58 @@ def _authorized_values(
         )
         for index, parcel_id in enumerate(sorted(parcel_ids))
     }
+
+
+def _configured_mask_policy(
+    *,
+    config: ExperimentConfig,
+    road_network: RoadNetwork,
+) -> FLTAPlatformPolicy:
+    policy = FLTAPlatformPolicy(
+        platform_id="P1",
+        agent=_AgentSpy("P1"),
+        encoder=ConfiguredLocalObservationEncoder(
+            platform_id="P1",
+            config=config,
+            road_network=road_network,
+        ),
+        step_size_s=config.simulation.step_size_s,
+    )
+    policy._activate(
+        FLTABehaviorLock(
+            environment_id="env-1",
+            episode_id="episode-1",
+            federated_round_id=0,
+            federated_model_version=0,
+            explore=False,
+        )
+    )
+    return policy
+
+
+def _mask_context(
+    *,
+    config: ExperimentConfig,
+    observation: PlatformObservation,
+) -> PolicyDecisionContext:
+    return PolicyDecisionContext(
+        raw_environment_observation=observation,
+        own_release_history=_history(config),
+        federated_knowledge=FrozenFederatedKnowledgeBatch(
+            frame=observation.frame,
+            platform_id="P1",
+            federated_round_id=0,
+            federated_model_version=0,
+            embeddings_by_parcel_id={
+                pickup.parcel_id: FrozenFederatedEmbedding(
+                    federated_round_id=0,
+                    federated_model_version=0,
+                    values=(0.0,),
+                )
+                for pickup in observation.waiting_pickups
+            },
+        ),
+    )
 
 
 def _flta(
@@ -733,7 +798,7 @@ def test_closed_modes_bind_complete_auction_and_federation_stack(
     ("action", "expected_outcome"),
     (
         (ParcelAction.WAIT, DecisionOutcomeCode.WAIT_CONTINUES),
-        (ParcelAction.RELEASE, DecisionOutcomeCode.CROSS_COMMITTED),
+        (ParcelAction.RELEASE, DecisionOutcomeCode.RELEASE_PENDING),
     ),
 )
 def test_real_flta_environment_only_auctions_release_and_skips_origin(
@@ -872,7 +937,7 @@ def test_three_ddqn_actions_map_exactly_and_use_per_parcel_knowledge() -> None:
     ]
     assert all(
         call["own_release_history"]
-        == context.own_release_history.normalized_features
+        == ()
         for call in agents["P1"].calls
     )
     assert all(
@@ -1092,7 +1157,7 @@ def test_production_feature_encoders_are_dimensioned_and_platform_private() -> N
         )
 
 
-def test_route_aware_local_encoder_distinguishes_near_and_far_pickups() -> None:
+def test_standalone_local_encoder_only_exposes_the_fixed_five_attributes() -> None:
     config = _config(FLTAMode.PRIVATE_DP_FL_MASKED)
     graph = nx.MultiDiGraph()
     graph.add_nodes_from(
@@ -1163,11 +1228,275 @@ def test_route_aware_local_encoder_distinguishes_near_and_far_pickups() -> None:
         observation=observation,
     )
 
-    assert near_features != far_features
-    assert near_features[15] < far_features[15]
+    assert near_features == far_features == (0.0, 1.0, 0.0, 0.0, 1.0)
 
 
-def test_authorized_time_feature_is_stable_within_configured_bucket() -> None:
+def test_action_mask_disables_local_without_an_exact_private_route() -> None:
+    config = _config(FLTAMode.PRIVATE_DP_NO_FL)
+    now = config.simulation.start_time_s
+    graph = nx.MultiDiGraph()
+    graph.add_nodes_from(
+        (
+            ("start", {"x": 104.0, "y": 30.7}),
+            ("pickup", {"x": 104.001, "y": 30.7}),
+        )
+    )
+    road_network = RoadNetwork(graph, source_cache_size=2)
+    pickup = replace(
+        _pickup("pickup-1"),
+        road_node_id="pickup",
+        location=road_network.location("pickup"),
+        arrival_time_s=now,
+        deadline_s=now + 2 * config.simulation.step_size_s,
+    )
+    vehicle = VehicleSnapshot(
+        vehicle_id="P1-EV1",
+        platform_id="P1",
+        current_road_node_id="start",
+        current_location=road_network.location("start"),
+        status=VehicleStatus.IDLE,
+        max_capacity=config.ev.vehicle_capacity,
+        speed_km_per_s=config.ev.speed_km_per_s,
+        service_radius_km=config.ev.service_radius_km,
+        load_count=0,
+        route_version=0,
+        route_stops=(),
+        onboard_parcel_ids=(),
+        active_leg_target_stop_id=None,
+        active_leg_remaining_distance_km=0.0,
+    )
+    observation = PlatformObservation(
+        frame=DecisionFrameRef(
+            environment_id="env-1",
+            episode_id="episode-1",
+            decision_frame_id="frame-1",
+            current_time_s=now,
+        ),
+        platform_id="P1",
+        waiting_pickups=(pickup,),
+        vehicles=(vehicle,),
+        station_queues=(),
+    )
+
+    states = _configured_mask_policy(
+        config=config,
+        road_network=road_network,
+    ).encode_states(_mask_context(config=config, observation=observation))
+
+    assert states["pickup-1"].action_mask == (False, True, True)
+
+
+def test_action_mask_disables_wait_and_release_near_deadline() -> None:
+    config = _config(FLTAMode.PRIVATE_DP_NO_FL)
+    now = config.simulation.start_time_s
+    graph = nx.MultiDiGraph()
+    graph.add_nodes_from(
+        (
+            ("start", {"x": 104.0, "y": 30.7}),
+            ("pickup", {"x": 104.001, "y": 30.7}),
+        )
+    )
+    graph.add_edge("start", "pickup", length_m=10.0)
+    road_network = RoadNetwork(graph, source_cache_size=2)
+    pickup = replace(
+        _pickup("pickup-1"),
+        road_node_id="pickup",
+        location=road_network.location("pickup"),
+        arrival_time_s=now,
+        deadline_s=now + config.simulation.step_size_s - 1,
+    )
+    vehicle = VehicleSnapshot(
+        vehicle_id="P1-EV1",
+        platform_id="P1",
+        current_road_node_id="start",
+        current_location=road_network.location("start"),
+        status=VehicleStatus.IDLE,
+        max_capacity=config.ev.vehicle_capacity,
+        speed_km_per_s=config.ev.speed_km_per_s,
+        service_radius_km=config.ev.service_radius_km,
+        load_count=0,
+        route_version=0,
+        route_stops=(),
+        onboard_parcel_ids=(),
+        active_leg_target_stop_id=None,
+        active_leg_remaining_distance_km=0.0,
+    )
+    observation = PlatformObservation(
+        frame=DecisionFrameRef(
+            environment_id="env-1",
+            episode_id="episode-1",
+            decision_frame_id="frame-1",
+            current_time_s=now,
+        ),
+        platform_id="P1",
+        waiting_pickups=(pickup,),
+        vehicles=(vehicle,),
+        station_queues=(),
+    )
+
+    states = _configured_mask_policy(
+        config=config,
+        road_network=road_network,
+    ).encode_states(_mask_context(config=config, observation=observation))
+
+    assert states["pickup-1"].action_mask == (True, False, True)
+
+
+def test_action_mask_allows_three_actions_for_a_normal_private_pickup() -> None:
+    config = _config(FLTAMode.PRIVATE_DP_NO_FL)
+    now = config.simulation.start_time_s
+    graph = nx.MultiDiGraph()
+    graph.add_nodes_from(
+        (
+            ("start", {"x": 104.0, "y": 30.7}),
+            ("pickup", {"x": 104.001, "y": 30.7}),
+        )
+    )
+    graph.add_edge("start", "pickup", length_m=10.0)
+    road_network = RoadNetwork(graph, source_cache_size=2)
+    pickup = replace(
+        _pickup("pickup-1"),
+        road_node_id="pickup",
+        location=road_network.location("pickup"),
+        arrival_time_s=now,
+        deadline_s=now + 2 * config.simulation.step_size_s,
+    )
+    vehicle = VehicleSnapshot(
+        vehicle_id="P1-EV1",
+        platform_id="P1",
+        current_road_node_id="start",
+        current_location=road_network.location("start"),
+        status=VehicleStatus.IDLE,
+        max_capacity=config.ev.vehicle_capacity,
+        speed_km_per_s=config.ev.speed_km_per_s,
+        service_radius_km=config.ev.service_radius_km,
+        load_count=0,
+        route_version=0,
+        route_stops=(),
+        onboard_parcel_ids=(),
+        active_leg_target_stop_id=None,
+        active_leg_remaining_distance_km=0.0,
+    )
+    observation = PlatformObservation(
+        frame=DecisionFrameRef(
+            environment_id="env-1",
+            episode_id="episode-1",
+            decision_frame_id="frame-1",
+            current_time_s=now,
+        ),
+        platform_id="P1",
+        waiting_pickups=(pickup,),
+        vehicles=(vehicle,),
+        station_queues=(),
+    )
+
+    states = _configured_mask_policy(
+        config=config,
+        road_network=road_network,
+    ).encode_states(_mask_context(config=config, observation=observation))
+
+    assert states["pickup-1"].action_mask == (True, True, True)
+
+
+def test_action_mask_cannot_use_another_platform_vehicle() -> None:
+    config = _config(FLTAMode.PRIVATE_DP_NO_FL)
+    now = config.simulation.start_time_s
+    graph = nx.MultiDiGraph()
+    graph.add_nodes_from(
+        (
+            ("start", {"x": 104.0, "y": 30.7}),
+            ("pickup", {"x": 104.001, "y": 30.7}),
+        )
+    )
+    graph.add_edge("start", "pickup", length_m=10.0)
+    road_network = RoadNetwork(graph, source_cache_size=2)
+    pickup = replace(
+        _pickup("pickup-1"),
+        road_node_id="pickup",
+        location=road_network.location("pickup"),
+        arrival_time_s=now,
+        deadline_s=now + 2 * config.simulation.step_size_s,
+    )
+    other_vehicle = VehicleSnapshot(
+        vehicle_id="P2-EV1",
+        platform_id="P2",
+        current_road_node_id="start",
+        current_location=road_network.location("start"),
+        status=VehicleStatus.IDLE,
+        max_capacity=config.ev.vehicle_capacity,
+        speed_km_per_s=config.ev.speed_km_per_s,
+        service_radius_km=config.ev.service_radius_km,
+        load_count=0,
+        route_version=0,
+        route_stops=(),
+        onboard_parcel_ids=(),
+        active_leg_target_stop_id=None,
+        active_leg_remaining_distance_km=0.0,
+    )
+    observation = PlatformObservation(
+        frame=DecisionFrameRef(
+            environment_id="env-1",
+            episode_id="episode-1",
+            decision_frame_id="frame-1",
+            current_time_s=now,
+        ),
+        platform_id="P1",
+        waiting_pickups=(pickup,),
+        vehicles=(),
+        station_queues=(),
+    )
+    other_observation = PlatformObservation(
+        frame=observation.frame,
+        platform_id="P2",
+        waiting_pickups=(),
+        vehicles=(other_vehicle,),
+        station_queues=(),
+    )
+    assert other_observation.vehicles == (other_vehicle,)
+
+    states = _configured_mask_policy(
+        config=config,
+        road_network=road_network,
+    ).encode_states(_mask_context(config=config, observation=observation))
+
+    assert states["pickup-1"].action_mask == (False, True, True)
+
+
+def test_action_mask_aborts_a_parcel_with_no_legal_action() -> None:
+    config = _config(FLTAMode.PRIVATE_DP_NO_FL)
+    now = config.simulation.start_time_s
+    graph = nx.MultiDiGraph()
+    graph.add_node("pickup", x=104.001, y=30.7)
+    road_network = RoadNetwork(graph, source_cache_size=2)
+    pickup = replace(
+        _pickup("pickup-1"),
+        road_node_id="pickup",
+        location=road_network.location("pickup"),
+        arrival_time_s=now,
+        deadline_s=now + config.simulation.step_size_s - 1,
+    )
+    observation = PlatformObservation(
+        frame=DecisionFrameRef(
+            environment_id="env-1",
+            episode_id="episode-1",
+            decision_frame_id="frame-1",
+            current_time_s=now,
+        ),
+        platform_id="P1",
+        waiting_pickups=(pickup,),
+        vehicles=(),
+        station_queues=(),
+    )
+
+    states = _configured_mask_policy(
+        config=config,
+        road_network=road_network,
+    ).encode_states(_mask_context(config=config, observation=observation))
+
+    assert states["pickup-1"].action_mask == (False, False, True)
+
+
+def test_authorized_context_uses_region_time_fare_and_urgency_only() -> None:
     config = _config(FLTAMode.PRIVATE_DP_FL_MASKED)
     start = config.simulation.start_time_s
     pickup = replace(
@@ -1232,8 +1561,12 @@ def test_authorized_time_feature_is_stable_within_configured_bucket() -> None:
         own_release_history=history,
     )
 
-    assert initial_features == same_features
-    assert initial_features[0] != next_features[0]
+    assert initial_features == (0.0, 0.0, 1.0, 0.0)
+    assert same_features[0] == initial_features[0]
+    assert same_features[1] > initial_features[1]
+    assert same_features[2] == initial_features[2]
+    assert same_features[3] > initial_features[3]
+    assert next_features[1] > same_features[1]
 
 
 def test_services_reject_mismatched_origin_registry_and_privacy_mode() -> None:
@@ -1304,3 +1637,408 @@ def test_flta_rejects_client_masking_capability_outside_selected_mode() -> None:
             federated_clients=clients,
             environment_services=services,
         )
+
+
+class _ScriptedAgent:
+    def __init__(
+        self,
+        platform_id: str,
+        actions: tuple[ParcelAction, ...],
+    ) -> None:
+        self.platform_id = platform_id
+        self.active_federated_round_id = 0
+        self.active_federated_model_version = 0
+        self._actions = list(actions)
+        self.calls: list[dict[str, object]] = []
+
+    def activate_federated_version(
+        self,
+        *,
+        federated_round_id: int,
+        federated_model_version: int,
+    ) -> None:
+        self.active_federated_round_id = federated_round_id
+        self.active_federated_model_version = federated_model_version
+
+    def select_action(
+        self,
+        *,
+        local_observation: tuple[float, ...],
+        own_release_history: tuple[float, ...],
+        federated_embedding: tuple[float, ...],
+        action_mask: tuple[bool, bool, bool],
+        explore: bool,
+    ) -> ParcelAction:
+        del explore
+        if not self._actions:
+            raise AssertionError("scripted agent has no action left")
+        action = self._actions.pop(0)
+        if not action_mask[int(action)]:
+            raise AssertionError("scripted agent received an illegal action")
+        self.calls.append(
+            {
+                "local_observation": local_observation,
+                "own_release_history": own_release_history,
+                "federated_embedding": federated_embedding,
+                "action_mask": action_mask,
+            }
+        )
+        return action
+
+
+def _complete_road_network(*node_ids: str) -> RoadNetwork:
+    graph = nx.MultiDiGraph()
+    for index, node_id in enumerate(node_ids):
+        graph.add_node(
+            node_id,
+            x=104.0 + index * 0.001,
+            y=30.7,
+        )
+    for source in node_ids:
+        for target in node_ids:
+            if source != target:
+                graph.add_edge(source, target, length_m=100.0)
+    return RoadNetwork(graph, source_cache_size=8)
+
+
+def _sequential_vehicle(
+    road_network: RoadNetwork,
+    *,
+    max_capacity: int,
+) -> VehicleSnapshot:
+    return VehicleSnapshot(
+        vehicle_id="P1-EV1",
+        platform_id="P1",
+        current_road_node_id="start",
+        current_location=road_network.location("start"),
+        status=VehicleStatus.IDLE,
+        max_capacity=max_capacity,
+        speed_km_per_s=0.02,
+        service_radius_km=20.0,
+        load_count=0,
+        route_version=0,
+        route_stops=(),
+        onboard_parcel_ids=(),
+        active_leg_target_stop_id=None,
+        active_leg_remaining_distance_km=0.0,
+    )
+
+
+def _sequential_pickup(
+    road_network: RoadNetwork,
+    *,
+    parcel_id: str,
+    deadline_offset_s: int,
+    now: int,
+) -> ParcelDecisionObservation:
+    return ParcelDecisionObservation(
+        parcel_id=parcel_id,
+        origin_platform_id="P1",
+        road_node_id=parcel_id,
+        location=road_network.location(parcel_id),
+        region_id="R1",
+        arrival_time_s=now,
+        deadline_s=now + deadline_offset_s,
+        fare_amount=10.0,
+        status=ParcelStatus.WAITING,
+    )
+
+
+def _sequential_policy(
+    *,
+    config: ExperimentConfig,
+    road_network: RoadNetwork,
+    actions: tuple[ParcelAction, ...],
+) -> tuple[FLTAPlatformPolicy, _ScriptedAgent]:
+    agent = _ScriptedAgent("P1", actions)
+    policy = FLTAPlatformPolicy(
+        platform_id="P1",
+        agent=agent,
+        encoder=ConfiguredLocalObservationEncoder(
+            platform_id="P1",
+            config=config,
+            road_network=road_network,
+        ),
+        step_size_s=config.simulation.step_size_s,
+    )
+    policy._activate(
+        FLTABehaviorLock(
+            environment_id="env-1",
+            episode_id="episode-1",
+            federated_round_id=0,
+            federated_model_version=0,
+            explore=False,
+        )
+    )
+    return policy, agent
+
+
+def test_sequential_policy_emits_the_exact_six_dimensional_state() -> None:
+    config = _config(FLTAMode.PRIVATE_DP_NO_FL)
+    now = config.simulation.start_time_s
+    road_network = _complete_road_network("start", "early", "late")
+    early = _sequential_pickup(
+        road_network,
+        parcel_id="early",
+        deadline_offset_s=450,
+        now=now,
+    )
+    late = _sequential_pickup(
+        road_network,
+        parcel_id="late",
+        deadline_offset_s=900,
+        now=now,
+    )
+    observation = PlatformObservation(
+        frame=DecisionFrameRef(
+            environment_id="env-1",
+            episode_id="episode-1",
+            decision_frame_id="frame-1",
+            current_time_s=now,
+        ),
+        platform_id="P1",
+        waiting_pickups=(late, early),
+        vehicles=(_sequential_vehicle(road_network, max_capacity=2),),
+        station_queues=(),
+    )
+    policy, agent = _sequential_policy(
+        config=config,
+        road_network=road_network,
+        actions=(ParcelAction.WAIT, ParcelAction.WAIT),
+    )
+
+    policy.decide(_mask_context(config=config, observation=observation))
+
+    first = agent.calls[0]
+    assert first["local_observation"] == pytest.approx(
+        (0.0, 1.0, 0.5, 0.25, 0.5)
+    )
+    assert first["own_release_history"] == ()
+    assert first["federated_embedding"] == (0.0,)
+
+
+def test_bootstrap_states_cover_every_waiting_parcel_for_multi_wait_replay() -> None:
+    config = _config(FLTAMode.PRIVATE_DP_NO_FL)
+    now = config.simulation.start_time_s
+    road_network = _complete_road_network("start", "first", "second")
+    first = _sequential_pickup(
+        road_network,
+        parcel_id="first",
+        deadline_offset_s=450,
+        now=now,
+    )
+    second = _sequential_pickup(
+        road_network,
+        parcel_id="second",
+        deadline_offset_s=900,
+        now=now,
+    )
+    observation = PlatformObservation(
+        frame=DecisionFrameRef(
+            environment_id="env-1",
+            episode_id="episode-1",
+            decision_frame_id="frame-1",
+            current_time_s=now,
+        ),
+        platform_id="P1",
+        waiting_pickups=(second, first),
+        vehicles=(_sequential_vehicle(road_network, max_capacity=3),),
+        station_queues=(),
+    )
+    policy, _ = _sequential_policy(
+        config=config,
+        road_network=road_network,
+        actions=(),
+    )
+
+    states = policy.encode_states(_mask_context(config=config, observation=observation))
+
+    assert tuple(states) == ("first", "second")
+    assert states["first"].action_mask == (True, True, True)
+    assert states["second"].action_mask == (True, True, True)
+    # First parcel is modelled as WAIT only for this bootstrap construction.
+    assert states["first"].local_observation[4] == pytest.approx(2 / 5)
+    assert states["second"].local_observation[4] == pytest.approx(1 / 4)
+
+
+def test_sequential_components_are_isolated_and_never_use_other_platform_fleet() -> None:
+    config = _config(FLTAMode.PRIVATE_DP_NO_FL)
+    now = config.simulation.start_time_s
+    graph = nx.MultiDiGraph()
+    graph.add_nodes_from(
+        (
+            ("start-a", {"x": 104.0, "y": 30.7}),
+            ("a", {"x": 104.001, "y": 30.7}),
+            ("start-b", {"x": 104.01, "y": 30.7}),
+            ("b", {"x": 104.011, "y": 30.7}),
+        )
+    )
+    graph.add_edge("start-a", "a", length_m=100.0)
+    graph.add_edge("start-b", "b", length_m=100.0)
+    road_network = RoadNetwork(graph, source_cache_size=8)
+    a = _sequential_pickup(
+        road_network,
+        parcel_id="a",
+        deadline_offset_s=450,
+        now=now,
+    )
+    b = _sequential_pickup(
+        road_network,
+        parcel_id="b",
+        deadline_offset_s=900,
+        now=now,
+    )
+    own_vehicle = replace(
+        _sequential_vehicle(
+            _complete_road_network("start", "placeholder"),
+            max_capacity=2,
+        ),
+        vehicle_id="P1-EV1",
+        current_road_node_id="start-a",
+        current_location=road_network.location("start-a"),
+    )
+    observation = PlatformObservation(
+        frame=DecisionFrameRef(
+            environment_id="env-1",
+            episode_id="episode-1",
+            decision_frame_id="frame-1",
+            current_time_s=now,
+        ),
+        platform_id="P1",
+        waiting_pickups=(a, b),
+        vehicles=(own_vehicle,),
+        station_queues=(),
+    )
+    policy, agent = _sequential_policy(
+        config=config,
+        road_network=road_network,
+        actions=(ParcelAction.WAIT, ParcelAction.WAIT),
+    )
+
+    policy.decide(_mask_context(config=config, observation=observation))
+
+    # b is unreachable by P1.  It cannot join a's component or alter its Ubar.
+    assert agent.calls[0]["local_observation"] == pytest.approx(
+        (0.0, 1.0, 0.5, 0.5, 1 / 3)
+    )
+    assert agent.calls[1]["action_mask"] == (False, True, True)
+
+
+def test_local_shadow_reuses_capacity_and_recomputes_resource_pressure() -> None:
+    config = _config(FLTAMode.PRIVATE_DP_NO_FL)
+    now = config.simulation.start_time_s
+    road_network = _complete_road_network("start", "first", "second")
+    first = _sequential_pickup(
+        road_network,
+        parcel_id="first",
+        deadline_offset_s=450,
+        now=now,
+    )
+    second = _sequential_pickup(
+        road_network,
+        parcel_id="second",
+        deadline_offset_s=900,
+        now=now,
+    )
+    observation = PlatformObservation(
+        frame=DecisionFrameRef(
+            environment_id="env-1",
+            episode_id="episode-1",
+            decision_frame_id="frame-1",
+            current_time_s=now,
+        ),
+        platform_id="P1",
+        waiting_pickups=(second, first),
+        vehicles=(_sequential_vehicle(road_network, max_capacity=3),),
+        station_queues=(),
+    )
+    policy, agent = _sequential_policy(
+        config=config,
+        road_network=road_network,
+        actions=(ParcelAction.LOCAL, ParcelAction.LOCAL),
+    )
+
+    batch = policy.decide(_mask_context(config=config, observation=observation))
+
+    assert tuple(decision.action for decision in batch.decisions) == (
+        ParcelAction.LOCAL,
+        ParcelAction.LOCAL,
+    )
+    assert agent.calls[0]["local_observation"][4] == pytest.approx(2 / 5)
+    assert agent.calls[1]["local_observation"][4] == pytest.approx(1 / 3)
+    assert agent.calls[1]["action_mask"][0] is True
+    assert observation.frame.current_time_s == now
+    assert observation.vehicles[0].route_stops == ()
+
+
+def test_wait_and_release_remove_demand_without_consuming_a_shadow_slot() -> None:
+    config = _config(FLTAMode.PRIVATE_DP_NO_FL)
+    now = config.simulation.start_time_s
+    road_network = _complete_road_network("start", "one", "two", "three")
+    pickups = tuple(
+        _sequential_pickup(
+            road_network,
+            parcel_id=parcel_id,
+            deadline_offset_s=offset,
+            now=now,
+        )
+        for parcel_id, offset in (("one", 300), ("two", 600), ("three", 900))
+    )
+    observation = PlatformObservation(
+        frame=DecisionFrameRef(
+            environment_id="env-1",
+            episode_id="episode-1",
+            decision_frame_id="frame-1",
+            current_time_s=now,
+        ),
+        platform_id="P1",
+        waiting_pickups=pickups,
+        vehicles=(_sequential_vehicle(road_network, max_capacity=3),),
+        station_queues=(),
+    )
+    policy, agent = _sequential_policy(
+        config=config,
+        road_network=road_network,
+        actions=(ParcelAction.WAIT, ParcelAction.RELEASE, ParcelAction.WAIT),
+    )
+
+    policy.decide(_mask_context(config=config, observation=observation))
+
+    assert [call["local_observation"][4] for call in agent.calls] == pytest.approx(
+        (1 / 2, 2 / 5, 1 / 4)
+    )
+
+
+def test_release_stays_legal_at_the_wait_deadline_and_frame_does_not_advance() -> None:
+    config = _config(FLTAMode.PRIVATE_DP_NO_FL)
+    now = config.simulation.start_time_s
+    road_network = _complete_road_network("start", "urgent")
+    urgent = _sequential_pickup(
+        road_network,
+        parcel_id="urgent",
+        deadline_offset_s=config.simulation.step_size_s - 1,
+        now=now,
+    )
+    observation = PlatformObservation(
+        frame=DecisionFrameRef(
+            environment_id="env-1",
+            episode_id="episode-1",
+            decision_frame_id="frame-1",
+            current_time_s=now,
+        ),
+        platform_id="P1",
+        waiting_pickups=(urgent,),
+        vehicles=(),
+        station_queues=(),
+    )
+    policy, agent = _sequential_policy(
+        config=config,
+        road_network=road_network,
+        actions=(ParcelAction.RELEASE,),
+    )
+
+    result = policy.decide(_mask_context(config=config, observation=observation))
+
+    assert result.decisions[0].action is ParcelAction.RELEASE
+    assert agent.calls[0]["action_mask"] == (False, False, True)
+    assert result.frame.current_time_s == now

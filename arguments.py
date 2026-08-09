@@ -1,0 +1,197 @@
+"""实验可调默认参数。
+
+本文件只放实验输入的正式默认值；类型、合法性校验、序列化和
+算法推导关系仍由 ``config.py`` 负责。
+"""
+
+from pathlib import Path
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+
+# 路径与产物
+DATASET_ROOT = PROJECT_ROOT / "dataset/Didichuxing/Chengdu/dataset"  # 成都订单数据目录。
+GRAPH_PATH = (
+    PROJECT_ROOT / "dataset/Didichuxing/Chengdu/roadnetwork/chengdu.graphml"
+)  # 路网 GraphML 文件。
+REGION_NODES_PATH = (
+    PROJECT_ROOT
+    / "dataset/Didichuxing/Chengdu/roadnetwork/regions/region_nodes.data"
+)  # 预计算区域节点文件。
+STATION_CENTERS_PATH = (
+    PROJECT_ROOT
+    / "dataset/Didichuxing/Chengdu/roadnetwork/regions/region_centers.data"
+)  # 预计算站点中心文件。
+OUTPUT_ROOT = PROJECT_ROOT / "output/chengdu_1h_4platform_10ev"  # 实验输出根目录。
+CHECKPOINT_DIR = OUTPUT_ROOT / "checkpoints"  # 检查点目录。
+MANIFEST_DIR = OUTPUT_ROOT / "manifests"  # 配置与结果清单目录。
+TRAINING_LOG_PATH = OUTPUT_ROOT / "logs/training.jsonl"  # 训练 JSONL 日志路径。
+TENSORBOARD_LOG_DIR = OUTPUT_ROOT / "tensorboard"  # TensorBoard 日志目录。
+
+# 路网、区域与站点
+SOURCE_EDGE_LENGTH_ATTRIBUTE = "length"  # 路网边长度字段名。
+SOURCE_NODE_X_ATTRIBUTE = "x"  # 路网节点横坐标字段名。
+SOURCE_NODE_Y_ATTRIBUTE = "y"  # 路网节点纵坐标字段名。
+SHORTEST_PATH_SOURCE_CACHE_SIZE = 512  # 最短路源点缓存上限。
+REGION_COUNT = 50  # 全局区域数量。
+REGION_GENERATION_METHOD = "precomputed"  # 区域生成方式。
+REGION_BOUNDS = None  # 可选区域边界；预计算区域时保持为空。
+STATION_COUNT = 50  # 全局站点数量。
+STATION_GENERATION_METHOD = "precomputed_region_centers"  # 站点生成方式。
+
+# 数据集与需求采样
+DATASET_NAME = "chengdu"  # 数据集名称。
+DATASET_ADAPTER = "chengdu"  # 数据集适配器。
+DATASET_SCHEMA_NAME = "didi_chengdu_order_v1"  # 输入订单数据 schema。
+TRAIN_SOURCE_FILES = tuple(f"order_201611{day:02d}" for day in range(1, 11))  # 训练集源文件。
+VALIDATION_SOURCE_FILES = tuple(
+    f"order_201611{day:02d}" for day in range(11, 21)
+)  # 验证集源文件。
+TEST_SOURCE_FILES = tuple(f"order_201611{day:02d}" for day in range(21, 31))  # 测试集源文件。
+# 平台级源文件映射；各 split 按稳定轮转将文件分配给 P1--P4。
+PLATFORM_SOURCE_FILE_MAPPINGS = (
+    (
+        "P1",
+        ("order_20161101", "order_20161105", "order_20161109"),
+        ("order_20161111", "order_20161115", "order_20161119"),
+        ("order_20161121", "order_20161125", "order_20161129"),
+    ),
+    (
+        "P2",
+        ("order_20161102", "order_20161106", "order_20161110"),
+        ("order_20161112", "order_20161116", "order_20161120"),
+        ("order_20161122", "order_20161126", "order_20161130"),
+    ),
+    (
+        "P3",
+        ("order_20161103", "order_20161107"),
+        ("order_20161113", "order_20161117"),
+        ("order_20161123", "order_20161127"),
+    ),
+    (
+        "P4",
+        ("order_20161104", "order_20161108"),
+        ("order_20161114", "order_20161118"),
+        ("order_20161124", "order_20161128"),
+    ),
+)  # 平台、训练、验证、测试源文件的显式映射。
+SOURCE_CRS = "GCJ-02"  # 原始订单坐标系。
+GRAPH_CRS = "EPSG:4326"  # 路网坐标系。
+COORDINATE_TRANSFORM = "gcj02_to_wgs84"  # 订单到路网的坐标转换。
+MAX_MAP_MATCH_DISTANCE_M = 1_000.0  # 地图匹配最大距离（米）。
+PICKUP_COUNT_PER_PLATFORM = 100  # 每个平台抽取的取件订单数。
+DROPOFF_COUNT_PER_PLATFORM = 25  # 每个平台抽取的送件订单数。
+ACTIVE_REGIONS_PER_PLATFORM = 10  # 每个平台活跃区域数。
+SPARSE_SAMPLING_CONCENTRATION = 0.7  # 稀疏需求采样集中度。
+MAX_SOURCE_RECORDS = 100_000  # 单次读取的源订单记录上限。
+PICKUP_WINDOW_START_S = 8 * 60 * 60  # 取件窗口起始秒数。
+PICKUP_WINDOW_DURATION_S = 60 * 60  # 取件窗口持续秒数。
+DROPOFF_WINDOW_START_S = 8 * 60 * 60  # 送件窗口起始秒数。
+DROPOFF_WINDOW_DURATION_S = 60 * 60  # 送件窗口持续秒数。
+DATASET_TIMEZONE = "Asia/Shanghai"  # 订单时间戳时区。
+
+# 包裹与车辆
+PICKUP_DEADLINE_POLICY = "fixed"  # 取件截止时间生成策略。
+PICKUP_DEADLINE_MIN_S = 900  # 取件截止最小秒数。
+PICKUP_DEADLINE_MAX_S = 900  # 取件截止最大秒数。
+PICKUP_FARE_AMOUNT = 10.0  # 每个取件包裹收入。
+DROPOFF_FARE_AMOUNT = 0.0  # 每个送件包裹收入。
+FARE_NORMALIZATION_SCALE = 10.0  # 训练和测试固定使用的收益归一化尺度 F_max。
+CAPACITY_UNITS_PER_PARCEL = 1  # 每个包裹占用的车辆容量单位。
+VEHICLES_PER_PLATFORM = 10  # 每个平台默认车辆数。
+EV_SPEED_KM_PER_S = 0.02  # 车辆行驶速度（千米/秒）。
+VEHICLE_CAPACITY = 5  # 单车容量；与需求规模共同形成可观测的本地供需压力。
+SERVICE_RADIUS_KM = 20.0  # 车辆服务半径（千米）。
+DROPOFF_LOAD_TARGET = 2  # 初始化时每车目标送件负载，为多次本地插入保留有限容量。
+EV_INITIAL_DISTRIBUTION = "uniform_station"  # 车辆初始分布策略。
+EV_STATION_WEIGHTS: tuple[float, ...] = ()  # 加权初始分布的站点权重。
+EV_PLATFORM_OVERRIDES = ()  # 平台级完整车队覆盖。
+
+# 路线、贪心与仿真
+CANDIDATE_EV_LIMIT = None  # 候选车辆上限；None 为精确全量，正整数启用近似预筛选。
+INSERTION_CANDIDATE_LIMIT = None  # 插入位置上限；None 为精确全量，正整数启用近似预筛选。
+MIN_LOCAL_NET_UTILITY_AMOUNT = 0.0  # 本地贪心接受的最小净效用。
+RELEASE_DEADLINE_SLACK_THRESHOLD_S = 300  # 转交前所需最小截止富余秒数。
+PLATFORM_NUM = 4  # 参与仿真的平台数量。
+SIMULATION_START_TIME_S = 8 * 60 * 60  # 仿真起始秒数。
+SIMULATION_END_TIME_S = 8 * 60 * 60 + 60 * 60 + 15 * 60  # 仿真结束秒数。
+SIMULATION_STEP_SIZE_S = 20  # 全局逻辑时钟步长（秒）。
+
+# 奖励与拍卖
+AUCTION_MECHANISM = "paper_baseline"  # 拍卖机制；主流程使用论文反向 Vickrey 基线。
+TRAVEL_COST_PER_KM = 0.1  # 每千米行驶成本。
+WAIT_DELAY_PENALTY_AMOUNT = -0.5  # WAIT 动作的延迟惩罚。
+LOCAL_CONFLICT_PENALTY_AMOUNT = -1.0  # 本地冲突惩罚。
+EXPIRY_PENALTY_AMOUNT = -10.0  # 包裹过期惩罚。
+TERMINAL_UNSERVED_PENALTY_AMOUNT = -10.0  # 终局未服务惩罚。
+DROPOFF_OPERATIONAL_UTILITY_AMOUNT = 0.0  # 送件操作效用。
+REWARD_NORMALIZATION_SCALE = 20.0  # 价值学习的奖励归一化尺度。
+BASIC_FARE_AMOUNT = 2.0  # 拍卖基础运费。
+REVENUE_SHARING_RATIO = 0.7  # 中标平台的收入分成比例。
+POTENTIAL_QUALITY_WEIGHT = 0.5  # 潜在服务质量权重。
+HISTORICAL_QUALITY_WEIGHT = 0.5  # 历史服务质量权重。
+CONTRIBUTION_AWARE_QUALITY_WEIGHT = 0.1  # 贡献感知机制的质量权重。
+CONTRIBUTION_AWARE_RELIABILITY_WEIGHT = 0.1  # 贡献感知机制的可靠性权重。
+CONTRIBUTION_AWARE_CONTRIBUTION_WEIGHT = 0.1  # 贡献感知机制的贡献权重。
+MIN_SERVICE_RELIABILITY = 0.5  # 服务可靠性准入下限。
+SERVING_QUALITY_WINDOW_SIZE = 100  # 历史服务质量统计窗口。
+SERVING_QUALITY_COLD_START = 0.5  # 历史质量冷启动值。
+
+# 隐私、DDQN 与联邦学习
+EPSILON_A = 1.0  # 出价差分隐私预算。
+POTENTIAL_COMPONENT_SENSITIVITY = 1.0  # 潜在质量分量敏感度。
+HISTORICAL_COMPONENT_SENSITIVITY = 1.0  # 历史质量分量敏感度。
+PAPER_REPRODUCTION_MODE = False  # 是否启用旧版论文的隐私复现实验模式。
+LSH_HASH_COUNT = 8  # 位置 LSH 哈希次数。
+LSH_BUCKET_WIDTH = 0.02  # 位置 LSH 桶宽。
+LOCATION_LANDMARK_COUNT = 50  # 位置嵌入地标数。
+LOCATION_OBFUSCATION_TIME_THRESHOLD_S = 120  # 位置模糊化时间阈值（秒）。
+DP_RNG_PROVIDER_NAME = "runtime-private"  # 运行时 DP 随机源名称。
+LOCAL_FEATURE_DIM = 5  # 私有 DDQN 本地特征维度；依次为时间、收益、紧迫度、局部平均紧迫度和资源压力。
+RELEASE_HISTORY_DIM = 0  # RELEASE 历史仅用于审计和联邦标签，不输入 DDQN。
+RELEASE_HISTORY_WINDOW_SIZE = 100  # RELEASE 历史窗口长度。
+FEDERATED_EMBEDDING_DIM = 1  # 联邦跨平台价值标量维度。
+DDQN_HIDDEN_DIMS = (64, 64)  # DDQN 隐藏层维度。
+DDQN_GAMMA = 0.95  # DDQN 折扣因子。
+DDQN_LEARNING_RATE = 0.001  # DDQN 学习率。
+DDQN_BATCH_SIZE = 64  # DDQN 采样批大小。
+REPLAY_CAPACITY = 100_000  # 经验回放容量。
+WARMUP_TRANSITIONS = 1_000  # 开始训练前的回放样本数。
+EPSILON_START = 1.0  # epsilon-greedy 初始探索率。
+EPSILON_END = 0.05  # epsilon-greedy 最终探索率。
+EPSILON_DECAY_STEPS = 100_000  # epsilon 衰减步数。
+TARGET_SYNC_INTERVAL_STEPS = 500  # 目标网络同步间隔步数。
+GRADIENT_CLIP_NORM = 5.0  # 梯度裁剪范数上限。
+MAX_REPLAY_VERSION_AGE = 2  # 可训练回放的联邦版本最大滞后。
+FEDERATED_ENABLED = True  # 是否启用联邦学习。
+SECURE_AGGREGATION_ENABLED = False  # 是否启用安全聚合；论文主流程默认使用清文 FedAvg。
+PARTICIPANT_PLATFORM_IDS = ("P1", "P2", "P3", "P4")  # 联邦参与平台 ID。
+ROUND_INTERVAL_EPISODES = 10  # 联邦轮次间隔 episode 数。
+LOCAL_EPOCHS = 1  # 每轮联邦本地训练 epoch 数。
+SHARED_INPUT_DIM = 4  # 联邦共享模型输入维度；粗粒度区域、时间、收益和紧迫度。
+SHARED_HIDDEN_DIMS = (64,)  # 联邦共享模型隐藏层维度。
+SHARED_EMBEDDING_DIM = 1  # 联邦共享模型输出的跨平台价值标量维度。
+AUTHORIZED_TIME_BUCKET_SIZE_S = 300  # 跨平台授权时间桶大小（秒）。
+FEDERATED_LEARNING_RATE = 0.001  # 联邦共享模型学习率。
+FUSION_BETA = 1.0  # 联邦知识融合系数 beta。
+FUSION_DELTA = 2.0  # 联邦知识融合系数 delta。
+SECURE_MIN_CONTRIBUTORS = 2  # 安全聚合最少贡献平台数。
+SECURE_QUANTIZATION_SCALE = 1_000_000_000  # 安全聚合定点量化尺度。
+PAIRWISE_MASK_PROVIDER_NAME = "runtime-client-private"  # 运行时成对掩码提供器名称。
+
+# 训练与终端进度
+MASTER_SEED = 20260717  # 总随机种子。
+RANDOM_MODE = "research_reproducible"  # 运行时随机源；研究实验默认可复现。
+FLTA_MODE = "region_non_dp_fl_clear"  # 主流程：区域公开、出价无 DP、清文联邦聚合。
+TOTAL_EPISODES = 1_000  # 总训练 episode 数。
+MAX_STEPS_PER_EPISODE = None  # 每个 episode 的可选最大步数。
+CHECKPOINT_INTERVAL_EPISODES = 50  # 检查点保存间隔。
+EVALUATION_INTERVAL_EPISODES = 50  # 验证评估间隔。
+TRAINING_DEVICE = "cuda"  # 训练设备。
+TENSORBOARD_ENABLED = True  # 是否记录 TensorBoard 指标。
+TENSORBOARD_FLUSH_SECS = 10  # TensorBoard 刷盘间隔（秒）。
+CPU_WORKERS = 4  # 数据与训练 CPU 工作线程数。
+TORCH_CPU_THREADS = 1  # Torch CPU 计算线程数。
+TORCH_INTEROP_THREADS = 1  # Torch 算子间并行线程数。
+PROGRESS_ENABLED = True  # 是否显示终端进度。
+PROGRESS_MIN_INTERVAL_S = 0.2  # 进度刷新最小间隔（秒）。

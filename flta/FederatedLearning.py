@@ -27,7 +27,6 @@ from flta.Privacy import PairwiseKeyProvider
 from utility import adaptive_fusion_weight, federated_sample_weight
 
 
-_CROSS_VALUE_OUTPUT_DIM = 6
 _MASKED_UPDATE_SCHEMA_VERSION = 1
 _READINESS_SCHEMA_VERSION = 1
 _UPLOAD_AUTHORIZATION_SCHEMA_VERSION = 1
@@ -141,16 +140,11 @@ class FrozenIntegerTensorMap(Mapping[str, torch.Tensor]):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CrossValueOutcomeSample:
-    """One platform's private RELEASE outcome with authorized features."""
+    """One platform's private Eq. 15 cross-value supervision sample."""
 
     platform_id: str
     authorized_features: tuple[float, ...]
-    matched: bool
     normalized_origin_utility: float
-    normalized_clearing_payment: float
-    normalized_waiting_delay: float
-    normalized_cross_return: float
-    normalized_policy_change: float
 
     def __post_init__(self) -> None:
         _require_id("platform_id", self.platform_id)
@@ -162,30 +156,11 @@ class CrossValueOutcomeSample:
             name="authorized feature",
         )
         object.__setattr__(self, "authorized_features", features)
-        if not isinstance(self.matched, bool):
-            raise ValueError("matched must be bool")
-        for name in (
-            "normalized_origin_utility",
-            "normalized_clearing_payment",
-            "normalized_waiting_delay",
-            "normalized_cross_return",
-            "normalized_policy_change",
-        ):
-            if not isfinite(float(getattr(self, name))):
-                raise ValueError(f"{name} must be finite")
+        if not isfinite(float(self.normalized_origin_utility)):
+            raise ValueError("normalized_origin_utility must be finite")
         _validated_float32_values(
-            self.target_values(),
+            (self.normalized_origin_utility,),
             name="cross-value target",
-        )
-
-    def target_values(self) -> tuple[float, ...]:
-        return (
-            float(self.matched),
-            float(self.normalized_origin_utility),
-            float(self.normalized_clearing_payment),
-            float(self.normalized_waiting_delay),
-            float(self.normalized_cross_return),
-            float(self.normalized_policy_change),
         )
 
 
@@ -758,32 +733,26 @@ class FederatedClientCheckpoint:
 
 
 class CrossValueNetwork(nn.Module):
-    """Shared latent encoder with a platform-private outcome head."""
+    """Fully shared scalar cross-value estimator from Eq. 14."""
 
     def __init__(self, config: FederatedConfig) -> None:
         super().__init__()
         config.validate()
+        if config.shared_embedding_dim != 1:
+            raise ValueError(
+                "paper scalar cross-value requires shared_embedding_dim=1"
+            )
         self.shared_backbone = _build_shared_backbone(config)
-        self.private_calibration_head = nn.Linear(
-            config.shared_embedding_dim,
-            _CROSS_VALUE_OUTPUT_DIM,
-        )
 
     def encode(self, authorized_features: torch.Tensor) -> torch.Tensor:
+        """Return the scalar value used as the DDQN knowledge feature."""
         return self.shared_backbone(authorized_features)
 
     def forward(self, authorized_features: torch.Tensor) -> torch.Tensor:
-        return self.private_calibration_head(
-            self.encode(authorized_features)
-        )
+        return self.encode(authorized_features)
 
     def shared_state_dict(self) -> FrozenTensorMap:
         return FrozenTensorMap(self.shared_backbone.state_dict())
-
-    def private_state_dict(self) -> FrozenTensorMap:
-        return FrozenTensorMap(
-            self.private_calibration_head.state_dict()
-        )
 
     def load_shared_state(
         self,
@@ -1754,7 +1723,7 @@ class FederatedClient:
                 raise ValueError("cross-value sample belongs to another platform")
             self._validate_features(sample.authorized_features)
             _validated_float32_values(
-                sample.target_values(),
+                (sample.normalized_origin_utility,),
                 name="cross-value target",
             )
         if not copied:
@@ -1774,7 +1743,10 @@ class FederatedClient:
             device=self._device,
         )
         target_tensor = torch.tensor(
-            tuple(sample.target_values() for sample in copied),
+            tuple(
+                (sample.normalized_origin_utility,)
+                for sample in copied
+            ),
             dtype=torch.float32,
             device=self._device,
         )
@@ -1787,15 +1759,7 @@ class FederatedClient:
         trial_network.train()
         for _ in range(self._config.local_epochs):
             predictions = trial_network(feature_tensor)
-            matched_loss = functional.binary_cross_entropy_with_logits(
-                predictions[:, 0],
-                target_tensor[:, 0],
-            )
-            continuous_loss = functional.smooth_l1_loss(
-                predictions[:, 1:],
-                target_tensor[:, 1:],
-            )
-            loss = matched_loss + continuous_loss
+            loss = functional.mse_loss(predictions, target_tensor)
             if not bool(torch.isfinite(loss)):
                 raise FloatingPointError(
                     "cross-value local loss became non-finite"
@@ -2298,10 +2262,7 @@ def _build_shared_backbone(
 ) -> nn.Sequential:
     layers: list[nn.Module] = []
     previous_dim = config.shared_input_dim
-    for output_dim in (
-        *config.shared_hidden_dims,
-        config.shared_embedding_dim,
-    ):
+    for output_dim in config.shared_hidden_dims:
         layers.extend(
             (
                 nn.Linear(previous_dim, output_dim),
@@ -2309,6 +2270,7 @@ def _build_shared_backbone(
             )
         )
         previous_dim = output_dim
+    layers.append(nn.Linear(previous_dim, 1))
     return nn.Sequential(*layers)
 
 

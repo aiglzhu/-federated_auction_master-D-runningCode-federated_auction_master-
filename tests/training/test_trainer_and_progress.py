@@ -6,6 +6,7 @@ import io
 import json
 from math import fsum
 from pathlib import Path
+import threading
 from types import MappingProxyType
 from typing import Mapping
 
@@ -30,6 +31,7 @@ from env.Domain import (
     PlatformProfitBreakdown,
     PlatformStepResult,
     PolicyDecisionContext,
+    ReleaseResolution,
     JointStepResult,
 )
 from env.Environment import Environment, EnvironmentCheckpoint
@@ -107,18 +109,18 @@ def test_release_history_preview_is_immutable_until_commit() -> None:
         arrival_time_s=0,
         authorized_features=(0.25, 0.75),
     )
-    outcome = DecisionOutcome(
+    resolution = ReleaseResolution(
         parcel_id="parcel-1",
         origin_platform_id="P1",
-        action=ParcelAction.RELEASE,
-        outcome_code=DecisionOutcomeCode.CROSS_COMMITTED,
+        outcome_code=DecisionOutcomeCode.CROSS_SERVICE_COMPLETED,
         reward_amount=3.0,
-        done=True,
+        resolved_time_s=10,
+        assignment_id="assignment-1",
     )
     receipt = OriginAssignmentReceipt(
         assignment_id="assignment-1",
         parcel_id="parcel-1",
-        outcome_code=DecisionOutcomeCode.CROSS_COMMITTED,
+        outcome_code=DecisionOutcomeCode.CROSS_SERVICE_COMPLETED,
         origin_utility_amount=3.0,
         noisy_payment_amount=2.0,
         committed_time_s=10,
@@ -126,7 +128,7 @@ def test_release_history_preview_is_immutable_until_commit() -> None:
 
     preview = ledger.preview(
         release_evidence=(evidence,),
-        decision_outcomes=(outcome,),
+        release_resolutions=(resolution,),
         origin_assignment_receipts=(receipt,),
         next_time_s=20,
     )
@@ -136,6 +138,8 @@ def test_release_history_preview_is_immutable_until_commit() -> None:
     assert ledger.snapshot().normalized_features == (0.0,) * 8
     assert preview.appended_records[0].matched is True
     assert preview.appended_records[0].normalized_cross_return == 0.3
+
+
     assert preview.appended_records[0].normalized_policy_change == 0.3
     assert preview.next_snapshot.normalized_features == pytest.approx(
         (0.5, 1.0, 0.3, 0.2, 0.5, 0.3, 0.0, 0.0)
@@ -146,6 +150,22 @@ def test_release_history_preview_is_immutable_until_commit() -> None:
     assert ledger.revision == 1
     assert ledger.records == preview.next_records
     assert ledger.snapshot() == preview.next_snapshot
+
+
+def test_release_history_can_be_audit_only_with_zero_state_features() -> None:
+    ledger = OwnReleaseHistoryLedger(
+        platform_id="P1",
+        feature_dimension=0,
+        window_size=2,
+        reward_normalization_scale=10.0,
+        waiting_delay_normalization_s=20,
+    )
+
+    assert ledger.snapshot().normalized_features == ()
+    restored = OwnReleaseHistoryLedger.from_checkpoint(
+        ledger.checkpoint_state()
+    )
+    assert restored.snapshot().normalized_features == ()
 
 
 class _DecisionAgent:
@@ -171,6 +191,9 @@ class _LocalEncoder:
     ) -> tuple[float, ...]:
         del observation
         return (float(len(pickup.parcel_id)), 1.0)
+
+    def local_action_feasible(self, **_: object) -> bool:
+        return False
 
 
 def _observation(
@@ -211,7 +234,7 @@ def _context() -> PolicyDecisionContext:
         own_release_history=OwnReleaseHistorySnapshot(
             platform_id="P1",
             schema_version=1,
-            normalized_features=(0.2, 0.4),
+            normalized_features=(),
         ),
         federated_knowledge=FrozenFederatedKnowledgeBatch(
             frame=observation.frame,
@@ -222,7 +245,7 @@ def _context() -> PolicyDecisionContext:
                 "parcel-1": FrozenFederatedEmbedding(
                     federated_round_id=3,
                     federated_model_version=5,
-                    values=(0.6, 0.8),
+                    values=(0.6,),
                 )
             },
         ),
@@ -235,6 +258,7 @@ def test_policy_encode_states_is_pure_and_decide_reuses_it() -> None:
         platform_id="P1",
         agent=agent,
         encoder=_LocalEncoder(),
+        step_size_s=20,
     )
     policy._activate(
         FLTABehaviorLock(
@@ -251,8 +275,8 @@ def test_policy_encode_states_is_pure_and_decide_reuses_it() -> None:
 
     assert agent.select_calls == 0
     assert states["parcel-1"].local_observation == (8.0, 1.0)
-    assert states["parcel-1"].own_release_history == (0.2, 0.4)
-    assert states["parcel-1"].federated_embedding == (0.6, 0.8)
+    assert states["parcel-1"].own_release_history == ()
+    assert states["parcel-1"].federated_embedding == (0.6,)
 
     batch = policy.decide(context)
 
@@ -271,7 +295,7 @@ class _AuthorizedEncoder:
     platform_id = "P1"
 
     def encode(self, **_: object) -> tuple[float, ...]:
-        return tuple(float(index) for index in range(14))
+        return tuple(float(index) for index in range(4))
 
 
 class _KnowledgeClient:
@@ -290,7 +314,7 @@ class _KnowledgeClient:
             parcel_id: FrozenFederatedEmbedding(
                 federated_round_id=3,
                 federated_model_version=5,
-                values=(features[0],) * 16,
+                values=(features[0],),
             )
             for parcel_id, features
             in authorized_features_by_parcel_id.items()
@@ -332,12 +356,12 @@ def test_context_build_returns_exact_authorized_feature_evidence() -> None:
     evidence = built.authorized_features_by_parcel_id["parcel-1"]
     assert isinstance(evidence, AuthorizedFederatedFeatures)
     assert evidence.frame == observation.frame
-    assert evidence.values == tuple(float(index) for index in range(14))
+    assert evidence.values == tuple(float(index) for index in range(4))
     assert (
         built.context.federated_knowledge
         .embedding_for("parcel-1")
         .values
-        == (0.0,) * 16
+        == (0.0,)
     )
 
 
@@ -351,7 +375,7 @@ def _encoded_state(
         platform_id="P1",
         local_observation=(value, value),
         own_release_history=(value, value),
-        federated_embedding=(value, value),
+        federated_embedding=(value,),
         action_mask=action_mask,
         environment_time_s=int(value),
         decision_frame_id=frame_id,
@@ -394,7 +418,7 @@ def _ddqn_config() -> DDQNConfig:
         local_feature_dim=2,
         release_history_dim=2,
         release_history_window_size=4,
-        federated_embedding_dim=2,
+        federated_embedding_dim=1,
         hidden_dims=(4,),
         batch_size=2,
         replay_capacity=8,
@@ -412,12 +436,12 @@ def _transition(parcel_id: str) -> DDQNTransition:
         parcel_id=parcel_id,
         local_observation=(0.0, 0.0),
         own_release_history=(0.0, 0.0),
-        federated_embedding=(0.0, 0.0),
+        federated_embedding=(0.0,),
         action=ParcelAction.WAIT,
         reward_amount=0.0,
         next_local_observation=(1.0, 1.0),
         next_own_release_history=(1.0, 1.0),
-        next_federated_embedding=(1.0, 1.0),
+        next_federated_embedding=(1.0,),
         done=False,
         action_mask=(True, True, True),
         next_action_mask=(True, True, True),
@@ -470,6 +494,10 @@ class _TrainerAgent:
         self.selected_inputs: list[dict[str, object]] = []
         self.parameter_revision = 0
         self.selection_parameter_revisions: list[int] = []
+        self.action_thread_ids: list[int] = []
+        self.optimize_thread_ids: list[int] = []
+        self.action_barrier: threading.Barrier | None = None
+        self.optimize_barrier: threading.Barrier | None = None
 
     def activate_federated_version(
         self,
@@ -483,6 +511,9 @@ class _TrainerAgent:
         )
 
     def select_action(self, **values: object) -> ParcelAction:
+        if self.action_barrier is not None:
+            self.action_barrier.wait(timeout=3)
+        self.action_thread_ids.append(threading.get_ident())
         self.events.append(f"select:{self.platform_id}")
         self.selected_inputs.append(dict(values))
         self.selection_parameter_revisions.append(
@@ -505,6 +536,9 @@ class _TrainerAgent:
         self.remembered = (*self.remembered, *transitions)
 
     def optimize(self) -> None:
+        if self.optimize_barrier is not None:
+            self.optimize_barrier.wait(timeout=3)
+        self.optimize_thread_ids.append(threading.get_ident())
         self.events.append(f"optimize:{self.platform_id}")
         self.parameter_revision += 1
 
@@ -549,6 +583,9 @@ class _TrainerEncoder:
 
     def encode(self, **_: object) -> tuple[float, ...]:
         return (0.25, 0.75)
+
+    def local_action_feasible(self, **_: object) -> bool:
+        return False
 
 
 class _Matcher:
@@ -860,6 +897,7 @@ def _trainer_stack(
     evaluation_interval_episodes: int = 50,
     tensorboard_enabled: bool = False,
     cpu_workers: int = 1,
+    platform_num: int = 2,
     data_splits_manifest: Mapping[str, object] | None = None,
     validation_runner: object | None = None,
 ) -> tuple[
@@ -875,7 +913,7 @@ def _trainer_stack(
         flta_mode=mode,
         regions=replace(base.regions, region_count=1),
         privacy=replace(base.privacy, location_landmark_count=1),
-        simulation=replace(base.simulation, platform_num=2),
+        simulation=replace(base.simulation, platform_num=platform_num),
         dataset=replace(
             base.dataset,
             active_regions_per_platform=1,
@@ -884,14 +922,17 @@ def _trainer_stack(
             base.ddqn,
             local_feature_dim=2,
             release_history_dim=2,
-            federated_embedding_dim=2,
+            federated_embedding_dim=1,
         ),
         federated=replace(
             base.federated,
             enabled=False,
             secure_aggregation_enabled=False,
-            participant_platform_ids=("P1", "P2"),
-            shared_embedding_dim=2,
+            participant_platform_ids=tuple(
+                f"P{index}"
+                for index in range(1, platform_num + 1)
+            ),
+            shared_embedding_dim=1,
         ),
         training=replace(
             base.training,
@@ -974,14 +1015,19 @@ def _trainer_stack(
     return trainer, environment, agents, events
 
 
-def test_parallel_context_workers_preserve_same_seed_episode_results() -> None:
+@pytest.mark.parametrize("platform_num", (2, 4))
+def test_parallel_platform_workers_preserve_same_seed_episode_results(
+    platform_num: int,
+) -> None:
     serial, _, serial_agents, _ = _trainer_stack(
         terminal_after_steps=2,
         cpu_workers=1,
+        platform_num=platform_num,
     )
     parallel, _, parallel_agents, _ = _trainer_stack(
         terminal_after_steps=2,
-        cpu_workers=2,
+        cpu_workers=platform_num,
+        platform_num=platform_num,
     )
 
     serial_result = serial.run_episode(
@@ -1003,11 +1049,88 @@ def test_parallel_context_workers_preserve_same_seed_episode_results() -> None:
         platform_id: agent.remembered
         for platform_id, agent in parallel_agents.items()
     }
+    assert {
+        platform_id: (
+            agent.selected_inputs,
+            agent.parameter_revision,
+        )
+        for platform_id, agent in serial_agents.items()
+    } == {
+        platform_id: (
+            agent.selected_inputs,
+            agent.parameter_revision,
+        )
+        for platform_id, agent in parallel_agents.items()
+    }
     assert serial._context_executor is None
     assert parallel._context_executor is not None
     parallel.close()
     parallel.close()
     assert parallel._context_executor is None
+
+
+def test_parallel_decisions_and_ddqn_updates_use_distinct_workers() -> None:
+    trainer, _, agents, _ = _trainer_stack(
+        cpu_workers=4,
+        platform_num=4,
+    )
+    action_barrier = threading.Barrier(4)
+    optimize_barrier = threading.Barrier(4)
+    for agent in agents.values():
+        agent.action_barrier = action_barrier
+        agent.optimize_barrier = optimize_barrier
+
+    trainer.run_episode(seed=109, explore=False, learning=True)
+
+    owner_thread_id = threading.get_ident()
+    assert {
+        thread_id
+        for agent in agents.values()
+        for thread_id in agent.action_thread_ids
+    } == {
+        thread_id
+        for agent in agents.values()
+        for thread_id in agent.optimize_thread_ids
+    }
+    assert len(
+        {
+            thread_id
+            for agent in agents.values()
+            for thread_id in agent.action_thread_ids
+        }
+    ) == 4
+    assert all(
+        thread_id != owner_thread_id
+        for agent in agents.values()
+        for thread_id in (
+            *agent.action_thread_ids,
+            *agent.optimize_thread_ids,
+        )
+    )
+    trainer.close()
+
+
+def test_parallel_task_error_propagates_and_close_releases_workers() -> None:
+    trainer, _, _, _ = _trainer_stack(cpu_workers=2)
+    started = threading.Event()
+    release = threading.Event()
+
+    def task(platform_id: str) -> str:
+        if platform_id == "P1":
+            started.set()
+            release.wait(timeout=3)
+            return platform_id
+        assert started.wait(timeout=3)
+        raise RuntimeError("parallel task failed")
+
+    with pytest.raises(RuntimeError, match="parallel task failed"):
+        trainer._run_platform_tasks(task)
+
+    release.set()
+    trainer.close()
+    assert trainer._context_executor is None
+    with pytest.raises(RuntimeError, match="trainer is closed"):
+        trainer._run_platform_tasks(lambda platform_id: platform_id)
 
 
 def test_trainer_collects_all_actions_then_steps_once_and_enqueues_all() -> None:
@@ -1327,6 +1450,7 @@ def _pairwise_providers(
 def _federated_trainer_stack(
     *,
     secure_aggregation_enabled: bool = True,
+    cpu_workers: int = 1,
 ) -> tuple[
     MultiPlatformTrainer,
     _OneStepEnvironment,
@@ -1354,7 +1478,7 @@ def _federated_trainer_stack(
             base.ddqn,
             local_feature_dim=2,
             release_history_dim=2,
-            federated_embedding_dim=2,
+            federated_embedding_dim=1,
         ),
         federated=replace(
             base.federated,
@@ -1365,10 +1489,11 @@ def _federated_trainer_stack(
             local_epochs=1,
             shared_input_dim=2,
             shared_hidden_dims=(3,),
-            shared_embedding_dim=2,
+            shared_embedding_dim=1,
             secure_min_contributors=2,
             pairwise_mask_provider_name="trainer-test",
         ),
+        training=replace(base.training, cpu_workers=cpu_workers),
     )
     config.validate()
     events: list[str] = []
@@ -1461,12 +1586,7 @@ def _cross_sample(platform_id: str) -> CrossValueOutcomeSample:
     return CrossValueOutcomeSample(
         platform_id=platform_id,
         authorized_features=(0.2, 0.8),
-        matched=True,
         normalized_origin_utility=0.4,
-        normalized_clearing_payment=0.3,
-        normalized_waiting_delay=0.1,
-        normalized_cross_return=0.5,
-        normalized_policy_change=0.2,
     )
 
 
@@ -1515,6 +1635,40 @@ def test_cleartext_ablation_still_uses_readiness_barrier() -> None:
     assert result.sample_counts == {"P1": 1, "P2": 0}
     assert result.model_version == 1
     assert environment.clock_advance_count == 0
+
+
+def test_parallel_federated_local_training_uses_platform_workers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    trainer, _, _, clients, _ = _federated_trainer_stack(
+        secure_aggregation_enabled=False,
+        cpu_workers=2,
+    )
+    for platform_id in ("P1", "P2"):
+        trainer._cross_samples[platform_id].append(
+            _cross_sample(platform_id)
+        )
+    barrier = threading.Barrier(2)
+    thread_ids: list[int] = []
+    for client in clients.values():
+        original = client.train_local
+
+        def train_local(
+            samples: tuple[CrossValueOutcomeSample, ...],
+            *,
+            original: object = original,
+        ) -> object:
+            barrier.wait(timeout=3)
+            thread_ids.append(threading.get_ident())
+            return original(samples)  # type: ignore[operator]
+
+        monkeypatch.setattr(client, "train_local", train_local)
+
+    result = trainer.run_federation_round()
+
+    assert result.committed is True
+    assert len(set(thread_ids)) == 2
+    trainer.close()
 
 
 def test_successful_federation_is_clock_free_and_activates_next_episode() -> None:

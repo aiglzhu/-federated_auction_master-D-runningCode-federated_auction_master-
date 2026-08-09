@@ -17,6 +17,7 @@ from config import (
     DatasetSplit,
     ExperimentConfig,
     FLTAMode,
+    PlatformSourceFiles,
     ResolvedExperimentConfig,
     smoke_experiment_config,
 )
@@ -62,7 +63,7 @@ def tiny_file_backed_config(tmp_path: Path) -> ExperimentConfig:
     )
 
     timezone = ZoneInfo("Asia/Shanghai")
-    for day in (1, 2, 3):
+    for day in range(1, 7):
         rows = []
         for index in range(8):
             start_s = int(
@@ -115,9 +116,26 @@ def tiny_file_backed_config(tmp_path: Path) -> ExperimentConfig:
         stations=replace(base.stations, station_count=1),
         dataset=replace(
             base.dataset,
-            train_source_files=("order_20161101",),
-            validation_source_files=("order_20161102",),
-            test_source_files=("order_20161103",),
+            train_source_files=("order_20161101", "order_20161102"),
+            validation_source_files=(
+                "order_20161103",
+                "order_20161104",
+            ),
+            test_source_files=("order_20161105", "order_20161106"),
+            platform_source_files=(
+                PlatformSourceFiles(
+                    platform_id="P1",
+                    train_source_files=("order_20161101",),
+                    validation_source_files=("order_20161103",),
+                    test_source_files=("order_20161105",),
+                ),
+                PlatformSourceFiles(
+                    platform_id="P2",
+                    train_source_files=("order_20161102",),
+                    validation_source_files=("order_20161104",),
+                    test_source_files=("order_20161106",),
+                ),
+            ),
             max_source_records=8,
             pickup_count_per_platform=1,
             dropoff_count_per_platform=1,
@@ -210,6 +228,22 @@ def test_runtime_loads_inputs_once_and_keeps_global_partition_manifest(
     assert len(
         {entry.canonical_order_id for entry in manifest.entries}
     ) == 4
+    source_ids_by_platform = {
+        mapping.platform_id: set(mapping.source_files_for(DatasetSplit.TRAIN))
+        for mapping in tiny_file_backed_config.dataset.platform_source_files
+    }
+    assert all(
+        entry.source_partition
+        in source_ids_by_platform[entry.origin_platform_id]
+        for entry in manifest.entries
+    )
+    assert {
+        selection.platform_id: selection.source_ids
+        for selection in manifest.source_selections
+    } == {
+        platform_id: tuple(sorted(source_ids))
+        for platform_id, source_ids in source_ids_by_platform.items()
+    }
     split_task_ids = {
         split: {
             entry.canonical_order_id
@@ -277,6 +311,9 @@ def test_prepared_splits_are_reproducible_and_role_distinct(
         assert first_prepared.fleet_fingerprint == (
             second_prepared.fleet_fingerprint
         )
+    assert first.train.road_network is first.validation.road_network
+    assert first.train.region_index is first.validation.region_index
+    assert first.train.station_index is first.validation.station_index
 
 
 def test_split_environment_identity_prevents_checkpoint_cross_loading(
@@ -388,7 +425,7 @@ def test_greedy_eval_writes_config_partition_seed_and_model_manifest(
         runtime.randomness_audit.to_manifest_dict()
     )
     assert payload["runtime_randomness"]["schema_version"] == 1
-    assert payload["runtime_randomness"]["mode"] == "secure_runtime"
+    assert payload["runtime_randomness"]["mode"] == "research_reproducible"
     assert payload["runtime_randomness"]["dp_rng_provider_name"] == (
         tiny_file_backed_config.privacy.dp_rng_provider_name
     )
@@ -710,12 +747,9 @@ def test_real_chengdu_smoke_closes_four_platform_ddqn_auction_fl_loop(
         action_counts[action_name] > 0
         for action_name in ("LOCAL", "WAIT", "RELEASE")
     )
-    assert outcome_counts["cross_committed"] > 0
-    assert (
-        outcome_counts["no_valid_bidder"]
-        + outcome_counts["privacy_encoding_failed"]
-        > 0
-    )
+    assert outcome_counts["release_pending"] > 0
+    assert outcome_counts["cross_service_completed"] > 0
+    assert outcome_counts["release_expired"] > 0
     assert lifecycle_counts["local_assignment"] > 0
     assert lifecycle_counts["cross_assignment"] > 0
     assert lifecycle_counts["station_return_started"] > 0

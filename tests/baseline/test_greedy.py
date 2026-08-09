@@ -454,7 +454,7 @@ def test_neutral_context_and_policy_are_deterministic_and_platform_private(
             context.federated_knowledge.embeddings_by_parcel_id.values()
         )
     )
-    assert set(context.own_release_history.normalized_features) == {0.0}
+    assert context.own_release_history.normalized_features == ()
     assert policy.decide(context) == policy.decide(context)
     assert not hasattr(policy, "environment")
     assert not hasattr(policy, "other_platform_states")
@@ -794,11 +794,9 @@ def test_greedy_cross_loop_uses_production_paper_privacy_and_auction(
     assert first.platform_results[
         "P1"
     ].decision_outcomes[0].outcome_code is (
-        DecisionOutcomeCode.CROSS_COMMITTED
+        DecisionOutcomeCode.RELEASE_PENDING
     )
-    assert len(
-        first.platform_results["P2"].serving_assignment_receipts
-    ) == 1
+    assert first.platform_results["P2"].serving_assignment_receipts == ()
     assert accountants["P1"].snapshot().intent_count == 0
     assert accountants["P2"].snapshot().intent_count == 1
     assert environment.serving_quality.scores_by_platform_id["P2"] == 0.0
@@ -820,5 +818,7 @@ def test_greedy_cross_loop_uses_production_paper_privacy_and_auction(
     )
 
     assert second.platform_results["P1"].decision_outcomes == ()
+    assert len(second.platform_results["P1"].release_resolutions) == 1
+    assert len(second.platform_results["P2"].serving_assignment_receipts) == 1
     assert environment.serving_quality.scores_by_platform_id["P2"] == 1.0
     assert environment.serving_quality.ledger_version == 2

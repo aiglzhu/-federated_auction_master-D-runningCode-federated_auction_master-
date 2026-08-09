@@ -3,7 +3,12 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
-from config import ExperimentConfig, FLTAMode, PlatformEVConfig
+from config import (
+    ExperimentConfig,
+    FLTAMode,
+    PlatformEVConfig,
+    PlatformSourceFiles,
+)
 from env.Environment import Environment
 
 
@@ -32,6 +37,26 @@ def _synthetic_config(tmp_path: Path) -> ExperimentConfig:
             name="synthetic",
             adapter="synthetic",
             schema_name="synthetic_order_v1",
+            train_source_files=("synthetic-train-p1", "synthetic-train-p2"),
+            validation_source_files=(
+                "synthetic-validation-p1",
+                "synthetic-validation-p2",
+            ),
+            test_source_files=("synthetic-test-p1", "synthetic-test-p2"),
+            platform_source_files=(
+                PlatformSourceFiles(
+                    platform_id="P1",
+                    train_source_files=("synthetic-train-p1",),
+                    validation_source_files=("synthetic-validation-p1",),
+                    test_source_files=("synthetic-test-p1",),
+                ),
+                PlatformSourceFiles(
+                    platform_id="P2",
+                    train_source_files=("synthetic-train-p2",),
+                    validation_source_files=("synthetic-validation-p2",),
+                    test_source_files=("synthetic-test-p2",),
+                ),
+            ),
             pickup_count_per_platform=1,
             dropoff_count_per_platform=1,
             active_regions_per_platform=1,

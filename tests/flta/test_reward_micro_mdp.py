@@ -21,7 +21,7 @@ def test_default_wait_penalty_removes_discounted_terminal_delay_arbitrage() -> N
         gamma=config.ddqn.gamma,
     )
 
-    assert config.to_snapshot_dict()["schema_version"] == 17
+    assert config.to_snapshot_dict()["schema_version"] == 19
     assert config.reward.wait_delay_penalty_amount == -0.5
     for wait_steps in range(1, 101):
         delayed_terminal = utility.discounted_wait_then_terminal_return(

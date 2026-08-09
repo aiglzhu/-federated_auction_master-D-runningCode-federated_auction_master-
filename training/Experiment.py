@@ -637,6 +637,8 @@ class _DetachedValidationRunner:
                     checkpoint=checkpoint,
                     pairwise_key_providers=(
                         randomness.pairwise_key_providers
+                        if self.config.flta_mode.secure_aggregation_enabled
+                        else {}
                     ),
                     device=self.config.training.device,
                 )
@@ -681,7 +683,10 @@ class _DetachedValidationRunner:
                     platform_id: ConfiguredAuthorizedFeatureEncoder(
                         platform_id=platform_id,
                         config=self.config,
-                        local_encoder=local_encoders[platform_id],
+                        global_region_ids=tuple(
+                            region.region_id
+                            for region in prepared.region_index.regions
+                        ),
                     )
                     for platform_id in self.config.platform_ids
                 }
@@ -821,6 +826,8 @@ def build_experiment_runtime(
                 checkpoint=checkpoint,
                 pairwise_key_providers=(
                     runtime_randomness.pairwise_key_providers
+                    if config.flta_mode.secure_aggregation_enabled
+                    else {}
                 ),
                 device=config.training.device,
             )
@@ -854,7 +861,10 @@ def build_experiment_runtime(
                 platform_id: ConfiguredAuthorizedFeatureEncoder(
                     platform_id=platform_id,
                     config=config,
-                    local_encoder=local_encoders[platform_id],
+                    global_region_ids=tuple(
+                        region.region_id
+                        for region in prepared.region_index.regions
+                    ),
                 )
                 for platform_id in config.platform_ids
             }

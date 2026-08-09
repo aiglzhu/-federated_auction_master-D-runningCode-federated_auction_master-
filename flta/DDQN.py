@@ -21,6 +21,7 @@ from env.Domain import (
     BoundaryTransitionAdjustment,
     DecisionOutcome,
     ParcelAction,
+    ReleaseResolution,
 )
 from utility import double_dqn_target
 
@@ -30,7 +31,12 @@ _ACTION_COUNT = len(ParcelAction)
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class EncodedDecisionState:
-    """Behavior-time policy input with a frozen federated version."""
+    """Behavior-time policy input with a frozen federated version.
+
+    Production policy state is split as ``(5 local, 0 history, 1 scalar)``.
+    The history field remains in this immutable replay contract so RELEASE
+    evidence can stay auditable without becoming a Q-network input.
+    """
 
     platform_id: str
     local_observation: tuple[float, ...]
@@ -51,7 +57,10 @@ class EncodedDecisionState:
             "federated_embedding",
         ):
             values = tuple(float(value) for value in getattr(self, name))
-            if not values or any(not isfinite(value) for value in values):
+            if (
+                (name != "own_release_history" and not values)
+                or any(not isfinite(value) for value in values)
+            ):
                 raise ValueError(f"{name} must contain finite values")
             object.__setattr__(self, name, values)
         object.__setattr__(
@@ -108,7 +117,17 @@ class DDQNTransition:
             "next_federated_embedding",
         ):
             values = tuple(float(value) for value in getattr(self, name))
-            if not values or any(not isfinite(value) for value in values):
+            if (
+                (
+                    name
+                    not in {
+                        "own_release_history",
+                        "next_own_release_history",
+                    }
+                    and not values
+                )
+                or any(not isfinite(value) for value in values)
+            ):
                 raise ValueError(f"{name} must contain finite values")
             object.__setattr__(self, name, values)
         if not isinstance(self.action, ParcelAction):
@@ -359,6 +378,14 @@ class ParcelTransitionAssembler:
     def pending_count(self) -> int:
         return len(self._pending_by_parcel_id)
 
+    def pending_state(self, parcel_id: str) -> EncodedDecisionState:
+        """Return the frozen behavior state for one unresolved decision."""
+
+        try:
+            return self._pending_by_parcel_id[parcel_id].state
+        except KeyError as error:
+            raise ValueError("release resolution has no pending decision") from error
+
     def begin(
         self,
         *,
@@ -466,6 +493,35 @@ class ParcelTransitionAssembler:
             ),
         )
         return transition
+
+    def preview_resolve_release(
+        self,
+        *,
+        resolution: ReleaseResolution,
+        next_state: EncodedDecisionState,
+    ) -> DDQNTransition:
+        """Resolve a RELEASE retained across auction and service batches."""
+
+        try:
+            pending = self._pending_by_parcel_id[resolution.parcel_id]
+        except KeyError as error:
+            raise ValueError("release resolution has no pending decision") from error
+        if (
+            pending.action is not ParcelAction.RELEASE
+            or resolution.origin_platform_id != self._platform_id
+        ):
+            raise ValueError("release resolution contradicts pending decision")
+        return self.preview_resolve(
+            outcome=DecisionOutcome(
+                parcel_id=resolution.parcel_id,
+                origin_platform_id=resolution.origin_platform_id,
+                action=ParcelAction.RELEASE,
+                outcome_code=resolution.outcome_code,
+                reward_amount=resolution.reward_amount,
+                done=True,
+            ),
+            next_state=next_state,
+        )
 
     def commit_resolutions(
         self,

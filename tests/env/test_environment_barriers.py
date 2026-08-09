@@ -227,7 +227,7 @@ def _cross_fixture(
     world = _world(
         frame,
         parcel_specs=(
-            ("pickup-1", "P1", ParcelStatus.PUBLIC_THIS_STEP),
+            ("pickup-1", "P1", ParcelStatus.CROSS_POOL),
         ),
         vehicle_platform_ids=("P1", "P2", "P3"),
     )
@@ -577,7 +577,7 @@ def test_paper_auction_reranks_after_truth_filter_removes_lowest_bidder(
     world = _world(
         frame,
         parcel_specs=(
-            ("pickup-1", "P1", ParcelStatus.PUBLIC_THIS_STEP),
+            ("pickup-1", "P1", ParcelStatus.CROSS_POOL),
         ),
         vehicle_platform_ids=("P1", "P3"),
     )
@@ -705,7 +705,7 @@ def test_verified_server_schema_contains_no_truth_route_or_ev_objects(
     )
 
 
-def test_cross_commit_attributes_origin_and_serving_utility_and_grants_winner_only(
+def test_cross_commit_defers_utility_and_grants_winner_only(
     road_network: RoadNetwork,
     frame: DecisionFrameRef,
 ) -> None:
@@ -742,15 +742,7 @@ def test_cross_commit_attributes_origin_and_serving_utility_and_grants_winner_on
         result.world.lifecycles_by_parcel_id["pickup-1"].status
         is ParcelStatus.CROSS_ASSIGNED
     )
-    ledger = {
-        entry.platform_id: entry for entry in result.ledger.entries
-    }
-    assert ledger["P1"].origin_cross_utility_amount == pytest.approx(5.0)
-    assert ledger["P1"].serving_cross_utility_amount == 0.0
-    assert ledger["P2"].origin_cross_utility_amount == 0.0
-    assert ledger["P2"].serving_cross_utility_amount == pytest.approx(
-        5.0 - (2.0 + (0.2 + 0.3 * 0.5) * 0.7 * 10.0)
-    )
+    assert result.ledger.entries == ()
     assert tuple(
         capability.recipient_platform_id
         for capability in result.execution_capabilities
@@ -765,38 +757,117 @@ def test_cross_commit_attributes_origin_and_serving_utility_and_grants_winner_on
         result.world.vehicles_by_id["P2-EV1"].status
         is VehicleStatus.EN_ROUTE
     )
-    assert tuple(
-        (
-            outcome.parcel_id,
-            outcome.outcome_code,
-            outcome.reward_amount,
-            outcome.done,
+    assert result.decision_outcomes == ()
+    assert result.origin_assignment_receipts == ()
+    assert result.serving_assignment_receipts == ()
+
+
+def test_cross_commit_reuses_the_validated_exact_best_insertion(
+    road_network: RoadNetwork,
+    frame: DecisionFrameRef,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world, bindings, quality = _cross_fixture(frame=frame)
+    lifecycle = world.lifecycles_by_parcel_id["pickup-1"]
+    first_vehicle = world.vehicles_by_id["P2-EV1"]
+    second_vehicle = replace(
+        first_vehicle,
+        vehicle_id="P2-EV2",
+        current_road_node_id="pickup",
+        current_location=_point("pickup"),
+    )
+    world = replace(
+        world,
+        lifecycles_by_parcel_id={
+            **world.lifecycles_by_parcel_id,
+            "pickup-1": replace(
+                lifecycle,
+                status=ParcelStatus.CROSS_POOL,
+            ),
+        },
+        vehicles_by_id={
+            **world.vehicles_by_id,
+            second_vehicle.vehicle_id: second_vehicle,
+        },
+    )
+    engine = _engine(road_network)
+    request = engine.pickup_request(world.parcels_by_id["pickup-1"])
+    exact_options = tuple(
+        option
+        for vehicle_id in ("P2-EV1", "P2-EV2")
+        for option in InsertionPlanner(road_network).enumerate_feasible(
+            parcel=request,
+            vehicle=world.vehicles_by_id[vehicle_id],
+            current_time_s=frame.current_time_s,
         )
-        for outcome in result.decision_outcomes
-    ) == (
-        (
-            "pickup-1",
-            DecisionOutcomeCode.CROSS_COMMITTED,
-            pytest.approx(5.0),
-            True,
+    )
+    expected = min(
+        exact_options,
+        key=lambda option: (
+            option.extra_distance_km,
+            option.projected_pickup_time_s,
+            option.vehicle_id,
+            option.insertion_index,
         ),
     )
-    assert tuple(
-        (
-            receipt.parcel_id,
-            receipt.origin_utility_amount,
-            receipt.noisy_payment_amount,
-        )
-        for receipt in result.origin_assignment_receipts
-    ) == (("pickup-1", pytest.approx(5.0), pytest.approx(5.0)),)
-    serving_receipt = result.serving_assignment_receipts[0]
-    assert serving_receipt.parcel_token == "public-token-1"
-    assert serving_receipt.serving_platform_id == "P2"
-    assert serving_receipt.vehicle_id == "P2-EV1"
-    assert serving_receipt.winner_utility_amount == pytest.approx(
-        ledger["P2"].serving_cross_utility_amount
+    original_enumerate = InsertionPlanner.enumerate_feasible
+    enumeration_count = 0
+
+    def counted_enumerate(
+        planner: InsertionPlanner,
+        **kwargs: object,
+    ) -> tuple:
+        nonlocal enumeration_count
+        enumeration_count += 1
+        return original_enumerate(planner, **kwargs)
+
+    monkeypatch.setattr(
+        InsertionPlanner,
+        "enumerate_feasible",
+        counted_enumerate,
     )
-    assert not hasattr(serving_receipt, "parcel_id")
+    bundle = _candidate_bundle(bidder_platform_id="P2")
+    bundle = CandidateIntentBundle(
+        server_payload=bundle.server_payload,
+        private_receipt=CandidatePrivateReceipt(
+            intent_token="intent-P2",
+            bidder_platform_id="P2",
+            true_potential_component=0.2,
+            true_beta=0.3,
+            private_candidate_vehicle_ids=("P2-EV1", "P2-EV2"),
+        ),
+    )
+    verification = engine.verify_cross_intents(
+        world=world,
+        release_bindings=bindings,
+        candidate_bundles=(bundle,),
+        serving_quality=quality,
+    )
+
+    assert (
+        verification._private_bindings_by_intent_token["intent-P2"]
+        .best_insertion
+        == expected
+    )
+    result = engine.commit_cross_awards(
+        world=world,
+        verification=verification,
+        awards=(
+            OpaqueAuctionAward(
+                parcel_token="public-token-1",
+                winner_intent_token="intent-P2",
+                winner_platform_id="P2",
+                noisy_payment_amount=5.0,
+                valid_bidder_count=1,
+                decision_frame_id=frame.decision_frame_id,
+            ),
+        ),
+    )
+
+    assert enumeration_count == 2
+    committed_vehicle = result.world.vehicles_by_id[expected.vehicle_id]
+    assert committed_vehicle.route_stops == expected.proposed_route_stops
+    assert committed_vehicle.route_version == expected.base_route_version + 1
 
 
 def test_winner_execution_capability_is_not_serializable(
@@ -846,8 +917,8 @@ def test_cross_lots_reverify_latest_world_and_can_reauction_conflicted_ev(
     world = _world(
         frame,
         parcel_specs=(
-            ("pickup-1", "P1", ParcelStatus.PUBLIC_THIS_STEP),
-            ("pickup-2", "P1", ParcelStatus.PUBLIC_THIS_STEP),
+            ("pickup-1", "P1", ParcelStatus.CROSS_POOL),
+            ("pickup-2", "P1", ParcelStatus.CROSS_POOL),
         ),
         vehicle_platform_ids=("P1", "P2", "P3"),
     )
@@ -951,8 +1022,8 @@ def test_cross_commit_requires_one_latest_world_lot_at_a_time(
     world = _world(
         frame,
         parcel_specs=(
-            ("pickup-2", "P1", ParcelStatus.PUBLIC_THIS_STEP),
-            ("pickup-1", "P1", ParcelStatus.PUBLIC_THIS_STEP),
+            ("pickup-2", "P1", ParcelStatus.CROSS_POOL),
+            ("pickup-1", "P1", ParcelStatus.CROSS_POOL),
         ),
         vehicle_platform_ids=("P1", "P2"),
     )
@@ -1096,6 +1167,6 @@ def test_failed_cross_commit_rolls_back_and_creates_no_execution_capability(
     assert world.vehicles_by_id["P2-EV1"].route_stops == ()
     assert (
         world.lifecycles_by_parcel_id["pickup-1"].status
-        is ParcelStatus.PUBLIC_THIS_STEP
+        is ParcelStatus.CROSS_POOL
     )
     assert world.assignments_by_id == {}

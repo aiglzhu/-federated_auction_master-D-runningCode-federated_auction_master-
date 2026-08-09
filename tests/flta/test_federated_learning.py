@@ -39,7 +39,7 @@ def _config(
         local_epochs=2,
         shared_input_dim=2,
         shared_hidden_dims=(3,),
-        shared_embedding_dim=2,
+        shared_embedding_dim=1,
         learning_rate=0.05,
         fusion_beta=2.0,
         fusion_delta=0.25,
@@ -116,18 +116,12 @@ def _sample(
     platform_id: str,
     *,
     features: tuple[float, float] = (0.2, 0.8),
-    matched: bool = True,
     origin_utility: float = 0.4,
 ) -> CrossValueOutcomeSample:
     return CrossValueOutcomeSample(
         platform_id=platform_id,
         authorized_features=features,
-        matched=matched,
         normalized_origin_utility=origin_utility,
-        normalized_clearing_payment=0.3,
-        normalized_waiting_delay=0.1,
-        normalized_cross_return=0.5,
-        normalized_policy_change=0.2,
     )
 
 
@@ -182,7 +176,7 @@ def _state_distance(
     return sqrt(squared)
 
 
-def test_clients_own_distinct_models_heads_optimizers_and_local_updates() -> None:
+def test_clients_own_distinct_models_optimizers_and_local_updates() -> None:
     server, clients = _federation()
     p1 = clients["P1"]
     p2 = clients["P2"]
@@ -190,9 +184,6 @@ def test_clients_own_distinct_models_heads_optimizers_and_local_updates() -> Non
     assert p1.behavior_network is not p2.behavior_network
     assert p1.behavior_network.shared_backbone is not (
         p2.behavior_network.shared_backbone
-    )
-    assert p1.behavior_network.private_calibration_head is not (
-        p2.behavior_network.private_calibration_head
     )
     assert p1.optimizer is not p2.optimizer
     assert all(
@@ -204,12 +195,7 @@ def test_clients_own_distinct_models_heads_optimizers_and_local_updates() -> Non
         )
     )
 
-    p2_shared_before = _clone_state(
-        p2.behavior_network.shared_state_dict()
-    )
-    p2_private_before = _clone_state(
-        p2.behavior_network.private_state_dict()
-    )
+    p2_before = _clone_state(p2.behavior_network.shared_state_dict())
     round_spec = server.begin_round()
     assert round_spec is not None
     p1.prepare_round(round_spec)
@@ -219,12 +205,25 @@ def test_clients_own_distinct_models_heads_optimizers_and_local_updates() -> Non
 
     _assert_state_equal(
         p2.behavior_network.shared_state_dict(),
-        p2_shared_before,
+        p2_before,
     )
-    _assert_state_equal(
-        p2.behavior_network.private_state_dict(),
-        p2_private_before,
-    )
+
+
+def test_cross_value_network_is_a_fully_shared_scalar_estimator() -> None:
+    _, clients = _federation()
+    network = clients["P1"].behavior_network
+
+    values = network(torch.tensor(((0.2, 0.8), (0.8, 0.2))))
+
+    assert values.shape == (2, 1)
+    assert set(network.shared_state_dict()) == {
+        name.removeprefix("shared_backbone.")
+        for name in network.state_dict()
+    }
+    assert clients["P1"].knowledge_embedding((0.2, 0.8)).values
+    assert len(
+        clients["P1"].knowledge_embedding((0.2, 0.8)).values
+    ) == 1
 
 
 def test_weighted_global_delta_and_personalized_fusion_match_manual_math() -> None:
@@ -239,7 +238,6 @@ def test_weighted_global_delta_and_personalized_fusion_match_manual_math() -> No
             _sample(
                 "P1",
                 features=(0.9, 0.1),
-                matched=False,
                 origin_utility=-0.2,
             ),
         ),
@@ -247,15 +245,10 @@ def test_weighted_global_delta_and_personalized_fusion_match_manual_math() -> No
     }
     updates = []
     pretraining_states = {}
-    private_before = {}
-    private_local_end = {}
     embeddings_before = {}
     for platform_id, client in clients.items():
         pretraining_states[platform_id] = _clone_state(
             client.behavior_network.shared_state_dict()
-        )
-        private_before[platform_id] = _clone_state(
-            client.behavior_network.private_state_dict()
         )
         embeddings_before[platform_id] = client.knowledge_embedding(
             (0.4, 0.6)
@@ -263,9 +256,6 @@ def test_weighted_global_delta_and_personalized_fusion_match_manual_math() -> No
         client.prepare_round(round_spec)
         client.train_local(samples[platform_id])
         assert client._working_network is not None
-        private_local_end[platform_id] = _clone_state(
-            client._working_network.private_state_dict()
-        )
         updates.append(client.build_update())
 
     broadcast = server.aggregate(tuple(reversed(updates)))
@@ -330,17 +320,6 @@ def test_weighted_global_delta_and_personalized_fusion_match_manual_math() -> No
                 client.behavior_network.shared_state_dict()[name],
                 expected,
             )
-        assert any(
-            not torch.equal(
-                client.behavior_network.private_state_dict()[name],
-                private_before[platform_id][name],
-            )
-            for name in private_before[platform_id]
-        )
-        _assert_state_equal(
-            client.behavior_network.private_state_dict(),
-            private_local_end[platform_id],
-        )
         assert client.active_round_id == broadcast.round_id
         assert client.active_model_version == broadcast.model_version
         assert client.knowledge_embedding(
@@ -525,7 +504,7 @@ def test_server_rejects_nonshared_shape_dtype_and_subclass_payloads() -> None:
     first_name = next(iter(first.weighted_shared_delta))
 
     extra_key = dict(first.weighted_shared_delta)
-    extra_key["private_calibration_head.weight"] = torch.zeros(1)
+    extra_key["unexpected.weight"] = torch.zeros(1)
     with pytest.raises(ValueError, match="keys"):
         server.aggregate(
             (
@@ -668,7 +647,7 @@ def test_federation_never_changes_private_ddqn_parameters() -> None:
     ddqn_config = DDQNConfig(
         local_feature_dim=2,
         release_history_dim=2,
-        federated_embedding_dim=2,
+        federated_embedding_dim=1,
         hidden_dims=(4,),
         batch_size=1,
         replay_capacity=2,
@@ -935,7 +914,6 @@ def test_masked_weighted_updates_cancel_and_match_cleartext_aggregate() -> None:
             _sample(
                 "P2",
                 features=(0.8, 0.2),
-                matched=False,
             ),
         ),
     }

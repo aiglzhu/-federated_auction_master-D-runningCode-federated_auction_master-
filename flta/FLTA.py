@@ -7,8 +7,8 @@ auction, or train a federated round.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from math import fsum, isfinite
+from dataclasses import dataclass, replace
+from math import isfinite
 from types import MappingProxyType
 from typing import Mapping, Protocol
 
@@ -24,6 +24,7 @@ from env.Domain import (
     ParcelAction,
     ParcelDecision,
     ParcelDecisionObservation,
+    ParcelStatus,
     PickupPlanningRequest,
     PlatformActionBatch,
     PlatformObservation,
@@ -32,20 +33,12 @@ from env.Domain import (
     RouteInsertionOption,
     ServingQualityTracker,
     VehicleSnapshot,
-    VehicleStatus,
 )
 from flta.DDQN import EncodedDecisionState
 from flta.CandidateDDQN import CandidateDDQNAgent
 from flta.FederatedLearning import neutral_federated_embedding
-from flta.FederatedFeatures import (
-    TaskFederatedFeatureInput,
-    TaskRole,
-)
 from env.utils.GraphUtils import RoadNetwork
-from env.utils.RouteUtils import InsertionPlanner, RouteProjector
-
-
-_ALL_ACTIONS = (True, True, True)
+from env.utils.RouteUtils import InsertionPlanner
 
 
 class DDQNDecisionAgent(Protocol):
@@ -88,6 +81,13 @@ class LocalObservationEncoder(Protocol):
         pickup: ParcelDecisionObservation,
         observation: PlatformObservation,
     ) -> tuple[float, ...]: ...
+
+    def local_action_feasible(
+        self,
+        *,
+        pickup: ParcelDecisionObservation,
+        observation: PlatformObservation,
+    ) -> bool: ...
 
 
 class AuthorizedFederatedFeatureEncoder(Protocol):
@@ -142,19 +142,20 @@ class FederatedKnowledgeClient(Protocol):
 
 
 class ConfiguredLocalObservationEncoder:
-    """Route-aware local-state encoder using one private platform snapshot."""
+    """Build the five private non-federated DDQN attributes.
+
+    Exact resource-contention features are intentionally produced by a
+    per-frame sequential planner, not by an order-independent batch encoder.
+    """
 
     __slots__ = (
         "_config",
         "_planner",
-        "_projector",
-        "_route_cache_frame_id",
-        "_route_features_by_parcel_id",
         "_road_node_ids",
         "platform_id",
     )
 
-    _BASE_FEATURE_COUNT = 20
+    _FEATURE_COUNT = 5
 
     def __init__(
         self,
@@ -167,10 +168,9 @@ class ConfiguredLocalObservationEncoder:
         config.validate()
         if platform_id not in config.platform_ids:
             raise ValueError("local encoder platform is not configured")
-        if config.ddqn.local_feature_dim < self._BASE_FEATURE_COUNT:
+        if config.ddqn.local_feature_dim != self._FEATURE_COUNT:
             raise ValueError(
-                "DDQN local_feature_dim is smaller than the production "
-                "feature schema"
+                "production DDQN local_feature_dim must be exactly five"
             )
         self.platform_id = platform_id
         self._config = config
@@ -180,12 +180,7 @@ class ConfiguredLocalObservationEncoder:
                 config.routing.insertion_candidate_limit
             ),
         )
-        self._projector = RouteProjector(road_network)
         self._road_node_ids = road_network.node_id_set
-        self._route_cache_frame_id: str | None = None
-        self._route_features_by_parcel_id: dict[
-            str, tuple[float, float, float, float, float, float]
-        ] = {}
 
     def encode(
         self,
@@ -198,145 +193,225 @@ class ConfiguredLocalObservationEncoder:
             pickup=pickup,
             observation=observation,
         )
-        time_features = _parcel_time_features(
+        return _fallback_local_features(
             pickup=pickup,
             observation=observation,
             config=self._config,
         )
-        vehicles = observation.vehicles
-        fleet = self._config.ev.for_platform(self.platform_id)
-        vehicle_count = len(vehicles)
-        idle_fraction = _fraction(
-            sum(
-                vehicle.status is VehicleStatus.IDLE
-                for vehicle in vehicles
-            ),
-            vehicle_count,
-        )
-        returning_fraction = _fraction(
-            sum(
-                vehicle.status is VehicleStatus.RETURNING
-                for vehicle in vehicles
-            ),
-            vehicle_count,
-        )
-        mean_load_fraction = _mean(
-            tuple(
-                vehicle.load_count / vehicle.max_capacity
-                for vehicle in vehicles
-            )
-        )
-        mean_spare_fraction = _mean(
-            tuple(
-                (
-                    vehicle.max_capacity - vehicle.load_count
-                )
-                / vehicle.max_capacity
-                for vehicle in vehicles
-            )
-        )
-        mean_route_size = _mean(
-            tuple(
-                float(len(vehicle.route_stops))
-                for vehicle in vehicles
-            )
-        )
-        queue_total = sum(
-            queue.queued_dropoff_count
-            for queue in observation.station_queues
-        )
-        nonempty_queue_fraction = _fraction(
-            sum(
-                queue.queued_dropoff_count > 0
-                for queue in observation.station_queues
-            ),
-            len(observation.station_queues),
-        )
-        route_features = self._route_features(
-            pickup=pickup,
-            observation=observation,
-        )
-        base = (
-            *time_features,
-            _normalized_pickup_fare(pickup, self._config),
-            pickup.capacity_units / fleet.vehicle_capacity,
-            len(observation.waiting_pickups)
-            / max(
-                1,
-                self._config.dataset.pickup_count_per_platform,
-            ),
-            vehicle_count
-            / fleet.vehicles_per_platform,
-            idle_fraction,
-            returning_fraction,
-            mean_load_fraction,
-            mean_spare_fraction,
-            mean_route_size,
-            queue_total
-            / max(
-                1,
-                self._config.dataset.dropoff_count_per_platform,
-            ),
-            nonempty_queue_fraction,
-            *route_features,
-        )
-        return _pad_features(
-            base,
-            self._config.ddqn.local_feature_dim,
-            name="local observation",
-        )
 
-    def _route_features(
+    def local_action_feasible(
         self,
         *,
         pickup: ParcelDecisionObservation,
         observation: PlatformObservation,
-    ) -> tuple[float, float, float, float, float, float]:
-        frame_id = observation.frame.decision_frame_id
-        if frame_id != self._route_cache_frame_id:
-            self._route_cache_frame_id = frame_id
-            self._route_features_by_parcel_id.clear()
-        cached = self._route_features_by_parcel_id.get(
-            pickup.parcel_id
+    ) -> bool:
+        """Whether one own EV has an exact feasible pickup insertion."""
+        _validate_private_inputs(
+            platform_id=self.platform_id,
+            pickup=pickup,
+            observation=observation,
         )
-        if cached is not None:
-            return cached
         if pickup.road_node_id not in self._road_node_ids:
-            raise ValueError("pickup road node is outside the road network")
-        ranked_vehicles: list[
-            tuple[float, str, VehicleSnapshot]
-        ] = []
-        for vehicle in observation.vehicles:
+            return False
+        return bool(
+            self.begin_sequential_batch(observation).options_for(
+                pickup.parcel_id
+            )
+        )
+
+    def begin_sequential_batch(
+        self,
+        observation: PlatformObservation,
+    ) -> _SequentialDecisionBatch:
+        """Create a private shadow planner for one fixed physical frame."""
+        _validate_platform_observation(self.platform_id, observation)
+        return _SequentialDecisionBatch(
+            config=self._config,
+            planner=self._planner,
+            platform_id=self.platform_id,
+            road_node_ids=self._road_node_ids,
+            observation=observation,
+        )
+
+
+class _SequentialDecisionBatch:
+    """Private, mutable planning shadow for one physical decision frame.
+
+    It mutates only copied ``VehicleSnapshot`` records.  The environment clock
+    and its vehicles are never advanced while policy actions are sequenced.
+    """
+
+    __slots__ = (
+        "_config",
+        "_edges_by_parcel_id",
+        "_observation",
+        "_pending_by_parcel_id",
+        "_planner",
+        "_road_node_ids",
+        "_vehicles_by_id",
+        "platform_id",
+    )
+
+    def __init__(
+        self,
+        *,
+        config: ExperimentConfig,
+        planner: InsertionPlanner,
+        platform_id: str,
+        road_node_ids: frozenset[str],
+        observation: PlatformObservation,
+    ) -> None:
+        self.platform_id = platform_id
+        self._config = config
+        self._planner = planner
+        self._road_node_ids = road_node_ids
+        self._observation = observation
+        self._pending_by_parcel_id = {
+            pickup.parcel_id: pickup
+            for pickup in observation.waiting_pickups
+        }
+        self._vehicles_by_id = {
+            vehicle.vehicle_id: vehicle
+            for vehicle in observation.vehicles
+        }
+        self._edges_by_parcel_id = {
+            parcel_id: self._options_for_pickup(pickup)
+            for parcel_id, pickup in self._pending_by_parcel_id.items()
+        }
+
+    @property
+    def has_pending(self) -> bool:
+        return bool(self._pending_by_parcel_id)
+
+    def next_pickup(self) -> ParcelDecisionObservation:
+        if not self._pending_by_parcel_id:
+            raise RuntimeError("sequential batch has no pending pickup")
+        return min(
+            self._pending_by_parcel_id.values(),
+            key=_pickup_order_key,
+        )
+
+    def options_for(
+        self,
+        parcel_id: str,
+    ) -> Mapping[str, RouteInsertionOption]:
+        try:
+            return MappingProxyType(
+                dict(self._edges_by_parcel_id[parcel_id])
+            )
+        except KeyError as error:
+            raise KeyError(f"unknown pending parcel {parcel_id!r}") from error
+
+    def local_features_for(
+        self,
+        pickup: ParcelDecisionObservation,
+    ) -> tuple[float, float, float, float, float]:
+        self._require_pending(pickup)
+        component_parcels, component_vehicle_ids = (
+            self._component_for(pickup.parcel_id)
+        )
+        urgencies = tuple(
+            _pickup_urgency(
+                self._pending_by_parcel_id[parcel_id],
+                self._observation,
+                self._config,
+            )
+            for parcel_id in component_parcels
+        )
+        mean_urgency = sum(urgencies) / len(urgencies)
+        assignment_capacity = sum(
+            _vehicle_assignment_capacity(
+                self._vehicles_by_id[vehicle_id],
+                pickup.capacity_units,
+            )
+            for vehicle_id in component_vehicle_ids
+        )
+        demand = len(component_parcels)
+        return (
+            _current_time_feature(self._observation, self._config),
+            _normalized_pickup_fare(pickup, self._config),
+            _pickup_urgency(pickup, self._observation, self._config),
+            mean_urgency,
+            demand / (demand + assignment_capacity),
+        )
+
+    def action_mask_for(
+        self,
+        pickup: ParcelDecisionObservation,
+        *,
+        step_size_s: int,
+    ) -> tuple[bool, bool, bool]:
+        self._require_pending(pickup)
+        current_time_s = self._observation.frame.current_time_s
+        is_unexpired = pickup.deadline_s >= current_time_s
+        return (
+            is_unexpired
+            and bool(self._edges_by_parcel_id[pickup.parcel_id]),
+            is_unexpired and pickup.deadline_s >= current_time_s + step_size_s,
+            is_unexpired,
+        )
+
+    def apply(
+        self,
+        *,
+        pickup: ParcelDecisionObservation,
+        action: ParcelAction,
+    ) -> None:
+        self._require_pending(pickup)
+        if action is ParcelAction.LOCAL:
+            options = self._edges_by_parcel_id[pickup.parcel_id]
+            if not options:
+                raise ValueError("LOCAL has no exact feasible insertion")
+            best_option = min(options.values(), key=_insertion_priority)
+            current_vehicle = self._vehicles_by_id[best_option.vehicle_id]
+            if best_option.base_route_version != current_vehicle.route_version:
+                raise RuntimeError("shadow insertion route version is stale")
+            self._vehicles_by_id[best_option.vehicle_id] = replace(
+                current_vehicle,
+                route_version=current_vehicle.route_version + 1,
+                route_stops=best_option.proposed_route_stops,
+            )
+            del self._pending_by_parcel_id[pickup.parcel_id]
+            del self._edges_by_parcel_id[pickup.parcel_id]
+            self._refresh_edges_for_vehicle(best_option.vehicle_id)
+            return
+        if action in {ParcelAction.WAIT, ParcelAction.RELEASE}:
+            del self._pending_by_parcel_id[pickup.parcel_id]
+            del self._edges_by_parcel_id[pickup.parcel_id]
+            return
+        raise TypeError("unknown parcel action")
+
+    def _options_for_pickup(
+        self,
+        pickup: ParcelDecisionObservation,
+    ) -> dict[str, RouteInsertionOption]:
+        return {
+            vehicle_id: option
+            for vehicle_id, vehicle in self._vehicles_by_id.items()
             if (
-                vehicle.current_road_node_id
-                not in self._road_node_ids
-                or any(
-                    stop.road_node_id not in self._road_node_ids
-                    for stop in vehicle.route_stops
-                )
-            ):
-                continue
-            distance_km = (
-                self._projector.current_to_node_distance_km(
+                option := self._best_option(
+                    pickup=pickup,
                     vehicle=vehicle,
-                    target_node_id=pickup.road_node_id,
                 )
             )
-            if distance_km is not None:
-                ranked_vehicles.append(
-                    (
-                        distance_km,
-                        vehicle.vehicle_id,
-                        vehicle,
-                    )
-                )
-        ranked_vehicles.sort(key=lambda item: (item[0], item[1]))
-        candidate_vehicles = tuple(
-            item[2]
-            for item in ranked_vehicles[
-                : self._config.routing.candidate_ev_limit
-            ]
-        )
+            is not None
+        }
+
+    def _best_option(
+        self,
+        *,
+        pickup: ParcelDecisionObservation,
+        vehicle: VehicleSnapshot,
+    ) -> RouteInsertionOption | None:
+        if (
+            pickup.road_node_id not in self._road_node_ids
+            or vehicle.current_road_node_id not in self._road_node_ids
+            or any(
+                stop.road_node_id not in self._road_node_ids
+                for stop in vehicle.route_stops
+            )
+        ):
+            return None
         request = PickupPlanningRequest(
             parcel_id=pickup.parcel_id,
             origin_platform_id=pickup.origin_platform_id,
@@ -345,84 +420,72 @@ class ConfiguredLocalObservationEncoder:
             deadline_s=pickup.deadline_s,
             capacity_units=pickup.capacity_units,
         )
-        best_option: RouteInsertionOption | None = None
-        feasible_vehicle_count = 0
-        for vehicle in candidate_vehicles:
-            vehicle_options = self._planner.enumerate_feasible(
-                parcel=request,
-                vehicle=vehicle,
-                current_time_s=(
-                    observation.frame.current_time_s
-                ),
-            )
-            if not vehicle_options:
-                continue
-            feasible_vehicle_count += 1
-            vehicle_best = min(
-                vehicle_options,
-                key=_insertion_priority,
-            )
-            if (
-                best_option is None
-                or _insertion_priority(vehicle_best)
-                < _insertion_priority(best_option)
-            ):
-                best_option = vehicle_best
-        distance_scale = self._config.ev.for_platform(
-            self.platform_id
-        ).service_radius_km
-        deadline_scale = self._config.parcel.pickup_deadline_max_s
-        features = (
-            float(bool(ranked_vehicles)),
-            (
-                ranked_vehicles[0][0] / distance_scale
-                if ranked_vehicles
-                else 0.0
-            ),
-            _fraction(
-                feasible_vehicle_count,
-                len(observation.vehicles),
-            ),
-            float(best_option is not None),
-            (
-                best_option.extra_distance_km / distance_scale
-                if best_option is not None
-                else 0.0
-            ),
-            (
-                (
-                    pickup.deadline_s
-                    - best_option.projected_pickup_time_s
-                )
-                / deadline_scale
-                if best_option is not None
-                else 0.0
-            ),
+        options = self._planner.enumerate_feasible(
+            parcel=request,
+            vehicle=vehicle,
+            current_time_s=self._observation.frame.current_time_s,
         )
-        self._route_features_by_parcel_id[
-            pickup.parcel_id
-        ] = features
-        return features
+        return min(options, key=_insertion_priority) if options else None
+
+    def _refresh_edges_for_vehicle(self, vehicle_id: str) -> None:
+        vehicle = self._vehicles_by_id[vehicle_id]
+        for parcel_id, pickup in self._pending_by_parcel_id.items():
+            options = self._edges_by_parcel_id[parcel_id]
+            option = self._best_option(pickup=pickup, vehicle=vehicle)
+            if option is None:
+                options.pop(vehicle_id, None)
+            else:
+                options[vehicle_id] = option
+
+    def _component_for(
+        self,
+        parcel_id: str,
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        parcel_ids = {parcel_id}
+        vehicle_ids: set[str] = set()
+        changed = True
+        while changed:
+            changed = False
+            for current_parcel_id in tuple(parcel_ids):
+                for vehicle_id in self._edges_by_parcel_id[
+                    current_parcel_id
+                ]:
+                    if vehicle_id not in vehicle_ids:
+                        vehicle_ids.add(vehicle_id)
+                        changed = True
+            for current_parcel_id, options in self._edges_by_parcel_id.items():
+                if (
+                    current_parcel_id not in parcel_ids
+                    and vehicle_ids.intersection(options)
+                ):
+                    parcel_ids.add(current_parcel_id)
+                    changed = True
+        return (
+            tuple(sorted(parcel_ids)),
+            tuple(sorted(vehicle_ids)),
+        )
+
+    def _require_pending(
+        self,
+        pickup: ParcelDecisionObservation,
+    ) -> None:
+        if self._pending_by_parcel_id.get(pickup.parcel_id) != pickup:
+            raise ValueError("pickup is not pending in this sequential batch")
 
 
 class ConfiguredAuthorizedFeatureEncoder:
-    """Non-location FL inputs from own state/history only.
+    """The four authorized inputs of the scalar cross-value estimator."""
 
-    Region information is deliberately omitted here so policy inference does
-    not consume or publish a location-obfuscation query for WAIT/LOCAL.  A
-    future region-aware encoder must implement the same private interface.
-    """
+    __slots__ = ("_config", "_region_value_by_id", "platform_id")
 
-    __slots__ = ("_config", "_local_encoder", "platform_id")
-
-    _BASE_FEATURE_COUNT = 14
+    _FEATURE_COUNT = 4
 
     def __init__(
         self,
         *,
         platform_id: str,
         config: ExperimentConfig,
-        local_encoder: ConfiguredLocalObservationEncoder | None = None,
+        global_region_ids: tuple[str, ...] | None = None,
     ) -> None:
         _require_id("platform_id", platform_id)
         config.validate()
@@ -430,17 +493,43 @@ class ConfiguredAuthorizedFeatureEncoder:
             raise ValueError(
                 "authorized feature encoder platform is not configured"
             )
-        if (
-            config.federated.shared_input_dim
-            < self._BASE_FEATURE_COUNT
-        ):
+        if config.federated.shared_input_dim != self._FEATURE_COUNT:
             raise ValueError(
-                "federated shared_input_dim is smaller than the production "
-                "feature schema"
+                "production federated shared_input_dim must be exactly four"
             )
         self.platform_id = platform_id
         self._config = config
-        self._local_encoder = local_encoder
+        region_ids = tuple(
+            sorted(
+                (
+                    global_region_ids
+                    if global_region_ids is not None
+                    else tuple(
+                        f"R{index}"
+                        for index in range(
+                            1,
+                            config.regions.region_count + 1,
+                        )
+                    )
+                ),
+                key=_stable_region_sort_key,
+            )
+        )
+        if (
+            len(region_ids) != config.regions.region_count
+            or len(set(region_ids)) != len(region_ids)
+            or any(not region_id for region_id in region_ids)
+        ):
+            raise ValueError(
+                "authorized encoder requires the shared global Region IDs"
+            )
+        denominator = max(1, len(region_ids) - 1)
+        self._region_value_by_id = MappingProxyType(
+            {
+                region_id: index / denominator
+                for index, region_id in enumerate(region_ids)
+            }
+        )
 
     def encode(
         self,
@@ -458,75 +547,14 @@ class ConfiguredAuthorizedFeatureEncoder:
             raise ValueError(
                 "authorized feature input identities differ"
             )
-        if (
-            len(own_release_history.normalized_features)
-            != self._config.ddqn.release_history_dim
-        ):
-            raise ValueError(
-                "release history dimension differs from configuration"
-            )
-        route_features = (
-            None
-            if self._local_encoder is None
-            else self._local_encoder._route_features(
-                pickup=pickup,
-                observation=observation,
-            )
-        )
-        bucket_size = (
-            self._config.federated.authorized_time_bucket_size_s
-        )
-        bucket_time_s = self._config.simulation.start_time_s + (
-            (
-                observation.frame.current_time_s
-                - self._config.simulation.start_time_s
-            )
-            // bucket_size
-            * bucket_size
-        )
-        history = own_release_history.normalized_features
-        return TaskFederatedFeatureInput(
-            role=TaskRole.ORIGIN,
-            normalized_deadline_slack=_unit_interval(
-                (pickup.deadline_s - bucket_time_s)
-                / self._config.parcel.pickup_deadline_max_s
-            ),
-            local_feasible_ev_ratio=(
-                None
-                if route_features is None
-                else _unit_interval(route_features[2])
-            ),
-            normalized_local_min_incremental_distance=(
-                None
-                if route_features is None
-                else _unit_interval(route_features[4])
-            ),
-            normalized_local_min_incremental_time=(
-                None
-                if route_features is None
-                else _unit_interval(
-                    route_features[4]
-                    * self._config.ev.for_platform(
-                        self.platform_id
-                    ).service_radius_km
-                    / self._config.ev.for_platform(
-                        self.platform_id
-                    ).speed_km_per_s
-                    / self._config.parcel.pickup_deadline_max_s
-                )
-            ),
-            own_similar_history_success_rate=(
-                _unit_interval(history[1])
-                if len(history) > 1
-                else None
-            ),
-            normalized_own_similar_history_return=(
-                _unit_interval(0.5 + 0.5 * history[5])
-                if len(history) > 5
-                else None
-            ),
-        ).encode(
-            self._config.federated.shared_input_dim
+        if pickup.region_id not in self._region_value_by_id:
+            raise ValueError("pickup Region is outside the shared Region set")
+        del own_release_history
+        return (
+            self._region_value_by_id[pickup.region_id],
+            _current_time_feature(observation, self._config),
+            _normalized_pickup_fare(pickup, self._config),
+            _pickup_urgency(pickup, observation, self._config),
         )
 
 
@@ -788,6 +816,7 @@ class FLTAPlatformPolicy:
         "_encoder",
         "_last_decision_frame_id",
         "_last_states_by_parcel_id",
+        "_step_size_s",
         "platform_id",
     )
 
@@ -797,6 +826,7 @@ class FLTAPlatformPolicy:
         platform_id: str,
         agent: DDQNDecisionAgent,
         encoder: LocalObservationEncoder,
+        step_size_s: int,
     ) -> None:
         _require_id("platform_id", platform_id)
         if (
@@ -806,9 +836,16 @@ class FLTAPlatformPolicy:
             raise ValueError(
                 "FLTA policy dependencies belong to another platform"
             )
+        if (
+            not isinstance(step_size_s, int)
+            or isinstance(step_size_s, bool)
+            or step_size_s <= 0
+        ):
+            raise ValueError("step_size_s must be a positive integer")
         self.platform_id = platform_id
         self._agent = agent
         self._encoder = encoder
+        self._step_size_s = step_size_s
         self._active_lock: FLTABehaviorLock | None = None
         self._last_decision_frame_id: str | None = None
         self._last_states_by_parcel_id: Mapping[
@@ -822,60 +859,71 @@ class FLTAPlatformPolicy:
     ) -> PlatformActionBatch:
         lock = self._require_context_lock(context)
         observation = context.raw_environment_observation
-        states = self.encode_states(context)
-        ordered_states = tuple(states.items())
-        batch_selector = getattr(
-            self._agent,
-            "select_actions_batch",
+        sequential_factory = getattr(
+            self._encoder,
+            "begin_sequential_batch",
             None,
         )
-        if callable(batch_selector):
-            actions = tuple(
-                batch_selector(
-                    tuple(state for _, state in ordered_states),
-                    explore=lock.explore,
-                )
-            )
-            if (
-                len(actions) != len(ordered_states)
-                or any(
-                    not isinstance(action, ParcelAction)
-                    for action in actions
-                )
-            ):
-                raise TypeError(
-                    "DDQN batch selector returned invalid actions"
-                )
-        else:
-            actions = tuple(
-                self._agent.select_action(
-                    local_observation=state.local_observation,
-                    own_release_history=state.own_release_history,
-                    federated_embedding=state.federated_embedding,
-                    action_mask=state.action_mask,
-                    explore=lock.explore,
-                )
-                for _, state in ordered_states
-            )
+        sequential = (
+            sequential_factory(observation)
+            if callable(sequential_factory)
+            else None
+        )
         decisions: list[ParcelDecision] = []
-        for (parcel_id, _), action in zip(
-            ordered_states,
-            actions,
-            strict=True,
-        ):
-            if not isinstance(action, ParcelAction):
-                raise TypeError("DDQN agent returned an invalid action")
-            decisions.append(
-                ParcelDecision(
-                    parcel_id=parcel_id,
-                    action=action,
+        states: dict[str, EncodedDecisionState] = {}
+        if isinstance(sequential, _SequentialDecisionBatch):
+            while sequential.has_pending:
+                pickup = sequential.next_pickup()
+                state = self._state_for(
+                    pickup=pickup,
+                    context=context,
+                    lock=lock,
+                    local_observation=sequential.local_features_for(pickup),
+                    action_mask=sequential.action_mask_for(
+                        pickup,
+                        step_size_s=self._step_size_s,
+                    ),
                 )
-            )
+                action = self._select_action(state, explore=lock.explore)
+                states[pickup.parcel_id] = state
+                decisions.append(
+                    ParcelDecision(parcel_id=pickup.parcel_id, action=action)
+                )
+                sequential.apply(pickup=pickup, action=action)
+        else:
+            # Third-party test encoders cannot expose exact shadow routes.
+            # They still receive one action at a time with their real local
+            # feasibility predicate; no optimistic all-true action mask exists.
+            for pickup in sorted(
+                observation.waiting_pickups,
+                key=_pickup_order_key,
+            ):
+                state = self._state_for(
+                    pickup=pickup,
+                    context=context,
+                    lock=lock,
+                    local_observation=tuple(
+                        float(value)
+                        for value in self._encoder.encode(
+                            pickup=pickup,
+                            observation=observation,
+                        )
+                    ),
+                    action_mask=self._action_mask(
+                        pickup=pickup,
+                        observation=observation,
+                    ),
+                )
+                action = self._select_action(state, explore=lock.explore)
+                states[pickup.parcel_id] = state
+                decisions.append(
+                    ParcelDecision(parcel_id=pickup.parcel_id, action=action)
+                )
         self._last_decision_frame_id = (
             observation.frame.decision_frame_id
         )
         self._last_states_by_parcel_id = MappingProxyType(
-            dict(states)
+            states
         )
         return PlatformActionBatch(
             frame=observation.frame,
@@ -887,50 +935,145 @@ class FLTAPlatformPolicy:
         self,
         context: PolicyDecisionContext,
     ) -> Mapping[str, EncodedDecisionState]:
-        """Purely encode a frame without selecting actions or consuming RNG."""
+        """Build deterministic bootstrap states without consuming DDQN RNG.
+
+        These are *not* claimed as the behavior states of a future action
+        batch.  They exist solely for a previous WAIT transition: parcels are
+        ordered as usual and each predecessor is temporarily removed as WAIT,
+        so every surviving parcel has one reproducible next-frame state.
+        """
         lock = self._require_context_lock(context)
         observation = context.raw_environment_observation
+        if not observation.waiting_pickups:
+            return MappingProxyType({})
+        sequential_factory = getattr(
+            self._encoder,
+            "begin_sequential_batch",
+            None,
+        )
+        sequential = (
+            sequential_factory(observation)
+            if callable(sequential_factory)
+            else None
+        )
         states: dict[str, EncodedDecisionState] = {}
-        for pickup in sorted(
-            observation.waiting_pickups,
-            key=lambda item: (
-                item.deadline_s,
-                item.arrival_time_s,
-                item.parcel_id,
-            ),
-        ):
-            local_observation = tuple(
-                float(value)
-                for value in self._encoder.encode(
+        if isinstance(sequential, _SequentialDecisionBatch):
+            while sequential.has_pending:
+                pickup = sequential.next_pickup()
+                states[pickup.parcel_id] = self._state_for(
                     pickup=pickup,
-                    observation=observation,
+                    context=context,
+                    lock=lock,
+                    local_observation=sequential.local_features_for(pickup),
+                    action_mask=sequential.action_mask_for(
+                        pickup,
+                        step_size_s=self._step_size_s,
+                    ),
                 )
-            )
-            embedding = (
-                context.federated_knowledge.embedding_for(
-                    pickup.parcel_id
+                sequential.apply(pickup=pickup, action=ParcelAction.WAIT)
+        else:
+            for pickup in sorted(
+                observation.waiting_pickups,
+                key=_pickup_order_key,
+            ):
+                states[pickup.parcel_id] = self._state_for(
+                    pickup=pickup,
+                    context=context,
+                    lock=lock,
+                    local_observation=tuple(
+                        float(value)
+                        for value in self._encoder.encode(
+                            pickup=pickup,
+                            observation=observation,
+                        )
+                    ),
+                    action_mask=self._action_mask(
+                        pickup=pickup,
+                        observation=observation,
+                    ),
                 )
-            )
-            states[pickup.parcel_id] = EncodedDecisionState(
-                platform_id=self.platform_id,
-                local_observation=local_observation,
-                own_release_history=(
-                    context.own_release_history.normalized_features
-                ),
-                federated_embedding=embedding.values,
-                action_mask=_ALL_ACTIONS,
-                environment_time_s=observation.frame.current_time_s,
-                decision_frame_id=(
-                    observation.frame.decision_frame_id
-                ),
-                behavior_federated_round_id=(
-                    lock.federated_round_id
-                ),
-                behavior_federated_model_version=(
-                    lock.federated_model_version
-                ),
-            )
         return MappingProxyType(states)
+
+    def _state_for(
+        self,
+        *,
+        pickup: ParcelDecisionObservation,
+        context: PolicyDecisionContext,
+        lock: FLTABehaviorLock,
+        local_observation: tuple[float, ...],
+        action_mask: tuple[bool, bool, bool],
+    ) -> EncodedDecisionState:
+        if not any(action_mask):
+            raise ValueError(
+                "waiting parcel has no feasible DDQN action: "
+                f"{pickup.parcel_id!r}"
+            )
+        embedding = context.federated_knowledge.embedding_for(
+            pickup.parcel_id
+        )
+        return EncodedDecisionState(
+            platform_id=self.platform_id,
+            local_observation=local_observation,
+            own_release_history=(),
+            federated_embedding=embedding.values,
+            action_mask=action_mask,
+            environment_time_s=(
+                context.raw_environment_observation.frame.current_time_s
+            ),
+            decision_frame_id=(
+                context.raw_environment_observation.frame.decision_frame_id
+            ),
+            behavior_federated_round_id=lock.federated_round_id,
+            behavior_federated_model_version=(
+                lock.federated_model_version
+            ),
+        )
+
+    def _select_action(
+        self,
+        state: EncodedDecisionState,
+        *,
+        explore: bool,
+    ) -> ParcelAction:
+        action = self._agent.select_action(
+            local_observation=state.local_observation,
+            own_release_history=state.own_release_history,
+            federated_embedding=state.federated_embedding,
+            action_mask=state.action_mask,
+            explore=explore,
+        )
+        if (
+            not isinstance(action, ParcelAction)
+            or not state.action_mask[int(action)]
+        ):
+            raise ValueError("DDQN agent selected an illegal action")
+        return action
+
+    def _action_mask(
+        self,
+        *,
+        pickup: ParcelDecisionObservation,
+        observation: PlatformObservation,
+    ) -> tuple[bool, bool, bool]:
+        """Build one private, frozen-frame action-feasibility mask."""
+        is_waiting = pickup.status is ParcelStatus.WAITING
+        current_time_s = observation.frame.current_time_s
+        is_unexpired = (
+            is_waiting and pickup.deadline_s >= current_time_s
+        )
+        survives_next_batch = (
+            is_unexpired
+            and pickup.deadline_s >= current_time_s + self._step_size_s
+        )
+        return (
+            is_unexpired
+            and self._encoder.local_action_feasible(
+                pickup=pickup,
+                observation=observation,
+            ),
+            survives_next_batch,
+            is_unexpired,
+        )
 
     def encoded_state_for(
         self,
@@ -1114,6 +1257,7 @@ class FLTA:
                     platform_id=platform_id,
                     agent=agents[platform_id],
                     encoder=encoders[platform_id],
+                    step_size_s=config.simulation.step_size_s,
                 )
                 for platform_id in platform_ids
             }
@@ -1449,29 +1593,20 @@ def _validate_private_inputs(
         raise ValueError("private feature input identities differ")
 
 
-def _parcel_time_features(
+def _fallback_local_features(
     *,
     pickup: ParcelDecisionObservation,
     observation: PlatformObservation,
     config: ExperimentConfig,
-) -> tuple[float, float, float]:
-    current_time_s = observation.frame.current_time_s
-    current_progress = _current_time_feature(observation, config)
-    if (
-        pickup.arrival_time_s > current_time_s
-        or pickup.deadline_s < current_time_s
-    ):
-        raise ValueError(
-            "feature encoder received a future or expired pickup"
-        )
-    horizon_s = (
-        config.simulation.end_time_s
-        - config.simulation.start_time_s
-    )
+) -> tuple[float, float, float, float, float]:
+    """Minimal standalone encoding used outside a sequential decision call."""
+    urgency = _pickup_urgency(pickup, observation, config)
     return (
-        current_progress,
-        (pickup.deadline_s - current_time_s) / horizon_s,
-        (current_time_s - pickup.arrival_time_s) / horizon_s,
+        _current_time_feature(observation, config),
+        _normalized_pickup_fare(pickup, config),
+        urgency,
+        urgency,
+        1.0,
     )
 
 
@@ -1498,65 +1633,69 @@ def _normalized_pickup_fare(
     pickup: ParcelDecisionObservation,
     config: ExperimentConfig,
 ) -> float:
-    fare_scale = config.parcel.pickup_fare_amount
+    fare_scale = config.parcel.fare_normalization_scale
     if fare_scale == 0:
         if pickup.fare_amount != 0:
             raise ValueError(
                 "nonzero pickup fare has no configured normalization scale"
             )
         return 0.0
-    return pickup.fare_amount / fare_scale
-
-
-def _authorized_time_bucket(
-    observation: PlatformObservation,
-    config: ExperimentConfig,
-) -> float:
-    _current_time_feature(observation, config)
-    elapsed_s = (
-        observation.frame.current_time_s
-        - config.simulation.start_time_s
-    )
-    horizon_s = (
-        config.simulation.end_time_s
-        - config.simulation.start_time_s
-    )
-    bucket_size_s = (
-        config.federated.authorized_time_bucket_size_s
-    )
-    bucket_count = (
-        horizon_s + bucket_size_s - 1
-    ) // bucket_size_s
-    return (elapsed_s // bucket_size_s) / bucket_count
-
-
-def _fraction(numerator: int, denominator: int) -> float:
-    return 0.0 if denominator == 0 else numerator / denominator
+    return _unit_interval(pickup.fare_amount / fare_scale)
 
 
 def _unit_interval(value: float) -> float:
     return min(1.0, max(0.0, float(value)))
 
 
-def _mean(values: tuple[float, ...]) -> float:
-    return 0.0 if not values else fsum(values) / len(values)
-
-
-def _pad_features(
-    base: tuple[float, ...],
-    target_dimension: int,
-    *,
-    name: str,
-) -> tuple[float, ...]:
-    copied = tuple(float(value) for value in base)
+def _pickup_urgency(
+    pickup: ParcelDecisionObservation,
+    observation: PlatformObservation,
+    config: ExperimentConfig,
+) -> float:
+    current_time_s = observation.frame.current_time_s
     if (
-        len(copied) > target_dimension
-        or any(not isfinite(value) for value in copied)
+        pickup.arrival_time_s > current_time_s
+        or pickup.deadline_s < current_time_s
     ):
-        raise ValueError(
-            f"{name} does not fit its configured finite schema"
-        )
-    return copied + (0.0,) * (target_dimension - len(copied))
+        raise ValueError("feature encoder received a future or expired pickup")
+    return 1.0 - _unit_interval(
+        (pickup.deadline_s - current_time_s)
+        / config.parcel.pickup_deadline_max_s
+    )
+
+
+def _vehicle_assignment_capacity(
+    vehicle: VehicleSnapshot,
+    parcel_capacity_units: int,
+) -> int:
+    if parcel_capacity_units <= 0:
+        raise ValueError("parcel capacity units must be positive")
+    current_load = vehicle.load_count
+    peak_load = current_load
+    for stop in vehicle.route_stops:
+        current_load += stop.load_delta
+        peak_load = max(peak_load, current_load)
+    return max(0, vehicle.max_capacity - peak_load) // parcel_capacity_units
+
+
+def _pickup_order_key(
+    pickup: ParcelDecisionObservation,
+) -> tuple[int, int, str]:
+    return (pickup.deadline_s, pickup.arrival_time_s, pickup.parcel_id)
+
+
+def _validate_platform_observation(
+    platform_id: str,
+    observation: PlatformObservation,
+) -> None:
+    if observation.platform_id != platform_id:
+        raise ValueError("private feature input identities differ")
+
+
+def _stable_region_sort_key(region_id: str) -> tuple[str, int, str]:
+    prefix = region_id.rstrip("0123456789")
+    suffix = region_id[len(prefix) :]
+    return (prefix, int(suffix) if suffix else -1, region_id)
 
 
 def _require_id(name: str, value: str) -> None:

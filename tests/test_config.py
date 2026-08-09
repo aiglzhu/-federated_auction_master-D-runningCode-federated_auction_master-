@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+import arguments
 import config as config_module
 from config import (
     AuctionConfig,
@@ -24,6 +25,7 @@ from config import (
     ParcelConfig,
     PathConfig,
     PlatformEVConfig,
+    PlatformSourceFiles,
     PrivacyConfig,
     ProgressConfig,
     RandomMode,
@@ -47,12 +49,15 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
     config.validate()
 
     assert config.platform_ids == ("P1", "P2", "P3", "P4")
-    assert config.flta_mode is FLTAMode.PRIVATE_DP_FL_MASKED
-    assert config.random_mode is RandomMode.SECURE_RUNTIME
+    assert config.flta_mode is FLTAMode.REGION_NON_DP_FL_CLEAR
+    assert config.random_mode is RandomMode.RESEARCH_REPRODUCIBLE
     assert config.federated.participant_platform_ids == config.platform_ids
     assert config.parcel.pickup_deadline_policy == "fixed"
     assert config.parcel.pickup_deadline_min_s == 900
     assert config.parcel.pickup_deadline_max_s == 900
+    assert config.parcel.fare_normalization_scale == 10.0
+    assert config.routing.candidate_ev_limit is None
+    assert config.routing.insertion_candidate_limit is None
     assert config.regions.generation_method == "precomputed"
     assert config.stations.generation_method == "precomputed_region_centers"
     assert config.dataset.schema_name == "didi_chengdu_order_v1"
@@ -71,11 +76,27 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
     assert config.dataset.source_files_for(DatasetSplit.TRAIN) == (
         config.dataset.train_source_files
     )
+    assert {
+        mapping.platform_id: mapping.source_files_for(DatasetSplit.TRAIN)
+        for mapping in config.dataset.platform_source_files
+    } == {
+        "P1": ("order_20161101", "order_20161105", "order_20161109"),
+        "P2": ("order_20161102", "order_20161106", "order_20161110"),
+        "P3": ("order_20161103", "order_20161107"),
+        "P4": ("order_20161104", "order_20161108"),
+    }
+    assert config.dataset.pickup_count_per_platform == 100
+    assert config.dataset.dropoff_count_per_platform == 25
+    assert config.ev.vehicles_per_platform == 10
+    assert config.simulation.platform_num * (
+        config.dataset.pickup_count_per_platform
+        + config.dataset.dropoff_count_per_platform
+    ) == 500
     assert config.dataset.sparse_sampling_concentration > 0
     assert config.paths.training_log_path.name == "training.jsonl"
     assert config.paths.tensorboard_log_dir.name == "tensorboard"
     assert config.training.tensorboard_enabled is True
-    assert config.training.cpu_workers == 1
+    assert config.training.cpu_workers == 4
     assert config.training.torch_cpu_threads == 1
     assert config.training.torch_interop_threads == 1
     assert config.graph.shortest_path_source_cache_size == 512
@@ -92,6 +113,32 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
 
     assert "dropoff_deadline_s" not in {item.name for item in fields(ParcelConfig)}
     assert not hasattr(config.privacy, "max_travel_speed_km_per_s")
+
+
+def test_experiment_defaults_reference_the_central_arguments_module() -> None:
+    config = ExperimentConfig()
+
+    assert config.paths.output_root == arguments.OUTPUT_ROOT
+    assert config.dataset.train_source_files == arguments.TRAIN_SOURCE_FILES
+    assert config.dataset.platform_source_files == tuple(
+        PlatformSourceFiles(
+            platform_id=platform_id,
+            train_source_files=train_source_files,
+            validation_source_files=validation_source_files,
+            test_source_files=test_source_files,
+        )
+        for (
+            platform_id,
+            train_source_files,
+            validation_source_files,
+            test_source_files,
+        ) in arguments.PLATFORM_SOURCE_FILE_MAPPINGS
+    )
+    assert config.ev.vehicles_per_platform == arguments.VEHICLES_PER_PLATFORM
+    assert config.ddqn.hidden_dims == arguments.DDQN_HIDDEN_DIMS
+    assert config.federated.shared_hidden_dims == arguments.SHARED_HIDDEN_DIMS
+    assert config.training.total_episodes == arguments.TOTAL_EPISODES
+    assert config.progress.min_interval_s == arguments.PROGRESS_MIN_INTERVAL_S
 
 
 def test_auction_mechanism_config_is_closed_validated_and_round_trips() -> None:
@@ -118,7 +165,7 @@ def test_auction_mechanism_config_is_closed_validated_and_round_trips() -> None:
         AuctionConfig().mechanism
         is config_module.AuctionMechanism.PAPER_BASELINE
     )
-    assert snapshot["schema_version"] == 17
+    assert snapshot["schema_version"] == 19
     assert (
         snapshot["auction"]["mechanism"]
         == "contribution_aware_v1"
@@ -153,9 +200,24 @@ def test_smoke_profile_is_bounded_and_keeps_four_platforms(
     config = smoke_experiment_config(output_root=tmp_path / "smoke")
 
     assert config.platform_ids == ("P1", "P2", "P3", "P4")
-    assert config.dataset.train_source_files == ("order_20161118",)
-    assert config.dataset.validation_source_files == ("order_20161101",)
-    assert config.dataset.test_source_files == ("order_20161102",)
+    assert config.dataset.train_source_files == (
+        "order_20161101",
+        "order_20161102",
+        "order_20161103",
+        "order_20161104",
+    )
+    assert config.dataset.validation_source_files == (
+        "order_20161111",
+        "order_20161112",
+        "order_20161118",
+        "order_20161114",
+    )
+    assert config.dataset.test_source_files == (
+        "order_20161121",
+        "order_20161122",
+        "order_20161123",
+        "order_20161124",
+    )
     assert config.dataset.pickup_count_per_platform == 12
     assert config.dataset.dropoff_count_per_platform == 12
     assert config.ev.vehicles_per_platform == 5
@@ -227,8 +289,8 @@ def test_synthetic_profile_requires_no_input_files(
         replace(
             ExperimentConfig(),
             dataset=DatasetConfig(
-                pickup_count_per_platform=20_000,
-                dropoff_count_per_platform=20_000,
+            pickup_count_per_platform=100_000,
+            dropoff_count_per_platform=100_000,
                 max_source_records=100_000,
             ),
         ),
@@ -278,7 +340,10 @@ def test_synthetic_profile_requires_no_input_files(
         replace(ExperimentConfig(), privacy=PrivacyConfig(epsilon_a=0.0)),
         replace(
             ExperimentConfig(),
-            privacy=PrivacyConfig(potential_component_sensitivity=0.5),
+            privacy=PrivacyConfig(
+                paper_reproduction_mode=True,
+                potential_component_sensitivity=0.5,
+            ),
         ),
         replace(
             ExperimentConfig(),
@@ -489,8 +554,8 @@ def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
 
     assert restored == config
     assert restored.greedy == config.greedy
-    assert snapshot["schema_version"] == 17
-    assert restored.flta_mode is FLTAMode.PRIVATE_DP_FL_MASKED
+    assert snapshot["schema_version"] == 19
+    assert restored.flta_mode is FLTAMode.REGION_NON_DP_FL_CLEAR
     assert isinstance(restored.paths.dataset_root, Path)
     assert isinstance(restored.paths.training_log_path, Path)
     assert isinstance(restored.paths.tensorboard_log_dir, Path)
@@ -570,6 +635,51 @@ def test_dataset_split_source_files_are_explicit_safe_and_disjoint(
 ) -> None:
     with pytest.raises(ValueError, match="source|split|partition|file"):
         dataset.validate()
+
+
+def test_platform_source_mapping_requires_exact_platforms_and_split_union() -> None:
+    base = ExperimentConfig()
+    missing_platform = replace(
+        base,
+        dataset=replace(
+            base.dataset,
+            platform_source_files=base.dataset.platform_source_files[:-1],
+        ),
+    )
+    duplicate_train_source = replace(
+        base,
+        dataset=replace(
+            base.dataset,
+            platform_source_files=(
+                *base.dataset.platform_source_files[:1],
+                replace(
+                    base.dataset.platform_source_files[1],
+                    train_source_files=("order_20161101",),
+                ),
+                *base.dataset.platform_source_files[2:],
+            ),
+        ),
+    )
+    incomplete_train_union = replace(
+        base,
+        dataset=replace(
+            base.dataset,
+            platform_source_files=(
+                replace(
+                    base.dataset.platform_source_files[0],
+                    train_source_files=("order_20161101", "order_20161105"),
+                ),
+                *base.dataset.platform_source_files[1:],
+            ),
+        ),
+    )
+
+    with pytest.raises(ValueError, match="complete train split"):
+        missing_platform.validate()
+    with pytest.raises(ValueError, match="reuses a split file"):
+        duplicate_train_source.validate()
+    with pytest.raises(ValueError, match="complete train split"):
+        incomplete_train_union.validate()
 
 
 def test_json_file_load_binds_config_to_exact_source_bytes(
@@ -938,47 +1048,24 @@ def test_checkpoint_fingerprint_excludes_output_and_monitoring(
     )
 
 
-def test_checkpoint_compatibility_includes_schema_seven_snapshot() -> None:
-    compatible_fingerprints = getattr(
-        ExperimentConfig,
-        "checkpoint_compatible_fingerprints",
-        None,
-    )
-    assert callable(compatible_fingerprints)
+def test_checkpoint_schema_bump_rejects_pre_mapping_fingerprints() -> None:
     config = ExperimentConfig()
     legacy_snapshot = config.to_snapshot_dict()
-    legacy_snapshot["schema_version"] = 7
-    legacy_snapshot["paths"].pop("tensorboard_log_dir")
-    legacy_snapshot["training"].pop("tensorboard_enabled")
-    legacy_snapshot["training"].pop("tensorboard_flush_secs")
-    legacy_serialized = json.dumps(
-        legacy_snapshot,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
+    legacy_snapshot["schema_version"] = 17
+    legacy_snapshot["dataset"].pop("platform_source_files")
     legacy_fingerprint = sha256(
-        legacy_serialized.encode("utf-8")
+        json.dumps(
+            legacy_snapshot,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
     ).hexdigest()
 
-    assert legacy_fingerprint in (
+    assert config.checkpoint_fingerprint() in (
         config.checkpoint_compatible_fingerprints()
     )
-
-
-def test_checkpoint_compatibility_includes_prebehavioral_monitoring_toggle() -> None:
-    base = ExperimentConfig()
-    monitored = replace(
-        base,
-        training=replace(
-            base.training,
-            tensorboard_enabled=True,
-        ),
-    )
-
-    assert base.snapshot_fingerprint() in (
-        monitored.checkpoint_compatible_fingerprints()
-    )
+    assert legacy_fingerprint not in config.checkpoint_compatible_fingerprints()
 
 
 @pytest.mark.parametrize("invalid_schema_version", (4.0, True))
@@ -1040,6 +1127,7 @@ def test_default_input_paths_are_project_relative_and_complete() -> None:
     ("mode", "federated_enabled", "secure_enabled"),
     (
         (FLTAMode.REGION_NON_DP_NO_FL, False, False),
+        (FLTAMode.REGION_NON_DP_FL_CLEAR, True, False),
         (FLTAMode.PRIVATE_DP_NO_FL, False, False),
         (FLTAMode.PRIVATE_DP_FL_CLEAR, True, False),
         (FLTAMode.PRIVATE_DP_FL_MASKED, True, True),

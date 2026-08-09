@@ -17,10 +17,11 @@ from pathlib import Path
 from typing import Any, Literal, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import arguments
 
-PROJECT_ROOT = Path(__file__).resolve().parent
-CONFIG_SCHEMA_VERSION = 17
-CHECKPOINT_CONFIG_SCHEMA_VERSION = 1
+PROJECT_ROOT = arguments.PROJECT_ROOT
+CONFIG_SCHEMA_VERSION = 19
+CHECKPOINT_CONFIG_SCHEMA_VERSION = 2
 CONFIG_RESOLUTION_SCHEMA_VERSION = 1
 
 
@@ -38,6 +39,25 @@ class DatasetSplit(str, Enum):
             DatasetSplit.VALIDATION: 1,
             DatasetSplit.TEST: 2,
         }[self]
+
+
+@dataclass(frozen=True, slots=True)
+class PlatformSourceFiles:
+    """One platform's explicit source-file ownership for every split."""
+
+    platform_id: str
+    train_source_files: tuple[str, ...]
+    validation_source_files: tuple[str, ...]
+    test_source_files: tuple[str, ...]
+
+    def source_files_for(self, split: DatasetSplit) -> tuple[str, ...]:
+        if not isinstance(split, DatasetSplit):
+            raise TypeError("split must be a DatasetSplit")
+        return {
+            DatasetSplit.TRAIN: self.train_source_files,
+            DatasetSplit.VALIDATION: self.validation_source_files,
+            DatasetSplit.TEST: self.test_source_files,
+        }[split]
 
 
 class SeedDomain(str, Enum):
@@ -66,6 +86,7 @@ class FLTAMode(str, Enum):
     """Closed, reproducible FLTA ablation configurations."""
 
     REGION_NON_DP_NO_FL = "region_non_dp_no_fl"
+    REGION_NON_DP_FL_CLEAR = "region_non_dp_fl_clear"
     PRIVATE_DP_NO_FL = "private_dp_no_fl"
     PRIVATE_DP_FL_CLEAR = "private_dp_fl_clear"
     PRIVATE_DP_FL_MASKED = "private_dp_fl_masked"
@@ -73,6 +94,7 @@ class FLTAMode(str, Enum):
     @property
     def federation_enabled(self) -> bool:
         return self in {
+            FLTAMode.REGION_NON_DP_FL_CLEAR,
             FLTAMode.PRIVATE_DP_FL_CLEAR,
             FLTAMode.PRIVATE_DP_FL_MASKED,
         }
@@ -85,7 +107,10 @@ class FLTAMode(str, Enum):
     def location_privacy_mode(self) -> str:
         return (
             "region_only"
-            if self is FLTAMode.REGION_NON_DP_NO_FL
+            if self in {
+                FLTAMode.REGION_NON_DP_NO_FL,
+                FLTAMode.REGION_NON_DP_FL_CLEAR,
+            }
             else "obfuscated"
         )
 
@@ -93,7 +118,10 @@ class FLTAMode(str, Enum):
     def bid_privacy_mode(self) -> str:
         return (
             "identity"
-            if self is FLTAMode.REGION_NON_DP_NO_FL
+            if self in {
+                FLTAMode.REGION_NON_DP_NO_FL,
+                FLTAMode.REGION_NON_DP_FL_CLEAR,
+            }
             else "dp"
         )
 
@@ -116,33 +144,15 @@ class AuctionMechanism(str, Enum):
 class PathConfig:
     """Input and generated-artifact locations."""
 
-    dataset_root: Path = PROJECT_ROOT / "dataset/Didichuxing/Chengdu/dataset"
-    graph_path: Path = (
-        PROJECT_ROOT / "dataset/Didichuxing/Chengdu/roadnetwork/chengdu.graphml"
-    )
-    region_nodes_path: Path = (
-        PROJECT_ROOT
-        / "dataset/Didichuxing/Chengdu/roadnetwork/regions/region_nodes.data"
-    )
-    station_centers_path: Path = (
-        PROJECT_ROOT
-        / "dataset/Didichuxing/Chengdu/roadnetwork/regions/region_centers.data"
-    )
-    output_root: Path = PROJECT_ROOT / "output/chengdu_1h_4platform_50ev"
-    checkpoint_dir: Path = (
-        PROJECT_ROOT / "output/chengdu_1h_4platform_50ev/checkpoints"
-    )
-    manifest_dir: Path = (
-        PROJECT_ROOT / "output/chengdu_1h_4platform_50ev/manifests"
-    )
-    training_log_path: Path = (
-        PROJECT_ROOT
-        / "output/chengdu_1h_4platform_50ev/logs/training.jsonl"
-    )
-    tensorboard_log_dir: Path = (
-        PROJECT_ROOT
-        / "output/chengdu_1h_4platform_50ev/tensorboard"
-    )
+    dataset_root: Path = arguments.DATASET_ROOT
+    graph_path: Path = arguments.GRAPH_PATH
+    region_nodes_path: Path = arguments.REGION_NODES_PATH
+    station_centers_path: Path = arguments.STATION_CENTERS_PATH
+    output_root: Path = arguments.OUTPUT_ROOT
+    checkpoint_dir: Path = arguments.CHECKPOINT_DIR
+    manifest_dir: Path = arguments.MANIFEST_DIR
+    training_log_path: Path = arguments.TRAINING_LOG_PATH
+    tensorboard_log_dir: Path = arguments.TENSORBOARD_LOG_DIR
 
     def validate(self) -> None:
         if not self.dataset_root.is_dir():
@@ -176,10 +186,10 @@ class PathConfig:
 class GraphConfig:
     """Road-network schema and bounded cache settings."""
 
-    source_edge_length_attribute: str = "length"
-    source_node_x_attribute: str = "x"
-    source_node_y_attribute: str = "y"
-    shortest_path_source_cache_size: int = 512
+    source_edge_length_attribute: str = arguments.SOURCE_EDGE_LENGTH_ATTRIBUTE
+    source_node_x_attribute: str = arguments.SOURCE_NODE_X_ATTRIBUTE
+    source_node_y_attribute: str = arguments.SOURCE_NODE_Y_ATTRIBUTE
+    shortest_path_source_cache_size: int = arguments.SHORTEST_PATH_SOURCE_CACHE_SIZE
 
     def validate(self) -> None:
         if not all(
@@ -200,11 +210,11 @@ class GraphConfig:
 class RegionConfig:
     """Global Region partition shared by every platform."""
 
-    region_count: int = 50
+    region_count: int = arguments.REGION_COUNT
     generation_method: Literal["precomputed", "graph_partition", "grid"] = (
-        "precomputed"
+        arguments.REGION_GENERATION_METHOD
     )
-    bounds: tuple[float, float, float, float] | None = None
+    bounds: tuple[float, float, float, float] | None = arguments.REGION_BOUNDS
 
     def validate(self) -> None:
         _require_positive("regions.region_count", self.region_count)
@@ -223,12 +233,12 @@ class RegionConfig:
 class StationConfig:
     """Global station generation settings; stations never belong to a platform."""
 
-    station_count: int = 50
+    station_count: int = arguments.STATION_COUNT
     generation_method: Literal[
         "precomputed_region_centers",
         "region_centroid",
         "demand_medoid",
-    ] = "precomputed_region_centers"
+    ] = arguments.STATION_GENERATION_METHOD
 
     def validate(self) -> None:
         _require_positive("stations.station_count", self.station_count)
@@ -240,37 +250,45 @@ class StationConfig:
 
 @dataclass(frozen=True, slots=True)
 class DatasetConfig:
-    """Mutually exclusive platform partition and sparse-demand settings."""
+    """Explicit platform source ownership and sparse-demand settings."""
 
-    name: str = "chengdu"
-    adapter: Literal["chengdu", "synthetic"] = "chengdu"
+    name: str = arguments.DATASET_NAME
+    adapter: Literal["chengdu", "synthetic"] = arguments.DATASET_ADAPTER
     schema_name: Literal[
         "didi_chengdu_order_v1",
         "synthetic_order_v1",
-    ] = "didi_chengdu_order_v1"
-    train_source_files: tuple[str, ...] = tuple(
-        f"order_201611{day:02d}" for day in range(1, 11)
+    ] = arguments.DATASET_SCHEMA_NAME
+    train_source_files: tuple[str, ...] = arguments.TRAIN_SOURCE_FILES
+    validation_source_files: tuple[str, ...] = arguments.VALIDATION_SOURCE_FILES
+    test_source_files: tuple[str, ...] = arguments.TEST_SOURCE_FILES
+    platform_source_files: tuple[PlatformSourceFiles, ...] = tuple(
+        PlatformSourceFiles(
+            platform_id=platform_id,
+            train_source_files=train_source_files,
+            validation_source_files=validation_source_files,
+            test_source_files=test_source_files,
+        )
+        for (
+            platform_id,
+            train_source_files,
+            validation_source_files,
+            test_source_files,
+        ) in arguments.PLATFORM_SOURCE_FILE_MAPPINGS
     )
-    validation_source_files: tuple[str, ...] = tuple(
-        f"order_201611{day:02d}" for day in range(11, 21)
-    )
-    test_source_files: tuple[str, ...] = tuple(
-        f"order_201611{day:02d}" for day in range(21, 31)
-    )
-    source_crs: Literal["GCJ-02"] = "GCJ-02"
-    graph_crs: Literal["EPSG:4326"] = "EPSG:4326"
-    coordinate_transform: Literal["gcj02_to_wgs84"] = "gcj02_to_wgs84"
-    max_map_match_distance_m: float = 1_000.0
-    pickup_count_per_platform: int = 1_000
-    dropoff_count_per_platform: int = 1_500
-    active_regions_per_platform: int = 10
-    sparse_sampling_concentration: float = 0.7
-    max_source_records: int = 100_000
-    pickup_window_start_s: int = 8 * 60 * 60
-    pickup_window_duration_s: int = 60 * 60
-    dropoff_window_start_s: int = 8 * 60 * 60
-    dropoff_window_duration_s: int = 60 * 60
-    timezone: str = "Asia/Shanghai"
+    source_crs: Literal["GCJ-02"] = arguments.SOURCE_CRS
+    graph_crs: Literal["EPSG:4326"] = arguments.GRAPH_CRS
+    coordinate_transform: Literal["gcj02_to_wgs84"] = arguments.COORDINATE_TRANSFORM
+    max_map_match_distance_m: float = arguments.MAX_MAP_MATCH_DISTANCE_M
+    pickup_count_per_platform: int = arguments.PICKUP_COUNT_PER_PLATFORM
+    dropoff_count_per_platform: int = arguments.DROPOFF_COUNT_PER_PLATFORM
+    active_regions_per_platform: int = arguments.ACTIVE_REGIONS_PER_PLATFORM
+    sparse_sampling_concentration: float = arguments.SPARSE_SAMPLING_CONCENTRATION
+    max_source_records: int = arguments.MAX_SOURCE_RECORDS
+    pickup_window_start_s: int = arguments.PICKUP_WINDOW_START_S
+    pickup_window_duration_s: int = arguments.PICKUP_WINDOW_DURATION_S
+    dropoff_window_start_s: int = arguments.DROPOFF_WINDOW_START_S
+    dropoff_window_duration_s: int = arguments.DROPOFF_WINDOW_DURATION_S
+    timezone: str = arguments.DATASET_TIMEZONE
 
     def validate(self) -> None:
         if not self.name:
@@ -308,6 +326,57 @@ class DatasetConfig:
                     "dataset split source files must be mutually exclusive"
                 )
             seen_source_files.update(source_files)
+        if type(self.platform_source_files) is not tuple:
+            raise ValueError("platform source files must be a tuple")
+        platform_ids: list[str] = []
+        source_owners_by_split: dict[DatasetSplit, dict[str, str]] = {
+            split: {} for split in DatasetSplit
+        }
+        for mapping in self.platform_source_files:
+            if not isinstance(mapping, PlatformSourceFiles):
+                raise ValueError(
+                    "platform source files must contain PlatformSourceFiles"
+                )
+            if not mapping.platform_id:
+                raise ValueError("platform source mapping ID must be non-empty")
+            platform_ids.append(mapping.platform_id)
+            for split in DatasetSplit:
+                mapped_source_files = mapping.source_files_for(split)
+                if (
+                    type(mapped_source_files) is not tuple
+                    or not mapped_source_files
+                ):
+                    raise ValueError(
+                        "each platform split source mapping must be a non-empty tuple"
+                    )
+                for source_file in mapped_source_files:
+                    if source_file not in source_files_by_split[split]:
+                        raise ValueError(
+                            "platform source mapping references a file outside "
+                            f"the {split.value} split: {source_file}"
+                        )
+                    previous_owner = source_owners_by_split[split].get(
+                        source_file
+                    )
+                    if previous_owner is not None:
+                        raise ValueError(
+                            "platform source mapping reuses a split file: "
+                            f"{source_file} ({previous_owner}, "
+                            f"{mapping.platform_id})"
+                        )
+                    source_owners_by_split[split][source_file] = (
+                        mapping.platform_id
+                    )
+        if len(set(platform_ids)) != len(platform_ids):
+            raise ValueError("platform source mapping platform IDs must be unique")
+        for split in DatasetSplit:
+            mapped_source_files = set(source_owners_by_split[split])
+            expected_source_files = set(source_files_by_split[split])
+            if mapped_source_files != expected_source_files:
+                raise ValueError(
+                    "platform source mapping must cover the complete "
+                    f"{split.value} split exactly"
+                )
         if (
             self.adapter,
             self.schema_name,
@@ -375,17 +444,32 @@ class DatasetConfig:
             DatasetSplit.TEST: self.test_source_files,
         }[split]
 
+    def source_files_for_platform(
+        self,
+        platform_id: str,
+        split: DatasetSplit,
+    ) -> tuple[str, ...]:
+        if not isinstance(split, DatasetSplit):
+            raise TypeError("split must be a DatasetSplit")
+        for mapping in self.platform_source_files:
+            if mapping.platform_id == platform_id:
+                return mapping.source_files_for(split)
+        raise KeyError(f"unknown platform source mapping: {platform_id}")
+
 
 @dataclass(frozen=True, slots=True)
 class ParcelConfig:
     """Parcel capacity, fares, and generated pickup deadline policy."""
 
-    pickup_deadline_policy: Literal["fixed", "uniform"] = "fixed"
-    pickup_deadline_min_s: int = 900
-    pickup_deadline_max_s: int = 900
-    pickup_fare_amount: float = 10.0
-    dropoff_fare_amount: float = 0.0
-    capacity_units_per_parcel: int = 1
+    pickup_deadline_policy: Literal["fixed", "uniform"] = (
+        arguments.PICKUP_DEADLINE_POLICY
+    )
+    pickup_deadline_min_s: int = arguments.PICKUP_DEADLINE_MIN_S
+    pickup_deadline_max_s: int = arguments.PICKUP_DEADLINE_MAX_S
+    pickup_fare_amount: float = arguments.PICKUP_FARE_AMOUNT
+    dropoff_fare_amount: float = arguments.DROPOFF_FARE_AMOUNT
+    fare_normalization_scale: float = arguments.FARE_NORMALIZATION_SCALE
+    capacity_units_per_parcel: int = arguments.CAPACITY_UNITS_PER_PARCEL
 
     def validate(self) -> None:
         if self.pickup_deadline_policy not in {"fixed", "uniform"}:
@@ -402,6 +486,10 @@ class ParcelConfig:
             raise ValueError("fixed pickup deadline requires equal min/max values")
         _require_nonnegative("parcel.pickup_fare_amount", self.pickup_fare_amount)
         _require_nonnegative("parcel.dropoff_fare_amount", self.dropoff_fare_amount)
+        _require_positive(
+            "parcel.fare_normalization_scale",
+            self.fare_normalization_scale,
+        )
         _require_positive(
             "parcel.capacity_units_per_parcel", self.capacity_units_per_parcel
         )
@@ -470,8 +558,8 @@ class PlatformEVConfig:
     initial_distribution: Literal[
         "uniform_station",
         "weighted_hotspot",
-    ] = "uniform_station"
-    station_weights: tuple[float, ...] = ()
+    ] = arguments.EV_INITIAL_DISTRIBUTION
+    station_weights: tuple[float, ...] = arguments.EV_STATION_WEIGHTS
 
     def validate(self) -> None:
         if not self.platform_id:
@@ -492,17 +580,19 @@ class PlatformEVConfig:
 class EVConfig:
     """Default EV fleet with optional complete platform overrides."""
 
-    vehicles_per_platform: int = 50
-    speed_km_per_s: float = 0.02
-    vehicle_capacity: int = 50
-    service_radius_km: float = 20.0
-    dropoff_load_target: int = 25
+    vehicles_per_platform: int = arguments.VEHICLES_PER_PLATFORM
+    speed_km_per_s: float = arguments.EV_SPEED_KM_PER_S
+    vehicle_capacity: int = arguments.VEHICLE_CAPACITY
+    service_radius_km: float = arguments.SERVICE_RADIUS_KM
+    dropoff_load_target: int = arguments.DROPOFF_LOAD_TARGET
     initial_distribution: Literal[
         "uniform_station",
         "weighted_hotspot",
-    ] = "uniform_station"
-    station_weights: tuple[float, ...] = ()
-    platform_overrides: tuple[PlatformEVConfig, ...] = ()
+    ] = arguments.EV_INITIAL_DISTRIBUTION
+    station_weights: tuple[float, ...] = arguments.EV_STATION_WEIGHTS
+    platform_overrides: tuple[PlatformEVConfig, ...] = (
+        arguments.EV_PLATFORM_OVERRIDES
+    )
 
     def validate(self) -> None:
         _validate_fleet_values(
@@ -546,22 +636,26 @@ class EVConfig:
 class RoutingConfig:
     """Exact insertion search and safe shortlist bounds."""
 
-    candidate_ev_limit: int = 10
-    insertion_candidate_limit: int = 64
+    candidate_ev_limit: int | None = arguments.CANDIDATE_EV_LIMIT
+    insertion_candidate_limit: int | None = arguments.INSERTION_CANDIDATE_LIMIT
 
     def validate(self) -> None:
-        _require_positive("routing.candidate_ev_limit", self.candidate_ev_limit)
-        _require_positive(
-            "routing.insertion_candidate_limit", self.insertion_candidate_limit
-        )
+        for name, value in (
+            ("candidate_ev_limit", self.candidate_ev_limit),
+            ("insertion_candidate_limit", self.insertion_candidate_limit),
+        ):
+            if value is not None:
+                _require_positive(f"routing.{name}", value)
 
 
 @dataclass(frozen=True, slots=True)
 class GreedyConfig:
     """Deterministic baseline decision thresholds."""
 
-    min_local_net_utility_amount: float = 0.0
-    release_deadline_slack_threshold_s: int = 300
+    min_local_net_utility_amount: float = arguments.MIN_LOCAL_NET_UTILITY_AMOUNT
+    release_deadline_slack_threshold_s: int = (
+        arguments.RELEASE_DEADLINE_SLACK_THRESHOLD_S
+    )
 
     def validate(self) -> None:
         if not isfinite(float(self.min_local_net_utility_amount)):
@@ -578,10 +672,10 @@ class GreedyConfig:
 class SimulationConfig:
     """Shared physical time and number of private platforms."""
 
-    platform_num: int = 4
-    start_time_s: int = 8 * 60 * 60
-    end_time_s: int = 8 * 60 * 60 + 60 * 60 + 15 * 60
-    step_size_s: int = 20
+    platform_num: int = arguments.PLATFORM_NUM
+    start_time_s: int = arguments.SIMULATION_START_TIME_S
+    end_time_s: int = arguments.SIMULATION_END_TIME_S
+    step_size_s: int = arguments.SIMULATION_STEP_SIZE_S
 
     def validate(self) -> None:
         if self.platform_num < 2:
@@ -596,13 +690,15 @@ class SimulationConfig:
 class RewardConfig:
     """Decision-attributable reward and operational ledger parameters."""
 
-    travel_cost_per_km: float = 0.1
-    wait_delay_penalty_amount: float = -0.5
-    local_conflict_penalty_amount: float = -1.0
-    expiry_penalty_amount: float = -10.0
-    terminal_unserved_penalty_amount: float = -10.0
-    dropoff_operational_utility_amount: float = 0.0
-    normalization_scale: float = 20.0
+    travel_cost_per_km: float = arguments.TRAVEL_COST_PER_KM
+    wait_delay_penalty_amount: float = arguments.WAIT_DELAY_PENALTY_AMOUNT
+    local_conflict_penalty_amount: float = arguments.LOCAL_CONFLICT_PENALTY_AMOUNT
+    expiry_penalty_amount: float = arguments.EXPIRY_PENALTY_AMOUNT
+    terminal_unserved_penalty_amount: float = arguments.TERMINAL_UNSERVED_PENALTY_AMOUNT
+    dropoff_operational_utility_amount: float = (
+        arguments.DROPOFF_OPERATIONAL_UTILITY_AMOUNT
+    )
+    normalization_scale: float = arguments.REWARD_NORMALIZATION_SCALE
 
     def validate(self) -> None:
         _require_nonnegative("reward.travel_cost_per_km", self.travel_cost_per_km)
@@ -624,17 +720,23 @@ class RewardConfig:
 class AuctionConfig:
     """Versioned auction coefficients and serving-quality ledger settings."""
 
-    mechanism: AuctionMechanism = AuctionMechanism.PAPER_BASELINE
-    basic_fare_amount: float = 2.0
-    revenue_sharing_ratio: float = 0.7
-    potential_quality_weight: float = 0.5
-    historical_quality_weight: float = 0.5
-    contribution_aware_quality_weight: float = 0.1
-    contribution_aware_reliability_weight: float = 0.1
-    contribution_aware_contribution_weight: float = 0.1
-    min_service_reliability: float = 0.5
-    serving_quality_window_size: int = 100
-    serving_quality_cold_start: float = 0.5
+    mechanism: AuctionMechanism = AuctionMechanism(arguments.AUCTION_MECHANISM)
+    basic_fare_amount: float = arguments.BASIC_FARE_AMOUNT
+    revenue_sharing_ratio: float = arguments.REVENUE_SHARING_RATIO
+    potential_quality_weight: float = arguments.POTENTIAL_QUALITY_WEIGHT
+    historical_quality_weight: float = arguments.HISTORICAL_QUALITY_WEIGHT
+    contribution_aware_quality_weight: float = (
+        arguments.CONTRIBUTION_AWARE_QUALITY_WEIGHT
+    )
+    contribution_aware_reliability_weight: float = (
+        arguments.CONTRIBUTION_AWARE_RELIABILITY_WEIGHT
+    )
+    contribution_aware_contribution_weight: float = (
+        arguments.CONTRIBUTION_AWARE_CONTRIBUTION_WEIGHT
+    )
+    min_service_reliability: float = arguments.MIN_SERVICE_RELIABILITY
+    serving_quality_window_size: int = arguments.SERVING_QUALITY_WINDOW_SIZE
+    serving_quality_cold_start: float = arguments.SERVING_QUALITY_COLD_START
 
     def validate(self) -> None:
         if not isinstance(self.mechanism, AuctionMechanism):
@@ -692,16 +794,18 @@ class AuctionConfig:
 class PrivacyConfig:
     """Location obfuscation and DP parameters; never stores secret key bytes."""
 
-    epsilon_a: float = 1.0
-    potential_component_sensitivity: float = 1.0
-    historical_component_sensitivity: float = 1.0
-    paper_reproduction_mode: bool = True
-    lsh_hash_count: int = 8
-    lsh_bucket_width: float = 0.02
+    epsilon_a: float = arguments.EPSILON_A
+    potential_component_sensitivity: float = arguments.POTENTIAL_COMPONENT_SENSITIVITY
+    historical_component_sensitivity: float = arguments.HISTORICAL_COMPONENT_SENSITIVITY
+    paper_reproduction_mode: bool = arguments.PAPER_REPRODUCTION_MODE
+    lsh_hash_count: int = arguments.LSH_HASH_COUNT
+    lsh_bucket_width: float = arguments.LSH_BUCKET_WIDTH
     # Algorithm 1 requires one public landmark for every global Region.
-    location_landmark_count: int = 50
-    location_obfuscation_time_threshold_s: int = 120
-    dp_rng_provider_name: str = "runtime-private"
+    location_landmark_count: int = arguments.LOCATION_LANDMARK_COUNT
+    location_obfuscation_time_threshold_s: int = (
+        arguments.LOCATION_OBFUSCATION_TIME_THRESHOLD_S
+    )
+    dp_rng_provider_name: str = arguments.DP_RNG_PROVIDER_NAME
 
     def validate(self) -> None:
         _require_positive("privacy.epsilon_a", self.epsilon_a)
@@ -735,28 +839,27 @@ class PrivacyConfig:
 class DDQNConfig:
     """Private per-platform Double-DQN architecture and optimizer settings."""
 
-    local_feature_dim: int = 32
-    release_history_dim: int = 8
+    local_feature_dim: int = arguments.LOCAL_FEATURE_DIM
+    release_history_dim: int = arguments.RELEASE_HISTORY_DIM
     # Number of this platform's own RELEASE outcomes retained in H_i.
-    release_history_window_size: int = 100
-    federated_embedding_dim: int = 16
-    hidden_dims: tuple[int, ...] = (64, 64)
-    gamma: float = 0.95
-    learning_rate: float = 1e-3
-    batch_size: int = 64
-    replay_capacity: int = 100_000
-    warmup_transitions: int = 1_000
-    epsilon_start: float = 1.0
-    epsilon_end: float = 0.05
-    epsilon_decay_steps: int = 100_000
-    target_sync_interval_steps: int = 500
-    gradient_clip_norm: float = 5.0
-    max_replay_version_age: int = 2
+    release_history_window_size: int = arguments.RELEASE_HISTORY_WINDOW_SIZE
+    federated_embedding_dim: int = arguments.FEDERATED_EMBEDDING_DIM
+    hidden_dims: tuple[int, ...] = arguments.DDQN_HIDDEN_DIMS
+    gamma: float = arguments.DDQN_GAMMA
+    learning_rate: float = arguments.DDQN_LEARNING_RATE
+    batch_size: int = arguments.DDQN_BATCH_SIZE
+    replay_capacity: int = arguments.REPLAY_CAPACITY
+    warmup_transitions: int = arguments.WARMUP_TRANSITIONS
+    epsilon_start: float = arguments.EPSILON_START
+    epsilon_end: float = arguments.EPSILON_END
+    epsilon_decay_steps: int = arguments.EPSILON_DECAY_STEPS
+    target_sync_interval_steps: int = arguments.TARGET_SYNC_INTERVAL_STEPS
+    gradient_clip_norm: float = arguments.GRADIENT_CLIP_NORM
+    max_replay_version_age: int = arguments.MAX_REPLAY_VERSION_AGE
 
     def validate(self) -> None:
         for name, value in (
             ("local_feature_dim", self.local_feature_dim),
-            ("release_history_dim", self.release_history_dim),
             (
                 "release_history_window_size",
                 self.release_history_window_size,
@@ -768,6 +871,10 @@ class DDQNConfig:
             ("target_sync_interval_steps", self.target_sync_interval_steps),
         ):
             _require_positive(f"ddqn.{name}", value)
+        _require_nonnegative(
+            "ddqn.release_history_dim",
+            self.release_history_dim,
+        )
         if not self.hidden_dims or any(size <= 0 for size in self.hidden_dims):
             raise ValueError("ddqn.hidden_dims must contain positive sizes")
         _require_probability("ddqn.gamma", self.gamma)
@@ -791,21 +898,21 @@ class DDQNConfig:
 class FederatedConfig:
     """Cross-value federation; complete DDQN parameters remain private."""
 
-    enabled: bool = True
-    secure_aggregation_enabled: bool = True
-    participant_platform_ids: tuple[str, ...] = ("P1", "P2", "P3", "P4")
-    round_interval_episodes: int = 10
-    local_epochs: int = 1
-    shared_input_dim: int = 14
-    shared_hidden_dims: tuple[int, ...] = (64,)
-    shared_embedding_dim: int = 16
-    authorized_time_bucket_size_s: int = 300
-    learning_rate: float = 1e-3
-    fusion_beta: float = 1.0
-    fusion_delta: float = 2.0
-    secure_min_contributors: int = 2
-    secure_quantization_scale: int = 1_000_000_000
-    pairwise_mask_provider_name: str = "runtime-client-private"
+    enabled: bool = arguments.FEDERATED_ENABLED
+    secure_aggregation_enabled: bool = arguments.SECURE_AGGREGATION_ENABLED
+    participant_platform_ids: tuple[str, ...] = arguments.PARTICIPANT_PLATFORM_IDS
+    round_interval_episodes: int = arguments.ROUND_INTERVAL_EPISODES
+    local_epochs: int = arguments.LOCAL_EPOCHS
+    shared_input_dim: int = arguments.SHARED_INPUT_DIM
+    shared_hidden_dims: tuple[int, ...] = arguments.SHARED_HIDDEN_DIMS
+    shared_embedding_dim: int = arguments.SHARED_EMBEDDING_DIM
+    authorized_time_bucket_size_s: int = arguments.AUTHORIZED_TIME_BUCKET_SIZE_S
+    learning_rate: float = arguments.FEDERATED_LEARNING_RATE
+    fusion_beta: float = arguments.FUSION_BETA
+    fusion_delta: float = arguments.FUSION_DELTA
+    secure_min_contributors: int = arguments.SECURE_MIN_CONTRIBUTORS
+    secure_quantization_scale: int = arguments.SECURE_QUANTIZATION_SCALE
+    pairwise_mask_provider_name: str = arguments.PAIRWISE_MASK_PROVIDER_NAME
 
     def validate(self) -> None:
         if not isinstance(self.enabled, bool):
@@ -881,16 +988,16 @@ class FederatedConfig:
 class TrainingConfig:
     """Episode schedule, evaluation, and checkpoint cadence."""
 
-    total_episodes: int = 1_000
-    max_steps_per_episode: int | None = None
-    checkpoint_interval_episodes: int = 50
-    evaluation_interval_episodes: int = 50
-    device: str = "cuda"
-    tensorboard_enabled: bool = True
-    tensorboard_flush_secs: int = 10
-    cpu_workers: int = 1
-    torch_cpu_threads: int = 1
-    torch_interop_threads: int = 1
+    total_episodes: int = arguments.TOTAL_EPISODES
+    max_steps_per_episode: int | None = arguments.MAX_STEPS_PER_EPISODE
+    checkpoint_interval_episodes: int = arguments.CHECKPOINT_INTERVAL_EPISODES
+    evaluation_interval_episodes: int = arguments.EVALUATION_INTERVAL_EPISODES
+    device: str = arguments.TRAINING_DEVICE
+    tensorboard_enabled: bool = arguments.TENSORBOARD_ENABLED
+    tensorboard_flush_secs: int = arguments.TENSORBOARD_FLUSH_SECS
+    cpu_workers: int = arguments.CPU_WORKERS
+    torch_cpu_threads: int = arguments.TORCH_CPU_THREADS
+    torch_interop_threads: int = arguments.TORCH_INTEROP_THREADS
 
     def validate(self) -> None:
         _require_positive("training.total_episodes", self.total_episodes)
@@ -936,8 +1043,8 @@ class TrainingConfig:
 class ProgressConfig:
     """Single terminal progress-bar controls."""
 
-    enabled: bool = True
-    min_interval_s: float = 0.2
+    enabled: bool = arguments.PROGRESS_ENABLED
+    min_interval_s: float = arguments.PROGRESS_MIN_INTERVAL_S
 
     def validate(self) -> None:
         _require_nonnegative("progress.min_interval_s", self.min_interval_s)
@@ -983,17 +1090,17 @@ class ConfigSource:
         }
 
 
-ConfigScalar = str | int | float | bool | None
+ConfigValue = Any
 
 
 @dataclass(frozen=True, slots=True)
 class ConfigOverride:
-    """One immutable, explicit CLI-to-config override audit record."""
+    """One explicit CLI-to-config override audit record with JSON-safe values."""
 
     option: str
     field_path: str
-    previous_value: ConfigScalar
-    resolved_value: ConfigScalar
+    previous_value: ConfigValue
+    resolved_value: ConfigValue
 
     def validate(self) -> None:
         if type(self.option) is not str or not self.option:
@@ -1006,12 +1113,12 @@ class ConfigOverride:
             ("previous_value", self.previous_value),
             ("resolved_value", self.resolved_value),
         ):
-            if not _is_immutable_json_scalar(value):
+            if not _is_json_value(value):
                 raise ValueError(
-                    f"configuration override {name} must be a finite JSON scalar"
+                    f"configuration override {name} must be finite JSON data"
                 )
 
-    def to_manifest_dict(self) -> dict[str, ConfigScalar]:
+    def to_manifest_dict(self) -> dict[str, ConfigValue]:
         self.validate()
         return {
             "option": self.option,
@@ -1025,9 +1132,9 @@ class ConfigOverride:
 class ExperimentConfig:
     """Root immutable configuration and stable seed/snapshot interface."""
 
-    master_seed: int = 20260717
-    random_mode: RandomMode = RandomMode.SECURE_RUNTIME
-    flta_mode: FLTAMode = FLTAMode.PRIVATE_DP_FL_MASKED
+    master_seed: int = arguments.MASTER_SEED
+    random_mode: RandomMode = RandomMode(arguments.RANDOM_MODE)
+    flta_mode: FLTAMode = FLTAMode(arguments.FLTA_MODE)
     paths: PathConfig = field(default_factory=PathConfig)
     graph: GraphConfig = field(default_factory=GraphConfig)
     regions: RegionConfig = field(default_factory=RegionConfig)
@@ -1119,12 +1226,24 @@ class ExperimentConfig:
                 "EV override references unknown platforms: "
                 f"{sorted(unknown_fleet_platforms)}"
             )
-        requested_records = self.simulation.platform_num * (
+        mapped_platform_ids = tuple(
+            mapping.platform_id
+            for mapping in self.dataset.platform_source_files
+        )
+        if not frozenset(self.platform_ids).issubset(
+            frozenset(mapped_platform_ids)
+        ):
+            raise ValueError(
+                "configured platform IDs must have source mappings"
+            )
+        requested_records_per_platform = (
             self.dataset.pickup_count_per_platform
             + self.dataset.dropoff_count_per_platform
         )
-        if requested_records > self.dataset.max_source_records:
-            raise ValueError("requested mutually exclusive records exceed source limit")
+        if requested_records_per_platform > self.dataset.max_source_records:
+            raise ValueError(
+                "requested platform records exceed its source limit"
+            )
         for window_start_s, window_duration_s in (
             (
                 self.dataset.pickup_window_start_s,
@@ -1242,6 +1361,13 @@ class ExperimentConfig:
         dataset = snapshot["dataset"]
         dataset.pop("validation_source_files")
         dataset.pop("test_source_files")
+        dataset["platform_source_files"] = [
+            {
+                "platform_id": mapping["platform_id"],
+                "train_source_files": mapping["train_source_files"],
+            }
+            for mapping in dataset["platform_source_files"]
+        ]
         snapshot.pop("progress")
         payload = {
             "checkpoint_schema_version": (
@@ -1260,7 +1386,7 @@ class ExperimentConfig:
     def checkpoint_compatible_fingerprints(
         self,
     ) -> frozenset[str]:
-        """Return current and explicitly migrated checkpoint identities."""
+        """Accept monitoring-only legacy hashes without weakening data identity."""
 
         def fingerprint(snapshot: Mapping[str, Any]) -> str:
             serialized = json.dumps(
@@ -1272,9 +1398,6 @@ class ExperimentConfig:
             return sha256(serialized.encode("utf-8")).hexdigest()
 
         prebehavioral_fingerprints = set()
-        # Early schema-8 checkpoints used the full snapshot hash. The CLI
-        # monitoring toggle changed only this boolean, so accept both forms
-        # while retaining every behavioral and path field exactly.
         for tensorboard_enabled in (False, True):
             prebehavioral_snapshot = self.to_snapshot_dict()
             prebehavioral_snapshot["training"][
@@ -1366,6 +1489,17 @@ class ExperimentConfig:
             "test_source_files",
         ):
             dataset[field_name] = tuple(dataset[field_name])
+        dataset["platform_source_files"] = tuple(
+            PlatformSourceFiles(
+                platform_id=item["platform_id"],
+                train_source_files=tuple(item["train_source_files"]),
+                validation_source_files=tuple(
+                    item["validation_source_files"]
+                ),
+                test_source_files=tuple(item["test_source_files"]),
+            )
+            for item in dataset["platform_source_files"]
+        )
 
         auction = dict(
             _require_mapping(payload.pop("auction"), "auction")
@@ -1524,9 +1658,50 @@ def smoke_experiment_config(
         ),
         dataset=replace(
             base.dataset,
-            train_source_files=("order_20161118",),
-            validation_source_files=("order_20161101",),
-            test_source_files=("order_20161102",),
+            train_source_files=(
+                "order_20161101",
+                "order_20161102",
+                "order_20161103",
+                "order_20161104",
+            ),
+            validation_source_files=(
+                "order_20161111",
+                "order_20161112",
+                "order_20161118",
+                "order_20161114",
+            ),
+            test_source_files=(
+                "order_20161121",
+                "order_20161122",
+                "order_20161123",
+                "order_20161124",
+            ),
+            platform_source_files=(
+                PlatformSourceFiles(
+                    platform_id="P1",
+                    train_source_files=("order_20161101",),
+                    validation_source_files=("order_20161111",),
+                    test_source_files=("order_20161121",),
+                ),
+                PlatformSourceFiles(
+                    platform_id="P2",
+                    train_source_files=("order_20161102",),
+                    validation_source_files=("order_20161112",),
+                    test_source_files=("order_20161122",),
+                ),
+                PlatformSourceFiles(
+                    platform_id="P3",
+                    train_source_files=("order_20161103",),
+                    validation_source_files=("order_20161118",),
+                    test_source_files=("order_20161123",),
+                ),
+                PlatformSourceFiles(
+                    platform_id="P4",
+                    train_source_files=("order_20161104",),
+                    validation_source_files=("order_20161114",),
+                    test_source_files=("order_20161124",),
+                ),
+            ),
             max_source_records=2_000,
             pickup_count_per_platform=12,
             dropoff_count_per_platform=12,
@@ -1620,9 +1795,26 @@ def synthetic_experiment_config(
             name="synthetic",
             adapter="synthetic",
             schema_name="synthetic_order_v1",
-            train_source_files=("synthetic-train",),
-            validation_source_files=("synthetic-validation",),
-            test_source_files=("synthetic-test",),
+            train_source_files=("synthetic-train-p1", "synthetic-train-p2"),
+            validation_source_files=(
+                "synthetic-validation-p1",
+                "synthetic-validation-p2",
+            ),
+            test_source_files=("synthetic-test-p1", "synthetic-test-p2"),
+            platform_source_files=(
+                PlatformSourceFiles(
+                    platform_id="P1",
+                    train_source_files=("synthetic-train-p1",),
+                    validation_source_files=("synthetic-validation-p1",),
+                    test_source_files=("synthetic-test-p1",),
+                ),
+                PlatformSourceFiles(
+                    platform_id="P2",
+                    train_source_files=("synthetic-train-p2",),
+                    validation_source_files=("synthetic-validation-p2",),
+                    test_source_files=("synthetic-test-p2",),
+                ),
+            ),
             max_source_records=100,
             pickup_count_per_platform=2,
             dropoff_count_per_platform=2,
@@ -1786,6 +1978,14 @@ def _validate_external_snapshot(
             return
         _validate_json_integer(value, path)
         return
+    if path in {
+        "routing.candidate_ev_limit",
+        "routing.insertion_candidate_limit",
+    }:
+        if value is None:
+            return
+        _validate_json_integer(value, path)
+        return
     if path == "ev.platform_overrides":
         if type(value) is not list:
             raise ValueError(
@@ -1884,10 +2084,14 @@ def _is_sha256(value: Any) -> bool:
     )
 
 
-def _is_immutable_json_scalar(value: Any) -> bool:
+def _is_json_value(value: Any) -> bool:
     if value is None or type(value) in {str, int, bool}:
         return True
-    return type(value) is float and isfinite(value)
+    if type(value) is float:
+        return isfinite(value)
+    if type(value) in {list, tuple}:
+        return all(_is_json_value(item) for item in value)
+    return False
 
 
 def _json_safe(value: Any) -> Any:

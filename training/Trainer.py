@@ -8,7 +8,7 @@ history, and episode-boundary learning.
 from __future__ import annotations
 
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -18,7 +18,7 @@ from math import fsum, isclose, isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from types import MappingProxyType
-from typing import Any, Mapping, Protocol, TextIO
+from typing import Any, Callable, Mapping, Protocol, TextIO
 
 import torch
 
@@ -46,6 +46,7 @@ from env.Domain import (
     PlatformActionBatch,
     PlatformProfitBreakdown,
     PlatformObservation,
+    ReleaseResolution,
 )
 from env.Environment import Environment, EnvironmentCheckpoint
 from flta.DDQN import (
@@ -141,13 +142,13 @@ class OwnReleaseOutcomeRecord:
         _require_id("decision_frame_id", self.decision_frame_id)
         _require_id("parcel_id", self.parcel_id)
         if self.outcome_code not in {
-            DecisionOutcomeCode.CROSS_COMMITTED,
-            DecisionOutcomeCode.NO_VALID_BIDDER,
-            DecisionOutcomeCode.PRIVACY_ENCODING_FAILED,
+            DecisionOutcomeCode.CROSS_SERVICE_COMPLETED,
+            DecisionOutcomeCode.RELEASE_EXPIRED,
         }:
             raise ValueError("record requires an explicit RELEASE outcome")
         if self.matched is not (
-            self.outcome_code is DecisionOutcomeCode.CROSS_COMMITTED
+            self.outcome_code
+            is DecisionOutcomeCode.CROSS_SERVICE_COMPLETED
         ):
             raise ValueError("matched flag contradicts RELEASE outcome")
         for name in (
@@ -213,7 +214,7 @@ class OwnReleaseHistoryCheckpoint:
 
     def __post_init__(self) -> None:
         _require_id("platform_id", self.platform_id)
-        _require_positive_int(
+        _require_nonnegative_int(
             "feature_dimension",
             self.feature_dimension,
         )
@@ -266,7 +267,7 @@ class OwnReleaseHistoryLedger:
         waiting_delay_normalization_s: int,
     ) -> None:
         _require_id("platform_id", platform_id)
-        _require_positive_int("feature_dimension", feature_dimension)
+        _require_nonnegative_int("feature_dimension", feature_dimension)
         _require_positive_int("window_size", window_size)
         if (
             not isfinite(float(reward_normalization_scale))
@@ -352,7 +353,7 @@ class OwnReleaseHistoryLedger:
         self,
         *,
         release_evidence: tuple[ReleaseDecisionEvidence, ...],
-        decision_outcomes: tuple[DecisionOutcome, ...],
+        release_resolutions: tuple[ReleaseResolution, ...],
         origin_assignment_receipts: tuple[
             OriginAssignmentReceipt,
             ...,
@@ -375,16 +376,17 @@ class OwnReleaseHistoryLedger:
             if next_time_s < item.frame.current_time_s:
                 raise ValueError("next time precedes RELEASE frame")
 
-        release_outcomes = {
+        resolutions_by_parcel_id = {
             item.parcel_id: item
-            for item in decision_outcomes
-            if item.action is ParcelAction.RELEASE
+            for item in release_resolutions
         }
-        if frozenset(release_outcomes) != frozenset(
+        if len(resolutions_by_parcel_id) != len(release_resolutions):
+            raise ValueError("duplicate RELEASE resolution")
+        if frozenset(resolutions_by_parcel_id) != frozenset(
             evidence_by_parcel_id
         ):
             raise ValueError(
-                "RELEASE outcomes must exactly match behavior evidence"
+                "RELEASE resolutions must exactly match behavior evidence"
             )
 
         receipts_by_parcel_id: dict[
@@ -411,24 +413,27 @@ class OwnReleaseHistoryLedger:
         )
         for parcel_id in sorted(evidence_by_parcel_id):
             evidence = evidence_by_parcel_id[parcel_id]
-            outcome = release_outcomes[parcel_id]
+            resolution = resolutions_by_parcel_id[parcel_id]
             receipt = receipts_by_parcel_id.get(parcel_id)
-            if outcome.origin_platform_id != self._platform_id:
+            if resolution.origin_platform_id != self._platform_id:
                 raise ValueError(
-                    "RELEASE outcome belongs to another platform"
+                    "RELEASE resolution belongs to another platform"
                 )
-            if outcome.outcome_code is DecisionOutcomeCode.CROSS_COMMITTED:
+            if (
+                resolution.outcome_code
+                is DecisionOutcomeCode.CROSS_SERVICE_COMPLETED
+            ):
                 if (
                     receipt is None
                     or receipt.outcome_code
-                    is not DecisionOutcomeCode.CROSS_COMMITTED
+                    is not DecisionOutcomeCode.CROSS_SERVICE_COMPLETED
                     or receipt.noisy_payment_amount is None
                 ):
                     raise ValueError(
-                        "successful RELEASE requires one cross receipt"
+                        "completed RELEASE requires one cross receipt"
                     )
                 if not isclose(
-                    outcome.reward_amount,
+                    resolution.reward_amount,
                     receipt.origin_utility_amount,
                     rel_tol=1e-12,
                     abs_tol=1e-12,
@@ -436,28 +441,27 @@ class OwnReleaseHistoryLedger:
                     raise ValueError(
                         "RELEASE reward and origin receipt differ"
                     )
-                resolved_time_s = receipt.committed_time_s
+                resolved_time_s = resolution.resolved_time_s
+                if receipt.committed_time_s != resolved_time_s:
+                    raise ValueError("RELEASE receipt time differs from resolution")
                 origin_utility = receipt.origin_utility_amount
                 clearing_payment = receipt.noisy_payment_amount
                 matched = True
-            elif outcome.outcome_code in {
-                DecisionOutcomeCode.NO_VALID_BIDDER,
-                DecisionOutcomeCode.PRIVACY_ENCODING_FAILED,
-            }:
+            elif resolution.outcome_code is DecisionOutcomeCode.RELEASE_EXPIRED:
                 if receipt is not None:
                     raise ValueError(
-                        "failed RELEASE cannot have an origin receipt"
+                        "expired RELEASE cannot have an origin receipt"
                     )
                 if not isclose(
-                    outcome.reward_amount,
+                    resolution.reward_amount,
                     0.0,
                     rel_tol=0.0,
                     abs_tol=1e-12,
                 ):
                     raise ValueError(
-                        "failed RELEASE must have zero immediate reward"
+                        "expired RELEASE must have zero reward"
                     )
-                resolved_time_s = next_time_s
+                resolved_time_s = resolution.resolved_time_s
                 origin_utility = 0.0
                 clearing_payment = 0.0
                 matched = False
@@ -470,7 +474,7 @@ class OwnReleaseHistoryLedger:
                     "RELEASE resolution precedes parcel arrival"
                 )
             normalized_cross_return = normalize_decision_reward(
-                outcome.reward_amount,
+                resolution.reward_amount,
                 self._reward_normalization_scale,
             )
             appended.append(
@@ -480,7 +484,7 @@ class OwnReleaseHistoryLedger:
                         evidence.frame.decision_frame_id
                     ),
                     parcel_id=parcel_id,
-                    outcome_code=outcome.outcome_code,
+                    outcome_code=resolution.outcome_code,
                     matched=matched,
                     normalized_origin_utility=(
                         normalize_decision_reward(
@@ -578,16 +582,11 @@ class OwnReleaseHistoryLedger:
                 / count,
                 sum(
                     record.outcome_code
-                    is DecisionOutcomeCode.NO_VALID_BIDDER
+                    is DecisionOutcomeCode.RELEASE_EXPIRED
                     for record in records
                 )
                 / count,
-                sum(
-                    record.outcome_code
-                    is DecisionOutcomeCode.PRIVACY_ENCODING_FAILED
-                    for record in records
-                )
-                / count,
+                0.0,
             )
         else:
             base_features = (0.0,) * (
@@ -1219,7 +1218,9 @@ class MultiPlatformTrainer:
         "_histories",
         "_is_closed",
         "_platform_ids",
+        "_pending_release_evidence",
         "_stage_reporter",
+        "_transition_assemblers",
         "_validation_runner",
     )
 
@@ -1323,7 +1324,7 @@ class MultiPlatformTrainer:
                     config.ddqn.release_history_window_size
                 ),
                 reward_normalization_scale=(
-                    config.reward.normalization_scale
+                    config.parcel.fare_normalization_scale
                 ),
                 waiting_delay_normalization_s=(
                     config.parcel.pickup_deadline_max_s
@@ -1362,6 +1363,14 @@ class MultiPlatformTrainer:
         self._active_histories: Mapping[
             str,
             OwnReleaseHistoryLedger,
+        ] | None = None
+        self._pending_release_evidence: Mapping[
+            str,
+            dict[str, ReleaseDecisionEvidence],
+        ] | None = None
+        self._transition_assemblers: Mapping[
+            str,
+            ParcelTransitionAssembler,
         ] | None = None
         self._episode_step_count = 0
         self._episode_start_clock_advances = 0
@@ -1806,6 +1815,13 @@ class MultiPlatformTrainer:
                 for platform_id, ledger in self._histories.items()
             }
         )
+        self._pending_release_evidence = {
+            platform_id: {} for platform_id in self._platform_ids
+        }
+        self._transition_assemblers = {
+            platform_id: ParcelTransitionAssembler(platform_id=platform_id)
+            for platform_id in self._platform_ids
+        }
         self._episode_step_count = 0
         self._episode_start_clock_advances = (
             self._environment.clock_advance_count
@@ -1838,12 +1854,11 @@ class MultiPlatformTrainer:
             },
         )
         self._validate_context_barrier(builds, frame)
-        action_batches = {
-            platform_id: self._flta.policy_for(
+        action_batches = self._run_platform_tasks(
+            lambda platform_id: self._flta.policy_for(
                 platform_id
             ).decide(builds[platform_id].context)
-            for platform_id in self._platform_ids
-        }
+        )
         self._validate_action_barrier(
             action_batches=action_batches,
             observations=observations,
@@ -1872,6 +1887,20 @@ class MultiPlatformTrainer:
             observations=observations,
             action_batches=action_batches,
         )
+        pending_release_evidence = self._require_pending_release_evidence()
+        next_pending_release_evidence = {
+            platform_id: dict(pending_release_evidence[platform_id])
+            for platform_id in self._platform_ids
+        }
+        for platform_id in self._platform_ids:
+            for evidence in release_evidence[platform_id]:
+                if evidence.parcel_id in next_pending_release_evidence[
+                    platform_id
+                ]:
+                    raise ValueError("RELEASE evidence is already pending")
+                next_pending_release_evidence[platform_id][
+                    evidence.parcel_id
+                ] = evidence
 
         joint_result = self._environment.step(action_batches)
         if joint_result.frame != frame:
@@ -1887,12 +1916,33 @@ class MultiPlatformTrainer:
                 "one trainer step must advance the global clock once"
             )
 
+        resolved_evidence: dict[
+            str,
+            tuple[ReleaseDecisionEvidence, ...],
+        ] = {}
+        for platform_id in self._platform_ids:
+            resolutions = joint_result.platform_results[
+                platform_id
+            ].release_resolutions
+            resolution_ids = tuple(resolution.parcel_id for resolution in resolutions)
+            if len(set(resolution_ids)) != len(resolution_ids):
+                raise ValueError("environment emitted duplicate RELEASE resolution")
+            try:
+                resolved_evidence[platform_id] = tuple(
+                    next_pending_release_evidence[platform_id][parcel_id]
+                    for parcel_id in resolution_ids
+                )
+            except KeyError as error:
+                raise ValueError(
+                    "RELEASE resolution has no behavior evidence"
+                ) from error
+
         previews = {
             platform_id: histories[platform_id].preview(
-                release_evidence=release_evidence[platform_id],
-                decision_outcomes=joint_result.platform_results[
+                release_evidence=resolved_evidence[platform_id],
+                release_resolutions=joint_result.platform_results[
                     platform_id
-                ].decision_outcomes,
+                ].release_resolutions,
                 origin_assignment_receipts=(
                     joint_result.platform_results[
                         platform_id
@@ -1938,6 +1988,7 @@ class MultiPlatformTrainer:
             next_states=next_states,
             previews=previews,
             joint_result=joint_result,
+            assemblers=self._require_transition_assemblers(),
         )
         transitions = {
             platform_id: tuple(
@@ -1953,7 +2004,7 @@ class MultiPlatformTrainer:
             for platform_id in self._platform_ids
         }
         samples = self._preview_cross_samples(
-            release_evidence=release_evidence,
+            release_evidence=resolved_evidence,
             previews=previews,
         )
         raw_candidate_transitions = {
@@ -2000,6 +2051,11 @@ class MultiPlatformTrainer:
 
         for platform_id in self._platform_ids:
             histories[platform_id].commit(previews[platform_id])
+            for evidence in resolved_evidence[platform_id]:
+                del next_pending_release_evidence[platform_id][
+                    evidence.parcel_id
+                ]
+        self._pending_release_evidence = next_pending_release_evidence
         update_stats: dict[str, DDQNUpdateStats | None] = {
             platform_id: None for platform_id in self._platform_ids
         }
@@ -2024,17 +2080,31 @@ class MultiPlatformTrainer:
                 self._cross_samples[platform_id].extend(
                     samples[platform_id]
                 )
-            for platform_id in self._platform_ids:
-                update_stats[platform_id] = (
-                    self._agents[platform_id].optimize()
-                )
+            def optimize_platform(
+                platform_id: str,
+            ) -> tuple[
+                DDQNUpdateStats | None,
+                CandidateUpdateStats | None,
+            ]:
+                update = self._agents[platform_id].optimize()
                 candidate_agent = self._flta.candidate_agents.get(
                     platform_id
                 )
-                if candidate_agent is not None:
-                    candidate_update_stats[platform_id] = (
+                return (
+                    update,
+                    (
                         candidate_agent.optimize()
-                    )
+                        if candidate_agent is not None
+                        else None
+                    ),
+                )
+
+            optimized = self._run_platform_tasks(optimize_platform)
+            for platform_id in self._platform_ids:
+                (
+                    update_stats[platform_id],
+                    candidate_update_stats[platform_id],
+                ) = optimized[platform_id]
             self._global_training_steps += 1
 
         for platform_id in self._platform_ids:
@@ -2053,6 +2123,12 @@ class MultiPlatformTrainer:
                         in joint_result.platform_results[
                             platform_id
                         ].boundary_adjustments
+                    ),
+                    *(
+                        resolution.reward_amount
+                        for resolution in joint_result.platform_results[
+                            platform_id
+                        ].release_resolutions
                     ),
                     *(
                         transition.reward_amount
@@ -2107,6 +2183,10 @@ class MultiPlatformTrainer:
                 self._audit_outcome_counts[
                     outcome.outcome_code.value
                 ] += 1
+            for resolution in platform_result.release_resolutions:
+                self._audit_outcome_counts[
+                    resolution.outcome_code.value
+                ] += 1
         self._audit_joint_step_count += 1
         self._audit_clock_advance_count += 1
         return step_result
@@ -2142,11 +2222,20 @@ class MultiPlatformTrainer:
             raise RuntimeError(
                 "cannot finish a nonterminal environment episode"
             )
+        pending_evidence = self._require_pending_release_evidence()
+        assemblers = self._require_transition_assemblers()
+        if any(pending_evidence[platform_id] for platform_id in self._platform_ids) or any(
+            assemblers[platform_id].pending_count
+            for platform_id in self._platform_ids
+        ):
+            raise RuntimeError("terminal episode retained an unresolved RELEASE")
         learning = self._active_learning
         behavior_lock = self._flta.behavior_lock
         self._flta.end_episode(episode_id=episode_id)
         self._active_episode_id = None
         self._active_histories = None
+        self._pending_release_evidence = None
+        self._transition_assemblers = None
         self._active_learning = False
         federation_result: FederationRoundResult | None = None
         if learning:
@@ -2282,14 +2371,15 @@ class MultiPlatformTrainer:
                 self._federated_clients[
                     platform_id
                 ].prepare_round(spec)
-            for platform_id in self._platform_ids:
-                local_stats[platform_id] = (
-                    self._federated_clients[
-                        platform_id
-                    ].train_local(
-                        sample_snapshots[platform_id]
-                    )
-                )
+            trained = self._run_platform_tasks(
+                lambda platform_id: self._federated_clients[
+                    platform_id
+                ].train_local(sample_snapshots[platform_id])
+            )
+            local_stats = {
+                platform_id: trained[platform_id]
+                for platform_id in self._platform_ids
+            }
             readiness = tuple(
                 self._federated_clients[
                     platform_id
@@ -2833,27 +2923,41 @@ class MultiPlatformTrainer:
             raise ValueError(
                 "context inputs must follow canonical platform order"
             )
+        return self._run_platform_tasks(
+            lambda platform_id: self._flta.build_context_with_evidence(
+                observation=observations[platform_id],
+                own_release_history=release_histories[platform_id],
+            )
+        )
+
+    def _run_platform_tasks(
+        self,
+        task: Callable[[str], Any],
+    ) -> dict[str, Any]:
+        """Run independent platform work and return canonical-order results."""
+        if self._is_closed:
+            raise RuntimeError("trainer is closed")
         executor = self._context_executor
         if executor is None:
             return {
-                platform_id: self._flta.build_context_with_evidence(
-                    observation=observations[platform_id],
-                    own_release_history=release_histories[platform_id],
-                )
+                platform_id: task(platform_id)
                 for platform_id in self._platform_ids
             }
 
         futures = {
-            platform_id: executor.submit(
-                self._flta.build_context_with_evidence,
-                observation=observations[platform_id],
-                own_release_history=release_histories[platform_id],
-            )
+            platform_id: executor.submit(task, platform_id)
             for platform_id in self._platform_ids
         }
         try:
+            platform_by_future = {
+                future: platform_id
+                for platform_id, future in futures.items()
+            }
+            completed: dict[str, Any] = {}
+            for future in as_completed(futures.values()):
+                completed[platform_by_future[future]] = future.result()
             return {
-                platform_id: futures[platform_id].result()
+                platform_id: completed[platform_id]
                 for platform_id in self._platform_ids
             }
         except BaseException:
@@ -2956,6 +3060,7 @@ class MultiPlatformTrainer:
         ],
         previews: Mapping[str, OwnReleaseHistoryPreview],
         joint_result: JointStepResult,
+        assemblers: Mapping[str, ParcelTransitionAssembler],
     ) -> Mapping[str, tuple[DDQNTransition, ...]]:
         all_transitions: dict[
             str,
@@ -2982,9 +3087,7 @@ class MultiPlatformTrainer:
                 for adjustment in result.boundary_adjustments
                 if adjustment.parcel_id in outcomes
             }
-            assembler = ParcelTransitionAssembler(
-                platform_id=platform_id
-            )
+            assembler = assemblers[platform_id]
             for parcel_id, decision in decisions.items():
                 assembler.begin(
                     parcel_id=parcel_id,
@@ -2992,8 +3095,15 @@ class MultiPlatformTrainer:
                     action=decision.action,
                 )
             built: list[DDQNTransition] = []
+            resolved_parcel_ids: list[str] = []
             for parcel_id in sorted(decisions):
                 outcome = outcomes[parcel_id]
+                if (
+                    outcome.action is ParcelAction.RELEASE
+                    and outcome.outcome_code
+                    is DecisionOutcomeCode.RELEASE_PENDING
+                ):
+                    continue
                 adjustment = adjustments.get(parcel_id)
                 terminal = outcome.done or adjustment is not None
                 if terminal:
@@ -3022,11 +3132,25 @@ class MultiPlatformTrainer:
                         adjustment=adjustment,
                     )
                 )
-            assembler.commit_resolutions(tuple(sorted(decisions)))
-            if assembler.pending_count:
-                raise AssertionError(
-                    "transition assembler retained a decision"
+                resolved_parcel_ids.append(parcel_id)
+            for resolution in result.release_resolutions:
+                pending_state = assembler.pending_state(resolution.parcel_id)
+                built.append(
+                    assembler.preview_resolve_release(
+                        resolution=resolution,
+                        next_state=_absorbing_state(
+                            pending_state,
+                            next_observation=result.next_observation,
+                            next_history=(
+                                previews[
+                                    platform_id
+                                ].next_snapshot.normalized_features
+                            ),
+                        ),
+                    )
                 )
+                resolved_parcel_ids.append(resolution.parcel_id)
+            assembler.commit_resolutions(tuple(resolved_parcel_ids))
             all_transitions[platform_id] = tuple(built)
         return MappingProxyType(all_transitions)
 
@@ -3070,21 +3194,8 @@ class MultiPlatformTrainer:
                     CrossValueOutcomeSample(
                         platform_id=platform_id,
                         authorized_features=features,
-                        matched=record.matched,
                         normalized_origin_utility=(
                             record.normalized_origin_utility
-                        ),
-                        normalized_clearing_payment=(
-                            record.normalized_clearing_payment
-                        ),
-                        normalized_waiting_delay=(
-                            record.normalized_waiting_delay
-                        ),
-                        normalized_cross_return=(
-                            record.normalized_cross_return
-                        ),
-                        normalized_policy_change=(
-                            record.normalized_policy_change
                         ),
                     )
                 )
@@ -3126,6 +3237,20 @@ class MultiPlatformTrainer:
         if self._active_histories is None:
             raise RuntimeError("trainer has no active history view")
         return self._active_histories
+
+    def _require_pending_release_evidence(
+        self,
+    ) -> Mapping[str, dict[str, ReleaseDecisionEvidence]]:
+        if self._pending_release_evidence is None:
+            raise RuntimeError("trainer has no active RELEASE evidence")
+        return self._pending_release_evidence
+
+    def _require_transition_assemblers(
+        self,
+    ) -> Mapping[str, ParcelTransitionAssembler]:
+        if self._transition_assemblers is None:
+            raise RuntimeError("trainer has no active transition assemblers")
+        return self._transition_assemblers
 
 
 def _absorbing_state(

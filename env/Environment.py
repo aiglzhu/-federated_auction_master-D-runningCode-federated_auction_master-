@@ -52,6 +52,7 @@ from env.Domain import (
     PlatformStepResult,
     PickupPlanningRequest,
     PublicParcelDescriptor,
+    ReleaseResolution,
     ReleaseSanitizer,
     RouteInsertionOption,
     RoutePlanningService,
@@ -732,7 +733,7 @@ class _PlatformPlanningService(RoutePlanningService):
         frame: DecisionFrameRef,
         vehicles: tuple[VehicleSnapshot, ...],
         road_network: RoadNetwork,
-        insertion_candidate_limit: int,
+        insertion_candidate_limit: int | None,
     ) -> None:
         self.platform_id = platform_id
         self._frame = frame
@@ -1496,6 +1497,7 @@ class Environment:
             _,
             _,
             _,
+            _,
         ) = self._prepare_decision_frame(
             world=world,
             runtime_by_vehicle_id=self._runtime_by_vehicle_id,
@@ -1548,6 +1550,12 @@ class Environment:
         ] = {
             platform_id: [] for platform_id in self._platform_ids
         }
+        release_resolutions_by_platform: dict[
+            str,
+            list[ReleaseResolution],
+        ] = {
+            platform_id: [] for platform_id in self._platform_ids
+        }
         ledger_book = _LedgerBook(self._platform_ids)
         all_assignments: list[Assignment] = []
         all_lifecycle_events: list[ParcelLifecycleEvent] = []
@@ -1583,6 +1591,7 @@ class Environment:
             outcomes_by_platform=outcomes_by_platform,
             origin_receipts_by_platform=origin_receipts_by_platform,
             serving_receipts_by_platform=serving_receipts_by_platform,
+            release_resolutions_by_platform=release_resolutions_by_platform,
             ledger_book=ledger_book,
             assignments=all_assignments,
             lifecycle_events=all_lifecycle_events,
@@ -1638,40 +1647,56 @@ class Environment:
                     )
                 )
 
-        (
-            descriptors,
-            bindings,
-            privacy_failed_ids,
-        ) = self._sanitize_releases(
-            world=working_world,
-            release_parcel_ids=release_parcel_ids,
-        )
-        for parcel_id in privacy_failed_ids:
+        if release_parcel_ids:
+            working_world, pool_events = (
+                self._transition_waiting_to_cross_pool(
+                    world=working_world,
+                    parcel_ids=tuple(
+                        sorted(
+                            release_parcel_ids,
+                            key=lambda item: _parcel_truth_priority(
+                                working_world.parcels_by_id[item]
+                            ),
+                        )
+                    ),
+                )
+            )
+            all_lifecycle_events.extend(pool_events)
+        for parcel_id in sorted(
+            release_parcel_ids,
+            key=lambda item: _parcel_truth_priority(
+                working_world.parcels_by_id[item]
+            ),
+        ):
             parcel = working_world.parcels_by_id[parcel_id]
             outcomes_by_platform[parcel.origin_platform_id].append(
                 DecisionOutcome(
                     parcel_id=parcel.parcel_id,
                     origin_platform_id=parcel.origin_platform_id,
                     action=ParcelAction.RELEASE,
-                    outcome_code=(
-                        DecisionOutcomeCode.PRIVACY_ENCODING_FAILED
-                    ),
+                    outcome_code=DecisionOutcomeCode.RELEASE_PENDING,
                     reward_amount=0.0,
                     done=False,
                 )
             )
 
-        public_parcel_ids = tuple(
-            binding.parcel_id for binding in bindings
-        )
-        if public_parcel_ids:
-            working_world, public_events = (
-                self._transition_waiting_to_public(
-                    world=working_world,
-                    parcel_ids=public_parcel_ids,
-                )
+        pool_parcel_ids = tuple(
+            sorted(
+                (
+                    parcel_id
+                    for parcel_id, lifecycle
+                    in working_world.lifecycles_by_parcel_id.items()
+                    if lifecycle.status is ParcelStatus.CROSS_POOL
+                ),
+                key=lambda item: _parcel_truth_priority(
+                    working_world.parcels_by_id[item]
+                ),
             )
-            all_lifecycle_events.extend(public_events)
+        )
+        descriptors, bindings = self._sanitize_cross_pool(
+            world=working_world,
+            pool_parcel_ids=pool_parcel_ids,
+        )
         public_snapshot = SanitizedPublicSnapshot(
             frame=settled_frame,
             descriptors=descriptors,
@@ -1684,14 +1709,6 @@ class Environment:
             if descriptors
             else ()
         )
-        if bindings or candidate_bundles:
-            self._settlement.verify_cross_intents(
-                world=working_world,
-                release_bindings=bindings,
-                candidate_bundles=candidate_bundles,
-                serving_quality=self._serving_quality,
-            )
-
         bundles_by_token: dict[
             str,
             list[CandidateIntentBundle],
@@ -1723,30 +1740,6 @@ class Environment:
                 serving_quality=self._serving_quality,
             )
             if not verification.verified_server_intents:
-                working_world, event = (
-                    self._transition_public_to_waiting(
-                        world=working_world,
-                        parcel_id=binding.parcel_id,
-                    )
-                )
-                all_lifecycle_events.append(event)
-                parcel = working_world.parcels_by_id[
-                    binding.parcel_id
-                ]
-                outcomes_by_platform[
-                    parcel.origin_platform_id
-                ].append(
-                    DecisionOutcome(
-                        parcel_id=parcel.parcel_id,
-                        origin_platform_id=parcel.origin_platform_id,
-                        action=ParcelAction.RELEASE,
-                        outcome_code=(
-                            DecisionOutcomeCode.NO_VALID_BIDDER
-                        ),
-                        reward_amount=0.0,
-                        done=False,
-                    )
-                )
                 continue
 
             descriptor = descriptor_by_token[parcel_token]
@@ -1780,6 +1773,9 @@ class Environment:
                 outcomes_by_platform=outcomes_by_platform,
                 origin_receipts_by_platform=origin_receipts_by_platform,
                 serving_receipts_by_platform=serving_receipts_by_platform,
+                release_resolutions_by_platform=(
+                    release_resolutions_by_platform
+                ),
                 ledger_book=ledger_book,
                 assignments=all_assignments,
                 lifecycle_events=all_lifecycle_events,
@@ -1810,6 +1806,20 @@ class Environment:
         )
         all_dynamics_events.extend(movement_events)
         all_lifecycle_events.extend(movement_lifecycle_events)
+        completion_result = self._settlement.resolve_cross_service_completions(
+            world=working_world,
+            lifecycle_events=movement_lifecycle_events,
+        )
+        self._accumulate_settlement_result(
+            result=completion_result,
+            outcomes_by_platform=outcomes_by_platform,
+            origin_receipts_by_platform=origin_receipts_by_platform,
+            serving_receipts_by_platform=serving_receipts_by_platform,
+            release_resolutions_by_platform=release_resolutions_by_platform,
+            ledger_book=ledger_book,
+            assignments=all_assignments,
+            lifecycle_events=all_lifecycle_events,
+        )
         for event in movement_events:
             if event.event_type is DynamicsEventType.DROPOFF_DELIVERED:
                 platform_id = working_world.parcels_by_id[
@@ -1833,6 +1843,7 @@ class Environment:
             next_observations,
             boundary_events,
             boundary_adjustments,
+            boundary_release_resolutions,
             boundary_ledger,
         ) = self._prepare_decision_frame(
             world=working_world,
@@ -1847,6 +1858,10 @@ class Environment:
             adjustments_by_platform[
                 adjustment.origin_platform_id
             ].append(adjustment)
+        for resolution in boundary_release_resolutions:
+            release_resolutions_by_platform[
+                resolution.origin_platform_id
+            ].append(resolution)
         for entry in boundary_ledger:
             ledger_book.add_entry(entry)
 
@@ -1884,6 +1899,14 @@ class Environment:
                     sorted(
                         serving_receipts_by_platform[platform_id],
                         key=lambda item: item.assignment_id,
+                    )
+                ),
+                release_resolutions=tuple(
+                    sorted(
+                        release_resolutions_by_platform[platform_id],
+                        key=lambda item: _parcel_truth_priority(
+                            working_world.parcels_by_id[item.parcel_id]
+                        ),
                     )
                 ),
                 ledger_delta=ledger_book.entry(platform_id),
@@ -2071,26 +2094,23 @@ class Environment:
             proposals.extend(planned)
         return tuple(proposals)
 
-    def _sanitize_releases(
+    def _sanitize_cross_pool(
         self,
         *,
         world: SettlementWorldState,
-        release_parcel_ids: set[str],
+        pool_parcel_ids: tuple[str, ...],
     ) -> tuple[
         tuple[PublicParcelDescriptor, ...],
         tuple[CrossReleaseBinding, ...],
-        tuple[str, ...],
     ]:
         descriptor_binding_pairs: list[
             tuple[PublicParcelDescriptor, CrossReleaseBinding]
         ] = []
-        privacy_failed_ids: list[str] = []
         seen_tokens: set[str] = set()
         ordered_parcels = tuple(
             sorted(
                 (
-                    world.parcels_by_id[parcel_id]
-                    for parcel_id in release_parcel_ids
+                    world.parcels_by_id[parcel_id] for parcel_id in pool_parcel_ids
                 ),
                 key=_parcel_truth_priority,
             )
@@ -2108,7 +2128,6 @@ class Environment:
                 )
             )
             if not sanitized:
-                privacy_failed_ids.append(parcel.parcel_id)
                 continue
             if len(sanitized) != 1:
                 raise ValueError(
@@ -2140,7 +2159,6 @@ class Environment:
         return (
             tuple(item[0] for item in descriptor_binding_pairs),
             tuple(item[1] for item in descriptor_binding_pairs),
-            tuple(privacy_failed_ids),
         )
 
     def _collect_all_sealed_intents(
@@ -2556,6 +2574,7 @@ class Environment:
         Mapping[str, PlatformObservation],
         tuple[ParcelLifecycleEvent, ...],
         tuple[BoundaryTransitionAdjustment, ...],
+        tuple[ReleaseResolution, ...],
         tuple[PlatformLedgerDelta, ...],
     ]:
         world, release_events = self._release_arrivals(
@@ -2570,7 +2589,15 @@ class Environment:
                 current_time_s=current_time_s,
             )
         )
+        world, cross_expiry_events, cross_expiry_resolutions = (
+            self._expire_cross_pool_pickups(
+                world=world,
+                current_time_s=current_time_s,
+                terminal=terminal,
+            )
+        )
         adjustments = list(expiry_adjustments)
+        release_resolutions = list(cross_expiry_resolutions)
         ledger = _LedgerBook(self._platform_ids)
         for adjustment in expiry_adjustments:
             ledger.add_amount(
@@ -2609,6 +2636,12 @@ class Environment:
                     "terminal_unserved_penalty_amount",
                     adjustment.reward_adjustment_amount,
                 )
+            release_resolutions.extend(
+                self._terminal_cross_assignment_resolutions(
+                    world=world,
+                    current_time_s=current_time_s,
+                )
+            )
 
         next_frame = self._new_frame(
             current_time_s=current_time_s,
@@ -2634,8 +2667,9 @@ class Environment:
         return (
             world,
             observations,
-            release_events + expiry_events,
+            release_events + expiry_events + cross_expiry_events,
             tuple(adjustments),
+            tuple(release_resolutions),
             tuple(
                 entry
                 for platform_id in self._platform_ids
@@ -2788,6 +2822,114 @@ class Environment:
             tuple(adjustments),
         )
 
+    def _expire_cross_pool_pickups(
+        self,
+        *,
+        world: SettlementWorldState,
+        current_time_s: int,
+        terminal: bool,
+    ) -> tuple[
+        SettlementWorldState,
+        tuple[ParcelLifecycleEvent, ...],
+        tuple[ReleaseResolution, ...],
+    ]:
+        expired = tuple(
+            sorted(
+                (
+                    world.parcels_by_id[parcel_id]
+                    for parcel_id, lifecycle
+                    in world.lifecycles_by_parcel_id.items()
+                    if (
+                        lifecycle.parcel_type is ParcelType.PICKUP
+                        and lifecycle.status is ParcelStatus.CROSS_POOL
+                        and (
+                            terminal
+                            or world.parcels_by_id[parcel_id].deadline_s
+                            < current_time_s
+                        )
+                    )
+                ),
+                key=_parcel_truth_priority,
+            )
+        )
+        if not expired:
+            return world, (), ()
+        lifecycles = dict(world.lifecycles_by_parcel_id)
+        events: list[ParcelLifecycleEvent] = []
+        resolutions: list[ReleaseResolution] = []
+        for parcel in expired:
+            lifecycles[parcel.parcel_id] = ParcelLifecycle(
+                parcel_id=parcel.parcel_id,
+                parcel_type=ParcelType.PICKUP,
+                origin_platform_id=parcel.origin_platform_id,
+                status=ParcelStatus.EXPIRED,
+                serving_platform_id=None,
+                vehicle_id=None,
+                last_transition_time_s=current_time_s,
+            )
+            events.append(
+                ParcelLifecycleEvent(
+                    parcel_id=parcel.parcel_id,
+                    parcel_type=ParcelType.PICKUP,
+                    from_status=ParcelStatus.CROSS_POOL,
+                    to_status=ParcelStatus.EXPIRED,
+                    event_time_s=current_time_s,
+                    origin_platform_id=parcel.origin_platform_id,
+                    serving_platform_id=None,
+                    vehicle_id=None,
+                )
+            )
+            resolutions.append(
+                ReleaseResolution(
+                    parcel_id=parcel.parcel_id,
+                    origin_platform_id=parcel.origin_platform_id,
+                    outcome_code=DecisionOutcomeCode.RELEASE_EXPIRED,
+                    reward_amount=0.0,
+                    resolved_time_s=current_time_s,
+                )
+            )
+        return (
+            SettlementWorldState(
+                frame=world.frame,
+                parcels_by_id=world.parcels_by_id,
+                lifecycles_by_parcel_id=lifecycles,
+                vehicles_by_id=world.vehicles_by_id,
+                assignments_by_id=world.assignments_by_id,
+                committed_tokens=world.committed_tokens,
+                revision=world.revision + 1,
+            ),
+            tuple(events),
+            tuple(resolutions),
+        )
+
+    @staticmethod
+    def _terminal_cross_assignment_resolutions(
+        *,
+        world: SettlementWorldState,
+        current_time_s: int,
+    ) -> tuple[ReleaseResolution, ...]:
+        return tuple(
+            ReleaseResolution(
+                parcel_id=parcel.parcel_id,
+                origin_platform_id=parcel.origin_platform_id,
+                outcome_code=DecisionOutcomeCode.RELEASE_EXPIRED,
+                reward_amount=0.0,
+                resolved_time_s=current_time_s,
+            )
+            for parcel in sorted(
+                (
+                    world.parcels_by_id[parcel_id]
+                    for parcel_id, lifecycle
+                    in world.lifecycles_by_parcel_id.items()
+                    if (
+                        lifecycle.parcel_type is ParcelType.PICKUP
+                        and lifecycle.status is ParcelStatus.CROSS_ASSIGNED
+                    )
+                ),
+                key=_parcel_truth_priority,
+            )
+        )
+
     def _freeze_observations(
         self,
         *,
@@ -2928,7 +3070,7 @@ class Environment:
             ),
         )
 
-    def _transition_waiting_to_public(
+    def _transition_waiting_to_cross_pool(
         self,
         *,
         world: SettlementWorldState,
@@ -2943,10 +3085,10 @@ class Environment:
             parcel = world.parcels_by_id[parcel_id]
             lifecycle = lifecycles[parcel_id]
             if lifecycle.status is not ParcelStatus.WAITING:
-                raise ValueError("only waiting pickup can become public")
+                raise ValueError("only waiting pickup can enter the cross pool")
             lifecycles[parcel_id] = replace(
                 lifecycle,
-                status=ParcelStatus.PUBLIC_THIS_STEP,
+                status=ParcelStatus.CROSS_POOL,
                 last_transition_time_s=world.frame.current_time_s,
             )
             events.append(
@@ -2954,7 +3096,7 @@ class Environment:
                     parcel_id=parcel.parcel_id,
                     parcel_type=ParcelType.PICKUP,
                     from_status=ParcelStatus.WAITING,
-                    to_status=ParcelStatus.PUBLIC_THIS_STEP,
+                    to_status=ParcelStatus.CROSS_POOL,
                     event_time_s=world.frame.current_time_s,
                     origin_platform_id=parcel.origin_platform_id,
                     serving_platform_id=None,
@@ -3026,6 +3168,10 @@ class Environment:
             str,
             list[ServingAssignmentReceipt],
         ],
+        release_resolutions_by_platform: dict[
+            str,
+            list[ReleaseResolution],
+        ],
         ledger_book: _LedgerBook,
         assignments: list[Assignment],
         lifecycle_events: list[ParcelLifecycleEvent],
@@ -3039,7 +3185,7 @@ class Environment:
             )
         origin_by_assignment = {
             assignment.assignment_id: assignment.origin_platform_id
-            for assignment in result.assignments
+            for assignment in result.world.assignments_by_id.values()
         }
         for receipt in result.origin_assignment_receipts:
             origin_receipts_by_platform[
@@ -3049,6 +3195,10 @@ class Environment:
             serving_receipts_by_platform[
                 receipt.serving_platform_id
             ].append(receipt)
+        for resolution in result.release_resolutions:
+            release_resolutions_by_platform[
+                resolution.origin_platform_id
+            ].append(resolution)
 
     @staticmethod
     def _assert_complete_decision_outcomes(

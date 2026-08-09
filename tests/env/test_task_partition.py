@@ -9,7 +9,12 @@ from zoneinfo import ZoneInfo
 import networkx as nx
 import pytest
 
-from config import DatasetConfig, DatasetSplit, ParcelConfig
+from config import (
+    DatasetConfig,
+    DatasetSplit,
+    ParcelConfig,
+    PlatformSourceFiles,
+)
 from env.Domain import GeoPoint, Parcel, ParcelType, Station
 from env.utils.TaskUtils import (
     ArrivalStream,
@@ -17,6 +22,7 @@ from env.utils.TaskUtils import (
     TaskPartition,
     TaskPartitioner,
     load_held_out_order_splits,
+    load_platform_order_splits,
     parse_chengdu_orders,
 )
 from env.utils.GraphUtils import Region, RegionIndex, RoadNetwork, StationIndex
@@ -24,7 +30,7 @@ from env.utils.GraphUtils import Region, RegionIndex, RoadNetwork, StationIndex
 
 _TIMEZONE = ZoneInfo("Asia/Shanghai")
 _WINDOW_START_S = 7 * 60 * 60
-_PARTITION_VERSION_FOR_TEST = "global-without-replacement-v1"
+_PARTITION_VERSION_FOR_TEST = "platform-source-local-sparse-v2"
 
 
 def _epoch_at(hour: int, minute: int, second: int = 0) -> int:
@@ -102,6 +108,22 @@ def _dataset_config(
         dropoff_window_start_s=_WINDOW_START_S,
         dropoff_window_duration_s=15 * 60,
         timezone="Asia/Shanghai",
+    )
+
+
+def _source_mapping(
+    *,
+    train: tuple[str, ...],
+    validation: tuple[str, ...],
+    test: tuple[str, ...],
+) -> tuple[PlatformSourceFiles, ...]:
+    return (
+        PlatformSourceFiles(
+            platform_id="P1",
+            train_source_files=train,
+            validation_source_files=validation,
+            test_source_files=test,
+        ),
     )
 
 
@@ -380,6 +402,11 @@ def test_held_out_order_splits_are_source_and_semantically_disjoint(
             source_ids[DatasetSplit.VALIDATION],
         ),
         test_source_files=(source_ids[DatasetSplit.TEST],),
+        platform_source_files=_source_mapping(
+            train=(source_ids[DatasetSplit.TRAIN],),
+            validation=(source_ids[DatasetSplit.VALIDATION],),
+            test=(source_ids[DatasetSplit.TEST],),
+        ),
     )
 
     first = load_held_out_order_splits(tmp_path, config)
@@ -441,6 +468,11 @@ def test_held_out_order_splits_reject_cross_file_semantic_duplicates(
         train_source_files=("order_train",),
         validation_source_files=("order_validation",),
         test_source_files=("order_test",),
+        platform_source_files=_source_mapping(
+            train=("order_train",),
+            validation=("order_validation",),
+            test=("order_test",),
+        ),
     )
 
     with pytest.raises(ValueError, match="semantic|leak|overlap"):
@@ -465,10 +497,140 @@ def test_held_out_order_splits_never_fall_back_for_a_missing_role(
         train_source_files=("order_train",),
         validation_source_files=("order_validation",),
         test_source_files=("order_missing_test",),
+        platform_source_files=_source_mapping(
+            train=("order_train",),
+            validation=("order_validation",),
+            test=("order_missing_test",),
+        ),
     )
 
     with pytest.raises(FileNotFoundError, match="test|order_missing_test"):
         load_held_out_order_splits(tmp_path, config)
+
+
+def test_platform_source_mapping_is_local_deterministic_and_namespaced(
+    tmp_path: Path,
+) -> None:
+    road, regions, stations = _road_indexes()
+    source_ids = {
+        DatasetSplit.TRAIN: ("train-p1", "train-p2"),
+        DatasetSplit.VALIDATION: ("validation-p1", "validation-p2"),
+        DatasetSplit.TEST: ("test-p1", "test-p2"),
+    }
+    config = replace(
+        _dataset_config(
+            pickup_count=1,
+            dropoff_count=1,
+            active_regions=2,
+        ),
+        train_source_files=source_ids[DatasetSplit.TRAIN],
+        validation_source_files=source_ids[DatasetSplit.VALIDATION],
+        test_source_files=source_ids[DatasetSplit.TEST],
+        platform_source_files=(
+            PlatformSourceFiles(
+                platform_id="P1",
+                train_source_files=("train-p1",),
+                validation_source_files=("validation-p1",),
+                test_source_files=("test-p1",),
+            ),
+            PlatformSourceFiles(
+                platform_id="P2",
+                train_source_files=("train-p2",),
+                validation_source_files=("validation-p2",),
+                test_source_files=("test-p2",),
+            ),
+        ),
+    )
+    platform_regions = {"P1": (0, 1), "P2": (1, 2)}
+    for split_index, split in enumerate(DatasetSplit, start=1):
+        for platform_index, platform_id in enumerate(("P1", "P2")):
+            rows = [
+                _raw_row(
+                    raw_id=f"shared-raw-{row_index}",
+                    start_ts=_epoch_on(
+                        split_index,
+                        7,
+                        0,
+                        row_index + platform_index * 10,
+                    ),
+                    trip_end="ignored",
+                    pickup=road.location(f"task-{region_ordinal}"),
+                    dropoff=road.location(f"task-{region_ordinal}"),
+                )
+                for region_ordinal in platform_regions[platform_id]
+                for row_index in range(2)
+            ]
+            _write_rows(
+                tmp_path / source_ids[split][platform_index],
+                rows,
+            )
+
+    pools = load_platform_order_splits(
+        tmp_path,
+        config,
+        platform_ids=("P1", "P2"),
+    )
+    train_pools = pools[DatasetSplit.TRAIN]
+    assert set(train_pools) == {"P1", "P2"}
+    assert {
+        platform_id: pool.source_ids
+        for platform_id, pool in train_pools.items()
+    } == {"P1": ("train-p1",), "P2": ("train-p2",)}
+    assert all(
+        {
+            order.source_partition
+            for order in pool.orders
+        }
+        == set(pool.source_ids)
+        for pool in train_pools.values()
+    )
+
+    first = _partitioner(
+        road=road,
+        regions=regions,
+        stations=stations,
+        dataset_config=config,
+    ).partition_platform_pools(
+        train_pools,
+        platform_ids=("P1", "P2"),
+    )
+    second = _partitioner(
+        road=road,
+        regions=regions,
+        stations=stations,
+        dataset_config=config,
+    ).partition_platform_pools(
+        train_pools,
+        platform_ids=("P1", "P2"),
+    )
+
+    assert first.manifest == second.manifest
+    assert {
+        platform_id: dataset.active_region_ids
+        for platform_id, dataset in first.datasets.items()
+    } == {"P1": frozenset(("R1", "R2")), "P2": frozenset(("R2", "R3"))}
+    assert first.datasets["P1"].active_region_ids & (
+        first.datasets["P2"].active_region_ids
+    ) == {"R2"}
+    assert first.datasets["P1"].active_region_ids != (
+        first.datasets["P2"].active_region_ids
+    )
+    assert all(
+        entry.source_partition
+        in dict(
+            (selection.platform_id, set(selection.source_ids))
+            for selection in first.manifest.source_selections
+        )[entry.origin_platform_id]
+        for entry in first.manifest.entries
+    )
+    parcel_ids = [
+        parcel.parcel_id
+        for dataset in first.datasets.values()
+        for parcel in (*dataset.pickup_parcels, *dataset.dropoff_parcels)
+    ]
+    assert len(parcel_ids) == len(set(parcel_ids)) == 4
+    assert any(parcel_id.startswith("P1:train-p1:shared-raw-") for parcel_id in parcel_ids)
+    assert any(parcel_id.startswith("P2:train-p2:shared-raw-") for parcel_id in parcel_ids)
 
 
 def test_local_timezone_window_is_start_inclusive_and_end_exclusive(
@@ -541,7 +703,10 @@ def test_partition_has_exact_sparse_counts_and_is_globally_without_replacement(
 
     assert len(assigned_ids) == 2 * (3 + 4)
     assert len(set(assigned_ids)) == len(assigned_ids)
-    assert set(assigned_ids) <= all_source_ids
+    assert {
+        entry.canonical_order_id
+        for entry in partition.manifest.entries
+    } <= all_source_ids
 
 
 def test_joint_partition_does_not_consume_dropoff_only_shared_supply(
@@ -783,7 +948,17 @@ def test_dropoff_uses_destination_region_station_and_has_no_deadline(
 
     for dataset in partition.datasets.values():
         for parcel in dataset.dropoff_parcels:
-            source_order = orders_by_id[parcel.parcel_id]
+            manifest_entry = next(
+                entry
+                for entry in partition.manifest.entries
+                if entry.origin_platform_id == parcel.origin_platform_id
+                and entry.parcel_type is parcel.parcel_type
+                and parcel.parcel_id.startswith(
+                    f"{entry.origin_platform_id}:{entry.source_partition}:"
+                    f"{entry.raw_order_id}:"
+                )
+            )
+            source_order = orders_by_id[manifest_entry.canonical_order_id]
             destination_node = road.nearest_node_id(
                 source_order.dropoff_location
             )
@@ -852,7 +1027,7 @@ def test_global_manifest_round_trips_before_deadline_materialization(
 
 @pytest.mark.parametrize(
     "schema_version",
-    (True, 1.0, 2),
+    (True, 1.0, 3),
     ids=("bool", "float", "unknown"),
 )
 def test_partition_manifest_read_rejects_noncanonical_schema_versions(

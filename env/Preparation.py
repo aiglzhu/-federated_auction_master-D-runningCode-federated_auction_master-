@@ -36,7 +36,7 @@ from env.utils.TaskUtils import (
     CanonicalOrder,
     CanonicalOrderPool,
     TaskPartitioner,
-    load_held_out_order_splits,
+    load_platform_order_splits,
 )
 
 
@@ -92,9 +92,10 @@ class ChengduPreparationAdapter:
                 station_index,
             )
         with _stage(stage_reporter, "dataset_parse"):
-            pools = load_held_out_order_splits(
+            pools = load_platform_order_splits(
                 config.paths.dataset_root,
                 config.dataset,
+                platform_ids=config.platform_ids,
             )
         return _prepare_pools(
             config=config,
@@ -150,11 +151,15 @@ class SyntheticPreparationAdapter:
             )
         with _stage(stage_reporter, "dataset_parse"):
             pools = {
-                split: _synthetic_pool(
-                    config=config,
-                    split=split,
-                    road_network=road_network,
-                )
+                split: {
+                    platform_id: _synthetic_pool(
+                        config=config,
+                        split=split,
+                        platform_id=platform_id,
+                        road_network=road_network,
+                    )
+                    for platform_id in config.platform_ids
+                }
                 for split in DatasetSplit
             }
         return _prepare_pools(
@@ -201,7 +206,7 @@ def _prepare_pools(
     road_network: RoadNetwork,
     region_index: RegionIndex,
     station_index: StationIndex,
-    pools: Mapping[DatasetSplit, CanonicalOrderPool],
+    pools: Mapping[DatasetSplit, Mapping[str, CanonicalOrderPool]],
     adapter: EnvironmentPreparationAdapter,
     stage_reporter: object | None,
 ) -> PreparedEnvironmentSplits:
@@ -214,7 +219,15 @@ def _prepare_pools(
     )
     prepared: dict[DatasetSplit, PreparedEnvironment] = {}
     for split in DatasetSplit:
-        pool = pools[split]
+        platform_pools = dict(pools[split])
+        if frozenset(platform_pools) != frozenset(config.platform_ids):
+            raise ValueError("adapter platform pools must cover all platforms")
+        if any(pool.role is not split for pool in platform_pools.values()):
+            raise ValueError("adapter platform pool role differs from split")
+        pool = _combine_platform_pools(
+            split=split,
+            pools_by_platform=platform_pools,
+        )
         partition_seed = _partition_seed_for_split(config, split)
         with _stage(
             stage_reporter,
@@ -228,8 +241,8 @@ def _prepare_pools(
                 dataset_config=config.dataset,
                 parcel_config=config.parcel,
                 master_seed=partition_seed,
-            ).partition(
-                pool.orders,
+            ).partition_platform_pools(
+                platform_pools,
                 platform_ids=config.platform_ids,
             )
         fleet_seeds = _fleet_seeds_for_split(
@@ -303,12 +316,12 @@ def _synthetic_pool(
     *,
     config: ExperimentConfig,
     split: DatasetSplit,
+    platform_id: str,
     road_network: RoadNetwork,
 ) -> CanonicalOrderPool:
-    sources = config.dataset.source_files_for(split)
+    sources = config.dataset.source_files_for_platform(platform_id, split)
     required = (
-        config.simulation.platform_num
-        * (
+        (
             config.dataset.pickup_count_per_platform
             + config.dataset.dropoff_count_per_platform
         )
@@ -334,7 +347,7 @@ def _synthetic_pool(
             node_id = node_ids[index % len(node_ids)]
             other_id = node_ids[(index + 1) % len(node_ids)]
             source_id = sources[index % len(sources)]
-            order_id = f"{split.value}:{kind}:{index:08d}"
+            order_id = f"{split.value}:{platform_id}:{kind}:{index:08d}"
             orders.append(
                 CanonicalOrder(
                     canonical_order_id=order_id,
@@ -352,6 +365,26 @@ def _synthetic_pool(
     return CanonicalOrderPool(
         role=split,
         source_ids=sources,
+        orders=tuple(orders),
+    )
+
+
+def _combine_platform_pools(
+    *,
+    split: DatasetSplit,
+    pools_by_platform: Mapping[str, CanonicalOrderPool],
+) -> CanonicalOrderPool:
+    """Combine source audits only; order selection has already stayed local."""
+
+    source_ids: list[str] = []
+    orders: list[CanonicalOrder] = []
+    for platform_id in sorted(pools_by_platform):
+        pool = pools_by_platform[platform_id]
+        source_ids.extend(pool.source_ids)
+        orders.extend(pool.orders)
+    return CanonicalOrderPool(
+        role=split,
+        source_ids=tuple(source_ids),
         orders=tuple(orders),
     )
 

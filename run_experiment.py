@@ -7,9 +7,7 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import sys
-from typing import Sequence
-
-import torch
+from typing import Any, Sequence
 
 from config import (
     ConfigOverride,
@@ -20,17 +18,6 @@ from config import (
     smoke_experiment_config,
     synthetic_experiment_config,
 )
-from training.Experiment import (
-    ExperimentMethod,
-    RunMode,
-    build_experiment_runtime,
-    execute_experiment,
-)
-from training.utils.ProgressUtils import (
-    JsonlEventLogger,
-    StageReporter,
-)
-
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -40,12 +27,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=tuple(item.value for item in RunMode),
+        choices=("train", "eval", "test"),
         required=True,
     )
     parser.add_argument(
         "--method",
-        choices=tuple(item.value for item in ExperimentMethod),
+        choices=("greedy", "flta"),
         required=True,
     )
     parser.add_argument(
@@ -99,7 +86,108 @@ def build_parser() -> argparse.ArgumentParser:
             "Explicitly enable or disable episode TensorBoard metrics."
         ),
     )
+    parser.add_argument(
+        "--set",
+        dest="set_values",
+        action="append",
+        default=[],
+        metavar="DOTTED.PATH=JSON_VALUE",
+        help="Strictly override one typed config field; may be repeated.",
+    )
+    parser.add_argument(
+        "--print-resolved-config",
+        action="store_true",
+        help="Print the resolved config and override audit, then exit.",
+    )
     return parser
+
+
+def _parse_set_expression(expression: str) -> tuple[str, Any]:
+    path, separator, serialized = expression.partition("=")
+    if not separator or not path or not serialized:
+        raise ValueError(
+            "--set must be DOTTED.PATH=JSON_VALUE"
+        )
+    if path == "schema_version" or path.startswith("schema_version."):
+        raise ValueError("schema_version cannot be overridden")
+    try:
+        value = json.loads(
+            serialized,
+            parse_constant=lambda item: (_ for _ in ()).throw(
+                ValueError(f"JSON value must be finite: {item}")
+            ),
+        )
+    except (json.JSONDecodeError, ValueError) as error:
+        raise ValueError(
+            f"invalid JSON value for --set {path}: {serialized}"
+        ) from error
+    return path, value
+
+
+def _snapshot_field(
+    snapshot: dict[str, Any],
+    path: str,
+) -> tuple[dict[str, Any], str]:
+    current: dict[str, Any] = snapshot
+    parts = path.split(".")
+    if any(not part for part in parts):
+        raise ValueError(f"unknown configuration path: {path}")
+    for part in parts[:-1]:
+        value = current.get(part)
+        if type(value) is not dict:
+            raise ValueError(f"unknown configuration path: {path}")
+        current = value
+    if parts[-1] not in current:
+        raise ValueError(f"unknown configuration path: {path}")
+    return current, parts[-1]
+
+
+def _apply_set_overrides(
+    config: ExperimentConfig,
+    expressions: Sequence[str],
+) -> tuple[ExperimentConfig, tuple[ConfigOverride, ...]]:
+    """Apply unique, strict JSON snapshot-field overrides with an audit."""
+
+    snapshot = config.to_snapshot_dict()
+    overrides: list[ConfigOverride] = []
+    paths: set[str] = set()
+    for expression in expressions:
+        path, value = _parse_set_expression(expression)
+        if path in paths:
+            raise ValueError(f"conflicting --set overrides for {path}")
+        paths.add(path)
+        parent, field_name = _snapshot_field(snapshot, path)
+        previous = parent[field_name]
+        if not _is_auditable_set_value(value):
+            raise ValueError(
+                "--set values must be scalar JSON values or arrays of them"
+            )
+        parent[field_name] = value
+        overrides.append(
+            ConfigOverride(
+                option="--set",
+                field_path=path,
+                previous_value=previous,
+                resolved_value=value,
+            )
+        )
+    if not overrides:
+        return config, ()
+    try:
+        resolved = ExperimentConfig.from_external_json(
+            json.dumps(snapshot, ensure_ascii=False, allow_nan=False)
+        )
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"invalid --set override: {error}") from error
+    return resolved, tuple(overrides)
+
+
+def _is_auditable_set_value(value: Any) -> bool:
+    if value is None or type(value) in {str, int, float, bool}:
+        return True
+    return type(value) is list and all(
+        _is_auditable_set_value(item) for item in value
+    )
 
 
 def resolve_cli_config(
@@ -122,8 +210,17 @@ def resolve_cli_config(
         config = ExperimentConfig()
         source = ConfigSource(kind="default")
     overrides: list[ConfigOverride] = []
+    set_values = tuple(getattr(args, "set_values", ()))
+    set_paths = {
+        _parse_set_expression(expression)[0]
+        for expression in set_values
+    }
+    if len(set_paths) != len(set_values):
+        raise ValueError("conflicting repeated --set override paths")
+    special_paths: set[str] = set()
 
     if args.master_seed is not None:
+        special_paths.add("master_seed")
         previous = config.master_seed
         config = replace(config, master_seed=args.master_seed)
         overrides.append(
@@ -135,6 +232,15 @@ def resolve_cli_config(
             )
         )
     if args.output_root is not None:
+        special_paths.update(
+            {
+                "paths.output_root",
+                "paths.checkpoint_dir",
+                "paths.manifest_dir",
+                "paths.training_log_path",
+                "paths.tensorboard_log_dir",
+            }
+        )
         previous_paths = config.paths
         output_root = args.output_root.resolve()
         resolved_paths = replace(
@@ -168,6 +274,7 @@ def resolve_cli_config(
                 )
             )
     if args.tensorboard is not None:
+        special_paths.add("training.tensorboard_enabled")
         previous = config.training.tensorboard_enabled
         config = replace(
             config,
@@ -188,6 +295,14 @@ def resolve_cli_config(
                 resolved_value=config.training.tensorboard_enabled,
             )
         )
+    conflicts = sorted(set_paths.intersection(special_paths))
+    if conflicts:
+        raise ValueError(
+            "--set conflicts with dedicated CLI override(s): "
+            + ", ".join(conflicts)
+        )
+    config, set_overrides = _apply_set_overrides(config, set_values)
+    overrides.extend(set_overrides)
     config.validate()
     resolved = ResolvedExperimentConfig(
         config=config,
@@ -205,6 +320,8 @@ def build_cli_config(args: argparse.Namespace) -> ExperimentConfig:
 
 def _configure_torch_cpu_threads(config: ExperimentConfig) -> None:
     """Apply config-backed CPU thread limits before tensor work begins."""
+    import torch
+
     torch.set_num_threads(config.training.torch_cpu_threads)
     desired_interop = config.training.torch_interop_threads
     if torch.get_num_interop_threads() == desired_interop:
@@ -222,6 +339,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     config_resolution = resolve_cli_config(args)
     config = config_resolution.config
+    if args.print_resolved_config:
+        print(
+            json.dumps(
+                config_resolution.to_manifest_dict(),
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+        return 0
+    from training.Experiment import (
+        ExperimentMethod,
+        RunMode,
+        build_experiment_runtime,
+        execute_experiment,
+    )
+    from training.utils.ProgressUtils import (
+        JsonlEventLogger,
+        StageReporter,
+    )
+
     _configure_torch_cpu_threads(config)
     if (
         args.mode == RunMode.TEST.value

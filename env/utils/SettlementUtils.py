@@ -32,6 +32,7 @@ from env.Domain import (
     ParcelType,
     PickupPlanningRequest,
     PlatformLedgerDelta,
+    ReleaseResolution,
     RouteInsertionOption,
     RouteStop,
     ServingAssignmentReceipt,
@@ -271,6 +272,7 @@ class SettlementResult:
     decision_outcomes: tuple[DecisionOutcome, ...] = ()
     origin_assignment_receipts: tuple[OriginAssignmentReceipt, ...] = ()
     serving_assignment_receipts: tuple[ServingAssignmentReceipt, ...] = ()
+    release_resolutions: tuple[ReleaseResolution, ...] = ()
 
     def __post_init__(self) -> None:
         for name in (
@@ -281,6 +283,7 @@ class SettlementResult:
             "decision_outcomes",
             "origin_assignment_receipts",
             "serving_assignment_receipts",
+            "release_resolutions",
         ):
             object.__setattr__(self, name, tuple(getattr(self, name)))
         if self.ledger.frame != self.world.frame:
@@ -292,7 +295,7 @@ class _VerifiedPrivateBinding:
     parcel_token: str
     parcel_id: str
     bidder_platform_id: str
-    feasible_vehicle_ids: tuple[str, ...]
+    best_insertion: RouteInsertionOption
     private_receipt: CandidatePrivateReceipt = field(repr=False)
     public_historical_quality_score: float
 
@@ -337,6 +340,9 @@ class CrossTruthValidation:
                 payload.parcel_token != private.parcel_token
                 or payload.bidder_platform_id
                 != private.bidder_platform_id
+                or private.best_insertion.parcel_id != private.parcel_id
+                or private.best_insertion.vehicle_id
+                not in private.private_receipt.private_candidate_vehicle_ids
             ):
                 raise ValueError(
                     "verified server intent and private binding disagree"
@@ -622,7 +628,7 @@ class SettlementEngine:
                 parcel is None
                 or lifecycle is None
                 or parcel.parcel_type is not ParcelType.PICKUP
-                or lifecycle.status is not ParcelStatus.PUBLIC_THIS_STEP
+                or lifecycle.status is not ParcelStatus.CROSS_POOL
             ):
                 raise ValueError("cross release binding is not public pickup truth")
             bindings_by_token[binding.parcel_token] = binding
@@ -661,19 +667,16 @@ class SettlementEngine:
             ):
                 raise AssertionError("validated release truth disappeared")
             request = self.pickup_request(parcel)
-            feasible_vehicle_ids = tuple(
-                vehicle_id
-                for vehicle_id in sorted(
+            best_insertion = self._best_option_across_vehicles(
+                vehicles=world.vehicles_by_id,
+                vehicle_ids=(
                     bundle.private_receipt.private_candidate_vehicle_ids
-                )
-                if self._candidate_vehicle_is_feasible(
-                    world=world,
-                    bidder_platform_id=payload.bidder_platform_id,
-                    vehicle_id=vehicle_id,
-                    parcel=request,
-                )
+                ),
+                bidder_platform_id=payload.bidder_platform_id,
+                parcel=request,
+                current_time_s=world.frame.current_time_s,
             )
-            if not feasible_vehicle_ids:
+            if best_insertion is None:
                 continue
 
             eligibility_token = _opaque_token(
@@ -696,7 +699,7 @@ class SettlementEngine:
                     parcel_token=payload.parcel_token,
                     parcel_id=parcel.parcel_id,
                     bidder_platform_id=payload.bidder_platform_id,
-                    feasible_vehicle_ids=feasible_vehicle_ids,
+                    best_insertion=best_insertion,
                     private_receipt=bundle.private_receipt,
                     public_historical_quality_score=(
                         serving_quality.scores_by_platform_id.get(
@@ -775,23 +778,28 @@ class SettlementEngine:
                 ]
             )
             parcel = world.parcels_by_id[private.parcel_id]
-            request = self.pickup_request(parcel)
-            option = self._best_option_across_vehicles(
-                vehicles=vehicles,
-                vehicle_ids=private.feasible_vehicle_ids,
-                parcel=request,
-                current_time_s=world.frame.current_time_s,
-            )
-            if option is None:
-                raise SettlementCommitError(
-                    "winning intent is no longer route feasible"
-                )
+            option = private.best_insertion
             vehicle = vehicles[option.vehicle_id]
+            true_bid_amount = paper_private_bid(
+                self._auction_config.basic_fare_amount,
+                self._auction_config.revenue_sharing_ratio,
+                parcel.fare_amount,
+                private.private_receipt.true_potential_component,
+                private.private_receipt.true_beta,
+                private.public_historical_quality_score,
+                award.valid_bidder_count,
+            )
             assignment = self._assignment(
                 frame=world.frame,
                 parcel=parcel,
                 serving_platform_id=private.bidder_platform_id,
                 vehicle_id=vehicle.vehicle_id,
+                cross_parcel_token=award.parcel_token,
+                cross_noisy_payment_amount=award.noisy_payment_amount,
+                cross_serving_utility_amount=winning_platform_utility(
+                    award.noisy_payment_amount,
+                    true_bid_amount,
+                ),
             )
             if assignment.assignment_id in assignments_by_id:
                 raise SettlementCommitError(
@@ -823,7 +831,7 @@ class SettlementEngine:
             events.append(
                 self._lifecycle_event(
                     parcel=parcel,
-                    from_status=ParcelStatus.PUBLIC_THIS_STEP,
+                    from_status=ParcelStatus.CROSS_POOL,
                     to_status=ParcelStatus.CROSS_ASSIGNED,
                     serving_platform_id=private.bidder_platform_id,
                     vehicle_id=vehicle.vehicle_id,
@@ -831,65 +839,6 @@ class SettlementEngine:
                 )
             )
             capability_assignments.append(assignment)
-
-            true_bid_amount = paper_private_bid(
-                self._auction_config.basic_fare_amount,
-                self._auction_config.revenue_sharing_ratio,
-                parcel.fare_amount,
-                private.private_receipt.true_potential_component,
-                private.private_receipt.true_beta,
-                private.public_historical_quality_score,
-                award.valid_bidder_count,
-            )
-            origin_utility_amount = origin_platform_utility(
-                parcel.fare_amount,
-                award.noisy_payment_amount,
-            )
-            serving_utility_amount = winning_platform_utility(
-                award.noisy_payment_amount,
-                true_bid_amount,
-            )
-            ledger_by_platform[parcel.origin_platform_id] = _add_ledger(
-                ledger_by_platform.get(parcel.origin_platform_id),
-                platform_id=parcel.origin_platform_id,
-                origin_cross_utility_amount=origin_utility_amount,
-            )
-            ledger_by_platform[private.bidder_platform_id] = _add_ledger(
-                ledger_by_platform.get(private.bidder_platform_id),
-                platform_id=private.bidder_platform_id,
-                serving_cross_utility_amount=serving_utility_amount,
-            )
-            decision_outcomes.append(
-                DecisionOutcome(
-                    parcel_id=parcel.parcel_id,
-                    origin_platform_id=parcel.origin_platform_id,
-                    action=ParcelAction.RELEASE,
-                    outcome_code=DecisionOutcomeCode.CROSS_COMMITTED,
-                    reward_amount=origin_utility_amount,
-                    done=True,
-                )
-            )
-            origin_receipts.append(
-                OriginAssignmentReceipt(
-                    assignment_id=assignment.assignment_id,
-                    parcel_id=parcel.parcel_id,
-                    outcome_code=DecisionOutcomeCode.CROSS_COMMITTED,
-                    origin_utility_amount=origin_utility_amount,
-                    noisy_payment_amount=award.noisy_payment_amount,
-                    committed_time_s=world.frame.current_time_s,
-                )
-            )
-            serving_receipts.append(
-                ServingAssignmentReceipt(
-                    assignment_id=assignment.assignment_id,
-                    parcel_token=award.parcel_token,
-                    serving_platform_id=private.bidder_platform_id,
-                    vehicle_id=vehicle.vehicle_id,
-                    winner_utility_amount=serving_utility_amount,
-                    noisy_payment_amount=award.noisy_payment_amount,
-                    committed_time_s=world.frame.current_time_s,
-                )
-            )
 
         next_world = _next_world(
             world=world,
@@ -933,6 +882,122 @@ class SettlementEngine:
             decision_outcomes=tuple(decision_outcomes),
             origin_assignment_receipts=tuple(origin_receipts),
             serving_assignment_receipts=tuple(serving_receipts),
+        )
+
+    def resolve_cross_service_completions(
+        self,
+        *,
+        world: SettlementWorldState,
+        lifecycle_events: tuple[ParcelLifecycleEvent, ...],
+    ) -> SettlementResult:
+        """Publish cross-platform utility only after the pickup was served."""
+
+        events_by_parcel_id = {
+            event.parcel_id: event
+            for event in lifecycle_events
+            if (
+                event.parcel_type is ParcelType.PICKUP
+                and event.to_status is ParcelStatus.COLLECTED
+            )
+        }
+        if not events_by_parcel_id:
+            return SettlementResult(
+                world=world,
+                assignments=(),
+                lifecycle_events=(),
+                ledger=_ledger(world.frame, {}),
+            )
+        assignments_by_parcel_id = {
+            assignment.parcel_id: assignment
+            for assignment in world.assignments_by_id.values()
+            if assignment.cross_noisy_payment_amount is not None
+        }
+        ledger_by_platform: dict[str, PlatformLedgerDelta] = {}
+        origin_receipts: list[OriginAssignmentReceipt] = []
+        serving_receipts: list[ServingAssignmentReceipt] = []
+        resolutions: list[ReleaseResolution] = []
+        for parcel_id in sorted(
+            events_by_parcel_id,
+            key=lambda item: (
+                world.parcels_by_id[item].deadline_s,
+                world.parcels_by_id[item].arrival_time_s,
+                item,
+            ),
+        ):
+            assignment = assignments_by_parcel_id.get(parcel_id)
+            if assignment is None:
+                continue
+            if (
+                assignment.cross_noisy_payment_amount is None
+                or assignment.cross_serving_utility_amount is None
+                or assignment.cross_parcel_token is None
+            ):
+                raise AssertionError("cross assignment lost settlement facts")
+            parcel = world.parcels_by_id[parcel_id]
+            resolved_time_s = int(events_by_parcel_id[parcel_id].event_time_s)
+            origin_utility_amount = origin_platform_utility(
+                parcel.fare_amount,
+                assignment.cross_noisy_payment_amount,
+            )
+            ledger_by_platform[parcel.origin_platform_id] = _add_ledger(
+                ledger_by_platform.get(parcel.origin_platform_id),
+                platform_id=parcel.origin_platform_id,
+                origin_cross_utility_amount=origin_utility_amount,
+            )
+            ledger_by_platform[assignment.serving_platform_id] = _add_ledger(
+                ledger_by_platform.get(assignment.serving_platform_id),
+                platform_id=assignment.serving_platform_id,
+                serving_cross_utility_amount=(
+                    assignment.cross_serving_utility_amount
+                ),
+            )
+            resolutions.append(
+                ReleaseResolution(
+                    parcel_id=parcel.parcel_id,
+                    origin_platform_id=parcel.origin_platform_id,
+                    outcome_code=DecisionOutcomeCode.CROSS_SERVICE_COMPLETED,
+                    reward_amount=origin_utility_amount,
+                    resolved_time_s=resolved_time_s,
+                    assignment_id=assignment.assignment_id,
+                )
+            )
+            origin_receipts.append(
+                OriginAssignmentReceipt(
+                    assignment_id=assignment.assignment_id,
+                    parcel_id=parcel.parcel_id,
+                    outcome_code=(
+                        DecisionOutcomeCode.CROSS_SERVICE_COMPLETED
+                    ),
+                    origin_utility_amount=origin_utility_amount,
+                    noisy_payment_amount=(
+                        assignment.cross_noisy_payment_amount
+                    ),
+                    committed_time_s=resolved_time_s,
+                )
+            )
+            serving_receipts.append(
+                ServingAssignmentReceipt(
+                    assignment_id=assignment.assignment_id,
+                    parcel_token=assignment.cross_parcel_token,
+                    serving_platform_id=assignment.serving_platform_id,
+                    vehicle_id=assignment.vehicle_id,
+                    winner_utility_amount=(
+                        assignment.cross_serving_utility_amount
+                    ),
+                    noisy_payment_amount=(
+                        assignment.cross_noisy_payment_amount
+                    ),
+                    committed_time_s=resolved_time_s,
+                )
+            )
+        return SettlementResult(
+            world=world,
+            assignments=(),
+            lifecycle_events=(),
+            ledger=_ledger(world.frame, ledger_by_platform),
+            origin_assignment_receipts=tuple(origin_receipts),
+            serving_assignment_receipts=tuple(serving_receipts),
+            release_resolutions=tuple(resolutions),
         )
 
     @staticmethod
@@ -1047,39 +1112,22 @@ class SettlementEngine:
             )
         )
 
-    def _candidate_vehicle_is_feasible(
-        self,
-        *,
-        world: SettlementWorldState,
-        bidder_platform_id: str,
-        vehicle_id: str,
-        parcel: PickupPlanningRequest,
-    ) -> bool:
-        vehicle = world.vehicles_by_id.get(vehicle_id)
-        return (
-            vehicle is not None
-            and vehicle.platform_id == bidder_platform_id
-            and bool(
-                self._planner.enumerate_feasible(
-                    parcel=parcel,
-                    vehicle=vehicle,
-                    current_time_s=world.frame.current_time_s,
-                )
-            )
-        )
-
     def _best_option_across_vehicles(
         self,
         *,
         vehicles: Mapping[str, VehicleSnapshot],
         vehicle_ids: tuple[str, ...],
+        bidder_platform_id: str,
         parcel: PickupPlanningRequest,
         current_time_s: int,
     ) -> RouteInsertionOption | None:
         options = tuple(
             option
             for vehicle_id in sorted(vehicle_ids)
-            if vehicle_id in vehicles
+            if (
+                vehicle_id in vehicles
+                and vehicles[vehicle_id].platform_id == bidder_platform_id
+            )
             for option in self._planner.enumerate_feasible(
                 parcel=parcel,
                 vehicle=vehicles[vehicle_id],
@@ -1151,6 +1199,9 @@ class SettlementEngine:
             lifecycle = world.lifecycles_by_parcel_id.get(
                 private.parcel_id
             )
+            vehicle = world.vehicles_by_id.get(
+                private.best_insertion.vehicle_id
+            )
             if (
                 award.decision_frame_id
                 != world.frame.decision_frame_id
@@ -1161,8 +1212,11 @@ class SettlementEngine:
                 or expected_count is None
                 or award.valid_bidder_count != expected_count
                 or lifecycle is None
-                or lifecycle.status
-                is not ParcelStatus.PUBLIC_THIS_STEP
+                or lifecycle.status is not ParcelStatus.CROSS_POOL
+                or vehicle is None
+                or vehicle.platform_id != private.bidder_platform_id
+                or vehicle.route_version
+                != private.best_insertion.base_route_version
                 or _cross_commit_token(award.winner_intent_token)
                 in world.committed_tokens
             ):
@@ -1177,6 +1231,9 @@ class SettlementEngine:
         parcel: Parcel,
         serving_platform_id: str,
         vehicle_id: str,
+        cross_parcel_token: str | None = None,
+        cross_noisy_payment_amount: float | None = None,
+        cross_serving_utility_amount: float | None = None,
     ) -> Assignment:
         assignment_id = _opaque_token(
             "assignment",
@@ -1194,6 +1251,9 @@ class SettlementEngine:
             serving_platform_id=serving_platform_id,
             vehicle_id=vehicle_id,
             committed_time_s=frame.current_time_s,
+            cross_parcel_token=cross_parcel_token,
+            cross_noisy_payment_amount=cross_noisy_payment_amount,
+            cross_serving_utility_amount=cross_serving_utility_amount,
         )
 
     @staticmethod

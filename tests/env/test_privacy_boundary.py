@@ -11,6 +11,7 @@ from config import EVConfig, ExperimentConfig, SimulationConfig
 from env.Domain import (
     CandidateIntentBundle,
     CandidatePrivateReceipt,
+    DecisionOutcomeCode,
     GeoPoint,
     JointStepResult,
     OpaqueAuctionAward,
@@ -505,24 +506,15 @@ def test_all_candidates_receive_same_sanitized_snapshot_and_only_roles_get_recei
         )
         for intent in verified
     )
-    assert result.platform_results[
-        "P1"
-    ].origin_assignment_receipts
-    assert result.platform_results[
-        "P1"
-    ].serving_assignment_receipts == ()
-    assert result.platform_results[
-        "P2"
-    ].origin_assignment_receipts == ()
-    assert result.platform_results[
-        "P2"
-    ].serving_assignment_receipts
-    assert result.platform_results[
-        "P3"
-    ].origin_assignment_receipts == ()
-    assert result.platform_results[
-        "P3"
-    ].serving_assignment_receipts == ()
+    assert result.platform_results["P1"].decision_outcomes[0].outcome_code is (
+        DecisionOutcomeCode.RELEASE_PENDING
+    )
+    assert all(
+        platform_result.origin_assignment_receipts == ()
+        and platform_result.serving_assignment_receipts == ()
+        and platform_result.release_resolutions == ()
+        for platform_result in result.platform_results.values()
+    )
     assert not hasattr(result, "execution_capabilities")
     assert not hasattr(auctioneer, "road_network")
     assert not hasattr(auctioneer, "parcels_by_id")
@@ -601,14 +593,17 @@ def test_all_intents_are_collected_then_each_lot_revalidates_latest_world(
     assert len(
         result.platform_results["P1"].decision_outcomes
     ) == 2
+    assert all(
+        platform_result.origin_assignment_receipts == ()
+        and platform_result.serving_assignment_receipts == ()
+        and platform_result.release_resolutions == ()
+        for platform_result in result.platform_results.values()
+    )
     assert len(
-        result.platform_results["P1"].origin_assignment_receipts
-    ) == 2
-    assert len(
-        result.platform_results["P2"].serving_assignment_receipts
+        result.platform_results["P2"].next_observation.vehicles[0].route_stops
     ) == 1
     assert len(
-        result.platform_results["P3"].serving_assignment_receipts
+        result.platform_results["P3"].next_observation.vehicles[0].route_stops
     ) == 1
 
 

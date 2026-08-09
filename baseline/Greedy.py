@@ -168,12 +168,15 @@ class GreedyParcelPolicy:
                     (distance_km, vehicle.vehicle_id, vehicle)
                 )
         ranked_vehicles.sort(key=lambda item: (item[0], item[1]))
+        shortlisted = (
+            ranked_vehicles
+            if self._candidate_ev_limit is None
+            else ranked_vehicles[: self._candidate_ev_limit]
+        )
         return min(
             (
                 option
-                for _, _, vehicle in ranked_vehicles[
-                    : self._candidate_ev_limit
-                ]
+                for _, _, vehicle in shortlisted
                 for option in self._planner.enumerate_feasible(
                     parcel=request,
                     vehicle=vehicle,

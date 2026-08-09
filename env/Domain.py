@@ -24,6 +24,7 @@ class ParcelStatus(str, Enum):
     FUTURE = "future"
     WAITING = "waiting"
     PUBLIC_THIS_STEP = "public_this_step"
+    CROSS_POOL = "cross_pool"
     LOCAL_ASSIGNED = "local_assigned"
     CROSS_ASSIGNED = "cross_assigned"
     COLLECTED = "collected"
@@ -60,6 +61,9 @@ class CandidateAction(str, Enum):
 class DecisionOutcomeCode(str, Enum):
     LOCAL_COMMITTED = "local_committed"
     CROSS_COMMITTED = "cross_committed"
+    RELEASE_PENDING = "release_pending"
+    CROSS_SERVICE_COMPLETED = "cross_service_completed"
+    RELEASE_EXPIRED = "release_expired"
     WAIT_CONTINUES = "wait_continues"
     NO_VALID_BIDDER = "no_valid_bidder"
     PRIVACY_ENCODING_FAILED = "privacy_encoding_failed"
@@ -77,6 +81,7 @@ _PICKUP_STATUSES = frozenset(
         ParcelStatus.FUTURE,
         ParcelStatus.WAITING,
         ParcelStatus.PUBLIC_THIS_STEP,
+        ParcelStatus.CROSS_POOL,
         ParcelStatus.LOCAL_ASSIGNED,
         ParcelStatus.CROSS_ASSIGNED,
         ParcelStatus.COLLECTED,
@@ -107,12 +112,22 @@ _ALLOWED_LIFECYCLE_TRANSITIONS = frozenset(
         ),
         (
             ParcelType.PICKUP,
+            ParcelStatus.WAITING,
+            ParcelStatus.CROSS_POOL,
+        ),
+        (
+            ParcelType.PICKUP,
             ParcelStatus.PUBLIC_THIS_STEP,
             ParcelStatus.WAITING,
         ),
         (
             ParcelType.PICKUP,
             ParcelStatus.PUBLIC_THIS_STEP,
+            ParcelStatus.CROSS_ASSIGNED,
+        ),
+        (
+            ParcelType.PICKUP,
+            ParcelStatus.CROSS_POOL,
             ParcelStatus.CROSS_ASSIGNED,
         ),
         (
@@ -127,6 +142,7 @@ _ALLOWED_LIFECYCLE_TRANSITIONS = frozenset(
         ),
         (ParcelType.PICKUP, ParcelStatus.COLLECTED, ParcelStatus.UNLOADED),
         (ParcelType.PICKUP, ParcelStatus.WAITING, ParcelStatus.EXPIRED),
+        (ParcelType.PICKUP, ParcelStatus.CROSS_POOL, ParcelStatus.EXPIRED),
         (
             ParcelType.DROPOFF,
             ParcelStatus.FUTURE,
@@ -251,6 +267,7 @@ class ParcelLifecycle:
             ParcelStatus.FUTURE,
             ParcelStatus.WAITING,
             ParcelStatus.PUBLIC_THIS_STEP,
+            ParcelStatus.CROSS_POOL,
             ParcelStatus.EXPIRED,
             ParcelStatus.STATION_QUEUED,
         }
@@ -265,7 +282,7 @@ class ParcelLifecycle:
         if self.status is ParcelStatus.LOCAL_ASSIGNED:
             if self.serving_platform_id != self.origin_platform_id:
                 raise ValueError("local assignment must be served by origin")
-        elif self.status is ParcelStatus.CROSS_ASSIGNED:
+        if self.status is ParcelStatus.CROSS_ASSIGNED:
             if self.serving_platform_id == self.origin_platform_id:
                 raise ValueError("cross assignment must use a non-origin platform")
         elif self.parcel_type is ParcelType.DROPOFF:
@@ -1258,6 +1275,9 @@ class Assignment:
     serving_platform_id: str
     vehicle_id: str
     committed_time_s: int
+    cross_parcel_token: str | None = None
+    cross_noisy_payment_amount: float | None = None
+    cross_serving_utility_amount: float | None = None
 
     def __post_init__(self) -> None:
         _require_ids(
@@ -1268,6 +1288,26 @@ class Assignment:
             vehicle_id=self.vehicle_id,
         )
         _require_nonnegative_int("committed_time_s", self.committed_time_s)
+        cross_fields = (
+            self.cross_parcel_token,
+            self.cross_noisy_payment_amount,
+            self.cross_serving_utility_amount,
+        )
+        if any(item is not None for item in cross_fields):
+            if any(item is None for item in cross_fields):
+                raise ValueError("cross assignment facts must be complete")
+            assert self.cross_parcel_token is not None
+            assert self.cross_noisy_payment_amount is not None
+            assert self.cross_serving_utility_amount is not None
+            _require_id("cross_parcel_token", self.cross_parcel_token)
+            _require_finite(
+                "cross_noisy_payment_amount",
+                self.cross_noisy_payment_amount,
+            )
+            _require_finite(
+                "cross_serving_utility_amount",
+                self.cross_serving_utility_amount,
+            )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1289,6 +1329,7 @@ class OriginAssignmentReceipt:
         if self.outcome_code not in {
             DecisionOutcomeCode.LOCAL_COMMITTED,
             DecisionOutcomeCode.CROSS_COMMITTED,
+            DecisionOutcomeCode.CROSS_SERVICE_COMPLETED,
         }:
             raise ValueError("origin receipt requires a committed outcome")
         _require_finite("origin_utility_amount", self.origin_utility_amount)
@@ -1303,7 +1344,11 @@ class OriginAssignmentReceipt:
         ):
             raise ValueError("local assignment cannot have an auction payment")
         if (
-            self.outcome_code is DecisionOutcomeCode.CROSS_COMMITTED
+            self.outcome_code
+            in {
+                DecisionOutcomeCode.CROSS_COMMITTED,
+                DecisionOutcomeCode.CROSS_SERVICE_COMPLETED,
+            }
             and self.noisy_payment_amount is None
         ):
             raise ValueError("cross assignment requires an auction payment")
@@ -1353,6 +1398,8 @@ class DecisionOutcome:
         terminal_codes = {
             DecisionOutcomeCode.LOCAL_COMMITTED,
             DecisionOutcomeCode.CROSS_COMMITTED,
+            DecisionOutcomeCode.CROSS_SERVICE_COMPLETED,
+            DecisionOutcomeCode.RELEASE_EXPIRED,
             DecisionOutcomeCode.EXPIRED,
             DecisionOutcomeCode.TERMINAL_UNSERVED,
         }
@@ -1390,6 +1437,35 @@ class BoundaryTransitionAdjustment:
             raise ValueError("reward_adjustment_amount must be non-positive")
         if self.done is not True:
             raise ValueError("boundary adjustment must set done=True")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ReleaseResolution:
+    """Terminal outcome for one previously released parcel."""
+
+    parcel_id: str
+    origin_platform_id: str
+    outcome_code: DecisionOutcomeCode
+    reward_amount: float
+    resolved_time_s: int
+    assignment_id: str | None = None
+
+    def __post_init__(self) -> None:
+        _require_ids(
+            parcel_id=self.parcel_id,
+            origin_platform_id=self.origin_platform_id,
+        )
+        if self.outcome_code not in {
+            DecisionOutcomeCode.CROSS_SERVICE_COMPLETED,
+            DecisionOutcomeCode.RELEASE_EXPIRED,
+        }:
+            raise ValueError("release resolution must be terminal")
+        _require_finite("reward_amount", self.reward_amount)
+        _require_nonnegative_int("resolved_time_s", self.resolved_time_s)
+        if self.outcome_code is DecisionOutcomeCode.CROSS_SERVICE_COMPLETED:
+            _require_id("assignment_id", self.assignment_id)
+        elif self.assignment_id is not None:
+            raise ValueError("expired release cannot retain an assignment")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1553,6 +1629,7 @@ class PlatformStepResult:
     serving_assignment_receipts: tuple[ServingAssignmentReceipt, ...]
     ledger_delta: PlatformLedgerDelta
     done: bool
+    release_resolutions: tuple[ReleaseResolution, ...] = ()
 
     def __post_init__(self) -> None:
         _require_id("platform_id", self.platform_id)
@@ -1566,6 +1643,7 @@ class PlatformStepResult:
             "boundary_adjustments",
             "origin_assignment_receipts",
             "serving_assignment_receipts",
+            "release_resolutions",
         ):
             _freeze_tuple_field(self, name)
         if any(
@@ -1579,6 +1657,11 @@ class PlatformStepResult:
         ):
             raise ValueError("boundary adjustment belongs to another platform")
         if any(
+            resolution.origin_platform_id != self.platform_id
+            for resolution in self.release_resolutions
+        ):
+            raise ValueError("release resolution belongs to another platform")
+        if any(
             receipt.serving_platform_id != self.platform_id
             for receipt in self.serving_assignment_receipts
         ):
@@ -1589,6 +1672,10 @@ class PlatformStepResult:
         _require_unique(
             "boundary adjustment",
             (item.parcel_id for item in self.boundary_adjustments),
+        )
+        _require_unique(
+            "release resolution",
+            (item.parcel_id for item in self.release_resolutions),
         )
         _require_unique(
             "origin assignment receipt",
@@ -1607,8 +1694,14 @@ class PlatformStepResult:
                 DecisionOutcomeCode.CROSS_COMMITTED,
             }
         }
+        resolved_outcomes = {
+            item.parcel_id: item.outcome_code
+            for item in self.release_resolutions
+        }
         if any(
             committed_outcomes.get(receipt.parcel_id)
+            is not receipt.outcome_code
+            and resolved_outcomes.get(receipt.parcel_id)
             is not receipt.outcome_code
             for receipt in self.origin_assignment_receipts
         ):

@@ -200,7 +200,7 @@ class RecordingAuctioneer:
     ) -> tuple[OpaqueAuctionAward, ...]:
         assert sum(
             entry.startswith("bid:") for entry in self.barrier_log
-        ) == self.expected_bidder_count
+        ) >= self.expected_bidder_count
         self.barrier_log.append("auction")
         self.calls.append(
             (lots, verified_opaque_intents, serving_quality)
@@ -656,12 +656,14 @@ def test_release_uses_two_barriers_and_returns_role_safe_results(
     assert tuple(
         outcome.outcome_code
         for outcome in p1_result.decision_outcomes
-    ) == (DecisionOutcomeCode.CROSS_COMMITTED,)
-    assert len(p1_result.origin_assignment_receipts) == 1
+    ) == (DecisionOutcomeCode.RELEASE_PENDING,)
+    assert p1_result.origin_assignment_receipts == ()
+    assert p1_result.release_resolutions == ()
+    assert p1_result.ledger_delta.origin_cross_utility_amount == 0.0
     assert p1_result.serving_assignment_receipts == ()
     assert p2_result.decision_outcomes == ()
     assert p2_result.origin_assignment_receipts == ()
-    assert len(p2_result.serving_assignment_receipts) == 1
+    assert p2_result.serving_assignment_receipts == ()
     assert not hasattr(result, "assignments")
     assert not hasattr(result, "execution_capabilities")
     assert (
@@ -721,39 +723,20 @@ def test_local_failure_stays_private_and_does_not_auto_release(
     ) == ("pickup-1",)
 
 
-@pytest.mark.parametrize(
-    ("sanitize_success", "bid", "expected_outcome"),
-    (
-        (
-            False,
-            True,
-            DecisionOutcomeCode.PRIVACY_ENCODING_FAILED,
-        ),
-        (
-            True,
-            False,
-            DecisionOutcomeCode.NO_VALID_BIDDER,
-        ),
-    ),
-)
-def test_unsuccessful_release_returns_to_private_waiting_backlog(
+def test_release_stays_in_cross_pool_until_a_later_bidder_wins(
     road_network: RoadNetwork,
     station_index: StationIndex,
-    sanitize_success: bool,
-    bid: bool,
-    expected_outcome: DecisionOutcomeCode,
 ) -> None:
-    pickup = _pickup("pickup-1")
-    environment, _, _, bidders, auctioneer = _environment(
+    pickup = _pickup("pickup-1", deadline_s=100)
+    environment, _, sanitizers, bidders, auctioneer = _environment(
         road_network=road_network,
         station_index=station_index,
         p1_pickups=(pickup,),
-        p1_sanitize_success=sanitize_success,
-        p2_bid=bid,
+        p2_bid=False,
     )
     environment.reset(seed=13)
 
-    result = environment.step(
+    first = environment.step(
         _actions(
             environment,
             p1=(
@@ -764,19 +747,109 @@ def test_unsuccessful_release_returns_to_private_waiting_backlog(
             ),
         )
     )
-    p1_result = result.platform_results["P1"]
+    first_p1 = first.platform_results["P1"]
 
-    assert p1_result.decision_outcomes[0].outcome_code is (
-        expected_outcome
+    assert first_p1.decision_outcomes[0].outcome_code is (
+        DecisionOutcomeCode.RELEASE_PENDING
     )
-    assert p1_result.decision_outcomes[0].done is False
-    assert tuple(
-        item.parcel_id
-        for item in p1_result.next_observation.waiting_pickups
-    ) == ("pickup-1",)
+    assert first_p1.release_resolutions == ()
+    assert first_p1.next_observation.waiting_pickups == ()
     assert auctioneer.calls == []
-    if not sanitize_success:
-        assert all(not bidder.snapshots for bidder in bidders.values())
+    assert len(sanitizers["P1"].calls) == 1
+
+    bidders["P2"].bid = True
+    second = environment.step(_actions(environment, p1=()))
+    second_p1 = second.platform_results["P1"]
+
+    assert environment.clock_advance_count == 2
+    assert second_p1.decision_outcomes == ()
+    assert second_p1.release_resolutions == ()
+    assert len(auctioneer.calls) == 1
+
+    third = environment.step(_actions(environment, p1=()))
+    third_p1 = third.platform_results["P1"]
+
+    assert tuple(
+        resolution.outcome_code
+        for resolution in third_p1.release_resolutions
+    ) == (DecisionOutcomeCode.CROSS_SERVICE_COMPLETED,)
+    assert third_p1.origin_assignment_receipts[0].origin_utility_amount == (
+        third_p1.release_resolutions[0].reward_amount
+    )
+    assert len(sanitizers["P1"].calls) == 2
+
+
+def test_cross_pool_publication_and_pending_outcomes_use_fixed_order(
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+) -> None:
+    late = _pickup("late", deadline_s=100)
+    early = _pickup("early", deadline_s=80)
+    environment, _, _, bidders, _ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        p1_pickups=(late, early),
+        p2_bid=False,
+    )
+    environment.reset(seed=15)
+
+    result = environment.step(
+        _actions(
+            environment,
+            p1=(
+                ParcelDecision(parcel_id="late", action=ParcelAction.RELEASE),
+                ParcelDecision(parcel_id="early", action=ParcelAction.RELEASE),
+            ),
+            reverse=True,
+        )
+    )
+
+    assert tuple(
+        outcome.parcel_id
+        for outcome in result.platform_results["P1"].decision_outcomes
+    ) == ("early", "late")
+    assert tuple(
+        descriptor.parcel_token
+        for descriptor in bidders["P1"].snapshots[0].descriptors
+    ) == ("token:early", "token:late")
+
+
+def test_cross_pool_expiry_resolves_release_with_zero_without_wait_penalty(
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+) -> None:
+    pickup = _pickup("pickup-1", deadline_s=20)
+    environment, _, _, _, _ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        p1_pickups=(pickup,),
+        p2_bid=False,
+        end_time_s=40,
+    )
+    environment.reset(seed=14)
+
+    first = environment.step(
+        _actions(
+            environment,
+            p1=(
+                ParcelDecision(
+                    parcel_id=pickup.parcel_id,
+                    action=ParcelAction.RELEASE,
+                ),
+            ),
+        )
+    )
+    second = environment.step(_actions(environment, p1=()))
+
+    assert first.platform_results["P1"].release_resolutions == ()
+    p1_result = second.platform_results["P1"]
+    assert tuple(
+        resolution.outcome_code for resolution in p1_result.release_resolutions
+    ) == (DecisionOutcomeCode.RELEASE_EXPIRED,)
+    assert p1_result.release_resolutions[0].reward_amount == 0.0
+    assert p1_result.boundary_adjustments == ()
+    assert p1_result.ledger_delta.expiry_penalty_amount == 0.0
+    assert environment.clock_advance_count == 2
 
 
 def test_boundary_release_does_not_wake_idle_ev_at_empty_station(

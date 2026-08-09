@@ -25,8 +25,8 @@ from env.Domain import GeoPoint, Parcel, ParcelType
 from env.utils.GraphUtils import RegionIndex, RoadNetwork, StationIndex
 
 
-_MANIFEST_SCHEMA_VERSION = 1
-_PARTITION_ALGORITHM_VERSION = "global-without-replacement-v1"
+_MANIFEST_SCHEMA_VERSION = 2
+_PARTITION_ALGORITHM_VERSION = "platform-source-local-sparse-v2"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -92,7 +92,10 @@ class CanonicalOrderPool:
         canonical_ids = tuple(
             order.canonical_order_id for order in orders
         )
-        semantic_ids = tuple(order.semantic_order_id for order in orders)
+        semantic_ids = tuple(
+            f"{order.source_partition}:{order.semantic_order_id}"
+            for order in orders
+        )
         if len(set(canonical_ids)) != len(canonical_ids):
             raise ValueError(
                 f"{self.role.value} canonical order pool reuses a canonical ID"
@@ -110,7 +113,12 @@ class CanonicalOrderPool:
 
     @property
     def semantic_order_ids(self) -> tuple[str, ...]:
-        return tuple(sorted(order.semantic_order_id for order in self.orders))
+        return tuple(
+            sorted(
+                f"{order.source_partition}:{order.semantic_order_id}"
+                for order in self.orders
+            )
+        )
 
     @property
     def split(self) -> DatasetSplit:
@@ -192,6 +200,28 @@ class PlatformRegionSelection:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class PlatformSourceSelection:
+    """Source files assigned to one platform for this prepared split."""
+
+    platform_id: str
+    source_ids: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.platform_id) is not str or not self.platform_id:
+            raise ValueError("source selection platform_id must be non-empty")
+        source_ids = tuple(sorted(self.source_ids))
+        if (
+            not source_ids
+            or len(source_ids) != len(set(source_ids))
+            or any(type(source_id) is not str or not source_id for source_id in source_ids)
+        ):
+            raise ValueError(
+                "source selection source_ids must be non-empty and unique"
+            )
+        object.__setattr__(self, "source_ids", source_ids)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class PartitionManifest:
     """The one global, immutable ownership manifest for every platform."""
 
@@ -200,6 +230,7 @@ class PartitionManifest:
     platform_ids: tuple[str, ...]
     region_selections: tuple[PlatformRegionSelection, ...]
     entries: tuple[ManifestEntry, ...]
+    source_selections: tuple[PlatformSourceSelection, ...] = ()
     schema_version: int = _MANIFEST_SCHEMA_VERSION
     algorithm_version: str = _PARTITION_ALGORITHM_VERSION
 
@@ -231,6 +262,26 @@ class PartitionManifest:
         if tuple(item.platform_id for item in selections) != platform_ids:
             raise ValueError("manifest Region selections must cover platforms")
         object.__setattr__(self, "region_selections", selections)
+        source_selections = tuple(
+            sorted(
+                self.source_selections,
+                key=lambda item: _identifier_key(item.platform_id),
+            )
+        )
+        if not source_selections:
+            all_source_ids = tuple(
+                sorted({entry.source_partition for entry in self.entries})
+            )
+            source_selections = tuple(
+                PlatformSourceSelection(
+                    platform_id=platform_id,
+                    source_ids=all_source_ids,
+                )
+                for platform_id in platform_ids
+            )
+        if tuple(item.platform_id for item in source_selections) != platform_ids:
+            raise ValueError("manifest source selections must cover platforms")
+        object.__setattr__(self, "source_selections", source_selections)
         entries = tuple(
             sorted(
                 self.entries,
@@ -256,6 +307,16 @@ class PartitionManifest:
             for entry in entries
         ):
             raise ValueError("manifest entry lies outside platform active Regions")
+        source_ids_by_platform = {
+            selection.platform_id: frozenset(selection.source_ids)
+            for selection in source_selections
+        }
+        if any(
+            entry.source_partition
+            not in source_ids_by_platform[entry.origin_platform_id]
+            for entry in entries
+        ):
+            raise ValueError("manifest entry lies outside platform source mapping")
         object.__setattr__(self, "entries", entries)
 
     @property
@@ -282,6 +343,13 @@ class PartitionManifest:
                     "active_region_ids": list(selection.active_region_ids),
                 }
                 for selection in self.region_selections
+            ],
+            "source_selections": [
+                {
+                    "platform_id": selection.platform_id,
+                    "source_ids": list(selection.source_ids),
+                }
+                for selection in self.source_selections
             ],
             "entry_count": len(self.entries),
         }
@@ -382,6 +450,13 @@ class PartitionManifest:
                     active_region_ids=tuple(item["active_region_ids"]),
                 )
                 for item in header["region_selections"]
+            ),
+            source_selections=tuple(
+                PlatformSourceSelection(
+                    platform_id=item["platform_id"],
+                    source_ids=tuple(item["source_ids"]),
+                )
+                for item in header["source_selections"]
             ),
             entries=tuple(entries),
         )
@@ -600,6 +675,147 @@ def load_held_out_order_splits(
     return MappingProxyType(pools)
 
 
+def load_platform_order_splits(
+    dataset_root: Path,
+    dataset_config: DatasetConfig,
+    *,
+    platform_ids: Sequence[str],
+) -> Mapping[DatasetSplit, Mapping[str, CanonicalOrderPool]]:
+    """Read only each platform's mapped sources for every held-out split."""
+
+    dataset_config.validate()
+    root = Path(dataset_root)
+    if not root.is_dir():
+        raise FileNotFoundError(f"dataset root is not a directory: {root}")
+    ordered_platform_ids = tuple(sorted(set(platform_ids), key=_identifier_key))
+    if (
+        not ordered_platform_ids
+        or len(ordered_platform_ids) != len(platform_ids)
+        or not frozenset(ordered_platform_ids).issubset(
+            frozenset(
+            mapping.platform_id
+            for mapping in dataset_config.platform_source_files
+            )
+        )
+    ):
+        raise ValueError(
+            "platform source mappings must match requested platform IDs"
+        )
+
+    resolved_root = root.resolve()
+    source_owner_by_split: dict[DatasetSplit, dict[str, str]] = {
+        split: {} for split in DatasetSplit
+    }
+    resolved_path_owner: dict[Path, tuple[DatasetSplit, str]] = {}
+    paths_by_split_and_platform: dict[
+        DatasetSplit,
+        dict[str, tuple[Path, ...]],
+    ] = {split: {} for split in DatasetSplit}
+    for split in DatasetSplit:
+        for platform_id in ordered_platform_ids:
+            paths: list[Path] = []
+            for source_id in dataset_config.source_files_for_platform(
+                platform_id,
+                split,
+            ):
+                previous_source_owner = source_owner_by_split[split].get(
+                    source_id
+                )
+                if previous_source_owner is not None:
+                    raise ValueError(
+                        "source overlap between platform mappings: "
+                        f"{source_id} ({previous_source_owner}, {platform_id})"
+                    )
+                source_owner_by_split[split][source_id] = platform_id
+                source_path = root / source_id
+                resolved_path = source_path.resolve()
+                if resolved_path.parent != resolved_root:
+                    raise ValueError(
+                        f"{split.value} source escapes dataset root: {source_id}"
+                    )
+                previous_path_owner = resolved_path_owner.get(resolved_path)
+                if previous_path_owner is not None:
+                    previous_split, previous_platform = previous_path_owner
+                    raise ValueError(
+                        "resolved source path overlap between mappings: "
+                        f"{source_id} ({previous_split.value}/{previous_platform}, "
+                        f"{split.value}/{platform_id})"
+                    )
+                resolved_path_owner[resolved_path] = (split, platform_id)
+                if not source_path.is_file():
+                    raise FileNotFoundError(
+                        f"{split.value}/{platform_id} source file does not exist: "
+                        f"{source_id}"
+                    )
+                paths.append(source_path)
+            paths_by_split_and_platform[split][platform_id] = tuple(paths)
+
+    semantic_owner: dict[str, DatasetSplit] = {}
+    canonical_owner: dict[str, DatasetSplit] = {}
+    pools: dict[DatasetSplit, Mapping[str, CanonicalOrderPool]] = {}
+    for split in DatasetSplit:
+        platform_pools: dict[str, CanonicalOrderPool] = {}
+        for platform_id in ordered_platform_ids:
+            selected: dict[str, CanonicalOrder] = {}
+            selection_heap: list[tuple[int, str]] = []
+            local_semantic_ids: set[str] = set()
+            for order in _iter_canonical_orders(
+                paths_by_split_and_platform[split][platform_id],
+                dataset_config,
+            ):
+                if order.semantic_order_id in local_semantic_ids:
+                    continue
+                local_semantic_ids.add(order.semantic_order_id)
+                previous_semantic_owner = semantic_owner.get(
+                    order.semantic_order_id
+                )
+                if (
+                    previous_semantic_owner is not None
+                    and previous_semantic_owner is not split
+                ):
+                    raise ValueError(
+                        "semantic order overlap between "
+                        f"{previous_semantic_owner.value} and {split.value}: "
+                        f"{order.semantic_order_id}"
+                    )
+                semantic_owner[order.semantic_order_id] = split
+                previous_canonical_owner = canonical_owner.get(
+                    order.canonical_order_id
+                )
+                if (
+                    previous_canonical_owner is not None
+                    and previous_canonical_owner is not split
+                ):
+                    raise ValueError(
+                        "canonical order overlap between "
+                        f"{previous_canonical_owner.value} and {split.value}: "
+                        f"{order.canonical_order_id}"
+                    )
+                canonical_owner[order.canonical_order_id] = split
+                _offer_bounded_order(
+                    order=order,
+                    rank_identity=order.semantic_order_id,
+                    max_records=dataset_config.max_source_records,
+                    selected=selected,
+                    selection_heap=selection_heap,
+                )
+            if not local_semantic_ids:
+                raise ValueError(
+                    f"{split.value}/{platform_id} split contains no eligible "
+                    "source orders"
+                )
+            platform_pools[platform_id] = CanonicalOrderPool(
+                role=split,
+                source_ids=dataset_config.source_files_for_platform(
+                    platform_id,
+                    split,
+                ),
+                orders=tuple(selected.values()),
+            )
+        pools[split] = MappingProxyType(platform_pools)
+    return MappingProxyType(pools)
+
+
 def _iter_canonical_orders(
     paths: Sequence[Path],
     dataset_config: DatasetConfig,
@@ -778,6 +994,50 @@ class TaskPartitioner:
             dataset_config=self._dataset_config,
             master_seed=self._master_seed,
         )
+        return self._materialize_partition(manifest)
+
+    def partition_platform_pools(
+        self,
+        pools_by_platform: Mapping[str, CanonicalOrderPool],
+        *,
+        platform_ids: Sequence[str],
+    ) -> TaskPartition:
+        """Independently sample each platform's already-isolated source pool."""
+
+        pools = dict(pools_by_platform)
+        ordered_platform_ids = tuple(
+            sorted(set(platform_ids), key=_identifier_key)
+        )
+        if (
+            not ordered_platform_ids
+            or len(ordered_platform_ids) != len(platform_ids)
+            or frozenset(pools) != frozenset(ordered_platform_ids)
+        ):
+            raise ValueError(
+                "platform pools must cover each requested platform exactly"
+            )
+        manifest = build_platform_source_partition_manifest(
+            orders_by_platform={
+                platform_id: pools[platform_id].orders
+                for platform_id in ordered_platform_ids
+            },
+            source_ids_by_platform={
+                platform_id: pools[platform_id].source_ids
+                for platform_id in ordered_platform_ids
+            },
+            platform_ids=ordered_platform_ids,
+            road_network=self._road_network,
+            region_index=self._region_index,
+            station_index=self._station_index,
+            dataset_config=self._dataset_config,
+            master_seed=self._master_seed,
+        )
+        return self._materialize_partition(manifest)
+
+    def _materialize_partition(
+        self,
+        manifest: PartitionManifest,
+    ) -> TaskPartition:
         parcels = materialize_parcels(
             manifest=manifest,
             parcel_config=self._parcel_config,
@@ -892,6 +1152,129 @@ def build_partition_manifest(
     )
 
 
+def build_platform_source_partition_manifest(
+    *,
+    orders_by_platform: Mapping[str, Sequence[CanonicalOrder]],
+    source_ids_by_platform: Mapping[str, Sequence[str]],
+    platform_ids: Sequence[str],
+    road_network: RoadNetwork,
+    region_index: RegionIndex,
+    station_index: StationIndex,
+    dataset_config: DatasetConfig,
+    master_seed: int,
+) -> PartitionManifest:
+    """Combine independently sampled, source-isolated platform partitions."""
+
+    dataset_config.validate()
+    ordered_platform_ids = tuple(
+        sorted(set(platform_ids), key=_identifier_key)
+    )
+    if (
+        not ordered_platform_ids
+        or len(ordered_platform_ids) != len(platform_ids)
+        or frozenset(orders_by_platform) != frozenset(ordered_platform_ids)
+        or frozenset(source_ids_by_platform) != frozenset(ordered_platform_ids)
+    ):
+        raise ValueError(
+            "platform orders and source mappings must cover platforms exactly"
+        )
+    source_selections = tuple(
+        PlatformSourceSelection(
+            platform_id=platform_id,
+            source_ids=tuple(source_ids_by_platform[platform_id]),
+        )
+        for platform_id in ordered_platform_ids
+    )
+    source_owner: dict[str, str] = {}
+    for selection in source_selections:
+        for source_id in selection.source_ids:
+            previous_owner = source_owner.get(source_id)
+            if previous_owner is not None:
+                raise ValueError(
+                    "source mappings overlap between platforms: "
+                    f"{source_id} ({previous_owner}, {selection.platform_id})"
+                )
+            source_owner[source_id] = selection.platform_id
+
+    selections: list[PlatformRegionSelection] = []
+    entries: list[ManifestEntry] = []
+    canonical_order_ids: set[str] = set()
+    for platform_id in ordered_platform_ids:
+        platform_orders = tuple(
+            sorted(
+                orders_by_platform[platform_id],
+                key=lambda item: item.canonical_order_id,
+            )
+        )
+        if any(
+            order.source_partition not in source_owner
+            or source_owner[order.source_partition] != platform_id
+            for order in platform_orders
+        ):
+            raise ValueError(
+                "platform order lies outside its source mapping"
+            )
+        platform_canonical_ids = {
+            order.canonical_order_id for order in platform_orders
+        }
+        if len(platform_canonical_ids) != len(platform_orders):
+            raise ValueError("platform order pool contains duplicate IDs")
+        if canonical_order_ids.intersection(platform_canonical_ids):
+            raise ValueError("platform source pools reuse canonical order IDs")
+        canonical_order_ids.update(platform_canonical_ids)
+        candidates = _locate_candidates(
+            orders=platform_orders,
+            road_network=road_network,
+            region_index=region_index,
+            station_index=station_index,
+            dataset_config=dataset_config,
+        )
+        candidates_by_type = {
+            parcel_type: tuple(
+                candidate
+                for candidate in candidates
+                if candidate.parcel_type is parcel_type
+            )
+            for parcel_type in ParcelType
+        }
+        active_regions_by_platform, selected_by_bucket = _assign_globally(
+            platform_ids=(platform_id,),
+            candidates_by_type=candidates_by_type,
+            dataset_config=dataset_config,
+            master_seed=master_seed,
+        )
+        selections.append(
+            PlatformRegionSelection(
+                platform_id=platform_id,
+                active_region_ids=active_regions_by_platform[platform_id],
+            )
+        )
+        for parcel_type in (ParcelType.PICKUP, ParcelType.DROPOFF):
+            for candidate in selected_by_bucket[(platform_id, parcel_type)]:
+                entries.append(
+                    ManifestEntry(
+                        canonical_order_id=candidate.order.canonical_order_id,
+                        source_partition=candidate.order.source_partition,
+                        raw_order_id=candidate.order.raw_order_id,
+                        origin_platform_id=platform_id,
+                        parcel_type=parcel_type,
+                        arrival_time_s=candidate.order.arrival_time_s,
+                        road_node_id=candidate.road_node_id,
+                        location=candidate.location,
+                        region_id=candidate.region_id,
+                        dispatch_station_id=candidate.dispatch_station_id,
+                    )
+                )
+    return PartitionManifest(
+        dataset_name=dataset_config.name,
+        master_seed=master_seed,
+        platform_ids=ordered_platform_ids,
+        region_selections=tuple(selections),
+        source_selections=source_selections,
+        entries=tuple(entries),
+    )
+
+
 def materialize_parcels(
     *,
     manifest: PartitionManifest,
@@ -917,7 +1300,7 @@ def materialize_parcels(
         )
         parcels.append(
             Parcel(
-                parcel_id=entry.canonical_order_id,
+                parcel_id=_runtime_parcel_id(entry),
                 parcel_type=entry.parcel_type,
                 origin_platform_id=entry.origin_platform_id,
                 road_node_id=entry.road_node_id,
@@ -1375,6 +1758,25 @@ def _generated_pickup_deadline_s(
             % span
         )
     return arrival_time_s + delta_s
+
+
+def _runtime_parcel_id(entry: ManifestEntry) -> str:
+    """Namespace runtime IDs by owner, source, and raw ID deterministically."""
+
+    namespace = _canonical_json(
+        [
+            entry.origin_platform_id,
+            entry.source_partition,
+            entry.raw_order_id,
+            entry.canonical_order_id,
+            entry.parcel_type.value,
+        ]
+    )
+    suffix = sha256(namespace.encode("utf-8")).hexdigest()[:16]
+    return (
+        f"{entry.origin_platform_id}:{entry.source_partition}:"
+        f"{entry.raw_order_id}:{suffix}"
+    )
 
 
 def _transform_source_point(point: GeoPoint) -> GeoPoint:
