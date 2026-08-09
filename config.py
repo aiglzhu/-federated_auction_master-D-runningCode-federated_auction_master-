@@ -1633,9 +1633,10 @@ def smoke_experiment_config(
 ) -> ExperimentConfig:
     """Return the explicit real-data profile used by CLI smoke verification.
 
-    The profile keeps all four platforms and the production privacy/FL mode,
-    while bounding the source file, time horizon, fleet, replay, and episode
-    counts so the complete pipeline remains quick enough for a quality gate.
+    The profile keeps all four platforms and uses the paper baseline's
+    region-level, no-DP, clear-FedAvg mode. It bounds the source file, time
+    horizon, fleet, replay, and episode counts so the complete pipeline remains
+    quick enough for a quality gate.
     """
 
     base = ExperimentConfig()

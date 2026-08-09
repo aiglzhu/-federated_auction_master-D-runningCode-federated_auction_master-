@@ -1,8 +1,8 @@
 """Measure bounded production workloads without weakening semantics.
 
 The benchmark runs explicit four-platform tiny/medium profiles. It observes
-runtime calls and reports context-bound metrics; it never disables route
-feasibility, privacy encoding, secure masking, or synchronous barriers.
+runtime calls and reports context-bound metrics. It preserves the selected
+mode's route, privacy, federation, and synchronous-barrier semantics.
 """
 
 from __future__ import annotations
