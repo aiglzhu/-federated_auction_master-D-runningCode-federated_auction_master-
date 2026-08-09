@@ -218,6 +218,16 @@ def test_performance_report_contains_every_task25_metric() -> None:
         "barrier": True,
     }
     report.validate_semantics()
+    unbounded_exact_report = replace(
+        report,
+        insertion_candidate_peak=100,
+        insertion_candidate_limit=None,
+    )
+    unbounded_exact_report.validate_semantics()
+    assert (
+        unbounded_exact_report.to_dict()["insertion_candidates"]["limit"]
+        is None
+    )
     replace(
         report,
         federation_masking_time=benchmark.TimingSummary.from_seconds(()),

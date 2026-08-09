@@ -319,7 +319,7 @@ class PerformanceReport:
     shortest_path_cache_hits: int
     shortest_path_cache_misses: int
     insertion_candidate_peak: int
-    insertion_candidate_limit: int
+    insertion_candidate_limit: int | None
     truth_kernel_revalidation_count: int
     step_wall_time: TimingSummary
     ddqn_update_time: TimingSummary
@@ -384,13 +384,13 @@ class PerformanceReport:
                 or value < 0
             ):
                 raise ValueError(f"{name} must be a non-negative integer")
-        if (
+        if self.insertion_candidate_limit is not None and (
             not isinstance(self.insertion_candidate_limit, int)
             or isinstance(self.insertion_candidate_limit, bool)
             or self.insertion_candidate_limit <= 0
         ):
             raise ValueError(
-                "insertion_candidate_limit must be a positive integer"
+                "insertion_candidate_limit must be positive or None"
             )
         for name in (
             "step_wall_time",
@@ -509,7 +509,8 @@ class PerformanceReport:
                 "benchmark did not exercise every protected semantic boundary"
             )
         if (
-            self.insertion_candidate_peak
+            self.insertion_candidate_limit is not None
+            and self.insertion_candidate_peak
             > self.insertion_candidate_limit
         ):
             raise RuntimeError("insertion candidate cap was exceeded")
