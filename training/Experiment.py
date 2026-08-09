@@ -77,8 +77,10 @@ from training.Trainer import (
 from training.utils.ProgressUtils import (
     JsonlEventLogger,
     StageReporter,
+    TensorBoardMetricLogger,
     TerminalProgress,
 )
+from training.utils.MetricPlotUtils import TrainingMetricArtifactManager
 from utility import (
     add_platform_profit_breakdowns,
     platform_profit_total,
@@ -1337,6 +1339,9 @@ def _execute_flta(
             tensorboard_log_dir=(
                 config.paths.tensorboard_log_dir / artifact_stem
             ),
+            plot_dir=(
+                config.paths.output_root / "plots" / artifact_stem
+            ),
         )
         return _ExecutionTotals(
             episode_count=result.training_episodes_run,
@@ -1365,14 +1370,35 @@ def _execute_flta(
         config_resolution=runtime.config_resolution,
         dataset_split=_dataset_split_for_mode(mode),
     )
+    after_episode = trainer.completed_training_episodes
+    metric_artifacts = (
+        TrainingMetricArtifactManager(
+            output_dir=(
+                config.paths.output_root / "plots" / artifact_stem
+            ),
+            platform_ids=config.platform_ids,
+        )
+        if config.training.plot_enabled
+        else None
+    )
     with JsonlEventLogger(event_log_path) as event_log:
-        with TerminalProgress(
-            total=1,
-            enabled=config.progress.enabled,
-            min_interval_s=config.progress.min_interval_s,
-            description="evaluation",
-            stream=progress_stream,
-        ) as progress:
+        with (
+            TensorBoardMetricLogger(
+                log_dir=(
+                    config.paths.tensorboard_log_dir / artifact_stem
+                ),
+                enabled=config.training.tensorboard_enabled,
+                flush_secs=config.training.tensorboard_flush_secs,
+                purge_step=0,
+            ) as tensorboard,
+            TerminalProgress(
+                total=1,
+                enabled=config.progress.enabled,
+                min_interval_s=config.progress.min_interval_s,
+                description="evaluation",
+                stream=progress_stream,
+            ) as progress,
+        ):
             result = validation_runner(
                 trainer.checkpoint_state(),
                 config.derive_seed(
@@ -1391,7 +1417,44 @@ def _execute_flta(
                 cooperation_metrics=dict(
                     result.cooperation_metrics
                 ),
+                monitoring_metrics=result.monitoring_metrics_dict(),
             )
+            for step_index, step_metrics in enumerate(
+                result.evaluation_step_metrics
+            ):
+                event_log.emit(
+                    "evaluation_step_completed",
+                    after_episode=after_episode,
+                    step=step_index,
+                    monitoring_metrics={
+                        platform_id: values.to_dict()
+                        for platform_id, values in step_metrics.items()
+                    },
+                )
+            tensorboard.log_evaluation_episode(
+                after_episode=after_episode,
+                platform_profit_totals=result.platform_profit_totals,
+                platform_profit_breakdowns=(
+                    result.platform_profit_breakdowns
+                ),
+                action_reward_totals=result.action_reward_totals,
+                cooperation_metrics=result.cooperation_metrics,
+                monitoring_metrics_by_platform=(
+                    result.monitoring_metrics_by_platform
+                ),
+            )
+            tensorboard.log_evaluation_steps(
+                after_episode=after_episode,
+                steps=result.evaluation_step_metrics,
+            )
+            if metric_artifacts is not None:
+                metric_artifacts.record_evaluation_episode(
+                    after_episode=after_episode,
+                    steps=result.evaluation_step_metrics,
+                    smoothing_window=(
+                        config.training.plot_smoothing_window
+                    ),
+                )
             progress.advance(
                 postfix={
                     "steps": result.global_step_count,

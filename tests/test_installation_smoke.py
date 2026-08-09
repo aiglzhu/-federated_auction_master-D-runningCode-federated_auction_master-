@@ -17,6 +17,7 @@ import pytest
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _IMPORT_NAMES = {
     "cryptography": "cryptography",
+    "matplotlib": "matplotlib",
     "networkx": "networkx",
     "numpy": "numpy",
     "pytest": "pytest",
@@ -30,6 +31,7 @@ _IMPORT_NAMES = {
 _RUNTIME_REQUIREMENTS = frozenset(
     {
         "cryptography",
+        "matplotlib",
         "networkx",
         "numpy",
         "scipy",
@@ -212,7 +214,7 @@ def test_cli_set_overrides_are_typed_audited_and_do_not_import_torch() -> None:
     (
         (("unknown.value=1",), "unknown configuration path"),
         (("ddqn.batch_size=\"8\"",), "invalid --set override"),
-        (("schema_version=19",), "schema_version cannot be overridden"),
+        (("schema_version=20",), "schema_version cannot be overridden"),
         (("ddqn.batch_size=8", "ddqn.batch_size=16"), "conflicting"),
     ),
 )

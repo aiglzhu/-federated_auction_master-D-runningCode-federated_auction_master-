@@ -70,6 +70,7 @@ from training.utils.ProgressUtils import (
     StageReporter,
     TerminalProgress,
 )
+from training.utils.MetricPlotUtils import PlatformMetricValues
 
 
 _MISSING = object()
@@ -920,6 +921,7 @@ def _trainer_stack(
     checkpoint_interval_episodes: int = 50,
     evaluation_interval_episodes: int = 50,
     tensorboard_enabled: bool = False,
+    plot_enabled: bool = False,
     cpu_workers: int = 1,
     platform_num: int = 2,
     data_splits_manifest: Mapping[str, object] | None = None,
@@ -968,6 +970,7 @@ def _trainer_stack(
                 evaluation_interval_episodes
             ),
             tensorboard_enabled=tensorboard_enabled,
+            plot_enabled=plot_enabled,
             cpu_workers=cpu_workers,
         ),
     )
@@ -2668,6 +2671,51 @@ def test_tensorboard_logger_writes_stable_episode_tags(
         factory_calls.append(dict(kwargs))
         return writer
 
+    train_metrics = {
+        "P1": PlatformMetricValues(
+            action_reward=3.0,
+            platform_profit=3.5,
+            decision_count=4,
+            release_count=1,
+            local_utility_amount=2.0,
+            origin_cross_utility_amount=1.5,
+            serving_cross_utility_amount=0.0,
+            dropoff_operational_utility_amount=0.0,
+        ),
+        "P2": PlatformMetricValues(
+            action_reward=-2.0,
+            platform_profit=-1.0,
+            decision_count=2,
+            release_count=2,
+            local_utility_amount=0.0,
+            origin_cross_utility_amount=0.0,
+            serving_cross_utility_amount=0.0,
+            dropoff_operational_utility_amount=0.0,
+        ),
+    }
+    eval_metrics = {
+        "P1": PlatformMetricValues(
+            action_reward=4.0,
+            platform_profit=4.0,
+            decision_count=2,
+            release_count=1,
+            local_utility_amount=3.0,
+            origin_cross_utility_amount=1.0,
+            serving_cross_utility_amount=0.0,
+            dropoff_operational_utility_amount=0.0,
+        ),
+        "P2": PlatformMetricValues(
+            action_reward=0.0,
+            platform_profit=2.0,
+            decision_count=1,
+            release_count=0,
+            local_utility_amount=0.0,
+            origin_cross_utility_amount=0.0,
+            serving_cross_utility_amount=2.0,
+            dropoff_operational_utility_amount=0.0,
+        ),
+    }
+
     with logger_type(
         log_dir=tmp_path / "tensorboard",
         enabled=True,
@@ -2689,6 +2737,7 @@ def test_tensorboard_logger_writes_stable_episode_tags(
             },
             action_reward_totals={"P2": -2.0, "P1": 3.0},
             federated_model_version=5,
+            monitoring_metrics_by_platform=train_metrics,
         )
         logger.log_evaluation_episode(
             after_episode=2,
@@ -2702,6 +2751,11 @@ def test_tensorboard_logger_writes_stable_episode_tags(
                 ),
             },
             action_reward_totals={"P2": 0.0, "P1": 4.0},
+            monitoring_metrics_by_platform=eval_metrics,
+        )
+        logger.log_evaluation_steps(
+            after_episode=2,
+            steps=(train_metrics, eval_metrics),
         )
 
     assert factory_calls == [
@@ -2746,6 +2800,18 @@ def test_tensorboard_logger_writes_stable_episode_tags(
         )
     ] == 2.0
     assert scalars[("eval/action_reward_total", 2)] == 4.0
+    assert scalars[("train/release_action_rate/P1", 2)] == 0.25
+    assert scalars[("train/release_action_rate/ALL", 2)] == 0.5
+    assert scalars[("train/origin_cross_revenue_share/P1", 2)] == (
+        1.5 / 3.5
+    )
+    step_prefix = "eval_step/after_episode_000002"
+    assert scalars[(f"{step_prefix}/release_action_rate/ALL", 1)] == (
+        1.0 / 3.0
+    )
+    assert scalars[(f"{step_prefix}/action_reward_increment/ALL", 1)] == 4.0
+    assert scalars[(f"{step_prefix}/action_reward_cumulative/ALL", 1)] == 5.0
+    assert scalars[(f"{step_prefix}/platform_profit_cumulative/ALL", 1)] == 8.5
     assert not any("/reward" in tag for tag, _, _ in writer.scalars)
     assert writer.flush_count == 1
     assert writer.closed is True
@@ -2792,8 +2858,43 @@ def test_trainer_writes_real_tensorboard_event_file(
         "train/platform_profit/P1",
         "train/platform_profit/P2",
         "train/platform_profit_total",
+        "train/release_action_rate/ALL",
+        "train/origin_cross_revenue_share/P1",
+        "train/cross_economy_revenue_share/P2",
+        "eval/release_action_rate/ALL",
+        "eval_step/after_episode_000001/action_reward_increment/ALL",
+        "eval_step/after_episode_000001/platform_profit_cumulative/P1",
     }.issubset(scalar_tags)
     assert not any("/reward" in tag for tag in scalar_tags)
+
+
+def test_trainer_writes_plot_artifacts_at_completed_evaluation(
+    tmp_path: Path,
+) -> None:
+    trainer, _, _, _ = _trainer_stack(
+        total_episodes=1,
+        evaluation_interval_episodes=1,
+        plot_enabled=True,
+    )
+    plot_dir = tmp_path / "plots"
+
+    trainer.train(
+        progress_stream=_NonTTYBuffer(),
+        event_log_path=tmp_path / "training.jsonl",
+        manifest_path=tmp_path / "manifest.json",
+        tensorboard_log_dir=tmp_path / "tensorboard",
+        plot_dir=plot_dir,
+    )
+
+    assert (plot_dir / "train_episode_metrics.csv").is_file()
+    assert (plot_dir / "train_action_reward_by_episode.png").is_file()
+    assert (
+        plot_dir / "eval_after_episode_000001_step_metrics.csv"
+    ).is_file()
+    assert (
+        plot_dir
+        / "eval_after_episode_000001_cross_economy_revenue_share_by_step.png"
+    ).is_file()
 
 
 def test_tensorboard_resume_purges_metrics_after_checkpoint(

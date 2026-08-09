@@ -11,6 +11,7 @@ dependencies:
   - numpy=1.26.4
   - scipy=1.13.1
   - cryptography>=42.0
+  - matplotlib>=3.8
   - networkx>=3.2
   - tensorboard>=2.16,<2.21
   - tqdm>=4.66

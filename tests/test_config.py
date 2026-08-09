@@ -96,6 +96,8 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
     assert config.paths.training_log_path.name == "training.jsonl"
     assert config.paths.tensorboard_log_dir.name == "tensorboard"
     assert config.training.tensorboard_enabled is True
+    assert config.training.plot_enabled is True
+    assert config.training.plot_smoothing_window == 10
     assert config.training.cpu_workers == 4
     assert config.training.torch_cpu_threads == 1
     assert config.training.torch_interop_threads == 1
@@ -165,7 +167,7 @@ def test_auction_mechanism_config_is_closed_validated_and_round_trips() -> None:
         AuctionConfig().mechanism
         is config_module.AuctionMechanism.PAPER_BASELINE
     )
-    assert snapshot["schema_version"] == 19
+    assert snapshot["schema_version"] == 20
     assert (
         snapshot["auction"]["mechanism"]
         == "contribution_aware_v1"
@@ -419,6 +421,24 @@ def test_tensorboard_config_requires_boolean_enable() -> None:
         ).validate()
 
 
+def test_plot_config_requires_boolean_and_positive_window() -> None:
+    default = ExperimentConfig()
+    with pytest.raises(ValueError, match="plot_enabled"):
+        replace(
+            default,
+            training=replace(default.training, plot_enabled=1),
+        ).validate()
+    for invalid_window in (0, 1.5, True):
+        with pytest.raises(ValueError, match="plot_smoothing_window"):
+            replace(
+                default,
+                training=replace(
+                    default.training,
+                    plot_smoothing_window=invalid_window,
+                ),
+            ).validate()
+
+
 @pytest.mark.parametrize("invalid_flush_secs", (0, 1.5, True))
 def test_tensorboard_config_requires_positive_integer_flush(
     invalid_flush_secs: object,
@@ -557,7 +577,7 @@ def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
 
     assert restored == config
     assert restored.greedy == config.greedy
-    assert snapshot["schema_version"] == 19
+    assert snapshot["schema_version"] == 20
     assert restored.flta_mode is FLTAMode.REGION_NON_DP_FL_CLEAR
     assert isinstance(restored.paths.dataset_root, Path)
     assert isinstance(restored.paths.training_log_path, Path)

@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import arguments
 
 PROJECT_ROOT = arguments.PROJECT_ROOT
-CONFIG_SCHEMA_VERSION = 19
+CONFIG_SCHEMA_VERSION = 20
 CHECKPOINT_CONFIG_SCHEMA_VERSION = 2
 CONFIG_RESOLUTION_SCHEMA_VERSION = 1
 
@@ -995,6 +995,8 @@ class TrainingConfig:
     device: str = arguments.TRAINING_DEVICE
     tensorboard_enabled: bool = arguments.TENSORBOARD_ENABLED
     tensorboard_flush_secs: int = arguments.TENSORBOARD_FLUSH_SECS
+    plot_enabled: bool = arguments.PLOT_ENABLED
+    plot_smoothing_window: int = arguments.PLOT_SMOOTHING_WINDOW
     cpu_workers: int = arguments.CPU_WORKERS
     torch_cpu_threads: int = arguments.TORCH_CPU_THREADS
     torch_interop_threads: int = arguments.TORCH_INTEROP_THREADS
@@ -1026,6 +1028,15 @@ class TrainingConfig:
             raise ValueError(
                 "training.tensorboard_flush_secs must be "
                 "a positive integer"
+            )
+        if not isinstance(self.plot_enabled, bool):
+            raise ValueError("training.plot_enabled must be bool")
+        if (
+            type(self.plot_smoothing_window) is not int
+            or self.plot_smoothing_window <= 0
+        ):
+            raise ValueError(
+                "training.plot_smoothing_window must be a positive integer"
             )
         for field_name in (
             "cpu_workers",
@@ -1355,6 +1366,8 @@ class ExperimentConfig:
         training = snapshot["training"]
         training.pop("tensorboard_enabled")
         training.pop("tensorboard_flush_secs")
+        training.pop("plot_enabled")
+        training.pop("plot_smoothing_window")
         training.pop("cpu_workers")
         training.pop("torch_cpu_threads")
         training.pop("torch_interop_threads")

@@ -1,0 +1,658 @@
+# ruff: noqa: I001, N999
+"""Deterministic CSV and static plots for multi-platform training metrics."""
+
+from __future__ import annotations
+
+import csv
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from math import isfinite, sqrt
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+import matplotlib
+
+matplotlib.use("Agg", force=True)
+from matplotlib import pyplot as plt
+
+
+DEFAULT_PLATFORM_IDS = ("P1", "P2", "P3", "P4")
+ALL_PLATFORM_ID = "ALL"
+
+_METRIC_COLUMNS = (
+    "action_reward",
+    "platform_profit",
+    "decision_count",
+    "release_count",
+    "release_action_rate",
+    "local_utility_amount",
+    "origin_cross_utility_amount",
+    "serving_cross_utility_amount",
+    "dropoff_operational_utility_amount",
+    "origin_cross_revenue_numerator",
+    "origin_cross_revenue_denominator",
+    "origin_cross_revenue_share",
+    "cross_economy_revenue_numerator",
+    "cross_economy_revenue_denominator",
+    "cross_economy_revenue_share",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PlatformMetricValues:
+    """Raw metrics for one platform during one physical step or episode."""
+
+    action_reward: float
+    platform_profit: float
+    decision_count: int
+    release_count: int
+    local_utility_amount: float
+    origin_cross_utility_amount: float
+    serving_cross_utility_amount: float
+    dropoff_operational_utility_amount: float
+
+    def __post_init__(self) -> None:
+        for name in (
+            "action_reward",
+            "platform_profit",
+            "local_utility_amount",
+            "origin_cross_utility_amount",
+            "serving_cross_utility_amount",
+            "dropoff_operational_utility_amount",
+        ):
+            value = getattr(self, name)
+            if not isinstance(value, (float, int)) or isinstance(value, bool):
+                raise TypeError(f"{name} must be a finite number")
+            if not isfinite(float(value)):
+                raise ValueError(f"{name} must be finite")
+        for name in ("decision_count", "release_count"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
+        if self.release_count > self.decision_count:
+            raise ValueError("release_count cannot exceed decision_count")
+
+    @classmethod
+    def zero(cls) -> PlatformMetricValues:
+        """Return the neutral, JSON-safe accumulator value."""
+
+        return cls(
+            action_reward=0.0,
+            platform_profit=0.0,
+            decision_count=0,
+            release_count=0,
+            local_utility_amount=0.0,
+            origin_cross_utility_amount=0.0,
+            serving_cross_utility_amount=0.0,
+            dropoff_operational_utility_amount=0.0,
+        )
+
+    def __add__(self, other: object) -> PlatformMetricValues:
+        if type(other) is not PlatformMetricValues:
+            return NotImplemented
+        return PlatformMetricValues(
+            action_reward=self.action_reward + other.action_reward,
+            platform_profit=self.platform_profit + other.platform_profit,
+            decision_count=self.decision_count + other.decision_count,
+            release_count=self.release_count + other.release_count,
+            local_utility_amount=(
+                self.local_utility_amount + other.local_utility_amount
+            ),
+            origin_cross_utility_amount=(
+                self.origin_cross_utility_amount
+                + other.origin_cross_utility_amount
+            ),
+            serving_cross_utility_amount=(
+                self.serving_cross_utility_amount
+                + other.serving_cross_utility_amount
+            ),
+            dropoff_operational_utility_amount=(
+                self.dropoff_operational_utility_amount
+                + other.dropoff_operational_utility_amount
+            ),
+        )
+
+    def to_dict(self) -> dict[str, float | int]:
+        """Return raw values and derived ratios as JSON-safe scalars."""
+
+        return _report_for_values(self).as_csv_fields()
+
+
+@dataclass(frozen=True, slots=True)
+class MetricReport:
+    """A raw metric value plus reproducible ratio numerators and denominators."""
+
+    values: PlatformMetricValues
+    origin_cross_revenue_numerator: float
+    origin_cross_revenue_denominator: float
+    cross_economy_revenue_numerator: float
+    cross_economy_revenue_denominator: float
+
+    @property
+    def release_action_rate(self) -> float:
+        if self.values.decision_count == 0:
+            return 0.0
+        return self.values.release_count / self.values.decision_count
+
+    @property
+    def origin_cross_revenue_share(self) -> float:
+        return _safe_ratio(
+            self.origin_cross_revenue_numerator,
+            self.origin_cross_revenue_denominator,
+        )
+
+    @property
+    def cross_economy_revenue_share(self) -> float:
+        return _safe_ratio(
+            self.cross_economy_revenue_numerator,
+            self.cross_economy_revenue_denominator,
+        )
+
+    def as_csv_fields(self) -> dict[str, float | int]:
+        values = self.values
+        return {
+            "action_reward": float(values.action_reward),
+            "platform_profit": float(values.platform_profit),
+            "decision_count": values.decision_count,
+            "release_count": values.release_count,
+            "release_action_rate": self.release_action_rate,
+            "local_utility_amount": float(values.local_utility_amount),
+            "origin_cross_utility_amount": float(
+                values.origin_cross_utility_amount
+            ),
+            "serving_cross_utility_amount": float(
+                values.serving_cross_utility_amount
+            ),
+            "dropoff_operational_utility_amount": float(
+                values.dropoff_operational_utility_amount
+            ),
+            "origin_cross_revenue_numerator": (
+                self.origin_cross_revenue_numerator
+            ),
+            "origin_cross_revenue_denominator": (
+                self.origin_cross_revenue_denominator
+            ),
+            "origin_cross_revenue_share": self.origin_cross_revenue_share,
+            "cross_economy_revenue_numerator": (
+                self.cross_economy_revenue_numerator
+            ),
+            "cross_economy_revenue_denominator": (
+                self.cross_economy_revenue_denominator
+            ),
+            "cross_economy_revenue_share": self.cross_economy_revenue_share,
+        }
+
+
+def build_metric_reports(
+    metrics_by_platform: Mapping[str, PlatformMetricValues],
+    *,
+    platform_ids: Sequence[str] = DEFAULT_PLATFORM_IDS,
+) -> dict[str, MetricReport]:
+    """Return per-platform reports plus weighted ``ALL`` aggregation.
+
+    ``ALL`` adds each platform's ratio numerator and denominator before
+    division, so it is not a mean of platform ratios.
+    """
+
+    normalized_ids = _validate_platform_ids(platform_ids)
+    if set(metrics_by_platform) != set(normalized_ids):
+        raise ValueError("metric platform IDs must exactly match platform_ids")
+    reports: dict[str, MetricReport] = {}
+    for platform_id in normalized_ids:
+        values = metrics_by_platform[platform_id]
+        if type(values) is not PlatformMetricValues:
+            raise TypeError("metric values must be PlatformMetricValues")
+        reports[platform_id] = _report_for_values(values)
+
+    all_values = PlatformMetricValues(
+        action_reward=sum(
+            report.values.action_reward for report in reports.values()
+        ),
+        platform_profit=sum(
+            report.values.platform_profit for report in reports.values()
+        ),
+        decision_count=sum(
+            report.values.decision_count for report in reports.values()
+        ),
+        release_count=sum(
+            report.values.release_count for report in reports.values()
+        ),
+        local_utility_amount=sum(
+            report.values.local_utility_amount for report in reports.values()
+        ),
+        origin_cross_utility_amount=sum(
+            report.values.origin_cross_utility_amount
+            for report in reports.values()
+        ),
+        serving_cross_utility_amount=sum(
+            report.values.serving_cross_utility_amount
+            for report in reports.values()
+        ),
+        dropoff_operational_utility_amount=sum(
+            report.values.dropoff_operational_utility_amount
+            for report in reports.values()
+        ),
+    )
+    reports[ALL_PLATFORM_ID] = MetricReport(
+        values=all_values,
+        origin_cross_revenue_numerator=sum(
+            report.origin_cross_revenue_numerator
+            for report in reports.values()
+        ),
+        origin_cross_revenue_denominator=sum(
+            report.origin_cross_revenue_denominator
+            for report in reports.values()
+        ),
+        cross_economy_revenue_numerator=sum(
+            report.cross_economy_revenue_numerator
+            for report in reports.values()
+        ),
+        cross_economy_revenue_denominator=sum(
+            report.cross_economy_revenue_denominator
+            for report in reports.values()
+        ),
+    )
+    return reports
+
+
+class TrainingMetricArtifactManager:
+    """Accumulates monitoring rows and writes deterministic CSV/PNG artifacts."""
+
+    __slots__ = (
+        "_evaluation_samples",
+        "_output_dir",
+        "_platform_ids",
+        "_training_samples",
+    )
+
+    def __init__(
+        self,
+        *,
+        output_dir: Path,
+        platform_ids: Sequence[str] = DEFAULT_PLATFORM_IDS,
+        purge_after_episode: int | None = None,
+    ) -> None:
+        self._output_dir = Path(output_dir)
+        self._platform_ids = _validate_platform_ids(platform_ids)
+        self._training_samples = self._load_training_samples()
+        if purge_after_episode is not None:
+            _require_nonnegative_int(
+                "purge_after_episode",
+                purge_after_episode,
+            )
+            self._training_samples = [
+                sample
+                for sample in self._training_samples
+                if sample[0] <= purge_after_episode
+            ]
+        self._evaluation_samples: dict[
+            int,
+            list[tuple[int, dict[str, MetricReport]]],
+        ] = {}
+
+    def record_training_episode(
+        self,
+        *,
+        episode: int,
+        metrics_by_platform: Mapping[str, PlatformMetricValues],
+    ) -> None:
+        """Record an episode; call :meth:`flush_training` to write artifacts."""
+
+        _require_nonnegative_int("episode", episode)
+        if any(item_episode == episode for item_episode, _ in self._training_samples):
+            raise ValueError("training episode is already recorded")
+        self._training_samples.append(
+            (
+                episode,
+                build_metric_reports(
+                    metrics_by_platform,
+                    platform_ids=self._platform_ids,
+                ),
+            )
+        )
+        self._training_samples.sort(key=lambda item: item[0])
+
+    def flush_training(self, *, smoothing_window: int) -> None:
+        """Atomically write the training CSV and the five episode plots."""
+
+        _require_positive_int("smoothing_window", smoothing_window)
+        self._ensure_output_dir()
+        self._write_csv(
+            self._output_dir / "train_episode_metrics.csv",
+            index_name="episode",
+            samples=self._training_samples,
+            extra_fields=None,
+        )
+        self._write_series_plots(
+            samples=self._training_samples,
+            index_name="episode",
+            prefix="train",
+            smoothing_window=smoothing_window,
+            series=(
+                ("action_reward", "Action reward", False),
+                ("platform_profit", "Platform profit", False),
+                ("release_action_rate", "Release action rate", False),
+                (
+                    "origin_cross_revenue_share",
+                    "Origin cross revenue share",
+                    False,
+                ),
+                (
+                    "cross_economy_revenue_share",
+                    "Cross economy revenue share",
+                    False,
+                ),
+            ),
+        )
+
+    def record_evaluation_episode(
+        self,
+        *,
+        after_episode: int,
+        steps: tuple[Mapping[str, PlatformMetricValues], ...],
+        smoothing_window: int,
+    ) -> None:
+        """Write one completed evaluation's per-step CSV and plots once."""
+
+        _require_nonnegative_int("after_episode", after_episode)
+        _require_positive_int("smoothing_window", smoothing_window)
+        if not steps:
+            raise ValueError("evaluation steps must not be empty")
+        if after_episode in self._evaluation_samples:
+            raise ValueError("evaluation episode is already recorded")
+        samples = [
+            (
+                step,
+                build_metric_reports(
+                    metrics_by_platform,
+                    platform_ids=self._platform_ids,
+                ),
+            )
+            for step, metrics_by_platform in enumerate(steps)
+        ]
+        self._evaluation_samples[after_episode] = samples
+        self._ensure_output_dir()
+        stem = f"eval_after_episode_{after_episode:06d}"
+        self._write_csv(
+            self._output_dir / f"{stem}_step_metrics.csv",
+            index_name="step",
+            samples=samples,
+            extra_fields={"after_episode": after_episode},
+        )
+        self._write_series_plots(
+            samples=samples,
+            index_name="step",
+            prefix=stem,
+            smoothing_window=smoothing_window,
+            series=(
+                ("action_reward", "Action reward per step", False),
+                ("platform_profit", "Platform profit per step", False),
+                ("action_reward", "Cumulative action reward", True),
+                ("platform_profit", "Cumulative platform profit", True),
+                ("release_action_rate", "Release action rate", False),
+                (
+                    "origin_cross_revenue_share",
+                    "Origin cross revenue share",
+                    False,
+                ),
+                (
+                    "cross_economy_revenue_share",
+                    "Cross economy revenue share",
+                    False,
+                ),
+            ),
+        )
+
+    def _ensure_output_dir(self) -> None:
+        self._output_dir.mkdir(parents=True, exist_ok=True)
+
+    def _load_training_samples(
+        self,
+    ) -> list[tuple[int, dict[str, MetricReport]]]:
+        path = self._output_dir / "train_episode_metrics.csv"
+        if not path.is_file():
+            return []
+        with path.open(encoding="utf-8", newline="") as source:
+            reader = csv.DictReader(source)
+            expected_fields = {"episode", "platform_id", *_METRIC_COLUMNS}
+            if reader.fieldnames is None or not expected_fields.issubset(
+                reader.fieldnames
+            ):
+                raise ValueError("existing training metrics CSV has an invalid schema")
+            per_episode: dict[int, dict[str, PlatformMetricValues]] = {}
+            for row in reader:
+                platform_id = row["platform_id"]
+                if platform_id not in self._platform_ids:
+                    continue
+                episode = int(row["episode"])
+                values = PlatformMetricValues(
+                    action_reward=float(row["action_reward"]),
+                    platform_profit=float(row["platform_profit"]),
+                    decision_count=int(row["decision_count"]),
+                    release_count=int(row["release_count"]),
+                    local_utility_amount=float(row["local_utility_amount"]),
+                    origin_cross_utility_amount=float(
+                        row["origin_cross_utility_amount"]
+                    ),
+                    serving_cross_utility_amount=float(
+                        row["serving_cross_utility_amount"]
+                    ),
+                    dropoff_operational_utility_amount=float(
+                        row["dropoff_operational_utility_amount"]
+                    ),
+                )
+                episode_values = per_episode.setdefault(episode, {})
+                if platform_id in episode_values:
+                    raise ValueError("existing training metrics CSV has duplicate rows")
+                episode_values[platform_id] = values
+        samples: list[tuple[int, dict[str, MetricReport]]] = []
+        for episode, values in per_episode.items():
+            if set(values) != set(self._platform_ids):
+                raise ValueError("existing training metrics CSV has incomplete episodes")
+            samples.append(
+                (
+                    episode,
+                    build_metric_reports(values, platform_ids=self._platform_ids),
+                )
+            )
+        return sorted(samples, key=lambda item: item[0])
+
+    def _write_csv(
+        self,
+        path: Path,
+        *,
+        index_name: str,
+        samples: Sequence[tuple[int, Mapping[str, MetricReport]]],
+        extra_fields: Mapping[str, int] | None,
+    ) -> None:
+        fieldnames = [index_name]
+        if extra_fields is not None:
+            fieldnames.extend(extra_fields)
+        fieldnames.extend(("platform_id", *_METRIC_COLUMNS))
+        with NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary:
+            writer = csv.DictWriter(temporary, fieldnames=fieldnames)
+            writer.writeheader()
+            for sample_index, reports in samples:
+                for platform_id in (*self._platform_ids, ALL_PLATFORM_ID):
+                    row: dict[str, object] = {
+                        index_name: sample_index,
+                        "platform_id": platform_id,
+                    }
+                    if extra_fields is not None:
+                        row.update(extra_fields)
+                    row.update(reports[platform_id].as_csv_fields())
+                    writer.writerow(row)
+            temporary_path = Path(temporary.name)
+        temporary_path.replace(path)
+
+    def _write_series_plots(
+        self,
+        *,
+        samples: Sequence[tuple[int, Mapping[str, MetricReport]]],
+        index_name: str,
+        prefix: str,
+        smoothing_window: int,
+        series: Sequence[tuple[str, str, bool]],
+    ) -> None:
+        for metric_name, title, cumulative in series:
+            suffix = "_cumulative" if cumulative else ""
+            output_path = self._output_dir / (
+                f"{prefix}_{metric_name}{suffix}_by_{index_name}.png"
+            )
+            self._write_plot(
+                output_path=output_path,
+                samples=samples,
+                metric_name=metric_name,
+                title=title,
+                index_name=index_name,
+                smoothing_window=smoothing_window,
+                cumulative=cumulative,
+            )
+
+    def _write_plot(
+        self,
+        *,
+        output_path: Path,
+        samples: Sequence[tuple[int, Mapping[str, MetricReport]]],
+        metric_name: str,
+        title: str,
+        index_name: str,
+        smoothing_window: int,
+        cumulative: bool,
+    ) -> None:
+        figure, axis = plt.subplots(figsize=(9, 5))
+        x_values = [sample_index for sample_index, _ in samples]
+        for platform_id in (*self._platform_ids, ALL_PLATFORM_ID):
+            values = [
+                float(getattr(reports[platform_id], metric_name))
+                if hasattr(reports[platform_id], metric_name)
+                else float(
+                    getattr(reports[platform_id].values, metric_name)
+                )
+                for _, reports in samples
+            ]
+            if cumulative:
+                values = _cumulative(values)
+            mean_values, std_values = _rolling_mean_std(
+                values,
+                smoothing_window,
+            )
+            is_all = platform_id == ALL_PLATFORM_ID
+            axis.plot(
+                x_values,
+                values,
+                alpha=0.25,
+                linewidth=1.0,
+                label=f"{platform_id} raw",
+            )
+            axis.plot(
+                x_values,
+                mean_values,
+                linewidth=2.6 if is_all else 2.0,
+                label=platform_id,
+            )
+            axis.fill_between(
+                x_values,
+                [mean - std for mean, std in zip(mean_values, std_values)],
+                [mean + std for mean, std in zip(mean_values, std_values)],
+                alpha=0.10,
+            )
+        axis.set_title(title)
+        axis.set_xlabel(index_name)
+        axis.set_ylabel(metric_name)
+        axis.grid(alpha=0.25)
+        axis.legend(ncol=2, fontsize="small")
+        figure.tight_layout()
+        with NamedTemporaryFile(
+            mode="wb",
+            dir=output_path.parent,
+            prefix=f".{output_path.name}.",
+            suffix=".tmp.png",
+            delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+        try:
+            figure.savefig(temporary_path, dpi=140)
+            temporary_path.replace(output_path)
+        finally:
+            plt.close(figure)
+            if temporary_path.exists():
+                temporary_path.unlink()
+
+
+def _report_for_values(values: PlatformMetricValues) -> MetricReport:
+    local_positive = max(0.0, float(values.local_utility_amount))
+    origin_positive = max(0.0, float(values.origin_cross_utility_amount))
+    serving_positive = max(0.0, float(values.serving_cross_utility_amount))
+    dropoff_positive = max(
+        0.0,
+        float(values.dropoff_operational_utility_amount),
+    )
+    return MetricReport(
+        values=values,
+        origin_cross_revenue_numerator=origin_positive,
+        origin_cross_revenue_denominator=local_positive + origin_positive,
+        cross_economy_revenue_numerator=origin_positive + serving_positive,
+        cross_economy_revenue_denominator=(
+            local_positive + origin_positive + serving_positive + dropoff_positive
+        ),
+    )
+
+
+def _rolling_mean_std(
+    values: Sequence[float],
+    window: int,
+) -> tuple[list[float], list[float]]:
+    means: list[float] = []
+    stds: list[float] = []
+    for position in range(len(values)):
+        start = max(0, position - window + 1)
+        subset = values[start : position + 1]
+        mean = sum(subset) / len(subset)
+        means.append(mean)
+        stds.append(sqrt(sum((value - mean) ** 2 for value in subset) / len(subset)))
+    return means, stds
+
+
+def _cumulative(values: Sequence[float]) -> list[float]:
+    total = 0.0
+    result: list[float] = []
+    for value in values:
+        total += value
+        result.append(total)
+    return result
+
+
+def _safe_ratio(numerator: float, denominator: float) -> float:
+    if denominator == 0.0:
+        return 0.0
+    return numerator / denominator
+
+
+def _validate_platform_ids(platform_ids: Sequence[str]) -> tuple[str, ...]:
+    normalized_ids = tuple(platform_ids)
+    if not normalized_ids or any(not isinstance(value, str) or not value for value in normalized_ids):
+        raise ValueError("platform_ids must be non-empty platform ID strings")
+    if len(set(normalized_ids)) != len(normalized_ids):
+        raise ValueError("platform_ids must be unique")
+    if ALL_PLATFORM_ID in normalized_ids:
+        raise ValueError("platform_ids cannot include ALL")
+    return normalized_ids
+
+
+def _require_nonnegative_int(name: str, value: int) -> None:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+
+
+def _require_positive_int(name: str, value: int) -> None:
+    if type(value) is not int or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")

@@ -1,5 +1,6 @@
 # Production runtime (Python >= 3.11)
 cryptography>=42.0
+matplotlib>=3.8
 networkx>=3.2
 numpy>=1.26
 scipy>=1.11

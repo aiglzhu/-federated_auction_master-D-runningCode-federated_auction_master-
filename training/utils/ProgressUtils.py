@@ -18,6 +18,10 @@ from typing import Any, TextIO
 from tqdm import tqdm
 
 from env.Domain import PlatformProfitBreakdown
+from training.utils.MetricPlotUtils import (
+    PlatformMetricValues,
+    build_metric_reports,
+)
 
 
 STAGE_IDS = frozenset(
@@ -429,6 +433,9 @@ class TensorBoardMetricLogger:
         action_reward_totals: Mapping[str, float],
         federated_model_version: int,
         cooperation_metrics: Mapping[str, Any] | None = None,
+        monitoring_metrics_by_platform: Mapping[
+            str, PlatformMetricValues
+        ] | None = None,
     ) -> None:
         writer = self._log_profit_report(
             prefix="train",
@@ -437,6 +444,9 @@ class TensorBoardMetricLogger:
             platform_profit_breakdowns=platform_profit_breakdowns,
             action_reward_totals=action_reward_totals,
             cooperation_metrics=cooperation_metrics,
+            monitoring_metrics_by_platform=(
+                monitoring_metrics_by_platform
+            ),
         )
         if writer is None:
             return
@@ -462,6 +472,9 @@ class TensorBoardMetricLogger:
         ],
         action_reward_totals: Mapping[str, float],
         cooperation_metrics: Mapping[str, Any] | None = None,
+        monitoring_metrics_by_platform: Mapping[
+            str, PlatformMetricValues
+        ] | None = None,
     ) -> None:
         self._log_profit_report(
             prefix="eval",
@@ -470,7 +483,42 @@ class TensorBoardMetricLogger:
             platform_profit_breakdowns=platform_profit_breakdowns,
             action_reward_totals=action_reward_totals,
             cooperation_metrics=cooperation_metrics,
+            monitoring_metrics_by_platform=(
+                monitoring_metrics_by_platform
+            ),
         )
+
+    def log_evaluation_steps(
+        self,
+        *,
+        after_episode: int,
+        steps: tuple[Mapping[str, PlatformMetricValues], ...],
+    ) -> None:
+        """Write one scalar family per evaluation physical step."""
+
+        writer = self._active_writer()
+        if writer is None:
+            return
+        cumulative: dict[str, PlatformMetricValues] | None = None
+        prefix = f"eval_step/after_episode_{after_episode:06d}"
+        for step_index, metrics in enumerate(steps):
+            current = dict(metrics)
+            if cumulative is None:
+                cumulative = {
+                    platform_id: PlatformMetricValues.zero()
+                    for platform_id in current
+                }
+            cumulative = {
+                platform_id: cumulative[platform_id] + values
+                for platform_id, values in current.items()
+            }
+            self._log_monitoring_scalars(
+                writer=writer,
+                prefix=prefix,
+                step=step_index,
+                metrics_by_platform=current,
+                cumulative_by_platform=cumulative,
+            )
 
     def _log_profit_report(
         self,
@@ -484,6 +532,9 @@ class TensorBoardMetricLogger:
         ],
         action_reward_totals: Mapping[str, float],
         cooperation_metrics: Mapping[str, Any] | None,
+        monitoring_metrics_by_platform: Mapping[
+            str, PlatformMetricValues
+        ] | None,
     ) -> Any | None:
         writer = self._active_writer()
         if writer is None:
@@ -551,6 +602,13 @@ class TensorBoardMetricLogger:
                 reward,
                 step,
             )
+        if monitoring_metrics_by_platform is not None:
+            self._log_monitoring_scalars(
+                writer=writer,
+                prefix=prefix,
+                step=step,
+                metrics_by_platform=monitoring_metrics_by_platform,
+            )
         if cooperation_metrics is not None:
             for metric_name in (
                 "shared_out_committed_counts_by_platform_id",
@@ -574,6 +632,70 @@ class TensorBoardMetricLogger:
                         step,
                     )
         return writer
+
+    @staticmethod
+    def _log_monitoring_scalars(
+        *,
+        writer: Any,
+        prefix: str,
+        step: int,
+        metrics_by_platform: Mapping[str, PlatformMetricValues],
+        cumulative_by_platform: Mapping[
+            str, PlatformMetricValues
+        ] | None = None,
+    ) -> None:
+        reports = build_metric_reports(
+            metrics_by_platform,
+            platform_ids=tuple(sorted(metrics_by_platform)),
+        )
+        cumulative_reports = (
+            None
+            if cumulative_by_platform is None
+            else build_metric_reports(
+                cumulative_by_platform,
+                platform_ids=tuple(sorted(cumulative_by_platform)),
+            )
+        )
+        for platform_id, report in reports.items():
+            fields = report.as_csv_fields()
+            for metric_name in (
+                "decision_count",
+                "release_count",
+                "release_action_rate",
+                "origin_cross_revenue_numerator",
+                "origin_cross_revenue_denominator",
+                "origin_cross_revenue_share",
+                "cross_economy_revenue_numerator",
+                "cross_economy_revenue_denominator",
+                "cross_economy_revenue_share",
+            ):
+                writer.add_scalar(
+                    f"{prefix}/{metric_name}/{platform_id}",
+                    float(fields[metric_name]),
+                    step,
+                )
+            if cumulative_reports is not None:
+                cumulative = cumulative_reports[platform_id].values
+                writer.add_scalar(
+                    f"{prefix}/action_reward_increment/{platform_id}",
+                    report.values.action_reward,
+                    step,
+                )
+                writer.add_scalar(
+                    f"{prefix}/platform_profit_increment/{platform_id}",
+                    report.values.platform_profit,
+                    step,
+                )
+                writer.add_scalar(
+                    f"{prefix}/action_reward_cumulative/{platform_id}",
+                    cumulative.action_reward,
+                    step,
+                )
+                writer.add_scalar(
+                    f"{prefix}/platform_profit_cumulative/{platform_id}",
+                    cumulative.platform_profit,
+                    step,
+                )
 
     def __exit__(
         self,

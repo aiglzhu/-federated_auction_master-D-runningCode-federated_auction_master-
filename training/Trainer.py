@@ -76,6 +76,10 @@ from training.utils.ProgressUtils import (
     TensorBoardMetricLogger,
     TerminalProgress,
 )
+from training.utils.MetricPlotUtils import (
+    PlatformMetricValues,
+    TrainingMetricArtifactManager,
+)
 from utility import (
     add_platform_profit_breakdowns,
     normalize_decision_reward,
@@ -716,6 +720,10 @@ class TrainingStepResult:
         str,
         DDQNUpdateStats | None,
     ]
+    monitoring_metrics_by_platform: Mapping[
+        str,
+        PlatformMetricValues,
+    ]
     candidate_transitions_by_platform: Mapping[
         str,
         tuple[CandidateDDQNTransition, ...],
@@ -749,6 +757,7 @@ class TrainingStepResult:
             "action_batches",
             "replay_batches_by_platform",
             "update_stats_by_platform",
+            "monitoring_metrics_by_platform",
             "candidate_transitions_by_platform",
             "candidate_update_stats_by_platform",
         ):
@@ -844,6 +853,22 @@ def _freeze_profit_breakdowns(
     return MappingProxyType(breakdowns)
 
 
+def _freeze_monitoring_metrics(
+    values: Mapping[str, PlatformMetricValues],
+    *,
+    platform_ids: tuple[str, ...],
+) -> Mapping[str, PlatformMetricValues]:
+    metrics = dict(sorted(values.items()))
+    if tuple(metrics) != tuple(sorted(platform_ids)) or any(
+        type(value) is not PlatformMetricValues
+        for value in metrics.values()
+    ):
+        raise ValueError(
+            "monitoring metrics must cover every platform with typed values"
+        )
+    return MappingProxyType(metrics)
+
+
 def _zero_profit_breakdowns(
     platform_ids: tuple[str, ...],
 ) -> dict[str, PlatformProfitBreakdown]:
@@ -890,9 +915,16 @@ class EpisodeTrainingResult:
         PlatformProfitBreakdown,
     ]
     action_reward_totals: Mapping[str, float]
+    monitoring_metrics_by_platform: Mapping[
+        str,
+        PlatformMetricValues,
+    ]
     final_federated_round_id: int
     final_federated_model_version: int
     federation_result: FederationRoundResult | None
+    evaluation_step_metrics: tuple[
+        Mapping[str, PlatformMetricValues], ...
+    ] = ()
     cooperation_metrics: Mapping[str, Any] = field(
         default_factory=dict
     )
@@ -946,6 +978,25 @@ class EpisodeTrainingResult:
                 raise ValueError(
                     "episode platform profit total differs from breakdown"
                 )
+        monitoring = _freeze_monitoring_metrics(
+            self.monitoring_metrics_by_platform,
+            platform_ids=tuple(profits),
+        )
+        step_metrics = tuple(
+            _freeze_monitoring_metrics(
+                values,
+                platform_ids=tuple(profits),
+            )
+            for values in self.evaluation_step_metrics
+        )
+        if self.learning and step_metrics:
+            raise ValueError(
+                "learning episode cannot retain evaluation step metrics"
+            )
+        if not self.learning and len(step_metrics) != self.global_step_count:
+            raise ValueError(
+                "evaluation step metrics must cover every physical step"
+            )
         object.__setattr__(
             self,
             "platform_profit_totals",
@@ -960,6 +1011,16 @@ class EpisodeTrainingResult:
             self,
             "action_reward_totals",
             rewards,
+        )
+        object.__setattr__(
+            self,
+            "monitoring_metrics_by_platform",
+            monitoring,
+        )
+        object.__setattr__(
+            self,
+            "evaluation_step_metrics",
+            step_metrics,
         )
         cooperation = json.loads(
             json.dumps(
@@ -987,6 +1048,13 @@ class EpisodeTrainingResult:
             ),
             action_reward_totals=self.action_reward_totals,
         )
+
+    def monitoring_metrics_dict(self) -> dict[str, Any]:
+        return {
+            platform_id: values.to_dict()
+            for platform_id, values
+            in self.monitoring_metrics_by_platform.items()
+        }
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1241,9 +1309,11 @@ class MultiPlatformTrainer:
         "_data_splits_manifest",
         "_environment",
         "_episode_action_reward_totals",
+        "_episode_monitoring_metrics",
         "_episode_profit_breakdowns",
         "_episode_start_clock_advances",
         "_episode_step_count",
+        "_evaluation_step_metrics",
         "_federated_clients",
         "_federated_server",
         "_flta",
@@ -1410,6 +1480,13 @@ class MultiPlatformTrainer:
         self._episode_action_reward_totals = {
             platform_id: 0.0 for platform_id in platform_ids
         }
+        self._episode_monitoring_metrics = {
+            platform_id: PlatformMetricValues.zero()
+            for platform_id in platform_ids
+        }
+        self._evaluation_step_metrics: list[
+            Mapping[str, PlatformMetricValues]
+        ] = []
         self._episode_profit_breakdowns = _zero_profit_breakdowns(
             platform_ids
         )
@@ -1486,6 +1563,7 @@ class MultiPlatformTrainer:
         manifest_path: Path | None = None,
         checkpoint_dir: Path | None = None,
         tensorboard_log_dir: Path | None = None,
+        plot_dir: Path | None = None,
     ) -> TrainingRunResult:
         """Run the configured schedule behind one terminal progress line."""
 
@@ -1520,6 +1598,22 @@ class MultiPlatformTrainer:
             self._config.paths.tensorboard_log_dir
             if tensorboard_log_dir is None
             else Path(tensorboard_log_dir)
+        )
+        plot_target = (
+            self._config.paths.output_root / "plots"
+            if plot_dir is None
+            else Path(plot_dir)
+        )
+        metric_artifacts = (
+            TrainingMetricArtifactManager(
+                output_dir=plot_target,
+                platform_ids=self._platform_ids,
+                purge_after_episode=(
+                    self._completed_training_episodes
+                ),
+            )
+            if self._config.training.plot_enabled
+            else None
         )
         training_episodes_run = 0
         evaluation_episodes_run = 0
@@ -1582,6 +1676,7 @@ class MultiPlatformTrainer:
                             learning=True,
                         )
                         training_episodes_run += 1
+                        should_flush_plots = False
                         for platform_id in self._platform_ids:
                             run_profit_breakdowns[platform_id] = (
                                 add_platform_profit_breakdowns(
@@ -1618,6 +1713,9 @@ class MultiPlatformTrainer:
                             cooperation_metrics=dict(
                                 last_training.cooperation_metrics
                             ),
+                            monitoring_metrics=(
+                                last_training.monitoring_metrics_dict()
+                            ),
                             federated_round_id=(
                                 last_training.final_federated_round_id
                             ),
@@ -1649,7 +1747,19 @@ class MultiPlatformTrainer:
                             cooperation_metrics=(
                                 last_training.cooperation_metrics
                             ),
+                            monitoring_metrics_by_platform=(
+                                last_training
+                                .monitoring_metrics_by_platform
+                            ),
                         )
+                        if metric_artifacts is not None:
+                            metric_artifacts.record_training_episode(
+                                episode=self._completed_training_episodes,
+                                metrics_by_platform=(
+                                    last_training
+                                    .monitoring_metrics_by_platform
+                                ),
+                            )
 
                         if (
                             self._completed_training_episodes
@@ -1704,7 +1814,26 @@ class MultiPlatformTrainer:
                                 cooperation_metrics=dict(
                                     last_evaluation.cooperation_metrics
                                 ),
+                                monitoring_metrics=(
+                                    last_evaluation
+                                    .monitoring_metrics_dict()
+                                ),
                             )
+                            for step_index, step_metrics in enumerate(
+                                last_evaluation.evaluation_step_metrics
+                            ):
+                                event_log.emit(
+                                    "evaluation_step_completed",
+                                    after_episode=(
+                                        self._completed_training_episodes
+                                    ),
+                                    step=step_index,
+                                    monitoring_metrics={
+                                        platform_id: values.to_dict()
+                                        for platform_id, values
+                                        in step_metrics.items()
+                                    },
+                                )
                             tensorboard.log_evaluation_episode(
                                 after_episode=(
                                     self
@@ -1724,7 +1853,35 @@ class MultiPlatformTrainer:
                                 cooperation_metrics=(
                                     last_evaluation.cooperation_metrics
                                 ),
+                                monitoring_metrics_by_platform=(
+                                    last_evaluation
+                                    .monitoring_metrics_by_platform
+                                ),
                             )
+                            tensorboard.log_evaluation_steps(
+                                after_episode=(
+                                    self._completed_training_episodes
+                                ),
+                                steps=(
+                                    last_evaluation
+                                    .evaluation_step_metrics
+                                ),
+                            )
+                            if metric_artifacts is not None:
+                                metric_artifacts.record_evaluation_episode(
+                                    after_episode=(
+                                        self._completed_training_episodes
+                                    ),
+                                    steps=(
+                                        last_evaluation
+                                        .evaluation_step_metrics
+                                    ),
+                                    smoothing_window=(
+                                        self._config.training
+                                        .plot_smoothing_window
+                                    ),
+                                )
+                                should_flush_plots = True
 
                         if (
                             self._completed_training_episodes
@@ -1746,6 +1903,18 @@ class MultiPlatformTrainer:
                                     self._completed_training_episodes
                                 ),
                                 path=str(checkpoint_path),
+                            )
+                            should_flush_plots = True
+
+                        if (
+                            should_flush_plots
+                            and metric_artifacts is not None
+                        ):
+                            metric_artifacts.flush_training(
+                                smoothing_window=(
+                                    self._config.training
+                                    .plot_smoothing_window
+                                )
                             )
 
                         progress.advance(
@@ -1786,6 +1955,16 @@ class MultiPlatformTrainer:
                     platform_profit_breakdowns=run_profit_breakdowns,
                     action_reward_totals=run_action_reward_totals,
                 )
+                if (
+                    metric_artifacts is not None
+                    and training_episodes_run > 0
+                ):
+                    metric_artifacts.flush_training(
+                        smoothing_window=(
+                            self._config.training
+                            .plot_smoothing_window
+                        )
+                    )
                 self.write_manifest(
                     manifest_target,
                     profit_report=run_profit_report,
@@ -1866,6 +2045,11 @@ class MultiPlatformTrainer:
             platform_id: 0.0
             for platform_id in self._platform_ids
         }
+        self._episode_monitoring_metrics = {
+            platform_id: PlatformMetricValues.zero()
+            for platform_id in self._platform_ids
+        }
+        self._evaluation_step_metrics = []
         self._episode_profit_breakdowns = _zero_profit_breakdowns(
             self._platform_ids
         )
@@ -2115,41 +2299,63 @@ class MultiPlatformTrainer:
                 ) = optimized[platform_id]
             self._global_training_steps += 1
 
+        monitoring_metrics: dict[str, PlatformMetricValues] = {}
         for platform_id in self._platform_ids:
-            self._episode_action_reward_totals[platform_id] = fsum(
+            platform_result = joint_result.platform_results[platform_id]
+            step_action_reward = fsum(
                 (
-                    self._episode_action_reward_totals[platform_id],
-                    *(
-                        outcome.reward_amount
-                        for outcome in joint_result.platform_results[
-                            platform_id
-                        ].decision_outcomes
-                    ),
+                    *(outcome.reward_amount for outcome in platform_result.decision_outcomes),
                     *(
                         adjustment.reward_adjustment_amount
-                        for adjustment
-                        in joint_result.platform_results[
-                            platform_id
-                        ].boundary_adjustments
+                        for adjustment in platform_result.boundary_adjustments
                     ),
                     *(
                         resolution.reward_amount
-                        for resolution in joint_result.platform_results[
-                            platform_id
-                        ].release_resolutions
+                        for resolution in platform_result.release_resolutions
                     ),
                     *(
                         transition.reward_amount
-                        for transition in raw_candidate_transitions[
-                            platform_id
-                        ]
+                        for transition in raw_candidate_transitions[platform_id]
                     ),
+                )
+            )
+            self._episode_action_reward_totals[platform_id] = fsum(
+                (
+                    self._episode_action_reward_totals[platform_id],
+                    step_action_reward,
                 )
             )
             ledger_delta = joint_result.platform_results[
                 platform_id
             ].ledger_delta
             step_breakdown = platform_profit_breakdown(ledger_delta)
+            decisions = action_batches[platform_id].decisions
+            step_metrics = PlatformMetricValues(
+                action_reward=step_action_reward,
+                platform_profit=platform_profit_total(step_breakdown),
+                decision_count=len(decisions),
+                release_count=sum(
+                    decision.action is ParcelAction.RELEASE
+                    for decision in decisions
+                ),
+                local_utility_amount=(
+                    step_breakdown.local_utility_amount
+                ),
+                origin_cross_utility_amount=(
+                    step_breakdown.origin_cross_utility_amount
+                ),
+                serving_cross_utility_amount=(
+                    step_breakdown.serving_cross_utility_amount
+                ),
+                dropoff_operational_utility_amount=(
+                    step_breakdown.dropoff_operational_utility_amount
+                ),
+            )
+            monitoring_metrics[platform_id] = step_metrics
+            self._episode_monitoring_metrics[platform_id] = (
+                self._episode_monitoring_metrics[platform_id]
+                + step_metrics
+            )
             self._episode_profit_breakdowns[platform_id] = (
                 add_platform_profit_breakdowns(
                     self._episode_profit_breakdowns[platform_id],
@@ -2172,6 +2378,7 @@ class MultiPlatformTrainer:
             action_batches=action_batches,
             replay_batches_by_platform=replay_batches,
             update_stats_by_platform=update_stats,
+            monitoring_metrics_by_platform=monitoring_metrics,
             candidate_transitions_by_platform=(
                 candidate_transitions
             ),
@@ -2197,6 +2404,10 @@ class MultiPlatformTrainer:
                 ] += 1
         self._audit_joint_step_count += 1
         self._audit_clock_advance_count += 1
+        if not self._active_learning:
+            self._evaluation_step_metrics.append(
+                step_result.monitoring_metrics_by_platform
+            )
         return step_result
 
     def run_episode(
@@ -2282,6 +2493,9 @@ class MultiPlatformTrainer:
             action_reward_totals=(
                 self._episode_action_reward_totals
             ),
+            monitoring_metrics_by_platform=(
+                self._episode_monitoring_metrics
+            ),
             final_federated_round_id=(
                 (
                     self._federated_server.current_round_id
@@ -2301,6 +2515,9 @@ class MultiPlatformTrainer:
                 else behavior_lock.federated_model_version
             ),
             federation_result=federation_result,
+            evaluation_step_metrics=tuple(
+                self._evaluation_step_metrics
+            ),
             cooperation_metrics=_cooperation_metrics(
                 self._environment
             ),

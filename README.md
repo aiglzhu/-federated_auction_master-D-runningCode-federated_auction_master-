@@ -37,6 +37,9 @@ cross-value 知识表示；只有 `RELEASE` 包裹进入统一隐私拍卖。
   全量搜索；只有显式设置正整数时才启用近似预筛选。
 - 所有正式默认值集中在 `arguments.py`，`config.py` 负责类型、约束、序列化与派生关系；
   命令行可重复使用 `--set DOTTED.PATH=JSON_VALUE` 覆盖任意已声明字段。
+- 训练与评估同时写 TensorBoard、CSV 和 PNG：训练按 episode，评估按同步物理 step；
+  输出 P1--P4 对比和按分子/分母加权汇总的 `ALL`，并记录 RELEASE（`a=2`）比例、
+  origin cross 收益占比与 cross economy 收益占比。
 
 DDQN replay checkpoint 的结构版本已升级为 2。旧版逐包裹 replay checkpoint 会被明确
 拒绝，不能直接恢复到当前批级训练逻辑。
@@ -133,6 +136,9 @@ conda run -n flta-win python run_experiment.py `
 | `routing.insertion_candidate_limit` | `None` | 精确枚举全部插入位置 |
 | `training.total_episodes` | 1000 | 正式训练 episode 数 |
 | `training.device` | `cuda` | 正式默认训练设备；无 CUDA 时需通过 `--set` 改为 `cpu` |
+| `training.tensorboard_enabled` | `True` | 写入 episode 与评估 step 指标 |
+| `training.plot_enabled` | `True` | 输出 CSV 与 PNG 曲线 |
+| `training.plot_smoothing_window` | 10 | 移动平均和滚动标准差窗口 |
 
 本机 512 包裹单轮验收中，40 个 joint step 与 40 次时钟推进完全一致；训练和评估的
 80 次 step 调用总 wall time 约 10.74 秒，平均约 134.29 ms，P95 约 252.43 ms，
@@ -195,6 +201,7 @@ flta/FederatedLearning.py         cross-value 联邦学习与安全聚合
 training/Experiment.py            实验装配、train/eval 和产物
 training/Trainer.py               同步多平台训练与 episode barrier
 training/utils/ProgressUtils.py   单行 tqdm、JSONL、TensorBoard
+training/utils/MetricPlotUtils.py CSV、平台对比曲线、移动平均与波动阴影
 experiments/run_paper_matrix.py   多 seed RL/FL 对照矩阵与 artifact 门禁
 ```
 
@@ -739,9 +746,11 @@ manifest 绝不保存私钥、pairwise secret 或 RNG key material。
 | `training.max_steps_per_episode` | `None` | 非空时作为终止保护 |
 | `training.checkpoint_interval_episodes` | `50` | checkpoint 周期 |
 | `training.evaluation_interval_episodes` | `50` | 无探索评估周期 |
-| `training.device` | `cpu` | PyTorch device，例如 `cuda` |
-| `training.tensorboard_enabled` | `False` | 是否创建 TensorBoard writer |
+| `training.device` | `cuda` | PyTorch device；无 CUDA 时显式覆盖为 `cpu` |
+| `training.tensorboard_enabled` | `True` | 是否创建 TensorBoard writer |
 | `training.tensorboard_flush_secs` | `10` | event 刷盘周期 |
+| `training.plot_enabled` | `True` | 是否输出训练/评估 CSV 与 PNG |
+| `training.plot_smoothing_window` | `10` | 移动平均与滚动标准差窗口 |
 | `progress.enabled` | `True` | 是否允许 TTY 进度行 |
 | `progress.min_interval_s` | `0.2` | 单行 tqdm 最小刷新间隔 |
 
@@ -785,6 +794,9 @@ train/platform_profit/P1 ... train/platform_profit/Pn
 train/platform_profit_breakdown/<component>/P1 ... Pn
 train/action_reward_total
 train/action_reward/P1 ... train/action_reward/Pn
+train/release_action_rate/P1 ... Pn, ALL
+train/origin_cross_revenue_share/P1 ... Pn, ALL
+train/cross_economy_revenue_share/P1 ... Pn, ALL
 train/global_steps
 train/federated_model_version
 eval/platform_profit_total
@@ -792,14 +804,50 @@ eval/platform_profit/P1 ... eval/platform_profit/Pn
 eval/platform_profit_breakdown/<component>/P1 ... Pn
 eval/action_reward_total
 eval/action_reward/P1 ... eval/action_reward/Pn
+eval/release_action_rate/P1 ... Pn, ALL
+eval/origin_cross_revenue_share/P1 ... Pn, ALL
+eval/cross_economy_revenue_share/P1 ... Pn, ALL
+eval_step/after_episode_<NNNNNN>/action_reward_increment/P1 ... Pn, ALL
+eval_step/after_episode_<NNNNNN>/action_reward_cumulative/P1 ... Pn, ALL
+eval_step/after_episode_<NNNNNN>/platform_profit_increment/P1 ... Pn, ALL
+eval_step/after_episode_<NNNNNN>/platform_profit_cumulative/P1 ... Pn, ALL
 ```
 
-TensorBoard 只保存 episode 级可视化指标；JSONL、manifest 和 checkpoint 仍是
-完整审计/恢复来源。`--tensorboard` 只对 FLTA 训练路径产生 event；greedy 不
-创建 RL dashboard。若未安装依赖，仅在显式启用时给出安装错误，默认训练不会
-导入或创建 TensorBoard writer。由 checkpoint 恢复到同一 log directory 时，
+训练指标以 episode 为横轴；每次完整 evaluation 另用局部同步物理 step（从 0 开始）
+记录增量与累计曲线，并以 `after_episode` 隔离命名空间。JSONL、manifest 和 checkpoint
+仍是完整审计/恢复来源。`--tensorboard` 只对 FLTA 路径产生 event；greedy 不创建 RL
+dashboard。由 checkpoint 恢复到同一 log directory 时，
 writer 从下一个 episode 设置 `purge_step`，会隐藏 checkpoint 之后的陈旧点，
 避免崩溃重跑产生重复 step。
+
+静态文件位于 `output/<run>/plots/flta-train/`（单独执行 eval 时为 `flta-eval`）：
+
+```text
+train_episode_metrics.csv
+train_{action_reward,platform_profit,release_action_rate,...}_by_episode.png
+eval_after_episode_<NNNNNN>_step_metrics.csv
+eval_after_episode_<NNNNNN>_{action_reward,platform_profit,...}_by_step.png
+```
+
+CSV 每个 episode/step 为每个平台及 `ALL` 各写一行，并保留原始收益分量、比例分子、
+分母和最终比例。PNG 同时画原始淡线、窗口为 10 的移动平均和真实滚动标准差阴影；
+不会人为添加随机噪声。训练图在 evaluation、checkpoint 和正常结束时刷新，评估图只在
+完整 evaluation 结束后一次写入。可用以下覆盖关闭或调整：
+
+```powershell
+conda run -n flta-win python run_experiment.py `
+  --mode train --method flta --smoke `
+  --output-root output/no-static-plots `
+  --set training.plot_enabled=false `
+  --set training.plot_smoothing_window=20
+```
+
+RELEASE action rate 定义为 `release_count / decision_count`。origin cross 收益占比为
+`max(origin_cross, 0) / (max(local, 0) + max(origin_cross, 0))`；cross economy 收益
+占比为正的 origin-cross 与 serving-cross 收益之和除以正的 local、origin-cross、
+serving-cross 和 drop-off operational 收益之和。分母为 0 时比例写 0，同时 CSV/TB
+保留分子与分母，避免把未定义值误当作有效收益。`ALL` 先汇总分子和分母再相除，绝不
+平均四个平台的比例。
 
 `platform_profit_total` 是论文与经营报告主指标，等于 local、origin-cross、
 serving-cross、drop-off operational utility 以及三类 penalty 的权威 ledger
@@ -816,7 +864,7 @@ JSON artifact 使用 `profit_report_schema_version=1`，稳定字段为
 
 ## 11. 正式训练、评估与恢复
 
-正式实验推荐先导出并冻结一份完整 schema-16 JSON，再用同一文件训练、验证和
+正式实验推荐先导出并冻结一份完整 schema-20 JSON，再用同一文件训练、验证和
 最终测试：
 
 ```bash
