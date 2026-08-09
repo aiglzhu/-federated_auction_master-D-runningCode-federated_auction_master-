@@ -35,10 +35,27 @@ def test_legacy_paths_are_absent_from_supported_tree() -> None:
     existing = [
         relative_path
         for relative_path in LEGACY_PATHS
-        if (PROJECT_ROOT / relative_path).exists()
+        if _case_sensitive_exists(relative_path)
     ]
 
     assert existing == []
+
+
+def _case_sensitive_exists(relative_path: str) -> bool:
+    """Check the declared source spelling even on case-insensitive Windows."""
+
+    current = PROJECT_ROOT
+    for part in Path(relative_path).parts:
+        if not current.is_dir():
+            return False
+        match = next(
+            (child for child in current.iterdir() if child.name == part),
+            None,
+        )
+        if match is None:
+            return False
+        current = match
+    return True
 
 
 def test_local_legacy_archive_is_ignored_at_repository_root() -> None:
