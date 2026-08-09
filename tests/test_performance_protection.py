@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import builtins
 import importlib.util
 import json
 from pathlib import Path
@@ -55,6 +56,80 @@ def test_timing_summary_reports_stable_distribution_fields() -> None:
     }
 
 
+def test_benchmark_module_imports_without_unix_resource(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_import = builtins.__import__
+
+    def import_without_resource(
+        name: str,
+        globals: object = None,
+        locals: object = None,
+        fromlist: object = (),
+        level: int = 0,
+    ) -> object:
+        if name == "resource":
+            raise ModuleNotFoundError("No module named 'resource'")
+        return original_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", import_without_resource)
+
+    benchmark = _benchmark_module()
+
+    assert benchmark.resource is None
+
+
+def test_process_rss_peak_uses_platform_units_and_reports_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    benchmark = _benchmark_module()
+
+    class ResourceUsage:
+        ru_maxrss = 7
+
+    class FakeResource:
+        RUSAGE_SELF = object()
+
+        @staticmethod
+        def getrusage(_: object) -> ResourceUsage:
+            return ResourceUsage()
+
+    monkeypatch.setattr(benchmark, "resource", FakeResource())
+    monkeypatch.setattr(benchmark.sys, "platform", "linux")
+    assert benchmark._process_rss_peak_bytes() == 7 * 1024
+
+    monkeypatch.setattr(benchmark.sys, "platform", "darwin")
+    assert benchmark._process_rss_peak_bytes() == 7
+
+    monkeypatch.setattr(benchmark, "resource", None)
+    monkeypatch.setattr(benchmark.sys, "platform", "freebsd")
+    with pytest.raises(RuntimeError, match="unavailable"):
+        benchmark._process_rss_peak_bytes()
+
+
+def test_process_rss_peak_uses_windows_peak_working_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    benchmark = _benchmark_module()
+    monkeypatch.setattr(benchmark.sys, "platform", "win32")
+    monkeypatch.setattr(
+        benchmark,
+        "_windows_peak_working_set_bytes",
+        lambda: 4_096,
+    )
+
+    assert benchmark._process_rss_peak_bytes() == 4_096
+
+
+def test_process_rss_peak_is_a_positive_byte_count() -> None:
+    benchmark = _benchmark_module()
+
+    peak_bytes = benchmark._process_rss_peak_bytes()
+
+    assert type(peak_bytes) is int
+    assert peak_bytes > 0
+
+
 @dataclass(frozen=True, slots=True)
 class _MemoryLeaf:
     values: tuple[int, ...]
@@ -84,7 +159,7 @@ def test_performance_report_contains_every_task25_metric() -> None:
         shortest_path_cache_misses=1,
         insertion_candidate_peak=3,
         insertion_candidate_limit=4,
-        truth_kernel_revalidation_count=5,
+        truth_kernel_revalidation_count=4,
         step_wall_time=timing,
         ddqn_update_time=timing,
         federation_serialization_time=timing,
@@ -109,7 +184,6 @@ def test_performance_report_contains_every_task25_metric() -> None:
         shortest_distance_query_count=10,
         truth_revalidation_counts={
             "_revalidate_or_replan": 2,
-            "_candidate_vehicle_is_feasible": 1,
             "_best_option_across_vehicles": 2,
         },
         process_rss_peak_bytes=2_048,
@@ -123,10 +197,9 @@ def test_performance_report_contains_every_task25_metric() -> None:
         "limit": 4,
     }
     assert payload["truth_kernel"] == {
-        "revalidation_count": 5,
+        "revalidation_count": 4,
         "by_method": {
             "_best_option_across_vehicles": 2,
-            "_candidate_vehicle_is_feasible": 1,
             "_revalidate_or_replan": 2,
         },
     }
@@ -145,6 +218,10 @@ def test_performance_report_contains_every_task25_metric() -> None:
         "barrier": True,
     }
     report.validate_semantics()
+    replace(
+        report,
+        federation_masking_time=benchmark.TimingSummary.from_seconds(()),
+    ).validate_semantics()
 
     with pytest.raises(RuntimeError, match="ddqn_update_time"):
         replace(
@@ -287,7 +364,7 @@ def test_extended_report_reconciles_truth_counts_and_runtime_work() -> None:
         shortest_path_cache_misses=1,
         insertion_candidate_peak=3,
         insertion_candidate_limit=4,
-        truth_kernel_revalidation_count=9,
+        truth_kernel_revalidation_count=6,
         step_wall_time=timing,
         ddqn_update_time=timing,
         federation_serialization_time=timing,
@@ -312,7 +389,6 @@ def test_extended_report_reconciles_truth_counts_and_runtime_work() -> None:
         shortest_distance_query_count=10,
         truth_revalidation_counts={
             "_revalidate_or_replan": 2,
-            "_candidate_vehicle_is_feasible": 3,
             "_best_option_across_vehicles": 4,
         },
         process_rss_peak_bytes=2_048,
@@ -323,10 +399,9 @@ def test_extended_report_reconciles_truth_counts_and_runtime_work() -> None:
     payload = report.to_dict()
 
     assert payload["truth_kernel"] == {
-        "revalidation_count": 9,
+        "revalidation_count": 6,
         "by_method": {
             "_best_option_across_vehicles": 4,
-            "_candidate_vehicle_is_feasible": 3,
             "_revalidate_or_replan": 2,
         },
     }
@@ -458,7 +533,7 @@ def test_repeated_report_requires_five_matching_runs_and_aggregates() -> None:
     context = "d" * 64
     runs = tuple(
         {
-            "schema_version": 1,
+            "schema_version": benchmark.BENCHMARK_REPORT_SCHEMA_VERSION,
             "structural_semantic_fingerprint_v1": fingerprint,
             "context_fingerprint": context,
             "timings_ms": {
@@ -533,7 +608,7 @@ def test_context_bound_comparison_rejects_missing_timing_metrics() -> None:
         "federation_masking",
     )
     baseline = {
-        "schema_version": 1,
+        "schema_version": benchmark.BENCHMARK_REPORT_SCHEMA_VERSION,
         "context_fingerprint": "a" * 64,
         "shortest_path_cache": {"hit_rate": 0.8},
         "timings_ms": {

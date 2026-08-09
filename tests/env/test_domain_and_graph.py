@@ -5,11 +5,14 @@ from dataclasses import FrozenInstanceError, fields
 import inspect
 import math
 from pathlib import Path
+from threading import Event, Lock
+from time import monotonic, sleep
 from types import MappingProxyType
 
 import networkx as nx
 import pytest
 
+from env.utils import GraphUtils
 from env.Domain import (
     Assignment,
     Auctioneer,
@@ -54,6 +57,7 @@ from env.utils.GraphUtils import (
     Region,
     RegionIndex,
     RoadNetwork,
+    ShortestPathCacheInfo,
     StationIndex,
     load_precomputed_regions_and_stations,
     load_road_graph,
@@ -222,6 +226,113 @@ def test_road_network_source_cache_is_safe_for_concurrent_queries(
     assert distances == expected
     assert info.hits + info.misses == len(queries)
     assert info.current_size <= info.max_size == 3
+
+
+def test_road_network_shares_one_inflight_source_tree(
+    directed_road_graph: nx.MultiDiGraph,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    road = RoadNetwork(directed_road_graph, source_cache_size=3)
+    original_dijkstra = GraphUtils.dijkstra
+    started = Event()
+    release = Event()
+    count_lock = Lock()
+    call_count = 0
+
+    def blocked_dijkstra(*args: object, **kwargs: object) -> object:
+        nonlocal call_count
+        with count_lock:
+            call_count += 1
+        started.set()
+        assert release.wait(timeout=2.0)
+        return original_dijkstra(*args, **kwargs)
+
+    monkeypatch.setattr(GraphUtils, "dijkstra", blocked_dijkstra)
+    worker_count = 4
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        futures = tuple(
+            executor.submit(
+                road.shortest_distance_m,
+                "station_west",
+                "station_east",
+            )
+            for _ in range(worker_count)
+        )
+        assert started.wait(timeout=1.0)
+        source_position = road._node_position("station_west")
+        deadline = monotonic() + 1.0
+        while True:
+            with road._cache_lock:
+                in_flight = road._inflight_source_trees[source_position]
+                waiter_count = in_flight.waiters
+            if waiter_count == worker_count - 1:
+                break
+            assert monotonic() < deadline
+            sleep(0.001)
+        release.set()
+        assert tuple(future.result(timeout=1.0) for future in futures) == (
+            600.0,
+        ) * worker_count
+
+    assert call_count == 1
+    assert road.cache_info() == ShortestPathCacheInfo(
+        hits=worker_count - 1,
+        misses=1,
+        current_size=1,
+        max_size=3,
+    )
+
+
+def test_road_network_unblocks_all_inflight_waiters_when_dijkstra_fails(
+    directed_road_graph: nx.MultiDiGraph,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    road = RoadNetwork(directed_road_graph, source_cache_size=3)
+    original_dijkstra = GraphUtils.dijkstra
+    started = Event()
+    release = Event()
+    count_lock = Lock()
+    call_count = 0
+
+    def failing_dijkstra(*args: object, **kwargs: object) -> object:
+        nonlocal call_count
+        del args, kwargs
+        with count_lock:
+            call_count += 1
+        started.set()
+        assert release.wait(timeout=2.0)
+        raise RuntimeError("dijkstra failed")
+
+    monkeypatch.setattr(GraphUtils, "dijkstra", failing_dijkstra)
+    worker_count = 4
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        futures = tuple(
+            executor.submit(
+                road.shortest_distance_m,
+                "station_west",
+                "station_east",
+            )
+            for _ in range(worker_count)
+        )
+        assert started.wait(timeout=1.0)
+        source_position = road._node_position("station_west")
+        deadline = monotonic() + 1.0
+        while True:
+            with road._cache_lock:
+                in_flight = road._inflight_source_trees[source_position]
+                waiter_count = in_flight.waiters
+            if waiter_count == worker_count - 1:
+                break
+            assert monotonic() < deadline
+            sleep(0.001)
+        release.set()
+        for future in futures:
+            with pytest.raises(RuntimeError, match="dijkstra failed"):
+                future.result(timeout=1.0)
+
+    assert call_count == 1
+    monkeypatch.setattr(GraphUtils, "dijkstra", original_dijkstra)
+    assert road.shortest_distance_m("station_west", "station_east") == 600.0
 
 
 def test_region_index_requires_exact_nonoverlapping_graph_coverage(
@@ -450,12 +561,22 @@ def test_lifecycle_transition_matrix_is_exhaustive() -> None:
         ),
         (
             ParcelType.PICKUP,
+            ParcelStatus.WAITING,
+            ParcelStatus.CROSS_POOL,
+        ),
+        (
+            ParcelType.PICKUP,
             ParcelStatus.PUBLIC_THIS_STEP,
             ParcelStatus.WAITING,
         ),
         (
             ParcelType.PICKUP,
             ParcelStatus.PUBLIC_THIS_STEP,
+            ParcelStatus.CROSS_ASSIGNED,
+        ),
+        (
+            ParcelType.PICKUP,
+            ParcelStatus.CROSS_POOL,
             ParcelStatus.CROSS_ASSIGNED,
         ),
         (
@@ -470,6 +591,11 @@ def test_lifecycle_transition_matrix_is_exhaustive() -> None:
         ),
         (ParcelType.PICKUP, ParcelStatus.COLLECTED, ParcelStatus.UNLOADED),
         (ParcelType.PICKUP, ParcelStatus.WAITING, ParcelStatus.EXPIRED),
+        (
+            ParcelType.PICKUP,
+            ParcelStatus.CROSS_POOL,
+            ParcelStatus.EXPIRED,
+        ),
         (
             ParcelType.DROPOFF,
             ParcelStatus.FUTURE,
@@ -1050,6 +1176,7 @@ def test_platform_and_joint_results_expose_only_platform_private_views() -> None
         "serving_assignment_receipts",
         "ledger_delta",
         "done",
+        "release_resolutions",
     )
     assert tuple(item.name for item in fields(JointStepResult)) == (
         "frame",

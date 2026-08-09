@@ -18,7 +18,6 @@ from math import ceil, floor, isfinite
 import os
 from pathlib import Path
 import platform
-import resource
 from statistics import mean, median
 import sys
 from time import perf_counter
@@ -26,6 +25,11 @@ from types import MappingProxyType
 from typing import Any
 
 import torch
+
+try:
+    import resource
+except ModuleNotFoundError:  # Windows does not provide the Unix module.
+    resource = None
 
 
 _SOURCE_ROOT = Path(__file__).resolve().parents[1]
@@ -56,7 +60,7 @@ from training.Experiment import (  # noqa: E402
 from training.Trainer import MultiPlatformTrainer  # noqa: E402
 
 
-BENCHMARK_REPORT_SCHEMA_VERSION = 1
+BENCHMARK_REPORT_SCHEMA_VERSION = 2
 _TIMING_METRIC_NAMES = (
     "step_wall",
     "ddqn_inference",
@@ -416,7 +420,6 @@ class PerformanceReport:
         )
         expected_truth_names = {
             "_revalidate_or_replan",
-            "_candidate_vehicle_is_feasible",
             "_best_option_across_vehicles",
         }
         if truth_counts:
@@ -540,7 +543,6 @@ class PerformanceReport:
             "federation_serialization_time": (
                 self.federation_serialization_time
             ),
-            "federation_masking_time": self.federation_masking_time,
         }
         missing_metrics = tuple(
             name for name, value in required_counts.items() if value == 0
@@ -686,7 +688,6 @@ class RuntimeProbe(AbstractContextManager["RuntimeProbe"]):
         self.shortest_distance_query_count = 0
         self.truth_revalidation_counts = {
             "_revalidate_or_replan": 0,
-            "_candidate_vehicle_is_feasible": 0,
             "_best_option_across_vehicles": 0,
         }
         self._originals: list[tuple[type[Any], str, Any]] = []
@@ -850,7 +851,6 @@ class RuntimeProbe(AbstractContextManager["RuntimeProbe"]):
 
         for method_name in (
             "_revalidate_or_replan",
-            "_candidate_vehicle_is_feasible",
             "_best_option_across_vehicles",
         ):
             original = getattr(SettlementEngine, method_name)
@@ -1285,8 +1285,58 @@ def _data_fingerprint(
 
 
 def _process_rss_peak_bytes() -> int:
+    if sys.platform == "win32":
+        return _windows_peak_working_set_bytes()
+    if resource is None:
+        raise RuntimeError(
+            "process peak RSS measurement is unavailable on this platform"
+        )
     peak = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     return peak if sys.platform == "darwin" else peak * 1024
+
+
+def _windows_peak_working_set_bytes() -> int:
+    """Return the Windows peak working set, the closest RSS equivalent."""
+
+    import ctypes
+
+    class ProcessMemoryCounters(ctypes.Structure):
+        _fields_ = [
+            ("cb", ctypes.c_ulong),
+            ("PageFaultCount", ctypes.c_ulong),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    get_current_process = kernel32.GetCurrentProcess
+    get_current_process.restype = ctypes.c_void_p
+    get_process_memory_info = psapi.GetProcessMemoryInfo
+    get_process_memory_info.argtypes = (
+        ctypes.c_void_p,
+        ctypes.POINTER(ProcessMemoryCounters),
+        ctypes.c_ulong,
+    )
+    get_process_memory_info.restype = ctypes.c_int
+    counters = ProcessMemoryCounters()
+    counters.cb = ctypes.sizeof(counters)
+    if not get_process_memory_info(
+        get_current_process(),
+        ctypes.byref(counters),
+        counters.cb,
+    ):
+        raise OSError(
+            ctypes.get_last_error(),
+            "GetProcessMemoryInfo failed",
+        )
+    return int(counters.PeakWorkingSetSize)
 
 
 def performance_regressions(

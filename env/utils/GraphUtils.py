@@ -8,7 +8,7 @@ import csv
 from dataclasses import dataclass
 from math import cos, inf, isclose, isfinite, radians
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from types import MappingProxyType
 from typing import Mapping
 
@@ -87,6 +87,16 @@ class _SourceShortestTree:
     distances_m: np.ndarray
 
 
+@dataclass(slots=True)
+class _InFlightSourceTree:
+    """One source-tree computation shared by concurrent readers."""
+
+    ready: Event
+    waiters: int = 0
+    tree: _SourceShortestTree | None = None
+    error: BaseException | None = None
+
+
 class RoadNetwork:
     """Exact directed routing with bounded source-tree LRU caching."""
 
@@ -97,6 +107,7 @@ class RoadNetwork:
         "_coordinates",
         "_coordinate_tree",
         "_directed_csr",
+        "_inflight_source_trees",
         "_longitude_scale",
         "_node_id_set",
         "_node_ids",
@@ -195,6 +206,7 @@ class RoadNetwork:
         self._source_cache_size = source_cache_size
         self._source_cache: OrderedDict[int, _SourceShortestTree] = OrderedDict()
         self._cache_lock = Lock()
+        self._inflight_source_trees: dict[int, _InFlightSourceTree] = {}
         self._cache_hits = 0
         self._cache_misses = 0
 
@@ -408,30 +420,71 @@ class RoadNetwork:
                 self._cache_hits += 1
                 self._source_cache[source_position] = cached
                 return cached
-            self._cache_misses += 1
+            in_flight = self._inflight_source_trees.get(source_position)
+            if in_flight is None:
+                in_flight = _InFlightSourceTree(ready=Event())
+                self._inflight_source_trees[source_position] = in_flight
+                self._cache_misses += 1
+                is_owner = True
+            else:
+                in_flight.waiters += 1
+                self._cache_hits += 1
+                is_owner = False
 
-        distances, predecessors = dijkstra(
-            self._directed_csr,
-            directed=True,
-            indices=source_position,
-            return_predecessors=True,
-        )
-        distances = np.asarray(distances, dtype=np.float64)
-        predecessors = np.asarray(predecessors, dtype=np.int32)
-        distances.setflags(write=False)
-        predecessors.setflags(write=False)
-        tree = _SourceShortestTree(
-            predecessors=predecessors,
-            distances_m=distances,
-        )
+        if not is_owner:
+            in_flight.ready.wait()
+            with self._cache_lock:
+                in_flight.waiters -= 1
+                if in_flight.error is not None:
+                    error = in_flight.error
+                    if in_flight.waiters == 0:
+                        self._inflight_source_trees.pop(
+                            source_position,
+                            None,
+                        )
+                    raise error
+                tree = in_flight.tree
+                if tree is None:
+                    raise AssertionError("source-tree computation did not resolve")
+                self._source_cache.pop(source_position, None)
+                self._source_cache[source_position] = tree
+                if len(self._source_cache) > self._source_cache_size:
+                    self._source_cache.popitem(last=False)
+                if in_flight.waiters == 0:
+                    self._inflight_source_trees.pop(source_position, None)
+                return tree
+
+        try:
+            distances, predecessors = dijkstra(
+                self._directed_csr,
+                directed=True,
+                indices=source_position,
+                return_predecessors=True,
+            )
+            distances = np.asarray(distances, dtype=np.float64)
+            predecessors = np.asarray(predecessors, dtype=np.int32)
+            distances.setflags(write=False)
+            predecessors.setflags(write=False)
+            tree = _SourceShortestTree(
+                predecessors=predecessors,
+                distances_m=distances,
+            )
+        except BaseException as error:
+            with self._cache_lock:
+                in_flight.error = error
+                if in_flight.waiters == 0:
+                    self._inflight_source_trees.pop(source_position, None)
+                in_flight.ready.set()
+            raise
+
         with self._cache_lock:
-            cached = self._source_cache.pop(source_position, None)
-            if cached is not None:
-                self._source_cache[source_position] = cached
-                return cached
             self._source_cache[source_position] = tree
             if len(self._source_cache) > self._source_cache_size:
                 self._source_cache.popitem(last=False)
+            in_flight.tree = tree
+            if in_flight.waiters == 0:
+                self._inflight_source_trees.pop(source_position, None)
+            in_flight.ready.set()
             return tree
 
     def _node_position(self, node_id: str) -> int:
