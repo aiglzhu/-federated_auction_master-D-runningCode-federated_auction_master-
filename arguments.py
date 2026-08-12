@@ -119,6 +119,16 @@ SIMULATION_STEP_SIZE_S = 20  # 全局逻辑时钟步长（秒）。
 
 # 奖励与拍卖
 AUCTION_MECHANISM = "paper_baseline"  # 拍卖机制；主流程使用论文反向 Vickrey 基线。
+# CROSS 参数化经济合同：成本只用于冻结会计，不参与模糊 offer 的计算。
+ECONOMICS_COST_MODEL = "fare_ratio"  # 统一成本模型；LOCAL/CROSS 都按运费比例记账。
+EXECUTION_COST_RATIO = 0.30  # 参数化执行成本比例 kappa，C_model = kappa * fare。
+ORIGIN_MIN_MARGIN_RATIO = 0.10  # 原平台合作费的最低严格正利润比例。
+SERVING_MIN_MARGIN_RATIO = 0.10  # 承接平台的最低严格正利润比例。
+ECONOMICS_CONTRACT_VERSION = "cooperation-fee-v1"  # 冻结合作费合同版本。
+OFFER_BASE_RATIO = 0.20  # 模糊合作费 offer 的基础比例。
+OFFER_QUALITY_WEIGHT_RATIO = 0.20  # 静态服务质量对 offer 的全局权重。
+STATIC_SERVICE_QUALITY = 0.50  # 主模式全平台共享的静态服务质量。
+AUCTION_TIE_POLICY = "seeded_rotation"  # 同价候选的可复现轮转规则。
 TRAVEL_COST_PER_KM = 0.1  # 每千米行驶成本。
 WAIT_DELAY_PENALTY_AMOUNT = -0.5  # WAIT 动作的延迟惩罚。
 LOCAL_CONFLICT_PENALTY_AMOUNT = -1.0  # 本地冲突惩罚。

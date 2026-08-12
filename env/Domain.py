@@ -1268,6 +1268,66 @@ class OpaqueAuctionAward:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class CrossEconomicTerms:
+    """Frozen, route-independent terms for one cooperation-fee contract."""
+
+    fare_amount: float
+    modeled_execution_cost_amount: float
+    winner_offer_amount: float
+    clearing_cooperation_fee_amount: float
+    origin_min_margin_amount: float
+    serving_min_margin_amount: float
+    contract_version: str
+
+    def __post_init__(self) -> None:
+        _require_positive_finite("fare_amount", self.fare_amount)
+        _require_nonnegative_finite(
+            "modeled_execution_cost_amount",
+            self.modeled_execution_cost_amount,
+        )
+        _require_positive_finite("winner_offer_amount", self.winner_offer_amount)
+        _require_positive_finite(
+            "clearing_cooperation_fee_amount",
+            self.clearing_cooperation_fee_amount,
+        )
+        _require_positive_finite(
+            "origin_min_margin_amount",
+            self.origin_min_margin_amount,
+        )
+        _require_positive_finite(
+            "serving_min_margin_amount",
+            self.serving_min_margin_amount,
+        )
+        if self.contract_version != "cooperation-fee-v1":
+            raise ValueError(
+                "contract_version must be 'cooperation-fee-v1'"
+            )
+        if self.modeled_execution_cost_amount >= self.fare_amount:
+            raise ValueError("modeled execution cost must be below fare")
+        if self.clearing_cooperation_fee_amount > self.winner_offer_amount:
+            raise ValueError("clearing cooperation fee exceeds winner offer")
+        if self.clearing_cooperation_fee_amount < self.origin_min_margin_amount and not isclose(
+            self.clearing_cooperation_fee_amount,
+            self.origin_min_margin_amount,
+            rel_tol=1e-9,
+            abs_tol=1e-9,
+        ):
+            raise ValueError("origin utility is below its minimum margin")
+        serving_utility_amount = (
+            self.fare_amount
+            - self.clearing_cooperation_fee_amount
+            - self.modeled_execution_cost_amount
+        )
+        if serving_utility_amount < self.serving_min_margin_amount and not isclose(
+            serving_utility_amount,
+            self.serving_min_margin_amount,
+            rel_tol=1e-9,
+            abs_tol=1e-9,
+        ):
+            raise ValueError("serving utility is below its minimum margin")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class Assignment:
     assignment_id: str
     parcel_id: str

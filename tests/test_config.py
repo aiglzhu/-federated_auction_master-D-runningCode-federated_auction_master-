@@ -16,6 +16,7 @@ from config import (
     DatasetConfig,
     DatasetSplit,
     DDQNConfig,
+    EconomicsConfig,
     EVConfig,
     ExperimentConfig,
     FederatedConfig,
@@ -141,6 +142,10 @@ def test_experiment_defaults_reference_the_central_arguments_module() -> None:
     assert config.federated.shared_hidden_dims == arguments.SHARED_HIDDEN_DIMS
     assert config.training.total_episodes == arguments.TOTAL_EPISODES
     assert config.progress.min_interval_s == arguments.PROGRESS_MIN_INTERVAL_S
+    assert config.economics_contract_version == "cooperation-fee-v1"
+    assert config.economics.cost_model == "fare_ratio"
+    assert config.economics.execution_cost_ratio == pytest.approx(0.30)
+    assert config.auction.static_service_quality == pytest.approx(0.50)
 
 
 def test_auction_mechanism_config_is_closed_validated_and_round_trips() -> None:
@@ -167,7 +172,7 @@ def test_auction_mechanism_config_is_closed_validated_and_round_trips() -> None:
         AuctionConfig().mechanism
         is config_module.AuctionMechanism.PAPER_BASELINE
     )
-    assert snapshot["schema_version"] == 20
+    assert snapshot["schema_version"] == 21
     assert (
         snapshot["auction"]["mechanism"]
         == "contribution_aware_v1"
@@ -352,6 +357,29 @@ def test_synthetic_profile_requires_no_input_files(
             auction=AuctionConfig(
                 potential_quality_weight=0.8,
                 historical_quality_weight=0.8,
+            ),
+        ),
+        replace(
+            ExperimentConfig(),
+            economics=EconomicsConfig(execution_cost_ratio=1.0),
+        ),
+        replace(
+            ExperimentConfig(),
+            economics=EconomicsConfig(origin_min_margin_ratio=0.0),
+        ),
+        replace(
+            ExperimentConfig(),
+            auction=AuctionConfig(static_service_quality=float("nan")),
+        ),
+        replace(
+            ExperimentConfig(),
+            auction=AuctionConfig(offer_base_ratio=0.05),
+        ),
+        replace(
+            ExperimentConfig(),
+            auction=AuctionConfig(
+                offer_base_ratio=0.20,
+                offer_quality_weight_ratio=0.41,
             ),
         ),
         replace(ExperimentConfig(), privacy=PrivacyConfig(epsilon_a=0.0)),
@@ -589,7 +617,7 @@ def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
 
     assert restored == config
     assert restored.greedy == config.greedy
-    assert snapshot["schema_version"] == 20
+    assert snapshot["schema_version"] == 21
     assert restored.flta_mode is FLTAMode.REGION_NON_DP_FL_CLEAR
     assert isinstance(restored.paths.dataset_root, Path)
     assert isinstance(restored.paths.training_log_path, Path)

@@ -11,6 +11,7 @@ from math import exp, fsum, isfinite
 from typing import TYPE_CHECKING
 
 from env.Domain import (
+    CrossEconomicTerms,
     DecisionOutcomeCode,
     PlatformLedgerDelta,
     PlatformProfitBreakdown,
@@ -35,6 +36,79 @@ def local_net_utility(
     """Paper Eq. (1): parcel fare minus incremental travel cost."""
     _require_nonnegative("fare_amount", fare_amount)
     return fare_amount - travel_cost(extra_distance_km, cost_per_km)
+
+
+def modeled_execution_cost(
+    fare_amount: float,
+    execution_cost_ratio: float,
+) -> float:
+    """Return the frozen fare-ratio execution cost for one tradable pickup."""
+
+    _require_positive("fare_amount", fare_amount)
+    _require_probability("execution_cost_ratio", execution_cost_ratio)
+    if execution_cost_ratio >= 1:
+        raise ValueError("execution_cost_ratio must be less than 1")
+    return fare_amount * execution_cost_ratio
+
+
+def quality_based_fee_offer(
+    fare_amount: float,
+    static_service_quality: float,
+    offer_base_ratio: float,
+    offer_quality_weight_ratio: float,
+) -> float:
+    """Build a privacy-safe fee offer from fare, static quality and ratios."""
+
+    _require_positive("fare_amount", fare_amount)
+    _require_probability("static_service_quality", static_service_quality)
+    _require_nonnegative("offer_base_ratio", offer_base_ratio)
+    _require_nonnegative(
+        "offer_quality_weight_ratio",
+        offer_quality_weight_ratio,
+    )
+    return fare_amount * (
+        offer_base_ratio
+        + offer_quality_weight_ratio * static_service_quality
+    )
+
+
+def clear_cooperation_fee(
+    frozen_offer_amounts: Sequence[float],
+    origin_reserve_amount: float,
+) -> float:
+    """Clear a fee from frozen offers and the origin reserve only."""
+
+    if not frozen_offer_amounts:
+        raise ValueError("cooperation fee clearing requires at least one offer")
+    _require_positive("origin_reserve_amount", origin_reserve_amount)
+    offers = tuple(float(offer) for offer in frozen_offer_amounts)
+    for offer in offers:
+        _require_positive("frozen offer amount", offer)
+    if len(offers) == 1:
+        return origin_reserve_amount
+    return max(sorted(offers, reverse=True)[1], origin_reserve_amount)
+
+
+def cross_origin_utility(terms: CrossEconomicTerms) -> float:
+    """Derive the origin model utility from frozen contract terms."""
+
+    return terms.clearing_cooperation_fee_amount
+
+
+def cross_serving_utility(terms: CrossEconomicTerms) -> float:
+    """Derive the serving model utility from frozen contract terms."""
+
+    return (
+        terms.fare_amount
+        - terms.clearing_cooperation_fee_amount
+        - terms.modeled_execution_cost_amount
+    )
+
+
+def cross_combined_utility(terms: CrossEconomicTerms) -> float:
+    """Derive the bilateral model utility from frozen contract terms."""
+
+    return terms.fare_amount - terms.modeled_execution_cost_amount
 
 
 def potential_service_quality(

@@ -21,7 +21,7 @@ import arguments
 from artifact_schema import MECHANISM_LINEAGE
 
 PROJECT_ROOT = arguments.PROJECT_ROOT
-CONFIG_SCHEMA_VERSION = 20
+CONFIG_SCHEMA_VERSION = 21
 CHECKPOINT_CONFIG_SCHEMA_VERSION = 3
 CONFIG_RESOLUTION_SCHEMA_VERSION = 1
 
@@ -718,6 +718,36 @@ class RewardConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class EconomicsConfig:
+    """Frozen fare-ratio accounting contract for LOCAL and CROSS service."""
+
+    cost_model: Literal["fare_ratio"] = arguments.ECONOMICS_COST_MODEL
+    execution_cost_ratio: float = arguments.EXECUTION_COST_RATIO
+    origin_min_margin_ratio: float = arguments.ORIGIN_MIN_MARGIN_RATIO
+    serving_min_margin_ratio: float = arguments.SERVING_MIN_MARGIN_RATIO
+
+    def validate(self) -> None:
+        if self.cost_model != "fare_ratio":
+            raise ValueError("economics.cost_model must be 'fare_ratio'")
+        _require_probability(
+            "economics.execution_cost_ratio",
+            self.execution_cost_ratio,
+        )
+        if self.execution_cost_ratio >= 1:
+            raise ValueError(
+                "economics.execution_cost_ratio must be less than 1"
+            )
+        _require_positive(
+            "economics.origin_min_margin_ratio",
+            self.origin_min_margin_ratio,
+        )
+        _require_positive(
+            "economics.serving_min_margin_ratio",
+            self.serving_min_margin_ratio,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class AuctionConfig:
     """Versioned auction coefficients and serving-quality ledger settings."""
 
@@ -738,6 +768,10 @@ class AuctionConfig:
     min_service_reliability: float = arguments.MIN_SERVICE_RELIABILITY
     serving_quality_window_size: int = arguments.SERVING_QUALITY_WINDOW_SIZE
     serving_quality_cold_start: float = arguments.SERVING_QUALITY_COLD_START
+    offer_base_ratio: float = arguments.OFFER_BASE_RATIO
+    offer_quality_weight_ratio: float = arguments.OFFER_QUALITY_WEIGHT_RATIO
+    static_service_quality: float = arguments.STATIC_SERVICE_QUALITY
+    tie_policy: Literal["seeded_rotation"] = arguments.AUCTION_TIE_POLICY
 
     def validate(self) -> None:
         if not isinstance(self.mechanism, AuctionMechanism):
@@ -789,6 +823,17 @@ class AuctionConfig:
             "auction.serving_quality_cold_start",
             self.serving_quality_cold_start,
         )
+        _require_nonnegative("auction.offer_base_ratio", self.offer_base_ratio)
+        _require_nonnegative(
+            "auction.offer_quality_weight_ratio",
+            self.offer_quality_weight_ratio,
+        )
+        _require_probability(
+            "auction.static_service_quality",
+            self.static_service_quality,
+        )
+        if self.tie_policy != "seeded_rotation":
+            raise ValueError("auction.tie_policy must be 'seeded_rotation'")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1146,6 +1191,7 @@ class ExperimentConfig:
 
     master_seed: int = arguments.MASTER_SEED
     mechanism_lineage: str = MECHANISM_LINEAGE
+    economics_contract_version: str = arguments.ECONOMICS_CONTRACT_VERSION
     random_mode: RandomMode = RandomMode(arguments.RANDOM_MODE)
     flta_mode: FLTAMode = FLTAMode(arguments.FLTA_MODE)
     paths: PathConfig = field(default_factory=PathConfig)
@@ -1159,6 +1205,7 @@ class ExperimentConfig:
     greedy: GreedyConfig = field(default_factory=GreedyConfig)
     simulation: SimulationConfig = field(default_factory=SimulationConfig)
     reward: RewardConfig = field(default_factory=RewardConfig)
+    economics: EconomicsConfig = field(default_factory=EconomicsConfig)
     auction: AuctionConfig = field(default_factory=AuctionConfig)
     privacy: PrivacyConfig = field(default_factory=PrivacyConfig)
     ddqn: DDQNConfig = field(default_factory=DDQNConfig)
@@ -1181,6 +1228,10 @@ class ExperimentConfig:
                 "mechanism lineage must be "
                 f"{MECHANISM_LINEAGE!r}"
             )
+        if self.economics_contract_version != "cooperation-fee-v1":
+            raise ValueError(
+                "economics_contract_version must be 'cooperation-fee-v1'"
+            )
         if not isinstance(self.random_mode, RandomMode):
             raise ValueError("random_mode must be a RandomMode")
         if not isinstance(self.flta_mode, FLTAMode):
@@ -1196,6 +1247,7 @@ class ExperimentConfig:
             self.greedy,
             self.simulation,
             self.reward,
+            self.economics,
             self.auction,
             self.privacy,
             self.ddqn,
@@ -1204,6 +1256,25 @@ class ExperimentConfig:
             self.progress,
         ):
             section.validate()
+        if (
+            self.economics.origin_min_margin_ratio
+            > self.auction.offer_base_ratio
+        ):
+            raise ValueError(
+                "economics.origin_min_margin_ratio must be <= "
+                "auction.offer_base_ratio"
+            )
+        if (
+            self.auction.offer_base_ratio
+            + self.auction.offer_quality_weight_ratio
+            > 1
+            - self.economics.execution_cost_ratio
+            - self.economics.serving_min_margin_ratio
+        ):
+            raise ValueError(
+                "auction offer ratios exceed the serving positive-margin "
+                "endpoint"
+            )
         if self.dataset.adapter == "chengdu":
             self.paths.validate()
         else:
@@ -1512,6 +1583,9 @@ class ExperimentConfig:
         config = cls(
             master_seed=int(payload.pop("master_seed")),
             mechanism_lineage=mechanism_lineage,
+            economics_contract_version=payload.pop(
+                "economics_contract_version"
+            ),
             random_mode=RandomMode(payload.pop("random_mode")),
             flta_mode=FLTAMode(payload.pop("flta_mode")),
             paths=PathConfig(**paths),
@@ -1540,6 +1614,9 @@ class ExperimentConfig:
             ),
             reward=RewardConfig(
                 **_require_mapping(payload.pop("reward"), "reward")
+            ),
+            economics=EconomicsConfig(
+                **_require_mapping(payload.pop("economics"), "economics")
             ),
             auction=AuctionConfig(**auction),
             privacy=PrivacyConfig(
