@@ -604,6 +604,7 @@ class SettlementEngine:
         insertion: RouteInsertionOption,
         parcel_token: str,
         terms: CrossEconomicTerms,
+        commit_token: str | None = None,
     ) -> SettlementResult:
         """Commit pre-frozen cross terms without realizing any economics.
 
@@ -625,16 +626,11 @@ class SettlementEngine:
             or serving_platform_id == parcel.origin_platform_id
             or vehicle.platform_id != serving_platform_id
             or terms.fare_amount != parcel.fare_amount
+            or insertion.parcel_id != parcel.parcel_id
+            or insertion.vehicle_id != vehicle.vehicle_id
+            or insertion.base_route_version != vehicle.route_version
         ):
             raise SettlementCommitError("invalid frozen cross assignment")
-        option = self._revalidate_or_replan(
-            parcel=self.pickup_request(parcel),
-            vehicle=vehicle,
-            supplied_option=insertion,
-            current_time_s=world.frame.current_time_s,
-        )
-        if option is None:
-            raise SettlementCommitError("cross assignment has no feasible insertion")
         assignment = self._assignment(
             frame=world.frame,
             parcel=parcel,
@@ -651,10 +647,15 @@ class SettlementEngine:
         )
         if assignment.assignment_id in world.assignments_by_id:
             raise SettlementCommitError("assignment was already committed")
+        committed_tokens = set(world.committed_tokens)
+        if commit_token is not None:
+            if commit_token in committed_tokens:
+                raise SettlementCommitError("assignment was already committed")
+            committed_tokens.add(commit_token)
         next_vehicle = replace(
             vehicle,
             status=VehicleStatus.EN_ROUTE,
-            route_stops=option.proposed_route_stops,
+            route_stops=insertion.proposed_route_stops,
             route_version=vehicle.route_version + 1,
         )
         next_lifecycle = ParcelLifecycle(
@@ -680,7 +681,7 @@ class SettlementEngine:
                 **world.assignments_by_id,
                 assignment.assignment_id: assignment,
             },
-            committed_tokens=set(world.committed_tokens),
+            committed_tokens=committed_tokens,
             changed=True,
         )
         return SettlementResult(
@@ -842,12 +843,14 @@ class SettlementEngine:
             item.server_payload.intent_token: item
             for item in verification.verified_server_intents
         }
-        self._preflight_awards(
+        terms_by_intent = self._preflight_awards(
             world=world,
             verification=verification,
             awards=supplied_awards,
             verified_by_intent=verified_by_intent,
         )
+        if terms_by_intent is None:
+            return _cross_no_trade_result(world)
         ordered_awards = tuple(
             sorted(
                 supplied_awards,
@@ -859,130 +862,39 @@ class SettlementEngine:
             )
         )
 
-        vehicles = dict(world.vehicles_by_id)
-        lifecycles = dict(world.lifecycles_by_parcel_id)
-        assignments_by_id = dict(world.assignments_by_id)
-        committed_tokens = set(world.committed_tokens)
-        assignments: list[Assignment] = []
-        events: list[ParcelLifecycleEvent] = []
-        capability_assignments: list[Assignment] = []
-        decision_outcomes: list[DecisionOutcome] = []
-        origin_receipts: list[OriginAssignmentReceipt] = []
-        serving_receipts: list[ServingAssignmentReceipt] = []
-        ledger_by_platform: dict[str, PlatformLedgerDelta] = {}
-
-        for award in ordered_awards:
-            private = (
-                verification._private_bindings_by_intent_token[
-                    award.winner_intent_token
-                ]
-            )
-            parcel = world.parcels_by_id[private.parcel_id]
-            option = private.best_insertion
-            vehicle = vehicles[option.vehicle_id]
-            true_bid_amount = paper_private_bid(
-                self._auction_config.basic_fare_amount,
-                self._auction_config.revenue_sharing_ratio,
-                parcel.fare_amount,
-                private.private_receipt.true_potential_component,
-                private.private_receipt.true_beta,
-                private.public_historical_quality_score,
-                award.valid_bidder_count,
-            )
-            assignment = self._assignment(
-                frame=world.frame,
-                parcel=parcel,
-                serving_platform_id=private.bidder_platform_id,
-                vehicle_id=vehicle.vehicle_id,
-                cross_parcel_token=award.parcel_token,
-                cross_noisy_payment_amount=award.noisy_payment_amount,
-                cross_serving_utility_amount=winning_platform_utility(
-                    award.noisy_payment_amount,
-                    true_bid_amount,
-                ),
-            )
-            if assignment.assignment_id in assignments_by_id:
-                raise SettlementCommitError(
-                    "assignment was already committed"
-                )
-
-            next_vehicle = replace(
-                vehicle,
-                status=VehicleStatus.EN_ROUTE,
-                route_stops=option.proposed_route_stops,
-                route_version=vehicle.route_version + 1,
-            )
-            next_lifecycle = ParcelLifecycle(
-                parcel_id=parcel.parcel_id,
-                parcel_type=ParcelType.PICKUP,
-                origin_platform_id=parcel.origin_platform_id,
-                status=ParcelStatus.CROSS_ASSIGNED,
-                serving_platform_id=private.bidder_platform_id,
-                vehicle_id=vehicle.vehicle_id,
-                last_transition_time_s=world.frame.current_time_s,
-            )
-            vehicles[vehicle.vehicle_id] = next_vehicle
-            lifecycles[parcel.parcel_id] = next_lifecycle
-            assignments_by_id[assignment.assignment_id] = assignment
-            committed_tokens.add(
-                _cross_commit_token(award.winner_intent_token)
-            )
-            assignments.append(assignment)
-            events.append(
-                self._lifecycle_event(
-                    parcel=parcel,
-                    from_status=ParcelStatus.CROSS_POOL,
-                    to_status=ParcelStatus.CROSS_ASSIGNED,
-                    serving_platform_id=private.bidder_platform_id,
-                    vehicle_id=vehicle.vehicle_id,
-                    event_time_s=world.frame.current_time_s,
-                )
-            )
-            capability_assignments.append(assignment)
-
-        next_world = _next_world(
+        if not ordered_awards:
+            return _cross_no_trade_result(world)
+        award = ordered_awards[0]
+        private = verification._private_bindings_by_intent_token[
+            award.winner_intent_token
+        ]
+        result = self.commit_cross_assignment(
             world=world,
-            lifecycles=lifecycles,
-            vehicles=vehicles,
-            assignments=assignments_by_id,
-            committed_tokens=committed_tokens,
-            changed=bool(assignments),
+            parcel_id=private.parcel_id,
+            serving_platform_id=private.bidder_platform_id,
+            vehicle_id=private.best_insertion.vehicle_id,
+            insertion=private.best_insertion,
+            parcel_token=award.parcel_token,
+            terms=terms_by_intent[award.winner_intent_token],
+            commit_token=_cross_commit_token(award.winner_intent_token),
         )
-        capabilities = tuple(
-            WinnerExecutionCapability(
-                capability_token=_opaque_token(
-                    "execution",
-                    assignment.assignment_id,
-                    assignment.serving_platform_id,
-                    assignment.vehicle_id,
-                ),
-                recipient_platform_id=assignment.serving_platform_id,
-                assignment_id=assignment.assignment_id,
-                parcel_id=assignment.parcel_id,
-                vehicle_id=assignment.vehicle_id,
-                committed_route_stops=(
-                    next_world.vehicles_by_id[
-                        assignment.vehicle_id
-                    ].route_stops
-                ),
-                committed_route_version=(
-                    next_world.vehicles_by_id[
-                        assignment.vehicle_id
-                    ].route_version
-                ),
-            )
-            for assignment in capability_assignments
+        assignment = result.assignments[0]
+        vehicle = result.world.vehicles_by_id[assignment.vehicle_id]
+        capability = WinnerExecutionCapability(
+            capability_token=_opaque_token(
+                "execution",
+                assignment.assignment_id,
+                assignment.serving_platform_id,
+                assignment.vehicle_id,
+            ),
+            recipient_platform_id=assignment.serving_platform_id,
+            assignment_id=assignment.assignment_id,
+            parcel_id=assignment.parcel_id,
+            vehicle_id=assignment.vehicle_id,
+            committed_route_stops=vehicle.route_stops,
+            committed_route_version=vehicle.route_version,
         )
-        return SettlementResult(
-            world=next_world,
-            assignments=tuple(assignments),
-            lifecycle_events=tuple(events),
-            ledger=_ledger(world.frame, ledger_by_platform),
-            execution_capabilities=capabilities,
-            decision_outcomes=tuple(decision_outcomes),
-            origin_assignment_receipts=tuple(origin_receipts),
-            serving_assignment_receipts=tuple(serving_receipts),
-        )
+        return replace(result, execution_capabilities=(capability,))
 
     def resolve_cross_service_completions(
         self,
@@ -1258,20 +1170,19 @@ class SettlementEngine:
         verification: CrossTruthValidation,
         awards: tuple[OpaqueAuctionAward, ...],
         verified_by_intent: Mapping[str, VerifiedSealedIntent],
-    ) -> None:
+    ) -> Mapping[str, CrossEconomicTerms] | None:
         if (
             verification.frame != world.frame
             or verification.base_world_revision != world.revision
         ):
-            raise SettlementCommitError(
-                "truth validation is stale for the canonical world"
-            )
+            return None
         if len(awards) > 1:
             raise SettlementCommitError(
                 "cross awards must be committed one lot at a time"
             )
         seen_parcels: set[str] = set()
         seen_intents: set[str] = set()
+        terms_by_intent: dict[str, CrossEconomicTerms] = {}
         for award in awards:
             verified = verified_by_intent.get(
                 award.winner_intent_token
@@ -1315,14 +1226,67 @@ class SettlementEngine:
                 or lifecycle.status is not ParcelStatus.CROSS_POOL
                 or vehicle is None
                 or vehicle.platform_id != private.bidder_platform_id
-                or vehicle.route_version
-                != private.best_insertion.base_route_version
                 or _cross_commit_token(award.winner_intent_token)
                 in world.committed_tokens
             ):
                 raise SettlementCommitError("malformed auction award")
+            if (
+                vehicle.route_version
+                != private.best_insertion.base_route_version
+            ):
+                return None
+            parcel = world.parcels_by_id[private.parcel_id]
+            terms_by_intent[award.winner_intent_token] = (
+                self._frozen_cross_terms_from_award(
+                    parcel=parcel,
+                    award=award,
+                )
+            )
             seen_parcels.add(award.parcel_token)
             seen_intents.add(award.winner_intent_token)
+        return MappingProxyType(terms_by_intent)
+
+    def _frozen_cross_terms_from_award(
+        self,
+        *,
+        parcel: Parcel,
+        award: OpaqueAuctionAward,
+    ) -> CrossEconomicTerms:
+        """Bind a quality-cleared award to the configured fare-ratio contract."""
+
+        if (
+            award.frozen_winner_offer_amount is None
+            or award.clearing_cooperation_fee_amount is None
+        ):
+            raise SettlementCommitError(
+                "cross award is missing frozen cooperation-fee terms"
+            )
+        fare_amount = parcel.fare_amount
+        try:
+            return CrossEconomicTerms(
+                fare_amount=fare_amount,
+                modeled_execution_cost_amount=modeled_execution_cost(
+                    fare_amount,
+                    self._economics_config.execution_cost_ratio,
+                ),
+                winner_offer_amount=award.frozen_winner_offer_amount,
+                clearing_cooperation_fee_amount=(
+                    award.clearing_cooperation_fee_amount
+                ),
+                origin_min_margin_amount=(
+                    fare_amount
+                    * self._economics_config.origin_min_margin_ratio
+                ),
+                serving_min_margin_amount=(
+                    fare_amount
+                    * self._economics_config.serving_min_margin_ratio
+                ),
+                contract_version="cooperation-fee-v1",
+            )
+        except ValueError as error:
+            raise SettlementCommitError(
+                "cross award violates the frozen cooperation-fee contract"
+            ) from error
 
     @staticmethod
     def _assignment(
@@ -1451,6 +1415,17 @@ def _ledger(
             entries_by_platform[platform_id]
             for platform_id in sorted(entries_by_platform)
         ),
+    )
+
+
+def _cross_no_trade_result(world: SettlementWorldState) -> SettlementResult:
+    """Leave the current lot in CROSS_POOL without publishing any effect."""
+
+    return SettlementResult(
+        world=world,
+        assignments=(),
+        lifecycle_events=(),
+        ledger=_ledger(world.frame, {}),
     )
 
 

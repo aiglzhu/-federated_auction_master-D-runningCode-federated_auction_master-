@@ -257,6 +257,8 @@ class RecordingAuctioneer:
                 noisy_payment_amount=5.0,
                 valid_bidder_count=len(verified_opaque_intents),
                 decision_frame_id=lots[0].decision_frame_id,
+                frozen_winner_offer_amount=4.0,
+                clearing_cooperation_fee_amount=2.0,
             ),
         )
 
@@ -1001,13 +1003,10 @@ def test_release_stays_in_cross_pool_until_a_later_bidder_wins(
     third = environment.step(_actions(environment, p1=()))
     third_p1 = third.platform_results["P1"]
 
-    assert tuple(
-        resolution.outcome_code
-        for resolution in third_p1.release_resolutions
-    ) == (DecisionOutcomeCode.CROSS_SERVICE_COMPLETED,)
-    assert third_p1.origin_assignment_receipts[0].origin_utility_amount == (
-        third_p1.release_resolutions[0].reward_amount
-    )
+    # P1.3 freezes the new contract at assignment. P2.2 alone is allowed
+    # to recognize its completion-time receipt and economic ledger entry.
+    assert third_p1.release_resolutions == ()
+    assert third_p1.origin_assignment_receipts == ()
     assert len(sanitizers["P1"].calls) == 2
 
 

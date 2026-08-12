@@ -722,6 +722,8 @@ def test_cross_commit_defers_utility_and_grants_winner_only(
         noisy_payment_amount=5.0,
         valid_bidder_count=2,
         decision_frame_id=frame.decision_frame_id,
+        frozen_winner_offer_amount=4.0,
+        clearing_cooperation_fee_amount=3.0,
     )
 
     result = engine.commit_cross_awards(
@@ -733,6 +735,17 @@ def test_cross_commit_defers_utility_and_grants_winner_only(
     assignment = result.assignments[0]
     assert assignment.origin_platform_id == "P1"
     assert assignment.serving_platform_id == "P2"
+    assert assignment.cross_economic_terms == CrossEconomicTerms(
+        fare_amount=10.0,
+        modeled_execution_cost_amount=3.0,
+        winner_offer_amount=4.0,
+        clearing_cooperation_fee_amount=3.0,
+        origin_min_margin_amount=1.0,
+        serving_min_margin_amount=1.0,
+        contract_version="cooperation-fee-v1",
+    )
+    assert assignment.cross_noisy_payment_amount is None
+    assert assignment.cross_serving_utility_amount is None
     assert (
         result.world.lifecycles_by_parcel_id["pickup-1"].status
         is ParcelStatus.CROSS_ASSIGNED
@@ -755,6 +768,58 @@ def test_cross_commit_defers_utility_and_grants_winner_only(
     assert result.decision_outcomes == ()
     assert result.origin_assignment_receipts == ()
     assert result.serving_assignment_receipts == ()
+
+
+def test_stale_cross_route_is_an_atomic_no_trade(
+    road_network: RoadNetwork,
+    frame: DecisionFrameRef,
+) -> None:
+    world, bindings, quality = _cross_fixture(frame=frame)
+    engine = _engine(road_network)
+    verification = engine.verify_cross_intents(
+        world=world,
+        release_bindings=bindings,
+        candidate_bundles=(_candidate_bundle(bidder_platform_id="P2"),),
+        serving_quality=quality,
+    )
+    stale_vehicle = replace(
+        world.vehicles_by_id["P2-EV1"],
+        route_version=1,
+    )
+    stale_world = replace(
+        world,
+        vehicles_by_id={
+            **world.vehicles_by_id,
+            stale_vehicle.vehicle_id: stale_vehicle,
+        },
+    )
+
+    result = engine.commit_cross_awards(
+        world=stale_world,
+        verification=verification,
+        awards=(
+            OpaqueAuctionAward(
+                parcel_token="public-token-1",
+                winner_intent_token="intent-P2",
+                winner_platform_id="P2",
+                noisy_payment_amount=2.0,
+                valid_bidder_count=1,
+                decision_frame_id=frame.decision_frame_id,
+                frozen_winner_offer_amount=4.0,
+                clearing_cooperation_fee_amount=2.0,
+            ),
+        ),
+    )
+
+    assert result.world is stale_world
+    assert result.assignments == ()
+    assert result.lifecycle_events == ()
+    assert result.ledger.entries == ()
+    assert result.execution_capabilities == ()
+    assert (
+        stale_world.lifecycles_by_parcel_id["pickup-1"].status
+        is ParcelStatus.CROSS_POOL
+    )
 
 
 def test_frozen_cross_terms_assignment_writes_no_economic_delta(
@@ -917,6 +982,8 @@ def test_cross_commit_reuses_the_validated_exact_best_insertion(
                 noisy_payment_amount=5.0,
                 valid_bidder_count=1,
                 decision_frame_id=frame.decision_frame_id,
+                frozen_winner_offer_amount=4.0,
+                clearing_cooperation_fee_amount=2.0,
             ),
         ),
     )
@@ -952,6 +1019,8 @@ def test_winner_execution_capability_is_not_serializable(
                 noisy_payment_amount=5.0,
                 valid_bidder_count=1,
                 decision_frame_id=frame.decision_frame_id,
+                frozen_winner_offer_amount=4.0,
+                clearing_cooperation_fee_amount=2.0,
             ),
         ),
     )
@@ -1026,6 +1095,8 @@ def test_cross_lots_reverify_latest_world_and_can_reauction_conflicted_ev(
                 noisy_payment_amount=5.0,
                 valid_bidder_count=1,
                 decision_frame_id=frame.decision_frame_id,
+                frozen_winner_offer_amount=4.0,
+                clearing_cooperation_fee_amount=2.0,
             ),
         ),
     )
@@ -1061,6 +1132,8 @@ def test_cross_lots_reverify_latest_world_and_can_reauction_conflicted_ev(
                 noisy_payment_amount=5.0,
                 valid_bidder_count=1,
                 decision_frame_id=frame.decision_frame_id,
+                frozen_winner_offer_amount=4.0,
+                clearing_cooperation_fee_amount=2.0,
             ),
         ),
     )
