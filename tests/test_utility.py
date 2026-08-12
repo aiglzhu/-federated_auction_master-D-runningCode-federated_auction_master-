@@ -376,13 +376,13 @@ def test_double_dqn_target_uses_online_argmax_and_target_evaluation() -> None:
     result = double_dqn_target(
         reward=reward,
         done=done,
-        gamma=0.9,
+        gamma=1.0,
         online_next_q=online_next_q,
         target_next_q=target_next_q,
         next_action_mask=action_mask,
     )
 
-    assert torch.allclose(result, torch.tensor([28.0, -2.0, 6.8]))
+    assert torch.allclose(result, torch.tensor([31.0, -2.0, 7.5]))
     assert not result.requires_grad
     assert torch.equal(online_next_q.detach(), online_before)
     assert torch.equal(target_next_q.detach(), target_before)
@@ -393,7 +393,7 @@ def test_double_dqn_rejects_nonterminal_state_without_legal_action() -> None:
         double_dqn_target(
             reward=torch.tensor([0.0]),
             done=torch.tensor([False]),
-            gamma=0.9,
+            gamma=1.0,
             online_next_q=torch.tensor([[1.0, 2.0, 3.0]]),
             target_next_q=torch.tensor([[4.0, 5.0, 6.0]]),
             next_action_mask=torch.tensor([[False, False, False]]),

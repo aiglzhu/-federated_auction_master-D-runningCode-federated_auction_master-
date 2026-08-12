@@ -390,8 +390,11 @@ def double_dqn_target(
     import torch
 
     _require_finite("gamma", gamma)
-    if not 0 <= gamma < 1:
-        raise ValueError("gamma must be in [0, 1)")
+    if gamma != 1.0:
+        raise ValueError(
+            "gamma must be 1.0 in the finite-horizon main mode; "
+            "physical-span discount ablation is deferred"
+        )
     if online_next_q.ndim != 2 or online_next_q.shape[1] != 3:
         raise ValueError("online_next_q must have shape [batch, 3]")
     if target_next_q.shape != online_next_q.shape:
@@ -442,7 +445,7 @@ def double_dqn_target(
             torch.zeros_like(selected_target_q),
             selected_target_q,
         )
-        return (reward + gamma * bootstrap).detach()
+        return (reward + bootstrap).detach()
 
 
 def federated_sample_weight(
@@ -521,40 +524,6 @@ def decision_attributable_reward(
     if outcome_code is DecisionOutcomeCode.TERMINAL_UNSERVED:
         return terminal_unserved_penalty_amount
     raise AssertionError(f"unhandled decision outcome: {outcome_code}")
-
-
-def discounted_wait_then_terminal_return(
-    *,
-    wait_steps: int,
-    wait_delay_penalty_amount: float,
-    terminal_unserved_penalty_amount: float,
-    gamma: float,
-) -> float:
-    """Return the discounted reward for waiting before terminal failure."""
-    _require_nonnegative_int("wait_steps", wait_steps)
-    _require_finite(
-        "wait_delay_penalty_amount",
-        wait_delay_penalty_amount,
-    )
-    _require_finite(
-        "terminal_unserved_penalty_amount",
-        terminal_unserved_penalty_amount,
-    )
-    _require_probability("gamma", gamma)
-    if gamma >= 1:
-        raise ValueError("gamma must be less than 1")
-    if wait_delay_penalty_amount > 0:
-        raise ValueError(
-            "wait_delay_penalty_amount must be non-positive"
-        )
-    if terminal_unserved_penalty_amount > 0:
-        raise ValueError(
-            "terminal_unserved_penalty_amount must be non-positive"
-        )
-    return fsum(
-        gamma**step * wait_delay_penalty_amount
-        for step in range(wait_steps)
-    ) + gamma**wait_steps * terminal_unserved_penalty_amount
 
 
 def normalize_decision_reward(

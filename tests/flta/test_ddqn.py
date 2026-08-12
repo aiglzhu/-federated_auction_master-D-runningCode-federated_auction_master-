@@ -37,7 +37,7 @@ def _config(**changes: object) -> DDQNConfig:
         release_history_dim=2,
         federated_embedding_dim=3,
         hidden_dims=(8,),
-        gamma=0.5,
+        gamma=1.0,
         learning_rate=1e-2,
         batch_size=2,
         replay_capacity=20,
@@ -236,13 +236,13 @@ def test_double_dqn_target_matches_manual_legal_action_calculation() -> None:
     targets = double_dqn_target(
         reward=rewards,
         done=dones,
-        gamma=0.5,
+        gamma=1.0,
         online_next_q=next_online_q,
         target_next_q=next_target_q,
         next_action_mask=masks,
     )
 
-    assert torch.equal(targets, torch.tensor((16.0, 5.0)))
+    assert torch.equal(targets, torch.tensor((31.0, 5.0)))
     assert targets.requires_grad is False
 
 

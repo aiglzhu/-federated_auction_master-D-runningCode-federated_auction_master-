@@ -146,6 +146,7 @@ def test_experiment_defaults_reference_the_central_arguments_module() -> None:
     assert config.economics.cost_model == "fare_ratio"
     assert config.economics.execution_cost_ratio == pytest.approx(0.30)
     assert config.auction.static_service_quality == pytest.approx(0.50)
+    assert config.ddqn.gamma == 1.0
 
 
 def test_auction_mechanism_config_is_closed_validated_and_round_trips() -> None:
@@ -395,7 +396,7 @@ def test_synthetic_profile_requires_no_input_files(
             privacy=PrivacyConfig(location_landmark_count=8),
         ),
         replace(ExperimentConfig(), ddqn=DDQNConfig(gamma=1.1)),
-        replace(ExperimentConfig(), ddqn=DDQNConfig(gamma=1.0)),
+        replace(ExperimentConfig(), ddqn=DDQNConfig(gamma=0.95)),
         replace(
             ExperimentConfig(),
             ddqn=DDQNConfig(batch_size=256, replay_capacity=128),

@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from hashlib import blake2b, sha256
 import json
-from math import isclose, isfinite
+from math import isfinite
 import os
 from pathlib import Path
 from typing import Any, Literal, Mapping
@@ -914,8 +914,11 @@ class DDQNConfig:
         if not self.hidden_dims or any(size <= 0 for size in self.hidden_dims):
             raise ValueError("ddqn.hidden_dims must contain positive sizes")
         _require_probability("ddqn.gamma", self.gamma)
-        if self.gamma >= 1:
-            raise ValueError("ddqn.gamma must be less than 1")
+        if self.gamma != 1.0:
+            raise ValueError(
+                "ddqn.gamma must be 1.0 in the finite-horizon main mode; "
+                "physical-span discount ablation is deferred"
+            )
         _require_positive("ddqn.learning_rate", self.learning_rate)
         _require_nonnegative("ddqn.warmup_transitions", self.warmup_transitions)
         _require_probability("ddqn.epsilon_start", self.epsilon_start)
@@ -1269,24 +1272,6 @@ class ExperimentConfig:
             self.paths.validate()
         else:
             self.paths.validate_outputs()
-        wait_penalty_upper_bound = (
-            (1.0 - self.ddqn.gamma)
-            * self.reward.terminal_unserved_penalty_amount
-        )
-        if (
-            self.reward.wait_delay_penalty_amount
-            > wait_penalty_upper_bound
-            and not isclose(
-                self.reward.wait_delay_penalty_amount,
-                wait_penalty_upper_bound,
-                rel_tol=1e-12,
-                abs_tol=1e-12,
-            )
-        ):
-            raise ValueError(
-                "reward wait delay penalty must be <= (1 - gamma) * "
-                "terminal unserved penalty"
-            )
         if self.dataset.active_regions_per_platform > self.regions.region_count:
             raise ValueError("active regions per platform exceeds Region count")
         if (
