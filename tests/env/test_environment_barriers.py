@@ -19,6 +19,7 @@ from env.Domain import (
     OpaqueAuctionLot,
     Parcel,
     ParcelLifecycle,
+    ParcelLifecycleEvent,
     ParcelStatus,
     ParcelType,
     SealedBidIntent,
@@ -882,6 +883,159 @@ def test_frozen_cross_terms_assignment_writes_no_economic_delta(
                 decision_frame_id=frame.decision_frame_id,
             ),
         )
+
+
+def test_collection_settles_frozen_local_and_cross_terms_once(
+    road_network: RoadNetwork,
+    frame: DecisionFrameRef,
+) -> None:
+    """The collection boundary is the only economic write for both paths."""
+
+    world = _world(
+        frame,
+        parcel_specs=(
+            ("local-pickup", "P1", ParcelStatus.WAITING),
+            ("cross-pickup", "P1", ParcelStatus.CROSS_POOL),
+        ),
+        vehicle_platform_ids=("P1", "P2"),
+    )
+    engine = _engine(road_network)
+    local = engine.settle_local(
+        world=world,
+        proposals=(
+            _local_proposal(
+                road_network=road_network,
+                world=world,
+                parcel_id="local-pickup",
+                proposal_token="local",
+            ),
+        ),
+    )
+    cross_parcel = local.world.parcels_by_id["cross-pickup"]
+    cross_vehicle = local.world.vehicles_by_id["P2-EV1"]
+    insertion = InsertionPlanner(road_network).enumerate_feasible(
+        parcel=SettlementEngine.pickup_request(cross_parcel),
+        vehicle=cross_vehicle,
+        current_time_s=frame.current_time_s,
+    )[0]
+    cross = engine.commit_cross_assignment(
+        world=local.world,
+        parcel_id="cross-pickup",
+        serving_platform_id="P2",
+        vehicle_id="P2-EV1",
+        insertion=insertion,
+        parcel_token="cross-token",
+        terms=CrossEconomicTerms(
+            fare_amount=10.0,
+            modeled_execution_cost_amount=3.0,
+            winner_offer_amount=4.0,
+            clearing_cooperation_fee_amount=3.0,
+            origin_min_margin_amount=1.0,
+            serving_min_margin_amount=1.0,
+            contract_version="cooperation-fee-v1",
+        ),
+    )
+
+    result = engine.resolve_assignment_completions(
+        world=cross.world,
+        lifecycle_events=(
+            ParcelLifecycleEvent(
+                parcel_id="local-pickup",
+                parcel_type=ParcelType.PICKUP,
+                from_status=ParcelStatus.LOCAL_ASSIGNED,
+                to_status=ParcelStatus.COLLECTED,
+                event_time_s=10,
+                origin_platform_id="P1",
+                serving_platform_id="P1",
+                vehicle_id="P1-EV1",
+            ),
+            ParcelLifecycleEvent(
+                parcel_id="cross-pickup",
+                parcel_type=ParcelType.PICKUP,
+                from_status=ParcelStatus.CROSS_ASSIGNED,
+                to_status=ParcelStatus.COLLECTED,
+                event_time_s=11,
+                origin_platform_id="P1",
+                serving_platform_id="P2",
+                vehicle_id="P2-EV1",
+            ),
+        ),
+    )
+
+    ledger = {entry.platform_id: entry for entry in result.ledger.entries}
+    assert ledger["P1"].local_utility_amount == pytest.approx(7.0)
+    assert ledger["P1"].origin_cross_utility_amount == pytest.approx(3.0)
+    assert ledger["P2"].serving_cross_utility_amount == pytest.approx(4.0)
+    assert sum(
+        entry.local_utility_amount
+        + entry.origin_cross_utility_amount
+        + entry.serving_cross_utility_amount
+        for entry in ledger.values()
+    ) == pytest.approx(14.0)
+    assert all(
+        assignment.economics_settled
+        for assignment in result.world.assignments_by_id.values()
+    )
+
+
+def test_completion_is_idempotent_and_expiry_has_no_economic_delta(
+    road_network: RoadNetwork,
+    frame: DecisionFrameRef,
+) -> None:
+    world = _world(
+        frame,
+        parcel_specs=(("pickup-1", "P1", ParcelStatus.WAITING),),
+        vehicle_platform_ids=("P1",),
+    )
+    engine = _engine(road_network)
+    assigned = engine.settle_local(
+        world=world,
+        proposals=(
+            _local_proposal(
+                road_network=road_network,
+                world=world,
+                parcel_id="pickup-1",
+                proposal_token="local",
+            ),
+        ),
+    ).world
+    collected = ParcelLifecycleEvent(
+        parcel_id="pickup-1",
+        parcel_type=ParcelType.PICKUP,
+        from_status=ParcelStatus.LOCAL_ASSIGNED,
+        to_status=ParcelStatus.COLLECTED,
+        event_time_s=10,
+        origin_platform_id="P1",
+        serving_platform_id="P1",
+        vehicle_id="P1-EV1",
+    )
+    first = engine.resolve_assignment_completions(
+        world=assigned,
+        lifecycle_events=(collected,),
+    )
+    duplicate = engine.resolve_assignment_completions(
+        world=first.world,
+        lifecycle_events=(collected,),
+    )
+    expiry = engine.resolve_assignment_completions(
+        world=first.world,
+        lifecycle_events=(
+            ParcelLifecycleEvent(
+                parcel_id="pickup-1",
+                parcel_type=ParcelType.PICKUP,
+                from_status=ParcelStatus.WAITING,
+                to_status=ParcelStatus.EXPIRED,
+                event_time_s=20,
+                origin_platform_id="P1",
+                serving_platform_id=None,
+                vehicle_id=None,
+            ),
+        ),
+    )
+
+    assert first.ledger.entries[0].local_utility_amount == pytest.approx(7.0)
+    assert duplicate.ledger.entries == ()
+    assert expiry.ledger.entries == ()
 
 
 def test_cross_commit_reuses_the_validated_exact_best_insertion(

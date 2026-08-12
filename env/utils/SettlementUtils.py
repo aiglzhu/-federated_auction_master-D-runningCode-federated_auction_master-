@@ -50,10 +50,9 @@ from env.utils.RouteUtils import (
     RouteProjector,
 )
 from utility import (
+    cross_origin_utility,
+    cross_serving_utility,
     modeled_execution_cost,
-    origin_platform_utility,
-    paper_private_bid,
-    winning_platform_utility,
 )
 
 
@@ -896,13 +895,13 @@ class SettlementEngine:
         )
         return replace(result, execution_capabilities=(capability,))
 
-    def resolve_cross_service_completions(
+    def resolve_assignment_completions(
         self,
         *,
         world: SettlementWorldState,
         lifecycle_events: tuple[ParcelLifecycleEvent, ...],
     ) -> SettlementResult:
-        """Publish cross-platform utility only after the pickup was served."""
+        """Recognize frozen LOCAL/CROSS economics once on pickup collection."""
 
         events_by_parcel_id = {
             event.parcel_id: event
@@ -922,8 +921,8 @@ class SettlementEngine:
         assignments_by_parcel_id = {
             assignment.parcel_id: assignment
             for assignment in world.assignments_by_id.values()
-            if assignment.cross_noisy_payment_amount is not None
         }
+        settled_assignments = dict(world.assignments_by_id)
         ledger_by_platform: dict[str, PlatformLedgerDelta] = {}
         origin_receipts: list[OriginAssignmentReceipt] = []
         serving_receipts: list[ServingAssignmentReceipt] = []
@@ -937,73 +936,92 @@ class SettlementEngine:
             ),
         ):
             assignment = assignments_by_parcel_id.get(parcel_id)
-            if assignment is None:
+            if assignment is None or assignment.economics_settled:
                 continue
-            if (
-                assignment.cross_noisy_payment_amount is None
-                or assignment.cross_serving_utility_amount is None
-                or assignment.cross_parcel_token is None
-            ):
-                raise AssertionError("cross assignment lost settlement facts")
             parcel = world.parcels_by_id[parcel_id]
             resolved_time_s = int(events_by_parcel_id[parcel_id].event_time_s)
-            origin_utility_amount = origin_platform_utility(
-                parcel.fare_amount,
-                assignment.cross_noisy_payment_amount,
-            )
-            ledger_by_platform[parcel.origin_platform_id] = _add_ledger(
-                ledger_by_platform.get(parcel.origin_platform_id),
-                platform_id=parcel.origin_platform_id,
-                origin_cross_utility_amount=origin_utility_amount,
-            )
-            ledger_by_platform[assignment.serving_platform_id] = _add_ledger(
-                ledger_by_platform.get(assignment.serving_platform_id),
-                platform_id=assignment.serving_platform_id,
-                serving_cross_utility_amount=(
-                    assignment.cross_serving_utility_amount
-                ),
-            )
-            resolutions.append(
-                ReleaseResolution(
-                    parcel_id=parcel.parcel_id,
-                    origin_platform_id=parcel.origin_platform_id,
-                    outcome_code=DecisionOutcomeCode.CROSS_SERVICE_COMPLETED,
-                    reward_amount=origin_utility_amount,
-                    resolved_time_s=resolved_time_s,
-                    assignment_id=assignment.assignment_id,
+            if assignment.cross_economic_terms is None:
+                if (
+                    assignment.frozen_fare_amount is None
+                    or assignment.frozen_modeled_execution_cost_amount is None
+                ):
+                    raise AssertionError("local assignment lost frozen economics")
+                ledger_by_platform[parcel.origin_platform_id] = _add_ledger(
+                    ledger_by_platform.get(parcel.origin_platform_id),
+                    platform_id=parcel.origin_platform_id,
+                    local_utility_amount=(
+                        assignment.frozen_fare_amount
+                        - assignment.frozen_modeled_execution_cost_amount
+                    ),
                 )
-            )
-            origin_receipts.append(
-                OriginAssignmentReceipt(
-                    assignment_id=assignment.assignment_id,
-                    parcel_id=parcel.parcel_id,
-                    outcome_code=(
-                        DecisionOutcomeCode.CROSS_SERVICE_COMPLETED
-                    ),
-                    origin_utility_amount=origin_utility_amount,
-                    noisy_payment_amount=(
-                        assignment.cross_noisy_payment_amount
-                    ),
-                    committed_time_s=resolved_time_s,
+            else:
+                if assignment.cross_parcel_token is None:
+                    raise AssertionError("cross assignment lost frozen token")
+                terms = assignment.cross_economic_terms
+                origin_utility_amount = cross_origin_utility(terms)
+                serving_utility_amount = cross_serving_utility(terms)
+                ledger_by_platform[parcel.origin_platform_id] = _add_ledger(
+                    ledger_by_platform.get(parcel.origin_platform_id),
+                    platform_id=parcel.origin_platform_id,
+                    origin_cross_utility_amount=origin_utility_amount,
                 )
-            )
-            serving_receipts.append(
-                ServingAssignmentReceipt(
-                    assignment_id=assignment.assignment_id,
-                    parcel_token=assignment.cross_parcel_token,
-                    serving_platform_id=assignment.serving_platform_id,
-                    vehicle_id=assignment.vehicle_id,
-                    winner_utility_amount=(
-                        assignment.cross_serving_utility_amount
-                    ),
-                    noisy_payment_amount=(
-                        assignment.cross_noisy_payment_amount
-                    ),
-                    committed_time_s=resolved_time_s,
+                ledger_by_platform[assignment.serving_platform_id] = _add_ledger(
+                    ledger_by_platform.get(assignment.serving_platform_id),
+                    platform_id=assignment.serving_platform_id,
+                    serving_cross_utility_amount=serving_utility_amount,
                 )
+                resolutions.append(
+                    ReleaseResolution(
+                        parcel_id=parcel.parcel_id,
+                        origin_platform_id=parcel.origin_platform_id,
+                        outcome_code=DecisionOutcomeCode.CROSS_SERVICE_COMPLETED,
+                        reward_amount=origin_utility_amount,
+                        resolved_time_s=resolved_time_s,
+                        assignment_id=assignment.assignment_id,
+                    )
+                )
+                origin_receipts.append(
+                    OriginAssignmentReceipt(
+                        assignment_id=assignment.assignment_id,
+                        parcel_id=parcel.parcel_id,
+                        outcome_code=(
+                            DecisionOutcomeCode.CROSS_SERVICE_COMPLETED
+                        ),
+                        origin_utility_amount=origin_utility_amount,
+                        # P2.3 will rename this legacy receipt field.
+                        noisy_payment_amount=(
+                            terms.clearing_cooperation_fee_amount
+                        ),
+                        committed_time_s=resolved_time_s,
+                    )
+                )
+                serving_receipts.append(
+                    ServingAssignmentReceipt(
+                        assignment_id=assignment.assignment_id,
+                        parcel_token=assignment.cross_parcel_token,
+                        serving_platform_id=assignment.serving_platform_id,
+                        vehicle_id=assignment.vehicle_id,
+                        winner_utility_amount=serving_utility_amount,
+                        noisy_payment_amount=(
+                            terms.clearing_cooperation_fee_amount
+                        ),
+                        committed_time_s=resolved_time_s,
+                    )
+                )
+            settled_assignments[assignment.assignment_id] = replace(
+                assignment,
+                economics_settled=True,
             )
-        return SettlementResult(
+        next_world = _next_world(
             world=world,
+            lifecycles=world.lifecycles_by_parcel_id,
+            vehicles=world.vehicles_by_id,
+            assignments=settled_assignments,
+            committed_tokens=set(world.committed_tokens),
+            changed=(settled_assignments != world.assignments_by_id),
+        )
+        return SettlementResult(
+            world=next_world,
             assignments=(),
             lifecycle_events=(),
             ledger=_ledger(world.frame, ledger_by_platform),

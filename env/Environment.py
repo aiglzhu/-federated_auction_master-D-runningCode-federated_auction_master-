@@ -1722,10 +1722,11 @@ class Environment:
         )
         all_dynamics_events.extend(movement_events)
         all_lifecycle_events.extend(movement_lifecycle_events)
-        completion_result = self._settlement.resolve_cross_service_completions(
+        completion_result = self._settlement.resolve_assignment_completions(
             world=working_world,
             lifecycle_events=movement_lifecycle_events,
         )
+        working_world = completion_result.world
         self._accumulate_settlement_result(
             result=completion_result,
             outcomes_by_platform=outcomes_by_platform,

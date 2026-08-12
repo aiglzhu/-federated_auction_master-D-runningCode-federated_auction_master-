@@ -1420,6 +1420,7 @@ class Assignment:
     cross_parcel_token: str | None = None
     cross_noisy_payment_amount: float | None = None
     cross_serving_utility_amount: float | None = None
+    economics_settled: bool = False
 
     def __post_init__(self) -> None:
         _require_ids(
@@ -1430,6 +1431,7 @@ class Assignment:
             vehicle_id=self.vehicle_id,
         )
         _require_nonnegative_int("committed_time_s", self.committed_time_s)
+        _require_bool("economics_settled", self.economics_settled)
         frozen_economic_fields = (
             self.frozen_fare_amount,
             self.frozen_modeled_execution_cost_amount,
