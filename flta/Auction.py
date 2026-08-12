@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from hashlib import blake2b
 from math import isfinite, log1p
 from types import MappingProxyType
 from typing import Iterable, Mapping
@@ -23,6 +24,7 @@ from env.Domain import (
     VerifiedSealedIntent,
 )
 from utility import (
+    clear_cooperation_fee,
     contribution_aware_cost_v1,
     contribution_aware_threshold_payment_v1,
     paper_dp_bid,
@@ -33,11 +35,14 @@ from utility import (
 class PaperAuctioneer:
     """Run the configured auction over already-verified opaque intents."""
 
-    __slots__ = ("_config",)
+    __slots__ = ("_config", "_tie_seed")
 
-    def __init__(self, *, config: AuctionConfig) -> None:
+    def __init__(self, *, config: AuctionConfig, tie_seed: int = 0) -> None:
         config.validate()
+        if not isinstance(tie_seed, int):
+            raise ValueError("tie_seed must be an integer")
         self._config = config
+        self._tie_seed = tie_seed
 
     def settle(
         self,
@@ -45,20 +50,44 @@ class PaperAuctioneer:
         verified_opaque_intents: tuple[VerifiedSealedIntent, ...],
         serving_quality: ServingQualitySnapshot,
     ) -> tuple[OpaqueAuctionAward, ...]:
+        if not isinstance(serving_quality, ServingQualitySnapshot):
+            raise TypeError(
+                "serving_quality must be a ServingQualitySnapshot"
+            )
+        lots_by_token = self._validate_lots(lots)
+        copied_intents = tuple(verified_opaque_intents)
+        if any(
+            type(intent) is not VerifiedSealedIntent
+            or type(intent.server_payload) is not SealedBidIntent
+            for intent in copied_intents
+        ):
+            raise TypeError(
+                "auction accepts only VerifiedSealedIntent records with "
+                "exactly SealedBidIntent payloads"
+            )
+        has_quality_offer = tuple(
+            intent.server_payload.frozen_offer_amount is not None
+            for intent in copied_intents
+        )
+        if any(has_quality_offer) and not all(has_quality_offer):
+            raise ValueError(
+                "cannot mix staged quality offers with legacy DP intents"
+            )
+        quality_offer_mode = all(has_quality_offer)
+        if quality_offer_mode:
+            return self._settle_frozen_quality_offers(
+                lots_by_token=lots_by_token,
+                verified_opaque_intents=copied_intents,
+            )
         if (
             self._config.mechanism
             is AuctionMechanism.CONTRIBUTION_AWARE_V1
         ):
             return self._settle_contribution_aware_v1(
                 lots=lots,
-                verified_opaque_intents=verified_opaque_intents,
+                verified_opaque_intents=copied_intents,
                 serving_quality=serving_quality,
             )
-        if not isinstance(serving_quality, ServingQualitySnapshot):
-            raise TypeError(
-                "serving_quality must be a ServingQualitySnapshot"
-            )
-        lots_by_token = self._validate_lots(lots)
         intents_by_lot = self._validate_and_group_intents(
             verified_opaque_intents,
             lots_by_token=lots_by_token,
@@ -108,6 +137,106 @@ class PaperAuctioneer:
                 )
             )
         return tuple(awards)
+
+    def _settle_frozen_quality_offers(
+        self,
+        *,
+        lots_by_token: Mapping[str, OpaqueAuctionLot],
+        verified_opaque_intents: tuple[VerifiedSealedIntent, ...],
+    ) -> tuple[OpaqueAuctionAward, ...]:
+        """Rank frozen quality offers without consulting private state.
+
+        The single reserve and multi-runner-up clearing semantics are frozen
+        here.  Exact route feasibility remains a private validation concern;
+        neither it nor the obfuscated Region enters the offer or ranking.
+        """
+
+        intents_by_lot = self._validate_and_group_intents(
+            verified_opaque_intents,
+            lots_by_token=lots_by_token,
+            serving_quality=None,
+        )
+        awards: list[OpaqueAuctionAward] = []
+        for parcel_token in sorted(lots_by_token):
+            lot = lots_by_token[parcel_token]
+            intents = intents_by_lot.get(parcel_token, ())
+            if not intents:
+                continue
+            ranked = sorted(
+                intents,
+                key=lambda item: item.server_payload.frozen_offer_amount,
+                reverse=True,
+            )
+            winner_intent = self._seeded_tie_winner(lot=lot, ranked=ranked)
+            winner = winner_intent.server_payload
+            offer_amount = winner.frozen_offer_amount
+            assert offer_amount is not None
+            reserve_amount = (
+                lot.fare_amount * self._config.offer_base_ratio
+            )
+            # P1.1 validates the positive-margin endpoints; this defensive
+            # check only rejects incompatible staged inputs rather than
+            # synthesising a fallback price.
+            if reserve_amount <= 0.0:
+                raise ValueError("quality-offer reserve must be positive")
+            clearing_amount = clear_cooperation_fee(
+                tuple(
+                    item.server_payload.frozen_offer_amount
+                    for item in ranked
+                    if item.server_payload.frozen_offer_amount is not None
+                ),
+                reserve_amount,
+            )
+            awards.append(
+                OpaqueAuctionAward(
+                    parcel_token=parcel_token,
+                    winner_intent_token=winner.intent_token,
+                    winner_platform_id=winner.bidder_platform_id,
+                    # Retained only as an assignment-free P1.2 compatibility
+                    # bridge. P1.3 consumes the explicit frozen fields.
+                    noisy_payment_amount=clearing_amount,
+                    valid_bidder_count=len(ranked),
+                    decision_frame_id=lot.decision_frame_id,
+                    frozen_winner_offer_amount=offer_amount,
+                    clearing_cooperation_fee_amount=clearing_amount,
+                )
+            )
+        return tuple(awards)
+
+    def _seeded_tie_winner(
+        self,
+        *,
+        lot: OpaqueAuctionLot,
+        ranked: list[VerifiedSealedIntent],
+    ) -> VerifiedSealedIntent:
+        """Select equal top offers by a seeded rotation over intent tokens."""
+
+        top_offer = ranked[0].server_payload.frozen_offer_amount
+        tied = tuple(
+            item
+            for item in ranked
+            if item.server_payload.frozen_offer_amount == top_offer
+        )
+        if len(tied) == 1:
+            return tied[0]
+        ordered_tied = tuple(
+            sorted(tied, key=lambda item: item.server_payload.intent_token)
+        )
+        candidate_set = ",".join(
+            sorted(item.server_payload.intent_token for item in ranked)
+        )
+        rotation_context = (
+            "quality-offer-tie-v1|"
+            f"{self._tie_seed}|{lot.decision_frame_id}|"
+            f"{lot.parcel_token}|{candidate_set}"
+        )
+        rotation = int.from_bytes(
+            blake2b(
+                rotation_context.encode("utf-8"), digest_size=8
+            ).digest(),
+            "big",
+        )
+        return ordered_tied[rotation % len(ordered_tied)]
 
     def _settle_contribution_aware_v1(
         self,
@@ -251,7 +380,7 @@ class PaperAuctioneer:
         intents: tuple[VerifiedSealedIntent, ...],
         *,
         lots_by_token: Mapping[str, OpaqueAuctionLot],
-        serving_quality: ServingQualitySnapshot,
+        serving_quality: ServingQualitySnapshot | None,
     ) -> Mapping[str, tuple[VerifiedSealedIntent, ...]]:
         copied = tuple(intents)
         if any(
@@ -283,7 +412,8 @@ class PaperAuctioneer:
                     "verified intent and lot use different decision frames"
                 )
             if (
-                payload.bidder_platform_id
+                serving_quality is not None
+                and payload.bidder_platform_id
                 not in serving_quality.scores_by_platform_id
             ):
                 raise ValueError(

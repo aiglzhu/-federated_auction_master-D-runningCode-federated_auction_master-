@@ -833,7 +833,13 @@ class LocalAssignmentProposal:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class PublicParcelDescriptor:
+class PublicLotEligibilityDescriptor:
+    """Public release facts used only to decide candidate eligibility.
+
+    The obfuscated Region is deliberately kept out of ``QualityOfferInput``:
+    it tells a candidate whether to participate, but cannot affect its price.
+    """
+
     parcel_token: str
     obfuscated_region_id: str
     fare_amount: float
@@ -846,6 +852,32 @@ class PublicParcelDescriptor:
             decision_frame_id=self.decision_frame_id,
         )
         _require_nonnegative_finite("fare_amount", self.fare_amount)
+
+
+PublicParcelDescriptor = PublicLotEligibilityDescriptor
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class QualityOfferInput:
+    """The complete public input to the frozen cooperation-fee offer."""
+
+    fare_amount: float
+    static_service_quality: float
+    offer_base_ratio: float
+    offer_quality_weight_ratio: float
+
+    def __post_init__(self) -> None:
+        _require_positive_finite("fare_amount", self.fare_amount)
+        _require_probability(
+            "static_service_quality", self.static_service_quality
+        )
+        _require_nonnegative_finite(
+            "offer_base_ratio", self.offer_base_ratio
+        )
+        _require_nonnegative_finite(
+            "offer_quality_weight_ratio",
+            self.offer_quality_weight_ratio,
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -950,10 +982,13 @@ class SealedBidIntent:
     intent_token: str
     parcel_token: str
     bidder_platform_id: str
-    noisy_potential_component: float
-    noisy_beta: float
     privacy_query_id: str
     decision_frame_id: str
+    frozen_offer_amount: float | None = None
+    # Compatibility-only fields for historical, non-resumable records.  The
+    # staged mechanism never populates or reads them.
+    noisy_potential_component: float | None = None
+    noisy_beta: float | None = None
 
     def __post_init__(self) -> None:
         _require_ids(
@@ -963,10 +998,26 @@ class SealedBidIntent:
             privacy_query_id=self.privacy_query_id,
             decision_frame_id=self.decision_frame_id,
         )
-        _require_finite(
-            "noisy_potential_component", self.noisy_potential_component
-        )
-        _require_finite("noisy_beta", self.noisy_beta)
+        if self.frozen_offer_amount is not None:
+            _require_positive_finite(
+                "frozen_offer_amount", self.frozen_offer_amount
+            )
+        for name, value in (
+            ("noisy_potential_component", self.noisy_potential_component),
+            ("noisy_beta", self.noisy_beta),
+        ):
+            if value is not None:
+                _require_finite(name, value)
+        if (
+            self.frozen_offer_amount is None
+            and (
+                self.noisy_potential_component is None
+                or self.noisy_beta is None
+            )
+        ):
+            raise ValueError(
+                "sealed intent requires a frozen offer or legacy DP fields"
+            )
 
 
 class CandidatePrivateReceipt:
@@ -1255,6 +1306,8 @@ class OpaqueAuctionAward:
     noisy_payment_amount: float
     valid_bidder_count: int
     decision_frame_id: str
+    frozen_winner_offer_amount: float | None = None
+    clearing_cooperation_fee_amount: float | None = None
 
     def __post_init__(self) -> None:
         _require_ids(
@@ -1265,6 +1318,30 @@ class OpaqueAuctionAward:
         )
         _require_finite("noisy_payment_amount", self.noisy_payment_amount)
         _require_positive_int("valid_bidder_count", self.valid_bidder_count)
+        frozen_terms = (
+            self.frozen_winner_offer_amount,
+            self.clearing_cooperation_fee_amount,
+        )
+        if any(value is not None for value in frozen_terms):
+            if any(value is None for value in frozen_terms):
+                raise ValueError("frozen auction terms must be complete")
+            assert self.frozen_winner_offer_amount is not None
+            assert self.clearing_cooperation_fee_amount is not None
+            _require_positive_finite(
+                "frozen_winner_offer_amount",
+                self.frozen_winner_offer_amount,
+            )
+            _require_positive_finite(
+                "clearing_cooperation_fee_amount",
+                self.clearing_cooperation_fee_amount,
+            )
+            if (
+                self.clearing_cooperation_fee_amount
+                > self.frozen_winner_offer_amount
+            ):
+                raise ValueError(
+                    "clearing cooperation fee exceeds frozen winner offer"
+                )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

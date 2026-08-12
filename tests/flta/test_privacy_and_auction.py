@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import FrozenInstanceError, asdict, replace
+from dataclasses import FrozenInstanceError, asdict, fields, replace
 import json
 from math import log1p
 import pickle
@@ -32,6 +32,8 @@ from env.Domain import (
     ParcelStatus,
     ParcelType,
     PlatformPlanningSnapshot,
+    PublicLotEligibilityDescriptor,
+    QualityOfferInput,
     SanitizedPublicSnapshot,
     SealedBidIntent,
     ServingQualitySnapshot,
@@ -66,6 +68,7 @@ from flta.Auction import (
     PaperAuctioneer,
     ServingQualityLedger,
 )
+from utility import frozen_quality_offer
 
 
 def _frame(
@@ -830,7 +833,7 @@ def test_paper_cross_bidder_uses_only_own_snapshot_and_skips_own_token() -> None
         "P2-EV1",
         "P2-EV2",
     )
-    assert accountant.snapshot().intent_count == 1
+    assert accountant.snapshot().intent_count == 0
 
 
 def test_intent_accounting_survives_later_truth_filtering() -> None:
@@ -1012,6 +1015,26 @@ def _verified_intent(
     )
 
 
+def _quality_offer_intent(
+    *,
+    parcel_token: str = "lot-1",
+    platform_id: str = "P2",
+    offer_amount: float = 4.0,
+) -> VerifiedSealedIntent:
+    intent_token = f"quality-intent-{platform_id}-{parcel_token}"
+    return VerifiedSealedIntent(
+        server_payload=SealedBidIntent(
+            intent_token=intent_token,
+            parcel_token=parcel_token,
+            bidder_platform_id=platform_id,
+            privacy_query_id=f"quality-query-{platform_id}-{parcel_token}",
+            decision_frame_id="frame-1",
+            frozen_offer_amount=offer_amount,
+        ),
+        opaque_eligibility_token=f"eligible-{intent_token}",
+    )
+
+
 def _auction(
     **config_changes: object,
 ) -> PaperAuctioneer:
@@ -1050,6 +1073,88 @@ def _cooperation_quality(
         service_reliability_by_platform_id=reliabilities,
         bounded_contributions_by_platform_id=contributions,
     )
+
+
+def test_quality_offer_dtos_are_narrow_and_public_only() -> None:
+    assert tuple(field.name for field in fields(PublicLotEligibilityDescriptor)) == (
+        "parcel_token",
+        "obfuscated_region_id",
+        "fare_amount",
+        "decision_frame_id",
+    )
+    assert tuple(field.name for field in fields(QualityOfferInput)) == (
+        "fare_amount",
+        "static_service_quality",
+        "offer_base_ratio",
+        "offer_quality_weight_ratio",
+    )
+    assert frozen_quality_offer(
+        QualityOfferInput(
+            fare_amount=10.0,
+            static_service_quality=0.5,
+            offer_base_ratio=0.2,
+            offer_quality_weight_ratio=0.2,
+        )
+    ) == pytest.approx(3.0)
+
+
+def test_quality_offer_auction_uses_single_reserve_and_multi_runner_up() -> None:
+    auction = _auction()
+    lot = _lot(fare_amount=10.0)
+
+    (single,) = auction.settle(
+        (lot,),
+        (_quality_offer_intent(offer_amount=4.0),),
+        _quality(P2=0.5),
+    )
+    (multiple,) = auction.settle(
+        (lot,),
+        (
+            _quality_offer_intent(platform_id="P2", offer_amount=4.0),
+            _quality_offer_intent(platform_id="P3", offer_amount=3.0),
+            _quality_offer_intent(platform_id="P4", offer_amount=2.5),
+        ),
+        _quality(P2=0.5, P3=0.5, P4=0.5),
+    )
+
+    assert single.winner_platform_id == "P2"
+    assert single.clearing_cooperation_fee_amount == pytest.approx(2.0)
+    assert multiple.winner_platform_id == "P2"
+    assert multiple.clearing_cooperation_fee_amount == pytest.approx(3.0)
+    assert multiple.frozen_winner_offer_amount == pytest.approx(4.0)
+
+
+def test_quality_offer_ties_are_seeded_not_platform_ordered() -> None:
+    auction = _auction()
+    winners: set[str] = set()
+    for frame_id in range(16):
+        lot = OpaqueAuctionLot(
+            parcel_token="lot-1",
+            fare_amount=10.0,
+            decision_frame_id=f"frame-{frame_id}",
+        )
+        p2 = _quality_offer_intent(platform_id="P2", offer_amount=4.0)
+        p3 = _quality_offer_intent(platform_id="P3", offer_amount=4.0)
+        p2 = replace(
+            p2,
+            server_payload=replace(
+                p2.server_payload,
+                decision_frame_id=lot.decision_frame_id,
+            ),
+        )
+        p3 = replace(
+            p3,
+            server_payload=replace(
+                p3.server_payload,
+                decision_frame_id=lot.decision_frame_id,
+            ),
+        )
+        first = auction.settle((lot,), (p3, p2), _quality(P2=0.5, P3=0.5))
+        second = auction.settle((lot,), (p2, p3), _quality(P2=0.5, P3=0.5))
+        assert first == second
+        winners.add(first[0].winner_platform_id)
+
+    assert winners == {"P2", "P3"}
 
 
 def test_paper_auction_zero_and_single_bidder_rules() -> None:

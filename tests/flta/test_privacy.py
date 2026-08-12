@@ -470,16 +470,48 @@ def test_paper_cross_bidder_uses_generic_identity_mechanism() -> None:
         ),
     )
 
-    assert bundle.server_payload.noisy_potential_component == (
-        bundle.private_receipt.true_potential_component
-    )
-    assert bundle.server_payload.noisy_beta == (
-        bundle.private_receipt.true_beta
-    )
+    assert bundle.server_payload.frozen_offer_amount == pytest.approx(3.0)
+    assert bundle.server_payload.noisy_potential_component is None
+    assert bundle.server_payload.noisy_beta is None
     assert bidder.bid_privacy_mode == "identity"
     assert bidder.enabled
     assert bidder.token_registry is registry
     assert bidder.supported_region_ids == frozenset(("R1",))
+
+
+def test_frozen_quality_offer_is_independent_of_private_candidate_world() -> None:
+    first, first_accountant, snapshot, planning = (
+        _candidate_bidder_fixture()
+    )
+    second, second_accountant, _, _ = _candidate_bidder_fixture()
+    private_world_with_more_vehicles = replace(
+        planning,
+        vehicles=(
+            planning.vehicles[0],
+            replace(planning.vehicles[0], vehicle_id="P2-EV-private"),
+        ),
+    )
+
+    (first_bundle,) = first.build_intents(
+        SanitizedPublicSnapshot(
+            frame=snapshot.frame,
+            descriptors=(snapshot.descriptors[0],),
+        ),
+        planning,
+    )
+    (second_bundle,) = second.build_intents(
+        SanitizedPublicSnapshot(
+            frame=snapshot.frame,
+            descriptors=(snapshot.descriptors[0],),
+        ),
+        private_world_with_more_vehicles,
+    )
+
+    assert first_bundle.server_payload.frozen_offer_amount == pytest.approx(
+        second_bundle.server_payload.frozen_offer_amount
+    )
+    assert first_accountant.snapshot().intent_count == 0
+    assert second_accountant.snapshot().intent_count == 0
 
 
 def test_paper_cross_bidder_rejects_ambiguous_mechanism_configuration() -> None:

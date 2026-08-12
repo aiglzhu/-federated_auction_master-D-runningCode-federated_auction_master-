@@ -1146,7 +1146,10 @@ def _build_environment_services(
             )
             for platform_id in platform_ids
         },
-        auctioneer=PaperAuctioneer(config=config.auction),
+        auctioneer=PaperAuctioneer(
+            config=config.auction,
+            tie_seed=config.master_seed,
+        ),
         serving_quality_tracker=ServingQualityLedger.from_config(
             platform_ids=platform_ids,
             config=config.auction,

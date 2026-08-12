@@ -40,12 +40,17 @@ from env.Domain import (
     ParcelType,
     PlatformPlanningSnapshot,
     PublicParcelDescriptor,
+    QualityOfferInput,
     SanitizedPublicSnapshot,
     SealedBidIntent,
     VehicleSnapshot,
 )
 from env.utils.GraphUtils import RegionIndex, StationIndex
-from utility import laplace_scale, potential_service_quality
+from utility import (
+    frozen_quality_offer,
+    laplace_scale,
+    potential_service_quality,
+)
 
 
 _EARTH_RADIUS_KM = 6_371.0088
@@ -1392,6 +1397,7 @@ class PaperCrossBidder:
         "_auction_config",
         "_bid_mechanism",
         "_enabled",
+        "_frozen_lot_tokens",
         "_next_query_index",
         "_own_token_registry",
         "_participation_evidence",
@@ -1463,6 +1469,7 @@ class PaperCrossBidder:
             CandidateParticipationRecord, ...
         ] = ()
         self._enabled = enabled
+        self._frozen_lot_tokens: set[str] = set()
         self._next_query_index = 0
 
     @property
@@ -1601,6 +1608,10 @@ class PaperCrossBidder:
                 continue
             observation = record.observation
             descriptor = observation.public_descriptor
+            if descriptor.parcel_token in self._frozen_lot_tokens:
+                raise RuntimeError(
+                    "a candidate may submit only one frozen offer per lot"
+                )
             potential_quality = potential_service_quality(
                 available_evs_in_region=(
                     observation.regional_available_vehicle_count
@@ -1626,11 +1637,6 @@ class PaperCrossBidder:
                 query_index=self._next_query_index,
             )
             self._next_query_index += 1
-            noisy = self._bid_mechanism.perturb(
-                true_potential_component=true_potential_component,
-                true_beta=true_beta,
-                nonce=nonce,
-            )
             intent_token = self._bid_mechanism.intent_token(nonce)
             bundles.append(
                 CandidateIntentBundle(
@@ -1638,13 +1644,27 @@ class PaperCrossBidder:
                         intent_token=intent_token,
                         parcel_token=descriptor.parcel_token,
                         bidder_platform_id=self.platform_id,
-                        noisy_potential_component=(
-                            noisy.noisy_potential_component
+                        privacy_query_id=(
+                            f"quality-offer:{intent_token}"
                         ),
-                        noisy_beta=noisy.noisy_beta,
-                        privacy_query_id=noisy.privacy_query_id,
                         decision_frame_id=(
                             descriptor.decision_frame_id
+                        ),
+                        frozen_offer_amount=frozen_quality_offer(
+                            QualityOfferInput(
+                                fare_amount=descriptor.fare_amount,
+                                static_service_quality=(
+                                    self._auction_config
+                                    .static_service_quality
+                                ),
+                                offer_base_ratio=(
+                                    self._auction_config.offer_base_ratio
+                                ),
+                                offer_quality_weight_ratio=(
+                                    self._auction_config
+                                    .offer_quality_weight_ratio
+                                ),
+                            )
                         ),
                     ),
                     private_receipt=CandidatePrivateReceipt(
@@ -1661,6 +1681,7 @@ class PaperCrossBidder:
                     ),
                 )
             )
+            self._frozen_lot_tokens.add(descriptor.parcel_token)
         self._record_participation_evidence(
             frame=public_snapshot.frame,
             records=records,

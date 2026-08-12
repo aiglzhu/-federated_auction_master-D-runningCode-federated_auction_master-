@@ -15,6 +15,7 @@ from env.Domain import (
     DecisionOutcomeCode,
     PlatformLedgerDelta,
     PlatformProfitBreakdown,
+    QualityOfferInput,
 )
 
 if TYPE_CHECKING:
@@ -69,6 +70,19 @@ def quality_based_fee_offer(
     return fare_amount * (
         offer_base_ratio
         + offer_quality_weight_ratio * static_service_quality
+    )
+
+
+def frozen_quality_offer(offer_input: QualityOfferInput) -> float:
+    """Price a quality offer from its narrow, public-only input DTO."""
+
+    if type(offer_input) is not QualityOfferInput:
+        raise TypeError("offer_input must be exactly QualityOfferInput")
+    return quality_based_fee_offer(
+        offer_input.fare_amount,
+        offer_input.static_service_quality,
+        offer_input.offer_base_ratio,
+        offer_input.offer_quality_weight_ratio,
     )
 
 
