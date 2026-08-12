@@ -84,13 +84,13 @@ from training.utils.MetricPlotUtils import (
 )
 from utility import (
     add_platform_profit_breakdowns,
+    economic_profit_delta,
     economic_profit_from_breakdown,
     normalize_decision_reward,
     normalize_elapsed_delay,
     platform_profit_breakdown,
     platform_profit_total,
     release_policy_change,
-    settled_batch_revenue,
 )
 
 
@@ -143,13 +143,39 @@ class _PendingDDQNBatch:
     behavior_federated_round_id: int
     behavior_federated_model_version: int
     items: tuple[DDQNDecisionItem, ...]
-    reward_amount: float
+    raw_economic_total: float
+    physical_span_steps: int
+    empty_frame_count: int
+
+    def accrue_economic(
+        self,
+        *,
+        economic_total: float,
+        empty_frame: bool,
+    ) -> _PendingDDQNBatch:
+        """Return this action interval extended by one physical frame."""
+
+        if not isfinite(economic_total):
+            raise ValueError("economic_total must be finite")
+        return replace(
+            self,
+            raw_economic_total=fsum(
+                (self.raw_economic_total, economic_total)
+            ),
+            physical_span_steps=self.physical_span_steps + 1,
+            empty_frame_count=(
+                self.empty_frame_count + 1
+                if empty_frame
+                else self.empty_frame_count
+            ),
+        )
 
     def finalize(
         self,
         *,
         next_state: EncodedDecisionState | None,
         done: bool,
+        normalization_scale: float,
     ) -> DDQNReplayBatch:
         return DDQNReplayBatch(
             platform_id=self.platform_id,
@@ -161,7 +187,10 @@ class _PendingDDQNBatch:
                 self.behavior_federated_model_version
             ),
             items=self.items,
-            reward_amount=self.reward_amount,
+            reward_amount=normalize_decision_reward(
+                self.raw_economic_total,
+                normalization_scale,
+            ),
             next_state=next_state,
             done=done,
         )
@@ -1329,6 +1358,7 @@ class MultiPlatformTrainer:
         "_environment",
         "_episode_action_reward_totals",
         "_episode_monitoring_metrics",
+        "_episode_predecision_uncontrolled_profit",
         "_episode_profit_breakdowns",
         "_episode_start_clock_advances",
         "_episode_step_count",
@@ -1502,6 +1532,9 @@ class MultiPlatformTrainer:
         self._episode_monitoring_metrics = {
             platform_id: PlatformMetricValues.zero()
             for platform_id in platform_ids
+        }
+        self._episode_predecision_uncontrolled_profit = {
+            platform_id: 0.0 for platform_id in platform_ids
         }
         self._evaluation_step_metrics: list[
             Mapping[str, PlatformMetricValues]
@@ -2066,6 +2099,10 @@ class MultiPlatformTrainer:
         }
         self._episode_monitoring_metrics = {
             platform_id: PlatformMetricValues.zero()
+            for platform_id in self._platform_ids
+        }
+        self._episode_predecision_uncontrolled_profit = {
+            platform_id: 0.0
             for platform_id in self._platform_ids
         }
         self._evaluation_step_metrics = []
@@ -3330,7 +3367,13 @@ class MultiPlatformTrainer:
                     "next nonempty batch has no first behavior state"
                 ) from error
             completed[platform_id] = (
-                pending_batch.finalize(next_state=next_state, done=False),
+                pending_batch.finalize(
+                    next_state=next_state,
+                    done=False,
+                    normalization_scale=(
+                        self._config.reward.normalization_scale
+                    ),
+                ),
             )
             pending[platform_id] = None
         return MappingProxyType(completed)
@@ -3346,13 +3389,16 @@ class MultiPlatformTrainer:
         joint_result: JointStepResult,
         completed: Mapping[str, tuple[DDQNReplayBatch, ...]],
     ) -> Mapping[str, tuple[DDQNReplayBatch, ...]]:
-        """Attach settled revenue and retain or terminate physical batches."""
+        """Attribute each physical economic delta to its preceding action."""
 
         pending = self._require_pending_ddqn_batches()
         output: dict[str, tuple[DDQNReplayBatch, ...]] = {}
         for platform_id in self._platform_ids:
             built = list(completed[platform_id])
             decisions = action_batches[platform_id].decisions
+            economic_total = economic_profit_delta(
+                joint_result.platform_results[platform_id].ledger_delta
+            ).total
             if decisions:
                 if pending[platform_id] is not None:
                     raise AssertionError(
@@ -3380,29 +3426,51 @@ class MultiPlatformTrainer:
                         first_state.behavior_federated_model_version
                     ),
                     items=items,
-                    reward_amount=normalize_decision_reward(
-                        settled_batch_revenue(
-                            joint_result.platform_results[
-                                platform_id
-                            ].ledger_delta
-                        ),
-                        self._config.reward.normalization_scale,
-                    ),
+                    raw_economic_total=economic_total,
+                    physical_span_steps=1,
+                    empty_frame_count=0,
                 )
                 if joint_result.done:
                     built.append(
-                        current.finalize(next_state=None, done=True)
+                        current.finalize(
+                            next_state=None,
+                            done=True,
+                            normalization_scale=(
+                                self._config.reward.normalization_scale
+                            ),
+                        )
                     )
                 else:
                     pending[platform_id] = current
-            elif joint_result.done and pending[platform_id] is not None:
-                built.append(
-                    pending[platform_id].finalize(
-                        next_state=None,
-                        done=True,
+            elif pending[platform_id] is None:
+                self._episode_predecision_uncontrolled_profit[
+                    platform_id
+                ] = fsum(
+                    (
+                        self._episode_predecision_uncontrolled_profit[
+                            platform_id
+                        ],
+                        economic_total,
                     )
                 )
-                pending[platform_id] = None
+            else:
+                current = pending[platform_id].accrue_economic(
+                    economic_total=economic_total,
+                    empty_frame=True,
+                )
+                if joint_result.done:
+                    built.append(
+                        current.finalize(
+                            next_state=None,
+                            done=True,
+                            normalization_scale=(
+                                self._config.reward.normalization_scale
+                            ),
+                        )
+                    )
+                    pending[platform_id] = None
+                else:
+                    pending[platform_id] = current
             output[platform_id] = tuple(built)
         return MappingProxyType(output)
 

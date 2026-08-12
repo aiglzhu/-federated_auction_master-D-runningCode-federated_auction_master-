@@ -707,6 +707,10 @@ class _OneStepEnvironment:
         terminal_reward_amount: float = -10.0,
         parcel_count: int = 1,
         serving_profit_by_platform: Mapping[str, float] | None = None,
+        economic_profit_by_platform_and_step: Mapping[
+            str, tuple[float, ...]
+        ] | None = None,
+        decision_presence_by_frame: tuple[bool, ...] | None = None,
         config_fingerprint: str = "0" * 64,
         compatible_config_fingerprints: frozenset[str] | None = None,
     ) -> None:
@@ -727,6 +731,21 @@ class _OneStepEnvironment:
             )
             for platform_id in platform_ids
         }
+        self._economic_profit_by_platform_and_step = {
+            platform_id: tuple(
+                float(value)
+                for value in (economic_profit_by_platform_and_step or {}).get(
+                    platform_id,
+                    (),
+                )
+            )
+            for platform_id in platform_ids
+        }
+        self._decision_presence_by_frame = (
+            decision_presence_by_frame
+            if decision_presence_by_frame is not None
+            else (True,) * terminal_after_steps
+        )
         self._profit_breakdowns = {
             platform_id: PlatformProfitBreakdown()
             for platform_id in platform_ids
@@ -757,30 +776,38 @@ class _OneStepEnvironment:
             decision_frame_id="frame-0",
             current_time_s=0,
         )
+        self._pickup_templates = {
+            platform_id: tuple(
+                ParcelDecisionObservation(
+                    parcel_id=(
+                        f"{platform_id}-parcel"
+                        if self._parcel_count == 1
+                        else f"{platform_id}-parcel-{index}"
+                    ),
+                    origin_platform_id=platform_id,
+                    road_node_id="node-1",
+                    location=GeoPoint(
+                        longitude_deg=104.0,
+                        latitude_deg=30.7,
+                    ),
+                    region_id="R1",
+                    arrival_time_s=0,
+                    deadline_s=100,
+                    fare_amount=10.0,
+                    status=ParcelStatus.WAITING,
+                )
+                for index in range(1, self._parcel_count + 1)
+            )
+            for platform_id in self._platform_ids
+        }
         self._observations = {
             platform_id: PlatformObservation(
                 frame=frame,
                 platform_id=platform_id,
-                waiting_pickups=tuple(
-                    ParcelDecisionObservation(
-                        parcel_id=(
-                            f"{platform_id}-parcel"
-                            if self._parcel_count == 1
-                            else f"{platform_id}-parcel-{index}"
-                        ),
-                        origin_platform_id=platform_id,
-                        road_node_id="node-1",
-                        location=GeoPoint(
-                            longitude_deg=104.0,
-                            latitude_deg=30.7,
-                        ),
-                        region_id="R1",
-                        arrival_time_s=0,
-                        deadline_s=100,
-                        fare_amount=10.0,
-                        status=ParcelStatus.WAITING,
-                    )
-                    for index in range(1, self._parcel_count + 1)
+                waiting_pickups=(
+                    self._pickup_templates[platform_id]
+                    if self._decision_presence_by_frame[0]
+                    else ()
                 ),
                 vehicles=(),
                 station_queues=(),
@@ -816,7 +843,7 @@ class _OneStepEnvironment:
                 "environment checkpoint requires an episode boundary"
             )
         return EnvironmentCheckpoint(
-            schema_version=3,
+            schema_version=4,
             environment_id="trainer-env",
             config_fingerprint=self._config_fingerprint,
             episode_counter=self._episode_counter,
@@ -857,9 +884,10 @@ class _OneStepEnvironment:
                 waiting_pickups=(
                     ()
                     if terminal
-                    else self._observations[
-                        platform_id
-                    ].waiting_pickups
+                    else self._waiting_pickups(
+                        platform_id=platform_id,
+                        frame_index=self.step_calls,
+                    )
                 ),
                 vehicles=(),
                 station_queues=(),
@@ -867,7 +895,7 @@ class _OneStepEnvironment:
             ledger_delta = PlatformLedgerDelta(
                 platform_id=platform_id,
                 serving_cross_utility_amount=(
-                    self._serving_profit_by_platform[platform_id]
+                    self._economic_profit_for_step(platform_id)
                 ),
                 terminal_unserved_penalty_amount=(
                     self._terminal_reward_amount
@@ -940,6 +968,22 @@ class _OneStepEnvironment:
             done=terminal,
         )
 
+    def _waiting_pickups(
+        self,
+        *,
+        platform_id: str,
+        frame_index: int,
+    ) -> tuple[ParcelDecisionObservation, ...]:
+        if not self._decision_presence_by_frame[frame_index]:
+            return ()
+        return self._pickup_templates[platform_id]
+
+    def _economic_profit_for_step(self, platform_id: str) -> float:
+        values = self._economic_profit_by_platform_and_step[platform_id]
+        if values:
+            return values[self.step_calls - 1]
+        return self._serving_profit_by_platform[platform_id]
+
 
 def _trainer_stack(
     *,
@@ -947,6 +991,10 @@ def _trainer_stack(
     terminal_reward_amount: float = -10.0,
     parcel_count: int = 1,
     serving_profit_by_platform: Mapping[str, float] | None = None,
+    economic_profit_by_platform_and_step: Mapping[
+        str, tuple[float, ...]
+    ] | None = None,
+    decision_presence_by_frame: tuple[bool, ...] | None = None,
     total_episodes: int = 1,
     checkpoint_interval_episodes: int = 50,
     evaluation_interval_episodes: int = 50,
@@ -1057,6 +1105,10 @@ def _trainer_stack(
         terminal_reward_amount=terminal_reward_amount,
         parcel_count=parcel_count,
         serving_profit_by_platform=serving_profit_by_platform,
+        economic_profit_by_platform_and_step=(
+            economic_profit_by_platform_and_step
+        ),
+        decision_presence_by_frame=decision_presence_by_frame,
         config_fingerprint=config.checkpoint_fingerprint(),
         compatible_config_fingerprints=(
             config.checkpoint_compatible_fingerprints()
@@ -1503,6 +1555,56 @@ def test_nonterminal_next_state_equals_the_next_actual_action_state(
         for batch in trainer._require_pending_ddqn_batches().values()
     )
     trainer.finish_episode()
+
+
+def test_pending_interval_retains_empty_frame_economic_profit() -> None:
+    trainer, _, agents, _ = _trainer_stack(
+        terminal_after_steps=3,
+        decision_presence_by_frame=(True, False, True),
+        economic_profit_by_platform_and_step={
+            "P1": (1.0, 4.0, 2.0),
+            "P2": (0.0, 0.0, 0.0),
+        },
+    )
+
+    result = trainer.run_episode(seed=11, explore=False, learning=True)
+
+    p1_batches = agents["P1"].remembered
+    assert [batch.reward_amount for batch in p1_batches] == pytest.approx(
+        (5.0 / 20.0, 2.0 / 20.0)
+    )
+    assert p1_batches[0].next_state is not None
+    assert p1_batches[0].done is False
+    assert p1_batches[1].next_state is None
+    assert p1_batches[1].done is True
+    assert result.platform_profit_totals["P1"] == pytest.approx(7.0)
+
+
+def test_predecision_profit_is_not_assigned_to_future_action() -> None:
+    trainer, _, agents, _ = _trainer_stack(
+        terminal_after_steps=2,
+        decision_presence_by_frame=(False, True),
+        economic_profit_by_platform_and_step={
+            "P1": (3.0, 2.0),
+            "P2": (0.0, 0.0),
+        },
+    )
+
+    result = trainer.run_episode(seed=11, explore=False, learning=True)
+
+    p1_replay_total = sum(
+        batch.reward_amount * trainer._config.reward.normalization_scale
+        for batch in agents["P1"].remembered
+    )
+    assert p1_replay_total == pytest.approx(2.0)
+    assert (
+        trainer._episode_predecision_uncontrolled_profit["P1"]
+        == pytest.approx(3.0)
+    )
+    assert result.platform_profit_totals["P1"] == pytest.approx(
+        trainer._episode_predecision_uncontrolled_profit["P1"]
+        + p1_replay_total
+    )
 
 
 def test_trainer_rejects_mixed_context_versions_before_any_action() -> None:
