@@ -6,10 +6,11 @@ from dataclasses import asdict, fields, replace
 import networkx as nx
 import pytest
 
-from config import AuctionConfig, RewardConfig
+from config import AuctionConfig, EconomicsConfig, RewardConfig
 from env.Domain import (
     CandidateIntentBundle,
     CandidatePrivateReceipt,
+    CrossEconomicTerms,
     DecisionOutcomeCode,
     DecisionFrameRef,
     GeoPoint,
@@ -36,6 +37,7 @@ from env.utils.SettlementUtils import (
     SettlementWorldState,
 )
 from flta.Auction import PaperAuctioneer
+from utility import modeled_execution_cost
 
 
 @pytest.fixture
@@ -378,36 +380,29 @@ def test_local_resource_conflict_is_ledgered_without_partial_route_commit(
     assert result.ledger.entries[0].conflict_penalty_amount == pytest.approx(
         RewardConfig().local_conflict_penalty_amount
     )
-    assert tuple(
-        (
-            outcome.parcel_id,
-            outcome.outcome_code,
-            outcome.reward_amount,
-            outcome.done,
+    assignment = result.assignments[0]
+    assert assignment.frozen_fare_amount == pytest.approx(10.0)
+    assert assignment.frozen_modeled_execution_cost_amount == pytest.approx(
+        modeled_execution_cost(
+            10.0,
+            EconomicsConfig().execution_cost_ratio,
         )
+    )
+    assert assignment.economics_contract_version == "cooperation-fee-v1"
+    assert assignment.committed_route_version == 1
+    assert result.ledger.entries[0].local_utility_amount == 0.0
+    assert tuple(
+        (outcome.outcome_code, outcome.reward_amount, outcome.done)
         for outcome in result.decision_outcomes
     ) == (
-            (
-                "pickup-1",
-                DecisionOutcomeCode.LOCAL_COMMITTED,
-                pytest.approx(
-                    result.ledger.entries[0].local_utility_amount
-                ),
-                True,
-            ),
+        (DecisionOutcomeCode.LOCAL_COMMITTED, 0.0, True),
         (
-            "pickup-2",
             DecisionOutcomeCode.LOCAL_RESOURCE_CONFLICT,
-            pytest.approx(
-                RewardConfig().local_conflict_penalty_amount
-            ),
+            pytest.approx(RewardConfig().local_conflict_penalty_amount),
             False,
         ),
     )
-    assert tuple(
-        receipt.parcel_id
-        for receipt in result.origin_assignment_receipts
-    ) == ("pickup-1",)
+    assert result.origin_assignment_receipts == ()
     assert result.serving_assignment_receipts == ()
 
 
@@ -760,6 +755,68 @@ def test_cross_commit_defers_utility_and_grants_winner_only(
     assert result.decision_outcomes == ()
     assert result.origin_assignment_receipts == ()
     assert result.serving_assignment_receipts == ()
+
+
+def test_frozen_cross_terms_assignment_writes_no_economic_delta(
+    road_network: RoadNetwork,
+    frame: DecisionFrameRef,
+) -> None:
+    world, bindings, quality = _cross_fixture(frame=frame)
+    engine = _engine(road_network)
+    verification = engine.verify_cross_intents(
+        world=world,
+        release_bindings=bindings,
+        candidate_bundles=(_candidate_bundle(bidder_platform_id="P2"),),
+        serving_quality=quality,
+    )
+    private = verification._private_bindings_by_intent_token["intent-P2"]
+    terms = CrossEconomicTerms(
+        fare_amount=10.0,
+        modeled_execution_cost_amount=3.0,
+        winner_offer_amount=4.0,
+        clearing_cooperation_fee_amount=3.0,
+        origin_min_margin_amount=1.0,
+        serving_min_margin_amount=1.0,
+        contract_version="cooperation-fee-v1",
+    )
+
+    result = engine.commit_cross_assignment(
+        world=world,
+        parcel_id="pickup-1",
+        serving_platform_id="P2",
+        vehicle_id=private.best_insertion.vehicle_id,
+        insertion=private.best_insertion,
+        parcel_token="public-token-1",
+        terms=terms,
+    )
+
+    assignment = result.assignments[0]
+    assert assignment.cross_economic_terms == terms
+    assert assignment.frozen_fare_amount == pytest.approx(10.0)
+    assert assignment.frozen_modeled_execution_cost_amount == pytest.approx(3.0)
+    assert assignment.committed_route_version == 1
+    assert result.ledger.entries == ()
+    assert result.decision_outcomes == ()
+    assert result.origin_assignment_receipts == ()
+    assert result.serving_assignment_receipts == ()
+
+    with pytest.raises(TypeError, match="CrossEconomicTerms"):
+        engine.commit_cross_assignment(
+            world=world,
+            parcel_id="pickup-1",
+            serving_platform_id="P2",
+            vehicle_id=private.best_insertion.vehicle_id,
+            insertion=private.best_insertion,
+            parcel_token="public-token-1",
+            terms=OpaqueAuctionAward(  # type: ignore[arg-type]
+                parcel_token="public-token-1",
+                winner_intent_token="intent-P2",
+                winner_platform_id="P2",
+                noisy_payment_amount=3.0,
+                valid_bidder_count=1,
+                decision_frame_id=frame.decision_frame_id,
+            ),
+        )
 
 
 def test_cross_commit_reuses_the_validated_exact_best_insertion(

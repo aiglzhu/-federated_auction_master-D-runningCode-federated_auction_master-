@@ -13,11 +13,12 @@ from hashlib import blake2b
 from types import MappingProxyType
 from typing import Mapping
 
-from config import AuctionConfig, RewardConfig
+from config import AuctionConfig, EconomicsConfig, RewardConfig
 from env.Domain import (
     Assignment,
     CandidateIntentBundle,
     CandidatePrivateReceipt,
+    CrossEconomicTerms,
     DecisionOutcome,
     DecisionOutcomeCode,
     DecisionFrameRef,
@@ -49,7 +50,7 @@ from env.utils.RouteUtils import (
     RouteProjector,
 )
 from utility import (
-    local_net_utility,
+    modeled_execution_cost,
     origin_platform_utility,
     paper_private_bid,
     winning_platform_utility,
@@ -380,6 +381,7 @@ class SettlementEngine:
     __slots__ = (
         "_auction_config",
         "_checker",
+        "_economics_config",
         "_planner",
         "_projector",
         "_reward_config",
@@ -391,12 +393,16 @@ class SettlementEngine:
         road_network: RoadNetwork,
         reward_config: RewardConfig,
         auction_config: AuctionConfig,
+        economics_config: EconomicsConfig | None = None,
         insertion_candidate_limit: int | None = None,
     ) -> None:
         reward_config.validate()
         auction_config.validate()
+        economics = economics_config or EconomicsConfig()
+        economics.validate()
         self._reward_config = reward_config
         self._auction_config = auction_config
+        self._economics_config = economics
         self._planner = InsertionPlanner(
             road_network,
             insertion_candidate_limit=insertion_candidate_limit,
@@ -522,6 +528,15 @@ class SettlementEngine:
                 parcel=parcel,
                 serving_platform_id=parcel.origin_platform_id,
                 vehicle_id=vehicle.vehicle_id,
+                committed_route_version=vehicle.route_version + 1,
+                frozen_fare_amount=parcel.fare_amount,
+                frozen_modeled_execution_cost_amount=(
+                    modeled_execution_cost(
+                        parcel.fare_amount,
+                        self._economics_config.execution_cost_ratio,
+                    )
+                ),
+                economics_contract_version="cooperation-fee-v1",
             )
             if assignment.assignment_id in assignments_by_id:
                 rejections.append(
@@ -550,34 +565,14 @@ class SettlementEngine:
             )
             commit_token = _local_commit_token(proposal.proposal_token)
             committed_tokens.add(commit_token)
-            utility_amount = local_net_utility(
-                parcel.fare_amount,
-                option.extra_distance_km,
-                self._reward_config.travel_cost_per_km,
-            )
-            ledger_by_platform[parcel.origin_platform_id] = _add_ledger(
-                ledger_by_platform.get(parcel.origin_platform_id),
-                platform_id=parcel.origin_platform_id,
-                local_utility_amount=utility_amount,
-            )
             decision_outcomes.append(
                 DecisionOutcome(
                     parcel_id=parcel.parcel_id,
                     origin_platform_id=parcel.origin_platform_id,
                     action=ParcelAction.LOCAL,
                     outcome_code=DecisionOutcomeCode.LOCAL_COMMITTED,
-                    reward_amount=utility_amount,
+                    reward_amount=0.0,
                     done=True,
-                )
-            )
-            origin_receipts.append(
-                OriginAssignmentReceipt(
-                    assignment_id=assignment.assignment_id,
-                    parcel_id=parcel.parcel_id,
-                    outcome_code=DecisionOutcomeCode.LOCAL_COMMITTED,
-                    origin_utility_amount=utility_amount,
-                    noisy_payment_amount=None,
-                    committed_time_s=world.frame.current_time_s,
                 )
             )
 
@@ -597,6 +592,111 @@ class SettlementEngine:
             rejections=tuple(rejections),
             decision_outcomes=tuple(decision_outcomes),
             origin_assignment_receipts=tuple(origin_receipts),
+        )
+
+    def commit_cross_assignment(
+        self,
+        *,
+        world: SettlementWorldState,
+        parcel_id: str,
+        serving_platform_id: str,
+        vehicle_id: str,
+        insertion: RouteInsertionOption,
+        parcel_token: str,
+        terms: CrossEconomicTerms,
+    ) -> SettlementResult:
+        """Commit pre-frozen cross terms without realizing any economics.
+
+        P1.3 will bind a new award to this narrow writer.  This bridge takes
+        neither an auction award nor an exact route cost as economic input.
+        """
+
+        if not isinstance(terms, CrossEconomicTerms):
+            raise TypeError("cross assignment requires CrossEconomicTerms")
+        parcel = world.parcels_by_id.get(parcel_id)
+        lifecycle = world.lifecycles_by_parcel_id.get(parcel_id)
+        vehicle = world.vehicles_by_id.get(vehicle_id)
+        if (
+            parcel is None
+            or lifecycle is None
+            or vehicle is None
+            or parcel.parcel_type is not ParcelType.PICKUP
+            or lifecycle.status is not ParcelStatus.CROSS_POOL
+            or serving_platform_id == parcel.origin_platform_id
+            or vehicle.platform_id != serving_platform_id
+            or terms.fare_amount != parcel.fare_amount
+        ):
+            raise SettlementCommitError("invalid frozen cross assignment")
+        option = self._revalidate_or_replan(
+            parcel=self.pickup_request(parcel),
+            vehicle=vehicle,
+            supplied_option=insertion,
+            current_time_s=world.frame.current_time_s,
+        )
+        if option is None:
+            raise SettlementCommitError("cross assignment has no feasible insertion")
+        assignment = self._assignment(
+            frame=world.frame,
+            parcel=parcel,
+            serving_platform_id=serving_platform_id,
+            vehicle_id=vehicle_id,
+            committed_route_version=vehicle.route_version + 1,
+            frozen_fare_amount=terms.fare_amount,
+            frozen_modeled_execution_cost_amount=(
+                terms.modeled_execution_cost_amount
+            ),
+            economics_contract_version=terms.contract_version,
+            cross_economic_terms=terms,
+            cross_parcel_token=parcel_token,
+        )
+        if assignment.assignment_id in world.assignments_by_id:
+            raise SettlementCommitError("assignment was already committed")
+        next_vehicle = replace(
+            vehicle,
+            status=VehicleStatus.EN_ROUTE,
+            route_stops=option.proposed_route_stops,
+            route_version=vehicle.route_version + 1,
+        )
+        next_lifecycle = ParcelLifecycle(
+            parcel_id=parcel.parcel_id,
+            parcel_type=ParcelType.PICKUP,
+            origin_platform_id=parcel.origin_platform_id,
+            status=ParcelStatus.CROSS_ASSIGNED,
+            serving_platform_id=serving_platform_id,
+            vehicle_id=vehicle_id,
+            last_transition_time_s=world.frame.current_time_s,
+        )
+        next_world = _next_world(
+            world=world,
+            lifecycles={
+                **world.lifecycles_by_parcel_id,
+                parcel.parcel_id: next_lifecycle,
+            },
+            vehicles={
+                **world.vehicles_by_id,
+                vehicle_id: next_vehicle,
+            },
+            assignments={
+                **world.assignments_by_id,
+                assignment.assignment_id: assignment,
+            },
+            committed_tokens=set(world.committed_tokens),
+            changed=True,
+        )
+        return SettlementResult(
+            world=next_world,
+            assignments=(assignment,),
+            lifecycle_events=(
+                self._lifecycle_event(
+                    parcel=parcel,
+                    from_status=ParcelStatus.CROSS_POOL,
+                    to_status=ParcelStatus.CROSS_ASSIGNED,
+                    serving_platform_id=serving_platform_id,
+                    vehicle_id=vehicle_id,
+                    event_time_s=world.frame.current_time_s,
+                ),
+            ),
+            ledger=_ledger(world.frame, {}),
         )
 
     def verify_cross_intents(
@@ -1231,6 +1331,11 @@ class SettlementEngine:
         parcel: Parcel,
         serving_platform_id: str,
         vehicle_id: str,
+        committed_route_version: int | None = None,
+        frozen_fare_amount: float | None = None,
+        frozen_modeled_execution_cost_amount: float | None = None,
+        economics_contract_version: str | None = None,
+        cross_economic_terms: CrossEconomicTerms | None = None,
         cross_parcel_token: str | None = None,
         cross_noisy_payment_amount: float | None = None,
         cross_serving_utility_amount: float | None = None,
@@ -1251,6 +1356,13 @@ class SettlementEngine:
             serving_platform_id=serving_platform_id,
             vehicle_id=vehicle_id,
             committed_time_s=frame.current_time_s,
+            committed_route_version=committed_route_version,
+            frozen_fare_amount=frozen_fare_amount,
+            frozen_modeled_execution_cost_amount=(
+                frozen_modeled_execution_cost_amount
+            ),
+            economics_contract_version=economics_contract_version,
+            cross_economic_terms=cross_economic_terms,
             cross_parcel_token=cross_parcel_token,
             cross_noisy_payment_amount=cross_noisy_payment_amount,
             cross_serving_utility_amount=cross_serving_utility_amount,

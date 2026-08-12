@@ -1412,6 +1412,11 @@ class Assignment:
     serving_platform_id: str
     vehicle_id: str
     committed_time_s: int
+    committed_route_version: int | None = None
+    frozen_fare_amount: float | None = None
+    frozen_modeled_execution_cost_amount: float | None = None
+    economics_contract_version: str | None = None
+    cross_economic_terms: CrossEconomicTerms | None = None
     cross_parcel_token: str | None = None
     cross_noisy_payment_amount: float | None = None
     cross_serving_utility_amount: float | None = None
@@ -1425,13 +1430,56 @@ class Assignment:
             vehicle_id=self.vehicle_id,
         )
         _require_nonnegative_int("committed_time_s", self.committed_time_s)
-        cross_fields = (
-            self.cross_parcel_token,
+        frozen_economic_fields = (
+            self.frozen_fare_amount,
+            self.frozen_modeled_execution_cost_amount,
+            self.economics_contract_version,
+        )
+        if any(item is not None for item in frozen_economic_fields):
+            if any(item is None for item in frozen_economic_fields):
+                raise ValueError("frozen assignment economics must be complete")
+            assert self.frozen_fare_amount is not None
+            assert self.frozen_modeled_execution_cost_amount is not None
+            assert self.economics_contract_version is not None
+            _require_positive_finite(
+                "frozen_fare_amount",
+                self.frozen_fare_amount,
+            )
+            _require_nonnegative_finite(
+                "frozen_modeled_execution_cost_amount",
+                self.frozen_modeled_execution_cost_amount,
+            )
+            if self.economics_contract_version != "cooperation-fee-v1":
+                raise ValueError(
+                    "economics_contract_version must be 'cooperation-fee-v1'"
+                )
+        if self.committed_route_version is not None:
+            _require_positive_int(
+                "committed_route_version",
+                self.committed_route_version,
+            )
+        if self.cross_economic_terms is not None:
+            if self.origin_platform_id == self.serving_platform_id:
+                raise ValueError("cross economic terms require another platform")
+            if any(item is None for item in frozen_economic_fields):
+                raise ValueError("cross assignment must freeze its economics")
+            if (
+                self.frozen_fare_amount != self.cross_economic_terms.fare_amount
+                or self.frozen_modeled_execution_cost_amount
+                != self.cross_economic_terms.modeled_execution_cost_amount
+                or self.economics_contract_version
+                != self.cross_economic_terms.contract_version
+            ):
+                raise ValueError("cross economic terms contradict assignment")
+        legacy_cross_fields = (
             self.cross_noisy_payment_amount,
             self.cross_serving_utility_amount,
         )
-        if any(item is not None for item in cross_fields):
-            if any(item is None for item in cross_fields):
+        if any(item is not None for item in legacy_cross_fields):
+            if (
+                self.cross_parcel_token is None
+                or any(item is None for item in legacy_cross_fields)
+            ):
                 raise ValueError("cross assignment facts must be complete")
             assert self.cross_parcel_token is not None
             assert self.cross_noisy_payment_amount is not None
@@ -1445,6 +1493,10 @@ class Assignment:
                 "cross_serving_utility_amount",
                 self.cross_serving_utility_amount,
             )
+        elif self.cross_parcel_token is not None:
+            _require_id("cross_parcel_token", self.cross_parcel_token)
+            if self.cross_economic_terms is None:
+                raise ValueError("cross assignment token requires frozen terms")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

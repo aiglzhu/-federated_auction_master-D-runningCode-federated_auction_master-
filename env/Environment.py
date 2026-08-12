@@ -1076,6 +1076,7 @@ class Environment:
             road_network=road_network,
             reward_config=config.reward,
             auction_config=config.auction,
+            economics_config=config.economics,
             insertion_candidate_limit=(
                 config.routing.insertion_candidate_limit
             ),
