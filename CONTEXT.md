@@ -41,12 +41,52 @@ _Avoid_: Winning platform
 _Avoid_: Origin platform
 
 **Candidate Platform（候选平台）**:
-在当前批次对某个释放包裹至少存在一辆精确可行 EV 的非原平台。
-_Avoid_: Released platform
+对某个释放包裹已在本地完成私有精确可行性验证的非原平台；只向跨平台阶段返回可行/不可行与不透明 commit evidence。
+_Avoid_: Screened bidder, released platform
+
+**Screened Bidder（筛选竞价者）**:
+在公开批次描述符下通过独立 eligibility 筛选、但尚未证明私有路线可行的非原平台。
+_Avoid_: Candidate platform, verified candidate
 
 **Cross Assignment（跨平台分配）**:
-将释放包裹从跨平台匹配池原子地转移给服务平台的结果。
+将释放包裹从跨平台匹配池原子地转移给服务平台并冻结合作合同事实的结果；它本身不确认经济利润。
 _Avoid_: Release decision
+
+**Public Lot Descriptor（公开包裹描述符）**:
+跨平台 eligibility 所需的最小公开包裹信息：fare、不可反推的 lot token、模糊 region、batch 与 version。它不包含节点、准确位置、距离、路线、插入方案、车辆状态、真实成本或私有可行性证据。
+_Avoid_: Public route evidence, public cost record
+
+**Fare（订单收入）**:
+客户订单产生的合同收入；它是公开模糊 offer 和冻结经济合同的收入基数。
+_Avoid_: Cooperation fee, operating profit
+
+**Cooperation-Fee Offer（合作费 offer）**:
+筛选竞价者愿意在获得 CROSS 服务权后向原平台支付的最高合作费；其数值仅由 fare、静态服务质量和全局 ratio 决定。
+_Avoid_: Cost-derived offer, route-cost bid
+
+**Clearing Cooperation Fee（清算合作费）**:
+获胜服务平台最终向原平台支付的合作费；它由冻结的 cooperation-fee offers 和原平台 reserve 决定。
+_Avoid_: Self-paying fee, legacy settlement amount
+
+**Modeled Execution Cost（参数化执行成本）**:
+按冻结的 fare-ratio 会计模型计算的成本，用于经济合同和利润报告；它不是准确路线成本或真实全生命周期运营成本。
+_Avoid_: True route cost, incremental insertion cost
+
+**Cross Economic Terms（跨平台经济合同）**:
+在 CROSS assignment 时冻结的 fare、modeled execution cost、winning offer、clearing cooperation fee、双方 margin、参与方与合同版本。
+_Avoid_: Repriced settlement, dynamic payment
+
+**Economic Profit（经济利润）**:
+由实际服务完成恰好一次确认的唯一货币账本增量；WAIT、expiry、terminal-unserved、冲突和 assignment 本身不产生经济利润。
+_Avoid_: Action reward, diagnostic score
+
+**Decision Outcome Score（决策结果诊断分）**:
+描述 WAIT、冲突、边界或其他非货币决策结果的诊断量，不是经济利润或 Q-value。
+_Avoid_: Profit, reward target
+
+**Static Service Quality（静态服务质量）**:
+在主机制中 federation-wide 固定且公开的服务质量标量，用于模糊 offer；它不是由历史完成记录动态更新的信誉。
+_Avoid_: Dynamic quality ledger, learned reputation
 
 **Federated Cross-Value（联邦跨平台价值）**:
 基于动作前授权上下文估计的、释放包裹给原平台带来的归一化最终收益。
