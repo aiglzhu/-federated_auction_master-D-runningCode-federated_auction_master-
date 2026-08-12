@@ -1303,7 +1303,7 @@ class OpaqueAuctionAward:
     parcel_token: str
     winner_intent_token: str
     winner_platform_id: str
-    noisy_payment_amount: float
+    cooperation_fee_amount: float
     valid_bidder_count: int
     decision_frame_id: str
     frozen_winner_offer_amount: float | None = None
@@ -1316,7 +1316,7 @@ class OpaqueAuctionAward:
             winner_platform_id=self.winner_platform_id,
             decision_frame_id=self.decision_frame_id,
         )
-        _require_finite("noisy_payment_amount", self.noisy_payment_amount)
+        _require_finite("cooperation_fee_amount", self.cooperation_fee_amount)
         _require_positive_int("valid_bidder_count", self.valid_bidder_count)
         frozen_terms = (
             self.frozen_winner_offer_amount,
@@ -1418,7 +1418,7 @@ class Assignment:
     economics_contract_version: str | None = None
     cross_economic_terms: CrossEconomicTerms | None = None
     cross_parcel_token: str | None = None
-    cross_noisy_payment_amount: float | None = None
+    cross_cooperation_fee_amount: float | None = None
     cross_serving_utility_amount: float | None = None
     economics_settled: bool = False
 
@@ -1474,7 +1474,7 @@ class Assignment:
             ):
                 raise ValueError("cross economic terms contradict assignment")
         legacy_cross_fields = (
-            self.cross_noisy_payment_amount,
+            self.cross_cooperation_fee_amount,
             self.cross_serving_utility_amount,
         )
         if any(item is not None for item in legacy_cross_fields):
@@ -1484,12 +1484,12 @@ class Assignment:
             ):
                 raise ValueError("cross assignment facts must be complete")
             assert self.cross_parcel_token is not None
-            assert self.cross_noisy_payment_amount is not None
+            assert self.cross_cooperation_fee_amount is not None
             assert self.cross_serving_utility_amount is not None
             _require_id("cross_parcel_token", self.cross_parcel_token)
             _require_finite(
-                "cross_noisy_payment_amount",
-                self.cross_noisy_payment_amount,
+                "cross_cooperation_fee_amount",
+                self.cross_cooperation_fee_amount,
             )
             _require_finite(
                 "cross_serving_utility_amount",
@@ -1509,7 +1509,7 @@ class OriginAssignmentReceipt:
     parcel_id: str
     outcome_code: DecisionOutcomeCode
     origin_utility_amount: float
-    noisy_payment_amount: float | None
+    cooperation_fee_amount: float | None
     committed_time_s: int
 
     def __post_init__(self) -> None:
@@ -1524,14 +1524,14 @@ class OriginAssignmentReceipt:
         }:
             raise ValueError("origin receipt requires a committed outcome")
         _require_finite("origin_utility_amount", self.origin_utility_amount)
-        if self.noisy_payment_amount is not None:
+        if self.cooperation_fee_amount is not None:
             _require_finite(
-                "noisy_payment_amount",
-                self.noisy_payment_amount,
+                "cooperation_fee_amount",
+                self.cooperation_fee_amount,
             )
         if (
             self.outcome_code is DecisionOutcomeCode.LOCAL_COMMITTED
-            and self.noisy_payment_amount is not None
+            and self.cooperation_fee_amount is not None
         ):
             raise ValueError("local assignment cannot have an auction payment")
         if (
@@ -1540,7 +1540,7 @@ class OriginAssignmentReceipt:
                 DecisionOutcomeCode.CROSS_COMMITTED,
                 DecisionOutcomeCode.CROSS_SERVICE_COMPLETED,
             }
-            and self.noisy_payment_amount is None
+            and self.cooperation_fee_amount is None
         ):
             raise ValueError("cross assignment requires an auction payment")
         _require_nonnegative_int("committed_time_s", self.committed_time_s)
@@ -1555,7 +1555,7 @@ class ServingAssignmentReceipt:
     serving_platform_id: str
     vehicle_id: str
     winner_utility_amount: float
-    noisy_payment_amount: float
+    cooperation_fee_amount: float
     committed_time_s: int
 
     def __post_init__(self) -> None:
@@ -1566,7 +1566,7 @@ class ServingAssignmentReceipt:
             vehicle_id=self.vehicle_id,
         )
         _require_finite("winner_utility_amount", self.winner_utility_amount)
-        _require_finite("noisy_payment_amount", self.noisy_payment_amount)
+        _require_finite("cooperation_fee_amount", self.cooperation_fee_amount)
         _require_nonnegative_int("committed_time_s", self.committed_time_s)
 
 

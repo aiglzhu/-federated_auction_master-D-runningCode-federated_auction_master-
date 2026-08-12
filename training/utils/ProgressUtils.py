@@ -22,6 +22,7 @@ from training.utils.MetricPlotUtils import (
     PlatformMetricValues,
     build_metric_reports,
 )
+from utility import platform_profit_total
 
 
 STAGE_IDS = frozenset(
@@ -565,7 +566,7 @@ class TensorBoardMetricLogger:
                 )
             if not isclose(
                 profits[platform_id],
-                fsum(breakdown.to_dict().values()),
+                platform_profit_total(breakdown),
                 rel_tol=1e-12,
                 abs_tol=1e-9,
             ):

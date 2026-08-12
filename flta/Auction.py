@@ -124,7 +124,7 @@ class PaperAuctioneer:
                     parcel_token=parcel_token,
                     winner_intent_token=winner.intent_token,
                     winner_platform_id=winner.bidder_platform_id,
-                    noisy_payment_amount=payment,
+                    cooperation_fee_amount=payment,
                     valid_bidder_count=len(ranked),
                     decision_frame_id=lot.decision_frame_id,
                 )
@@ -187,7 +187,7 @@ class PaperAuctioneer:
                     winner_platform_id=winner.bidder_platform_id,
                     # Retained only as an assignment-free P1.2 compatibility
                     # bridge. P1.3 consumes the explicit frozen fields.
-                    noisy_payment_amount=clearing_amount,
+                    cooperation_fee_amount=clearing_amount,
                     valid_bidder_count=len(ranked),
                     decision_frame_id=lot.decision_frame_id,
                     frozen_winner_offer_amount=offer_amount,
@@ -342,7 +342,7 @@ class PaperAuctioneer:
                     parcel_token=parcel_token,
                     winner_intent_token=winner.intent_token,
                     winner_platform_id=winner.bidder_platform_id,
-                    noisy_payment_amount=payment,
+                    cooperation_fee_amount=payment,
                     valid_bidder_count=len(ranked),
                     decision_frame_id=lot.decision_frame_id,
                 )

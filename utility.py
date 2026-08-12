@@ -7,6 +7,7 @@ Callers pass already-sanitized scalar values and receive deterministic results.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from math import exp, fsum, isfinite
 from typing import TYPE_CHECKING
 
@@ -348,20 +349,24 @@ def reverse_vickrey_payment(
 
 def origin_platform_utility(
     fare_amount: float,
-    noisy_payment_amount: float,
+    legacy_payment_amount: float,
 ) -> float:
+    """Legacy reverse-auction utility; not used by cooperation-fee settlement."""
+
     _require_nonnegative("fare_amount", fare_amount)
-    _require_finite("noisy_payment_amount", noisy_payment_amount)
-    return fare_amount - noisy_payment_amount
+    _require_finite("legacy_payment_amount", legacy_payment_amount)
+    return fare_amount - legacy_payment_amount
 
 
 def winning_platform_utility(
-    noisy_payment_amount: float,
+    legacy_payment_amount: float,
     true_private_bid_amount: float,
 ) -> float:
-    _require_finite("noisy_payment_amount", noisy_payment_amount)
+    """Legacy reverse-auction utility; not used by cooperation-fee settlement."""
+
+    _require_finite("legacy_payment_amount", legacy_payment_amount)
     _require_finite("true_private_bid_amount", true_private_bid_amount)
-    return noisy_payment_amount - true_private_bid_amount
+    return legacy_payment_amount - true_private_bid_amount
 
 
 def auction_social_welfare(
@@ -606,10 +611,90 @@ def release_policy_change(
     )
 
 
-def decision_attributable_ledger_total(
+@dataclass(frozen=True, slots=True)
+class EconomicProfitDelta:
+    """The sole realized economic increment for one platform and frame.
+
+    Decision shaping and lifecycle diagnostics deliberately do not appear
+    here.  A zero-valued instance therefore represents WAIT, expiry, conflict,
+    terminal-unserved, or an unresolved RELEASE without implying a loss.
+    """
+
+    local_net_utility: float = 0.0
+    origin_cross_utility: float = 0.0
+    serving_cross_utility: float = 0.0
+    dropoff_operational_utility: float = 0.0
+
+    def __post_init__(self) -> None:
+        for name in (
+            "local_net_utility",
+            "origin_cross_utility",
+            "serving_cross_utility",
+            "dropoff_operational_utility",
+        ):
+            _require_finite(name, getattr(self, name))
+
+    @property
+    def total(self) -> float:
+        return fsum(
+            (
+                self.local_net_utility,
+                self.origin_cross_utility,
+                self.serving_cross_utility,
+                self.dropoff_operational_utility,
+            )
+        )
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "local_net_utility": float(self.local_net_utility),
+            "origin_cross_utility": float(self.origin_cross_utility),
+            "serving_cross_utility": float(self.serving_cross_utility),
+            "dropoff_operational_utility": float(
+                self.dropoff_operational_utility
+            ),
+        }
+
+
+def economic_profit_delta(
+    ledger_delta: PlatformLedgerDelta,
+) -> EconomicProfitDelta:
+    """Project a ledger entry onto the four realized economic components."""
+
+    if type(ledger_delta) is not PlatformLedgerDelta:
+        raise TypeError("ledger_delta must be PlatformLedgerDelta")
+    return EconomicProfitDelta(
+        local_net_utility=ledger_delta.local_utility_amount,
+        origin_cross_utility=ledger_delta.origin_cross_utility_amount,
+        serving_cross_utility=ledger_delta.serving_cross_utility_amount,
+        dropoff_operational_utility=(
+            ledger_delta.dropoff_operational_utility_amount
+        ),
+    )
+
+
+def economic_profit_from_breakdown(
+    breakdown: PlatformProfitBreakdown,
+) -> EconomicProfitDelta:
+    """Read the same four components from a persisted report breakdown."""
+
+    if type(breakdown) is not PlatformProfitBreakdown:
+        raise TypeError("breakdown must be PlatformProfitBreakdown")
+    return EconomicProfitDelta(
+        local_net_utility=breakdown.local_utility_amount,
+        origin_cross_utility=breakdown.origin_cross_utility_amount,
+        serving_cross_utility=breakdown.serving_cross_utility_amount,
+        dropoff_operational_utility=(
+            breakdown.dropoff_operational_utility_amount
+        ),
+    )
+
+
+def decision_outcome_score_total(
     ledger_delta: PlatformLedgerDelta,
 ) -> float:
-    """Origin pickup action attribution, not complete platform profit."""
+    """Return diagnostic decision shaping; it is never economic profit."""
+
     return (
         ledger_delta.local_utility_amount
         + ledger_delta.origin_cross_utility_amount
@@ -617,6 +702,14 @@ def decision_attributable_ledger_total(
         + ledger_delta.conflict_penalty_amount
         + ledger_delta.terminal_unserved_penalty_amount
     )
+
+
+def decision_attributable_ledger_total(
+    ledger_delta: PlatformLedgerDelta,
+) -> float:
+    """Deprecated compatibility alias for diagnostic decision scoring."""
+
+    return decision_outcome_score_total(ledger_delta)
 
 
 def platform_profit_breakdown(
@@ -647,28 +740,17 @@ def nondecision_ledger_total(ledger_delta: PlatformLedgerDelta) -> float:
 
 
 def settled_batch_revenue(ledger_delta: PlatformLedgerDelta) -> float:
-    """Paper Eq. (10) revenue settled during one physical batch.
+    """Return the frame's realized economic total, never diagnostics."""
 
-    Expiry, conflict, and terminal bookkeeping penalties are reporting
-    fields, not parcel revenue.  Completed local pickup/drop-off work and
-    completed cross-platform work on either side of the auction are revenue.
-    """
-
-    return fsum(
-        (
-            ledger_delta.local_utility_amount,
-            ledger_delta.origin_cross_utility_amount,
-            ledger_delta.serving_cross_utility_amount,
-            ledger_delta.dropoff_operational_utility_amount,
-        )
-    )
+    return economic_profit_delta(ledger_delta).total
 
 
 def platform_profit_total(
     breakdown: PlatformProfitBreakdown,
 ) -> float:
-    """Return the authoritative total for a complete profit breakdown."""
-    return fsum(breakdown.to_dict().values())
+    """Deprecated name for the authoritative realized economic total."""
+
+    return economic_profit_from_breakdown(breakdown).total
 
 
 def add_platform_profit_breakdowns(

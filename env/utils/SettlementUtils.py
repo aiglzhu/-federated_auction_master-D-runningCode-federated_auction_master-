@@ -989,7 +989,7 @@ class SettlementEngine:
                         ),
                         origin_utility_amount=origin_utility_amount,
                         # P2.3 will rename this legacy receipt field.
-                        noisy_payment_amount=(
+                        cooperation_fee_amount=(
                             terms.clearing_cooperation_fee_amount
                         ),
                         committed_time_s=resolved_time_s,
@@ -1002,7 +1002,7 @@ class SettlementEngine:
                         serving_platform_id=assignment.serving_platform_id,
                         vehicle_id=assignment.vehicle_id,
                         winner_utility_amount=serving_utility_amount,
-                        noisy_payment_amount=(
+                        cooperation_fee_amount=(
                             terms.clearing_cooperation_fee_amount
                         ),
                         committed_time_s=resolved_time_s,
@@ -1319,7 +1319,7 @@ class SettlementEngine:
         economics_contract_version: str | None = None,
         cross_economic_terms: CrossEconomicTerms | None = None,
         cross_parcel_token: str | None = None,
-        cross_noisy_payment_amount: float | None = None,
+        cross_cooperation_fee_amount: float | None = None,
         cross_serving_utility_amount: float | None = None,
     ) -> Assignment:
         assignment_id = _opaque_token(
@@ -1346,7 +1346,7 @@ class SettlementEngine:
             economics_contract_version=economics_contract_version,
             cross_economic_terms=cross_economic_terms,
             cross_parcel_token=cross_parcel_token,
-            cross_noisy_payment_amount=cross_noisy_payment_amount,
+            cross_cooperation_fee_amount=cross_cooperation_fee_amount,
             cross_serving_utility_amount=cross_serving_utility_amount,
         )
 

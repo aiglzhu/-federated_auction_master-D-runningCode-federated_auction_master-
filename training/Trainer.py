@@ -84,6 +84,7 @@ from training.utils.MetricPlotUtils import (
 )
 from utility import (
     add_platform_profit_breakdowns,
+    economic_profit_from_breakdown,
     normalize_decision_reward,
     normalize_elapsed_delay,
     platform_profit_breakdown,
@@ -97,7 +98,12 @@ _RELEASE_HISTORY_SCHEMA_VERSION = 1
 _RELEASE_HISTORY_BASE_FEATURE_COUNT = 8
 _TRAINER_CHECKPOINT_SCHEMA_VERSION = 2
 _DEPRECATED_PROFIT_ALIASES = MappingProxyType(
-    {"platform_reward_totals": "action_reward_totals"}
+    {
+        "platform_profit_totals": "economic_profit_totals",
+        "platform_profit_breakdowns": "economic_profit_components",
+        "action_reward_totals": "decision_outcome_score_totals",
+        "platform_reward_totals": "decision_outcome_score_totals",
+    }
 )
 
 
@@ -171,7 +177,7 @@ class OwnReleaseOutcomeRecord:
     outcome_code: DecisionOutcomeCode
     matched: bool
     normalized_origin_utility: float
-    normalized_clearing_payment: float
+    normalized_cooperation_fee: float
     normalized_waiting_delay: float
     normalized_cross_return: float
     normalized_policy_change: float
@@ -192,7 +198,7 @@ class OwnReleaseOutcomeRecord:
             raise ValueError("matched flag contradicts RELEASE outcome")
         for name in (
             "normalized_origin_utility",
-            "normalized_clearing_payment",
+            "normalized_cooperation_fee",
             "normalized_waiting_delay",
             "normalized_cross_return",
             "normalized_policy_change",
@@ -466,7 +472,7 @@ class OwnReleaseHistoryLedger:
                     receipt is None
                     or receipt.outcome_code
                     is not DecisionOutcomeCode.CROSS_SERVICE_COMPLETED
-                    or receipt.noisy_payment_amount is None
+                    or receipt.cooperation_fee_amount is None
                 ):
                     raise ValueError(
                         "completed RELEASE requires one cross receipt"
@@ -484,7 +490,7 @@ class OwnReleaseHistoryLedger:
                 if receipt.committed_time_s != resolved_time_s:
                     raise ValueError("RELEASE receipt time differs from resolution")
                 origin_utility = receipt.origin_utility_amount
-                clearing_payment = receipt.noisy_payment_amount
+                cooperation_fee = receipt.cooperation_fee_amount
                 matched = True
             elif resolution.outcome_code is DecisionOutcomeCode.RELEASE_EXPIRED:
                 if receipt is not None:
@@ -502,7 +508,7 @@ class OwnReleaseHistoryLedger:
                     )
                 resolved_time_s = resolution.resolved_time_s
                 origin_utility = 0.0
-                clearing_payment = 0.0
+                cooperation_fee = 0.0
                 matched = False
             else:
                 raise ValueError(
@@ -531,9 +537,9 @@ class OwnReleaseHistoryLedger:
                             self._reward_normalization_scale,
                         )
                     ),
-                    normalized_clearing_payment=(
+                    normalized_cooperation_fee=(
                         normalize_decision_reward(
-                            clearing_payment,
+                            cooperation_fee,
                             self._reward_normalization_scale,
                         )
                     ),
@@ -605,7 +611,7 @@ class OwnReleaseHistoryLedger:
                 )
                 / count,
                 sum(
-                    record.normalized_clearing_payment
+                    record.normalized_cooperation_fee
                     for record in records
                 )
                 / count,
@@ -891,6 +897,15 @@ def _profit_report_payload(
 ) -> dict[str, Any]:
     return {
         "profit_report_schema_version": PROFIT_REPORT_SCHEMA_VERSION,
+        "economic_profit_totals": dict(platform_profit_totals),
+        "economic_profit_components": {
+            platform_id: economic_profit_from_breakdown(breakdown).to_dict()
+            for platform_id, breakdown
+            in platform_profit_breakdowns.items()
+        },
+        "decision_outcome_score_totals": dict(action_reward_totals),
+        # Compatibility aliases remain readable for one schema generation;
+        # canonical consumers must use the three fields above.
         "platform_profit_totals": dict(platform_profit_totals),
         "platform_profit_breakdowns": {
             platform_id: breakdown.to_dict()

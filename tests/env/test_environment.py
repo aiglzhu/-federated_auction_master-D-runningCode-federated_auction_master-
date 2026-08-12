@@ -254,7 +254,7 @@ class RecordingAuctioneer:
                 parcel_token=lots[0].parcel_token,
                 winner_intent_token=winner.intent_token,
                 winner_platform_id=winner.bidder_platform_id,
-                noisy_payment_amount=5.0,
+                cooperation_fee_amount=5.0,
                 valid_bidder_count=len(verified_opaque_intents),
                 decision_frame_id=lots[0].decision_frame_id,
                 frozen_winner_offer_amount=4.0,

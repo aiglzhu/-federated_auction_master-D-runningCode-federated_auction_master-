@@ -161,7 +161,7 @@ class _PrivacyAuctioneer:
                 winner_platform_id=(
                     "P3" if self.malformed else winner.bidder_platform_id
                 ),
-                noisy_payment_amount=5.0,
+                cooperation_fee_amount=5.0,
                 valid_bidder_count=len(verified_opaque_intents),
                 decision_frame_id=lots[0].decision_frame_id,
             ),
@@ -415,7 +415,7 @@ def test_recursive_public_auction_serialization_excludes_truth_fields() -> None:
         parcel_token=descriptor.parcel_token,
         winner_intent_token="intent-1",
         winner_platform_id="P2",
-        noisy_payment_amount=2.0,
+        cooperation_fee_amount=2.0,
         valid_bidder_count=2,
         decision_frame_id=descriptor.decision_frame_id,
     )
@@ -448,7 +448,7 @@ def test_recursive_public_auction_serialization_excludes_truth_fields() -> None:
         "parcel_token",
         "winner_intent_token",
         "winner_platform_id",
-        "noisy_payment_amount",
+        "cooperation_fee_amount",
         "valid_bidder_count",
         "decision_frame_id",
     )

@@ -83,6 +83,7 @@ from training.utils.ProgressUtils import (
 from training.utils.MetricPlotUtils import TrainingMetricArtifactManager
 from utility import (
     add_platform_profit_breakdowns,
+    economic_profit_from_breakdown,
     platform_profit_total,
 )
 
@@ -334,6 +335,13 @@ def _profit_report_dict(
 ) -> dict[str, Any]:
     return {
         "profit_report_schema_version": PROFIT_REPORT_SCHEMA_VERSION,
+        "economic_profit_totals": dict(platform_profit_totals),
+        "economic_profit_components": {
+            platform_id: economic_profit_from_breakdown(breakdown).to_dict()
+            for platform_id, breakdown
+            in platform_profit_breakdowns.items()
+        },
+        "decision_outcome_score_totals": dict(action_reward_totals),
         "platform_profit_totals": dict(platform_profit_totals),
         "platform_profit_breakdowns": {
             platform_id: breakdown.to_dict()
@@ -343,7 +351,10 @@ def _profit_report_dict(
         "action_reward_totals": dict(action_reward_totals),
         "platform_reward_totals": dict(action_reward_totals),
         "deprecated_aliases": {
-            "platform_reward_totals": "action_reward_totals"
+            "platform_profit_totals": "economic_profit_totals",
+            "platform_profit_breakdowns": "economic_profit_components",
+            "action_reward_totals": "decision_outcome_score_totals",
+            "platform_reward_totals": "decision_outcome_score_totals",
         },
     }
 
@@ -504,6 +515,19 @@ class ExperimentRunSummary:
             "profit_report_schema_version": (
                 PROFIT_REPORT_SCHEMA_VERSION
             ),
+            "economic_profit_totals": dict(
+                self.platform_profit_totals
+            ),
+            "economic_profit_components": {
+                platform_id: economic_profit_from_breakdown(
+                    breakdown
+                ).to_dict()
+                for platform_id, breakdown
+                in self.platform_profit_breakdowns.items()
+            },
+            "decision_outcome_score_totals": dict(
+                self.action_reward_totals
+            ),
             "platform_profit_totals": dict(
                 self.platform_profit_totals
             ),
@@ -519,7 +543,10 @@ class ExperimentRunSummary:
                 self.action_reward_totals
             ),
             "deprecated_aliases": {
-                "platform_reward_totals": "action_reward_totals"
+                "platform_profit_totals": "economic_profit_totals",
+                "platform_profit_breakdowns": "economic_profit_components",
+                "action_reward_totals": "decision_outcome_score_totals",
+                "platform_reward_totals": "decision_outcome_score_totals",
             },
             "process_audit": dict(self.process_audit),
             "cooperation_metrics": dict(

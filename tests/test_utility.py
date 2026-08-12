@@ -464,7 +464,7 @@ def test_decision_and_nondecision_ledgers_reconcile_exactly() -> None:
     assert decision_attributable_ledger_total(ledger) == pytest.approx(11.9)
     assert nondecision_ledger_total(ledger) == pytest.approx(1.5)
     assert settled_batch_revenue(ledger) == pytest.approx(14.4)
-    assert platform_ledger_total(ledger) == pytest.approx(13.4)
+    assert platform_ledger_total(ledger) == pytest.approx(14.4)
     assert sum(normalized_rewards) == pytest.approx(0.595)
     assert sum(normalized_rewards) * 20.0 == pytest.approx(
         decision_attributable_ledger_total(ledger)
@@ -520,9 +520,6 @@ def test_platform_profit_breakdown_preserves_all_amounts_and_precision() -> None
         - 0.25
         + 0.9000000000000001
         + 0.625
-        - 1.5
-        - 0.125
-        - 2.0
     )
 
 
@@ -547,7 +544,7 @@ def test_platform_profit_breakdowns_add_componentwise_with_one_total() -> None:
         "conflict_penalty_amount": 0.0,
         "terminal_unserved_penalty_amount": 0.0,
     }
-    assert platform_profit_total(combined) == pytest.approx(3.0)
+    assert platform_profit_total(combined) == pytest.approx(4.0)
 
 
 @pytest.mark.parametrize(

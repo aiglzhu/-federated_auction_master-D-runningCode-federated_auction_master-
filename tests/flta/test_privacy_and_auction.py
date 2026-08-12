@@ -1180,7 +1180,7 @@ def test_paper_auction_zero_and_single_bidder_rules() -> None:
 
     # Eq. (17): 2 + (0.2 + 0.1 * 0.5) * 0.7 * 10 = 3.75.
     assert award.winner_platform_id == "P2"
-    assert award.noisy_payment_amount == pytest.approx(3.75)
+    assert award.cooperation_fee_amount == pytest.approx(3.75)
     assert award.valid_bidder_count == 1
 
 
@@ -1202,7 +1202,7 @@ def test_paper_auction_three_five_eight_has_second_price_five() -> None:
     )
 
     assert award.winner_platform_id == "P2"
-    assert award.noisy_payment_amount == pytest.approx(5.0)
+    assert award.cooperation_fee_amount == pytest.approx(5.0)
     assert award.valid_bidder_count == 3
 
 
@@ -1233,7 +1233,7 @@ def test_paper_auction_ties_break_by_platform_then_intent_token() -> None:
 
     assert first == reversed_input
     assert first[0].winner_platform_id == "P2"
-    assert first[0].noisy_payment_amount == pytest.approx(2.0)
+    assert first[0].cooperation_fee_amount == pytest.approx(2.0)
 
 
 @pytest.mark.parametrize(
@@ -1377,11 +1377,11 @@ def test_contribution_aware_payment_respects_proxy_ir_and_budget() -> None:
         quality,
     )
 
-    assert single_award.noisy_payment_amount == pytest.approx(10.0)
-    assert multiple_award.noisy_payment_amount == pytest.approx(7.0)
+    assert single_award.cooperation_fee_amount == pytest.approx(10.0)
+    assert multiple_award.cooperation_fee_amount == pytest.approx(7.0)
     assert multiple_award.valid_bidder_count == 2
     for award in (single_award, multiple_award):
-        assert 4.0 <= award.noisy_payment_amount <= 10.0
+        assert 4.0 <= award.cooperation_fee_amount <= 10.0
 
 
 def test_contribution_aware_ties_are_stable_under_input_reordering() -> None:
@@ -1420,7 +1420,7 @@ def test_contribution_aware_ties_are_stable_under_input_reordering() -> None:
 
     assert first == reversed_input
     assert first[0].winner_platform_id == "P2"
-    assert first[0].noisy_payment_amount == pytest.approx(5.0)
+    assert first[0].cooperation_fee_amount == pytest.approx(5.0)
 
 
 def test_auction_uses_only_trusted_lot_and_server_quality() -> None:
@@ -1445,8 +1445,8 @@ def test_auction_uses_only_trusted_lot_and_server_quality() -> None:
         _quality(P2=1.0),
     )
 
-    assert low_quality.noisy_payment_amount == pytest.approx(4.0)
-    assert high_quality.noisy_payment_amount == pytest.approx(12.0)
+    assert low_quality.cooperation_fee_amount == pytest.approx(4.0)
+    assert high_quality.cooperation_fee_amount == pytest.approx(12.0)
     assert not hasattr(intent.server_payload, "fare_amount")
     assert not hasattr(
         intent.server_payload,

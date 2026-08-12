@@ -141,7 +141,7 @@ def test_only_winning_bid_receives_serving_utility_and_is_idempotent() -> None:
         serving_platform_id="P2",
         vehicle_id="P2-EV1",
         winner_utility_amount=3.5,
-        noisy_payment_amount=5.0,
+        cooperation_fee_amount=5.0,
         committed_time_s=100,
     )
 

@@ -72,6 +72,7 @@ from training.utils.ProgressUtils import (
     TerminalProgress,
 )
 from training.utils.MetricPlotUtils import PlatformMetricValues
+from utility import platform_profit_total
 
 
 _MISSING = object()
@@ -125,7 +126,7 @@ def test_release_history_preview_is_immutable_until_commit() -> None:
         parcel_id="parcel-1",
         outcome_code=DecisionOutcomeCode.CROSS_SERVICE_COMPLETED,
         origin_utility_amount=3.0,
-        noisy_payment_amount=2.0,
+        cooperation_fee_amount=2.0,
         committed_time_s=10,
     )
 
@@ -147,6 +148,34 @@ def test_release_history_preview_is_immutable_until_commit() -> None:
     assert preview.next_snapshot.normalized_features == pytest.approx(
         (0.5, 1.0, 0.3, 0.2, 0.5, 0.3, 0.0, 0.0)
     )
+
+    expired = ledger.preview(
+        release_evidence=(
+            ReleaseDecisionEvidence(
+                frame=frame,
+                platform_id="P1",
+                parcel_id="parcel-2",
+                arrival_time_s=0,
+                authorized_features=(0.25, 0.75),
+            ),
+        ),
+        release_resolutions=(
+            ReleaseResolution(
+                parcel_id="parcel-2",
+                origin_platform_id="P1",
+                outcome_code=DecisionOutcomeCode.RELEASE_EXPIRED,
+                reward_amount=0.0,
+                resolved_time_s=10,
+            ),
+        ),
+        origin_assignment_receipts=(),
+        next_time_s=20,
+    )
+    expired_record = expired.appended_records[0]
+    assert expired_record.matched is False
+    assert expired_record.normalized_origin_utility == 0.0
+    assert expired_record.normalized_cooperation_fee == 0.0
+    assert expired_record.normalized_cross_return == 0.0
 
     ledger.commit(preview)
 
@@ -774,7 +803,7 @@ class _OneStepEnvironment:
             local_assignment_count=0,
             cross_assignment_count=0,
             ledger_totals_by_platform={
-                platform_id: fsum(breakdown.to_dict().values())
+                platform_id: platform_profit_total(breakdown)
                 for platform_id, breakdown
                 in self._profit_breakdowns.items()
             },
@@ -1190,14 +1219,23 @@ def test_trainer_collects_all_actions_then_steps_once_and_enqueues_all() -> None
     assert result.clock_advance_count == 1
     assert result.global_step_count == 1
     assert result.platform_profit_totals == {
-        "P1": pytest.approx(-10.0),
-        "P2": pytest.approx(-10.0),
+        "P1": pytest.approx(0.0),
+        "P2": pytest.approx(0.0),
     }
     assert result.action_reward_totals == {
         "P1": pytest.approx(-10.0),
         "P2": pytest.approx(-10.0),
     }
     assert result.platform_reward_totals == result.action_reward_totals
+    report = result.profit_report_dict()
+    assert report["economic_profit_totals"] == {
+        "P1": pytest.approx(0.0),
+        "P2": pytest.approx(0.0),
+    }
+    assert report["decision_outcome_score_totals"] == {
+        "P1": pytest.approx(-10.0),
+        "P2": pytest.approx(-10.0),
+    }
     assert {
         platform_id: breakdown.to_dict()
         for platform_id, breakdown
@@ -2090,13 +2128,13 @@ def test_manifest_has_complete_deterministic_seed_audit(
     assert first["behavior_versions"] == {
         "mechanism_lineage": "update-0811-staged",
         "auction_mechanism": "versioned-auction-v2",
-        "reward_schema": 1,
-        "profit_report_schema": 1,
+        "reward_schema": 2,
+        "profit_report_schema": 2,
         "authorized_fl_feature_schema": 2,
         "ddqn_checkpoint_schema": 2,
         "data_split_manifest_schema": 1,
-        "experiment_manifest_schema": 6,
-        "trainer_manifest_schema": 5,
+        "experiment_manifest_schema": 7,
+        "trainer_manifest_schema": 6,
     }
     assert first["source_control"] == provenance
     assert first["config_resolution"] == {

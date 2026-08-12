@@ -1027,7 +1027,7 @@ def test_assignment_receipts_expose_only_role_safe_fields() -> None:
         parcel_id="pickup-1",
         outcome_code=DecisionOutcomeCode.CROSS_COMMITTED,
         origin_utility_amount=6.0,
-        noisy_payment_amount=4.0,
+        cooperation_fee_amount=4.0,
         committed_time_s=100,
     )
     serving_receipt = ServingAssignmentReceipt(
@@ -1036,7 +1036,7 @@ def test_assignment_receipts_expose_only_role_safe_fields() -> None:
         serving_platform_id="P2",
         vehicle_id="P2-EV1",
         winner_utility_amount=2.0,
-        noisy_payment_amount=4.0,
+        cooperation_fee_amount=4.0,
         committed_time_s=100,
     )
 
@@ -1045,7 +1045,7 @@ def test_assignment_receipts_expose_only_role_safe_fields() -> None:
         "parcel_id",
         "outcome_code",
         "origin_utility_amount",
-        "noisy_payment_amount",
+        "cooperation_fee_amount",
         "committed_time_s",
     )
     assert {
@@ -1062,7 +1062,7 @@ def test_assignment_receipts_expose_only_role_safe_fields() -> None:
         "serving_platform_id",
         "vehicle_id",
         "winner_utility_amount",
-        "noisy_payment_amount",
+        "cooperation_fee_amount",
         "committed_time_s",
     )
     assert {
@@ -1072,7 +1072,7 @@ def test_assignment_receipts_expose_only_role_safe_fields() -> None:
         "location",
         "route",
     }.isdisjoint(item.name for item in fields(ServingAssignmentReceipt))
-    assert origin_receipt.noisy_payment_amount == 4.0
+    assert origin_receipt.cooperation_fee_amount == 4.0
     assert serving_receipt.parcel_token == "opaque-pickup-1"
 
     with pytest.raises(ValueError, match="local assignment"):
@@ -1081,7 +1081,7 @@ def test_assignment_receipts_expose_only_role_safe_fields() -> None:
             parcel_id="pickup-2",
             outcome_code=DecisionOutcomeCode.LOCAL_COMMITTED,
             origin_utility_amount=5.0,
-            noisy_payment_amount=1.0,
+            cooperation_fee_amount=1.0,
             committed_time_s=100,
         )
     with pytest.raises(ValueError, match="cross assignment"):
@@ -1090,7 +1090,7 @@ def test_assignment_receipts_expose_only_role_safe_fields() -> None:
             parcel_id="pickup-3",
             outcome_code=DecisionOutcomeCode.CROSS_COMMITTED,
             origin_utility_amount=5.0,
-            noisy_payment_amount=None,
+            cooperation_fee_amount=None,
             committed_time_s=100,
         )
 
@@ -1141,7 +1141,7 @@ def test_platform_and_joint_results_expose_only_platform_private_views() -> None
         parcel_id="pickup-1",
         outcome_code=DecisionOutcomeCode.CROSS_COMMITTED,
         origin_utility_amount=6.0,
-        noisy_payment_amount=4.0,
+        cooperation_fee_amount=4.0,
         committed_time_s=100,
     )
     ledger_delta = PlatformLedgerDelta(
@@ -1234,7 +1234,7 @@ def test_platform_and_joint_results_expose_only_platform_private_views() -> None
                     parcel_id="pickup-other",
                     outcome_code=DecisionOutcomeCode.CROSS_COMMITTED,
                     origin_utility_amount=6.0,
-                    noisy_payment_amount=4.0,
+                    cooperation_fee_amount=4.0,
                     committed_time_s=100,
                 ),
             ),

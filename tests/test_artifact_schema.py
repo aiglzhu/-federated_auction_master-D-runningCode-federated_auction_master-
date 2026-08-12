@@ -9,13 +9,13 @@ import subprocess
 _EXPECTED_BEHAVIOR_VERSIONS = {
     "mechanism_lineage": "update-0811-staged",
     "auction_mechanism": "versioned-auction-v2",
-    "reward_schema": 1,
-    "profit_report_schema": 1,
+    "reward_schema": 2,
+    "profit_report_schema": 2,
     "authorized_fl_feature_schema": 2,
     "ddqn_checkpoint_schema": 2,
     "data_split_manifest_schema": 1,
-    "experiment_manifest_schema": 6,
-    "trainer_manifest_schema": 5,
+    "experiment_manifest_schema": 7,
+    "trainer_manifest_schema": 6,
 }
 
 
