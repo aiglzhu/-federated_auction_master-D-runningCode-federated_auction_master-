@@ -712,7 +712,7 @@ def test_real_chengdu_smoke_closes_four_platform_ddqn_auction_fl_loop(
     assert tuple(partition.datasets) == config.platform_ids
     assert all(
         len(dataset.pickup_parcels) == 12
-        and len(dataset.dropoff_parcels) == 12
+        and len(dataset.dropoff_parcels) == 3
         and len(dataset.active_region_ids) == 5
         for dataset in partition.datasets.values()
     )
@@ -726,7 +726,7 @@ def test_real_chengdu_smoke_closes_four_platform_ddqn_auction_fl_loop(
         entry.canonical_order_id
         for entry in partition.manifest.entries
     )
-    assert len(source_ids) == len(set(source_ids)) == 96
+    assert len(source_ids) == len(set(source_ids)) == 60
     assert observations_are_platform_private(
         runtime.environment.reset(config.master_seed)
     )
@@ -740,9 +740,9 @@ def test_real_chengdu_smoke_closes_four_platform_ddqn_auction_fl_loop(
     outcome_counts = audit["outcome_counts"]
     lifecycle_counts = audit["lifecycle_counts"]
 
-    assert summary.episode_count == 2
+    assert summary.episode_count == 3
     assert summary.evaluation_episode_count == 1
-    assert audit["episode_count"] == 2
+    assert audit["episode_count"] == 3
     assert audit["joint_step_count"] == audit["clock_advance_count"]
     assert all(
         action_counts[action_name] > 0
@@ -774,12 +774,12 @@ def test_real_chengdu_smoke_closes_four_platform_ddqn_auction_fl_loop(
         for agent in runtime.ddqn_agents.values()
     )
     assert all(
-        client.active_model_version == 0
-        and client.pending_model_version == 1
+        client.active_model_version == 1
+        and client.pending_model_version is None
         for client in runtime.federated_clients.values()
     )
     assert all(
-        agent.active_federated_model_version == 0
+        agent.active_federated_model_version == 1
         for agent in runtime.ddqn_agents.values()
     )
     assert observations_are_platform_private(
@@ -789,7 +789,7 @@ def test_real_chengdu_smoke_closes_four_platform_ddqn_auction_fl_loop(
     checkpoint_path = (
         config.paths.checkpoint_dir
         / "flta-train"
-        / "trainer-episode-000002.pt"
+        / "trainer-episode-000003.pt"
     )
     assert checkpoint_path.is_file()
     resumed_runtime = build_experiment_runtime(

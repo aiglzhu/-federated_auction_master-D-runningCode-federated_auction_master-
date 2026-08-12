@@ -396,7 +396,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         checkpoint_path = (
             config.paths.checkpoint_dir
             / "flta-train"
-            / "trainer-episode-000002.pt"
+            / (
+                "trainer-episode-"
+                f"{config.training.total_episodes:06d}.pt"
+            )
         )
         if not checkpoint_path.is_file():
             raise FileNotFoundError(

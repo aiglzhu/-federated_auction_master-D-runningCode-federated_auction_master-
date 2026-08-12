@@ -224,9 +224,21 @@ def test_smoke_profile_is_bounded_and_keeps_four_platforms(
         "order_20161124",
     )
     assert config.dataset.pickup_count_per_platform == 12
-    assert config.dataset.dropoff_count_per_platform == 12
-    assert config.ev.vehicles_per_platform == 5
-    assert config.training.total_episodes == 2
+    assert config.dataset.dropoff_count_per_platform == 3
+    assert config.parcel.pickup_deadline_policy == "uniform"
+    assert config.parcel.pickup_deadline_min_s == 120
+    assert config.parcel.pickup_deadline_max_s == 600
+    assert config.ev.for_platform("P1").vehicles_per_platform == 3
+    assert config.ev.for_platform("P2").vehicles_per_platform == 3
+    assert config.ev.for_platform("P3").vehicles_per_platform == 6
+    assert config.ev.for_platform("P4").vehicles_per_platform == 6
+    assert config.ddqn.batch_size == 4
+    assert config.ddqn.warmup_transitions == 4
+    assert config.ddqn.replay_capacity == 256
+    assert config.ddqn.target_sync_interval_steps == 2
+    assert config.training.total_episodes == 3
+    assert config.training.checkpoint_interval_episodes == 3
+    assert config.training.evaluation_interval_episodes == 3
     assert config.federated.round_interval_episodes == 2
     assert config.ddqn.epsilon_start == 1.0
     assert config.ddqn.epsilon_end == 1.0
