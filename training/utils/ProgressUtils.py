@@ -111,11 +111,18 @@ class StageReporter:
             for key, value in sorted(details.items())
         )
         suffix = f" {rendered_details}" if rendered_details else ""
-        self._stream.write(
+        message = (
             f"[{status}] {stage_id} elapsed_s={elapsed_s:.6f}"
             f"{suffix}\n"
         )
-        self._stream.flush()
+        if _is_tty(self._stream):
+            # Let tqdm temporarily clear and redraw the sole live bar.
+            with tqdm.external_write_mode(file=self._stream):
+                self._stream.write(message)
+                self._stream.flush()
+        else:
+            self._stream.write(message)
+            self._stream.flush()
         if self._event_log is not None:
             self._event_log.emit(
                 "stage",

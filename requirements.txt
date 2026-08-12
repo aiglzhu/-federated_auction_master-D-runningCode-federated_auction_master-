@@ -4,6 +4,7 @@ matplotlib>=3.8
 networkx>=3.2
 numpy>=1.26
 scipy>=1.11
+setuptools<82
 tensorboard>=2.16,<2.21
 torch>=2.2
 tqdm>=4.66

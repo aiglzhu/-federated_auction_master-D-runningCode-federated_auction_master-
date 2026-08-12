@@ -60,6 +60,11 @@ conda env update -n flta-win -f environment.yml --prune
 conda run -n flta-win python -m pytest -q
 ```
 
+运行环境固定 `setuptools<82` 与 `tensorboard>=2.16,<2.21`；本轮不升级到
+TensorBoard 2.21+。可用
+`conda run -n flta-win python -c "from torch.utils.tensorboard import SummaryWriter; import tensorboard; print(tensorboard.__version__)"`
+确认安装边界。
+
 本轮最终全量结果为 `598 passed`。
 
 ### 0.3 查看最终配置并启动训练
@@ -77,16 +82,16 @@ conda run -n flta-win python run_experiment.py `
 ```powershell
 conda run -n flta-win python run_experiment.py `
   --mode train --method flta --smoke `
-  --output-root output/smoke-paper-aligned
+  --output-root output/update-0811/smoke-60
 ```
 
-运行约 500 包裹的初步训练配置（4 平台，每平台 64 pickup、64 drop-off、10 辆 EV，
-总计 512 包裹）：
+运行 512 包裹的单轮验收配置（4 平台，每平台 64 pickup、64 drop-off、10 辆 EV；
+它不是轻量 smoke，也不应用于正式训练结论）：
 
 ```powershell
 conda run -n flta-win python run_experiment.py `
   --mode train --method flta --smoke `
-  --output-root output/acceptance-512 `
+  --output-root output/update-0811/acceptance-512 `
   --set dataset.max_source_records=10240 `
   --set dataset.pickup_count_per_platform=64 `
   --set dataset.dropoff_count_per_platform=64 `
@@ -109,8 +114,8 @@ conda run -n flta-win python run_experiment.py `
 ```powershell
 conda run -n flta-win python run_experiment.py `
   --mode train --method flta --smoke `
-  --checkpoint output/smoke-paper-aligned/checkpoints/trainer-episode-000002.pt `
-  --output-root output/smoke-paper-aligned
+  --checkpoint output/update-0811/smoke-60/checkpoints/flta-train/trainer-episode-000003.pt `
+  --output-root output/update-0811/smoke-60
 ```
 
 ### 0.4 正式默认设置摘要
@@ -120,6 +125,7 @@ conda run -n flta-win python run_experiment.py `
 | `simulation.platform_num` | 4 | 同步训练平台数 |
 | `dataset.pickup_count_per_platform` | 100 | 每平台 pickup 数 |
 | `dataset.dropoff_count_per_platform` | 25 | 每平台 drop-off 数；正式默认合计约 500 包裹 |
+| `derived.total_parcels` | 500 | `platform_num * (pickup_count_per_platform + dropoff_count_per_platform)`；写入 resolved config 与 manifest |
 | `ev.vehicles_per_platform` | 10 | 每平台 EV 数 |
 | `ev.vehicle_capacity` | 5 | 单车容量 |
 | `simulation.step_size_s` | 20 | 全局物理时钟步长 |
@@ -139,6 +145,13 @@ conda run -n flta-win python run_experiment.py `
 | `training.tensorboard_enabled` | `True` | 写入 episode 与评估 step 指标 |
 | `training.plot_enabled` | `True` | 输出 CSV 与 PNG 曲线 |
 | `training.plot_smoothing_window` | 10 | 移动平均和滚动标准差窗口 |
+
+Workload 与输出目录按用途隔离：`smoke-60` 是四平台 `12+3/平台=60 total` 的快速验证；
+`standard-500` 是正式默认 `100+25/平台=500 total`；`stress-2000` 是
+`400+100/平台=2000 total` 的性能压力 profile。`--smoke` 只选择前者，不能与
+`--config` 或 stress 覆盖混写。每次先运行 `--print-resolved-config`；其
+`config_resolution.source`、`derived.total_parcels`、mechanism/economics 版本与显式
+output root 共同标记 manifest 的 workload identity。
 
 本机 512 包裹单轮验收中，40 个 joint step 与 40 次时钟推进完全一致；训练和评估的
 80 次 step 调用总 wall time 约 10.74 秒，平均约 134.29 ms，P95 约 252.43 ms，
@@ -301,9 +314,10 @@ python run_experiment.py --mode train --method flta --smoke
 python run_experiment.py --mode eval --method flta --smoke
 ```
 
-`--synthetic`、`--smoke` 和 `--config PATH` 互斥。Synthetic 用于安装、
-CI 和流程演示；smoke 使用真实道路/订单但只取少量任务、EV 和两个 episode；
-二者都不代表论文正式实验规模。阶段信息写 stderr，唯一最终 JSON 写 stdout。
+`--synthetic`、`--smoke` 和 `--config PATH` 是互斥的 base profile。`--smoke` 会运行
+完整的四平台快速验证 profile，不能与 `--config` 组合；选定 base 后可使用 `--set`（以及
+`--master-seed`、`--output-root`、TensorBoard 开关）覆盖字段。Synthetic 用于安装、
+CI 和流程演示；两者都不代表论文正式实验规模。阶段信息写 stderr，唯一最终 JSON 写 stdout。
 
 ## 4. 环境构建与 `step` 逻辑
 
@@ -618,8 +632,9 @@ print(summary.to_dict())
 | `dataset.validation_source_files` | `order_20161111…20` | validation 精确源文件集合 |
 | `dataset.test_source_files` | `order_20161121…30` | test 精确源文件集合 |
 | `dataset.max_source_records` | `100000` | 确定性候选池上限 |
-| `dataset.pickup_count_per_platform` | `1000` | 每平台 pickup 数 |
-| `dataset.dropoff_count_per_platform` | `1500` | 每平台 drop-off 数 |
+| `dataset.pickup_count_per_platform` | `100` | 每平台 pickup 数 |
+| `dataset.dropoff_count_per_platform` | `25` | 每平台 drop-off 数 |
+| `derived.total_parcels` | `500` | `platform_num * (pickup + drop-off)`；不是每平台数量 |
 | `dataset.active_regions_per_platform` | `10` | 每平台稀疏活跃 Region 数 |
 | `dataset.sparse_sampling_concentration` | `0.7` | 稀疏 Region 抽样集中度，必须大于 0 |
 | `dataset.pickup_window_start_s` | `25200` | pickup 窗口从 07:00 开始 |

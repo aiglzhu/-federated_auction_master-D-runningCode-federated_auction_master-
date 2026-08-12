@@ -956,6 +956,7 @@ def test_resolved_config_manifest_is_json_safe_and_omits_source_path() -> None:
         == ExperimentConfig().snapshot_fingerprint()
     )
     assert manifest["resolved_config"] == ExperimentConfig().to_snapshot_dict()
+    assert manifest["derived"] == {"total_parcels": 500}
     assert "source_path" not in serialized
 
 

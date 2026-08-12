@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+from contextlib import nullcontext
 from dataclasses import fields, replace
 import io
 import json
@@ -2264,6 +2265,7 @@ def test_manifest_has_complete_deterministic_seed_audit(
         "overrides": [],
         "resolved_config_fingerprint": resolved_config_fingerprint,
         "resolved_config": trainer._config.to_snapshot_dict(),
+        "derived": {"total_parcels": 250},
     }
     assert first["data_splits"] == {"status": "not_configured"}
     assert len(first["manifest_fingerprint"]) == 64
@@ -2677,12 +2679,26 @@ def test_non_tty_disables_live_bar(
     assert progress.current == 2
 
 
-def test_stage_reporter_emits_ordered_terminal_and_jsonl_events(
+def test_stage_reporter_uses_tqdm_write_mode_and_preserves_jsonl(
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    stream = _NonTTYBuffer()
+    import training.utils.ProgressUtils as progress_module
+
+    stream = _TTYBuffer()
     log_path = tmp_path / "stages.jsonl"
     times = iter((10.0, 10.25))
+    write_mode_streams: list[object] = []
+
+    def capture_external_write_mode(*, file: object) -> object:
+        write_mode_streams.append(file)
+        return nullcontext()
+
+    monkeypatch.setattr(
+        progress_module.tqdm,
+        "external_write_mode",
+        capture_external_write_mode,
+    )
 
     with JsonlEventLogger(log_path) as event_log:
         reporter = StageReporter(
@@ -2703,6 +2719,7 @@ def test_stage_reporter_emits_ordered_terminal_and_jsonl_events(
     )
     assert lines[0].startswith("[START] graph_load")
     assert lines[1].startswith("[DONE] graph_load elapsed_s=0.250000")
+    assert write_mode_streams == [stream, stream]
     assert tuple(record["status"] for record in records) == (
         "start",
         "done",

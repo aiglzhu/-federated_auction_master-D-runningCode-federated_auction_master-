@@ -1711,6 +1711,10 @@ class ResolvedExperimentConfig:
 
     def to_manifest_dict(self) -> dict[str, Any]:
         self.validate()
+        total_parcels = self.config.simulation.platform_num * (
+            self.config.dataset.pickup_count_per_platform
+            + self.config.dataset.dropoff_count_per_platform
+        )
         return {
             "schema_version": CONFIG_RESOLUTION_SCHEMA_VERSION,
             "source": self.source.to_manifest_dict(),
@@ -1722,6 +1726,7 @@ class ResolvedExperimentConfig:
                 self.config.snapshot_fingerprint()
             ),
             "resolved_config": self.config.to_snapshot_dict(),
+            "derived": {"total_parcels": total_parcels},
         }
 
 

@@ -402,6 +402,7 @@ def test_greedy_eval_writes_config_partition_seed_and_model_manifest(
         "resolved_config": (
             tiny_file_backed_config.to_snapshot_dict()
         ),
+        "derived": {"total_parcels": 4},
     }
     assert payload["behavior_versions"] == {
         "mechanism_lineage": "update-0811-staged",
