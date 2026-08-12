@@ -409,6 +409,20 @@ class ReplayBuffer:
         for item in kept:
             self.append(item)
 
+    def max_model_version_age(self, active_model_version: int) -> int:
+        """Return the oldest retained behavior-version distance."""
+
+        _require_nonnegative_int(
+            "active_model_version",
+            active_model_version,
+        )
+        if self._size == 0:
+            return 0
+        return max(
+            active_model_version - item.behavior_federated_model_version
+            for item in self._ordered_items()
+        )
+
     def state_dict(self) -> dict[str, Any]:
         return {
             "platform_id": self._platform_id,

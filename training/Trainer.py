@@ -877,6 +877,18 @@ def _freeze_finite_totals(
     return MappingProxyType(totals)
 
 
+def _shared_agent_metric(
+    agents: Mapping[str, PrivateDDQNAgent],
+    name: str,
+) -> int | None:
+    """Return a common mock/real agent metric when it is observable."""
+
+    values = [getattr(agent, name, None) for agent in agents.values()]
+    if not values or any(type(value) is not int for value in values):
+        return None
+    return min(values)
+
+
 def _freeze_profit_breakdowns(
     values: Mapping[str, PlatformProfitBreakdown],
 ) -> Mapping[str, PlatformProfitBreakdown]:
@@ -975,6 +987,9 @@ class EpisodeTrainingResult:
     finalized_raw_interval_totals: Mapping[str, float]
     finalized_normalized_replay_reward_totals: Mapping[str, float]
     economic_reconciliation_errors: Mapping[str, float]
+    action_counts_by_platform: Mapping[str, Mapping[str, int]]
+    finalized_empty_frame_counts: Mapping[str, int]
+    ddqn_update_stats_by_platform: Mapping[str, DDQNUpdateStats | None]
     evaluation_step_metrics: tuple[
         Mapping[str, PlatformMetricValues], ...
     ] = ()
@@ -1047,6 +1062,46 @@ class EpisodeTrainingResult:
             "economic_reconciliation_errors",
             self.economic_reconciliation_errors,
         )
+        action_counts = {
+            platform_id: {
+                action.name: int(
+                    self.action_counts_by_platform[platform_id].get(
+                        action.name,
+                        0,
+                    )
+                )
+                for action in ParcelAction
+            }
+            for platform_id in profits
+        }
+        if (
+            frozenset(self.action_counts_by_platform) != profits.keys()
+            or any(
+                count < 0
+                for counts in action_counts.values()
+                for count in counts.values()
+            )
+        ):
+            raise ValueError("episode action counts are invalid")
+        empty_frame_counts = {
+            platform_id: int(value)
+            for platform_id, value
+            in self.finalized_empty_frame_counts.items()
+        }
+        if (
+            empty_frame_counts.keys() != profits.keys()
+            or any(value < 0 for value in empty_frame_counts.values())
+        ):
+            raise ValueError("episode empty-frame counts are invalid")
+        update_stats = dict(self.ddqn_update_stats_by_platform)
+        if (
+            update_stats.keys() != profits.keys()
+            or any(
+                value is not None and type(value) is not DDQNUpdateStats
+                for value in update_stats.values()
+            )
+        ):
+            raise ValueError("episode DDQN update stats are invalid")
         if not (
             profits.keys()
             == predecision.keys()
@@ -1123,6 +1178,21 @@ class EpisodeTrainingResult:
         )
         object.__setattr__(
             self,
+            "action_counts_by_platform",
+            MappingProxyType(action_counts),
+        )
+        object.__setattr__(
+            self,
+            "finalized_empty_frame_counts",
+            MappingProxyType(empty_frame_counts),
+        )
+        object.__setattr__(
+            self,
+            "ddqn_update_stats_by_platform",
+            MappingProxyType(dict(sorted(update_stats.items()))),
+        )
+        object.__setattr__(
+            self,
             "monitoring_metrics_by_platform",
             monitoring,
         )
@@ -1176,6 +1246,101 @@ class EpisodeTrainingResult:
             platform_id: values.to_dict()
             for platform_id, values
             in self.monitoring_metrics_by_platform.items()
+        }
+
+    def telemetry_dict(
+        self,
+        *,
+        agents: Mapping[str, PrivateDDQNAgent],
+    ) -> dict[str, Any]:
+        """Return per-platform learner facts without reusing reward names."""
+
+        if (
+            frozenset(agents) != frozenset(self.platform_profit_totals)
+        ):
+            raise ValueError("episode telemetry must cover every platform")
+        action_mix: dict[str, dict[str, int | float]] = {}
+        learner: dict[str, dict[str, int | float | bool | None]] = {}
+        for platform_id in sorted(self.platform_profit_totals):
+            metrics = self.monitoring_metrics_by_platform[platform_id]
+            action_counts = self.action_counts_by_platform[platform_id]
+            release_count = action_counts[ParcelAction.RELEASE.name]
+            decision_count = sum(action_counts.values())
+            agent = agents[platform_id]
+            update = self.ddqn_update_stats_by_platform[platform_id]
+            action_mix[platform_id] = {
+                "local_count": action_counts[ParcelAction.LOCAL.name],
+                "wait_count": action_counts[ParcelAction.WAIT.name],
+                "release_count": release_count,
+                "decision_count": decision_count,
+                "release_rate": (
+                    0.0
+                    if decision_count == 0
+                    else release_count / decision_count
+                ),
+            }
+            replay = getattr(agent, "replay", None)
+            active_model_version = getattr(
+                agent, "active_federated_model_version", None
+            )
+            replay_age = getattr(replay, "max_model_version_age", None)
+            learner[platform_id] = {
+                "epsilon": getattr(agent, "epsilon", None),
+                "exploration_counter": getattr(
+                    agent, "environment_steps", None
+                ),
+                "replay_size": None if replay is None else len(replay),
+                "replay_version_age": (
+                    None
+                    if replay is None or active_model_version is None
+                    or not callable(replay_age)
+                    else replay_age(active_model_version)
+                ),
+                "optimization_step": getattr(
+                    agent, "optimization_steps", None
+                ),
+                "loss": None if update is None else update.loss_amount,
+                "mean_target": (
+                    None if update is None else update.mean_target_amount
+                ),
+                "gradient_norm": (
+                    None if update is None else update.gradient_norm
+                ),
+                "target_synced": (
+                    False if update is None else update.target_synced
+                ),
+            }
+        return {
+            "action_mix": action_mix,
+            "ddqn": learner,
+            "federated": {
+                "active_round_id": _shared_agent_metric(
+                    agents, "active_federated_round_id"
+                ),
+                "active_model_version": _shared_agent_metric(
+                    agents, "active_federated_model_version"
+                ),
+                "pending_activation": self.federation_result is not None,
+                "pending_model_version": (
+                    None
+                    if self.federation_result is None
+                    else self.final_federated_model_version
+                ),
+                "sample_counts": (
+                    {}
+                    if self.federation_result is None
+                    else dict(self.federation_result.sample_counts)
+                ),
+            },
+            "economic_interval": {
+                "raw_totals": dict(self.finalized_raw_interval_totals),
+                "empty_frame_counts": dict(
+                    self.finalized_empty_frame_counts
+                ),
+                "reconciliation_errors": dict(
+                    self.economic_reconciliation_errors
+                ),
+            },
         }
 
 
@@ -1433,6 +1598,9 @@ class MultiPlatformTrainer:
         "_data_splits_manifest",
         "_environment",
         "_episode_action_reward_totals",
+        "_episode_action_counts",
+        "_episode_finalized_empty_frame_counts",
+        "_episode_ddqn_update_stats",
         "_episode_finalized_normalized_replay_reward_totals",
         "_episode_finalized_raw_interval_totals",
         "_episode_monitoring_metrics",
@@ -1606,6 +1774,16 @@ class MultiPlatformTrainer:
         self._episode_start_clock_advances = 0
         self._episode_action_reward_totals = {
             platform_id: 0.0 for platform_id in platform_ids
+        }
+        self._episode_action_counts = {
+            platform_id: {action.name: 0 for action in ParcelAction}
+            for platform_id in platform_ids
+        }
+        self._episode_finalized_empty_frame_counts = {
+            platform_id: 0 for platform_id in platform_ids
+        }
+        self._episode_ddqn_update_stats = {
+            platform_id: None for platform_id in platform_ids
         }
         self._episode_finalized_raw_interval_totals = {
             platform_id: 0.0 for platform_id in platform_ids
@@ -1852,6 +2030,9 @@ class MultiPlatformTrainer:
                             monitoring_metrics=(
                                 last_training.monitoring_metrics_dict()
                             ),
+                            telemetry=last_training.telemetry_dict(
+                                agents=self._agents
+                            ),
                             federated_round_id=(
                                 last_training.final_federated_round_id
                             ),
@@ -1886,6 +2067,9 @@ class MultiPlatformTrainer:
                             monitoring_metrics_by_platform=(
                                 last_training
                                 .monitoring_metrics_by_platform
+                            ),
+                            telemetry=last_training.telemetry_dict(
+                                agents=self._agents
                             ),
                         )
                         if metric_artifacts is not None:
@@ -2187,6 +2371,16 @@ class MultiPlatformTrainer:
             platform_id: 0.0
             for platform_id in self._platform_ids
         }
+        self._episode_action_counts = {
+            platform_id: {action.name: 0 for action in ParcelAction}
+            for platform_id in self._platform_ids
+        }
+        self._episode_finalized_empty_frame_counts = {
+            platform_id: 0 for platform_id in self._platform_ids
+        }
+        self._episode_ddqn_update_stats = {
+            platform_id: None for platform_id in self._platform_ids
+        }
         self._episode_finalized_raw_interval_totals = {
             platform_id: 0.0
             for platform_id in self._platform_ids
@@ -2451,6 +2645,10 @@ class MultiPlatformTrainer:
                     update_stats[platform_id],
                     candidate_update_stats[platform_id],
                 ) = optimized[platform_id]
+                if update_stats[platform_id] is not None:
+                    self._episode_ddqn_update_stats[platform_id] = (
+                        update_stats[platform_id]
+                    )
             self._global_training_steps += 1
 
         monitoring_metrics: dict[str, PlatformMetricValues] = {}
@@ -2510,6 +2708,10 @@ class MultiPlatformTrainer:
                 self._episode_monitoring_metrics[platform_id]
                 + step_metrics
             )
+            for decision in decisions:
+                self._episode_action_counts[platform_id][
+                    decision.action.name
+                ] += 1
             self._episode_profit_breakdowns[platform_id] = (
                 add_platform_profit_breakdowns(
                     self._episode_profit_breakdowns[platform_id],
@@ -2707,6 +2909,13 @@ class MultiPlatformTrainer:
                 self._episode_finalized_normalized_replay_reward_totals
             ),
             economic_reconciliation_errors=reconciliation_errors,
+            action_counts_by_platform=self._episode_action_counts,
+            finalized_empty_frame_counts=(
+                self._episode_finalized_empty_frame_counts
+            ),
+            ddqn_update_stats_by_platform=(
+                self._episode_ddqn_update_stats
+            ),
             evaluation_step_metrics=tuple(
                 self._evaluation_step_metrics
             ),
@@ -3630,6 +3839,9 @@ class MultiPlatformTrainer:
                     ],
                     *(batch.reward_amount for batch in built),
                 )
+            )
+            self._episode_finalized_empty_frame_counts[platform_id] += sum(
+                batch.empty_frame_count for batch in built
             )
         return MappingProxyType(output)
 

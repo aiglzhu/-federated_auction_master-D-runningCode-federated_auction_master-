@@ -1288,6 +1288,17 @@ def test_trainer_collects_all_actions_then_steps_once_and_enqueues_all() -> None
         "P1": pytest.approx(-10.0),
         "P2": pytest.approx(-10.0),
     }
+    telemetry = result.telemetry_dict(agents=agents)
+    assert telemetry["action_mix"]["P1"] == {
+        "local_count": 0,
+        "wait_count": 1,
+        "release_count": 0,
+        "decision_count": 1,
+        "release_rate": 0.0,
+    }
+    assert report["economic_profit_totals"]["P1"] != (
+        report["decision_outcome_score_totals"]["P1"]
+    )
     assert {
         platform_id: breakdown.to_dict()
         for platform_id, breakdown
@@ -2909,7 +2920,7 @@ def test_tensorboard_logger_writes_stable_episode_tags(
         logger.log_training_episode(
             episode=2,
             global_steps=11,
-            platform_profit_totals={"P2": -1.0, "P1": 3.5},
+            platform_profit_totals={"P2": 0.0, "P1": 3.5},
             platform_profit_breakdowns={
                 "P1": PlatformProfitBreakdown(
                     local_utility_amount=3.5
@@ -2921,6 +2932,40 @@ def test_tensorboard_logger_writes_stable_episode_tags(
             action_reward_totals={"P2": -2.0, "P1": 3.0},
             federated_model_version=5,
             monitoring_metrics_by_platform=train_metrics,
+            telemetry={
+                "action_mix": {
+                    "P1": {
+                        "local_count": 2,
+                        "wait_count": 1,
+                        "release_count": 1,
+                        "decision_count": 4,
+                        "release_rate": 0.25,
+                    }
+                },
+                "ddqn": {
+                    "P1": {
+                        "epsilon": 0.5,
+                        "exploration_counter": 7,
+                        "replay_size": 4,
+                        "replay_version_age": 0,
+                        "optimization_step": 3,
+                        "loss": 0.2,
+                        "mean_target": 0.3,
+                        "gradient_norm": 0.4,
+                        "target_synced": True,
+                    }
+                },
+                "federated": {
+                    "active_model_version": 5,
+                    "pending_activation": False,
+                    "sample_counts": {"P1": 2},
+                },
+                "economic_interval": {
+                    "raw_totals": {"P1": 3.5},
+                    "empty_frame_counts": {"P1": 1},
+                    "reconciliation_errors": {"P1": 0.0},
+                },
+            },
         )
         logger.log_evaluation_episode(
             after_episode=2,
@@ -2952,37 +2997,37 @@ def test_tensorboard_logger_writes_stable_episode_tags(
         (tag, step): value
         for tag, value, step in writer.scalars
     }
-    assert scalars[("train/platform_profit_total", 2)] == 2.5
-    assert scalars[("train/platform_profit/P1", 2)] == 3.5
-    assert scalars[("train/platform_profit/P2", 2)] == -1.0
+    assert scalars[("train/economic_profit/total", 2)] == 3.5
+    assert scalars[("train/economic_profit/P1", 2)] == 3.5
+    assert scalars[("train/economic_profit/P2", 2)] == 0.0
     assert scalars[
         (
-            "train/platform_profit_breakdown/"
+            "train/economic_profit_component/"
             "local_utility_amount/P1",
             2,
         )
     ] == 3.5
     assert scalars[
         (
-            "train/platform_profit_breakdown/"
+            "train/economic_profit_component/"
             "expiry_penalty_amount/P2",
             2,
         )
     ] == -1.0
-    assert scalars[("train/action_reward_total", 2)] == 1.0
-    assert scalars[("train/action_reward/P1", 2)] == 3.0
-    assert scalars[("train/action_reward/P2", 2)] == -2.0
+    assert scalars[("train/decision_outcome_score/total", 2)] == 1.0
+    assert scalars[("train/decision_outcome_score/P1", 2)] == 3.0
+    assert scalars[("train/decision_outcome_score/P2", 2)] == -2.0
     assert scalars[("train/global_steps", 2)] == 11.0
-    assert scalars[("train/federated_model_version", 2)] == 5.0
-    assert scalars[("eval/platform_profit_total", 2)] == 6.0
+    assert scalars[("train/federated/active_model_version", 2)] == 5.0
+    assert scalars[("eval/economic_profit/total", 2)] == 6.0
     assert scalars[
         (
-            "eval/platform_profit_breakdown/"
+            "eval/economic_profit_component/"
             "serving_cross_utility_amount/P2",
             2,
         )
     ] == 2.0
-    assert scalars[("eval/action_reward_total", 2)] == 4.0
+    assert scalars[("eval/decision_outcome_score/total", 2)] == 4.0
     assert scalars[("train/release_action_rate/P1", 2)] == 0.25
     assert scalars[("train/release_action_rate/ALL", 2)] == 0.5
     assert scalars[("train/origin_cross_revenue_share/P1", 2)] == (
@@ -2992,10 +3037,12 @@ def test_tensorboard_logger_writes_stable_episode_tags(
     assert scalars[(f"{step_prefix}/release_action_rate/ALL", 1)] == (
         1.0 / 3.0
     )
-    assert scalars[(f"{step_prefix}/action_reward_increment/ALL", 1)] == 4.0
-    assert scalars[(f"{step_prefix}/action_reward_cumulative/ALL", 1)] == 5.0
-    assert scalars[(f"{step_prefix}/platform_profit_cumulative/ALL", 1)] == 8.5
-    assert not any("/reward" in tag for tag, _, _ in writer.scalars)
+    assert scalars[(f"{step_prefix}/decision_outcome_score_increment/ALL", 1)] == 4.0
+    assert scalars[(f"{step_prefix}/decision_outcome_score_cumulative/ALL", 1)] == 5.0
+    assert scalars[(f"{step_prefix}/economic_profit_cumulative/ALL", 1)] == 8.5
+    assert scalars[("train/ddqn/epsilon/P1", 2)] == 0.5
+    assert scalars[("train/economic_interval/reconciliation_errors/P1", 2)] == 0.0
+    assert not any("action_reward" in tag for tag, _, _ in writer.scalars)
     assert writer.flush_count == 1
     assert writer.closed is True
 

@@ -437,6 +437,7 @@ class TensorBoardMetricLogger:
         monitoring_metrics_by_platform: Mapping[
             str, PlatformMetricValues
         ] | None = None,
+        telemetry: Mapping[str, Any] | None = None,
     ) -> None:
         writer = self._log_profit_report(
             prefix="train",
@@ -457,10 +458,17 @@ class TensorBoardMetricLogger:
             episode,
         )
         writer.add_scalar(
-            "train/federated_model_version",
+            "train/federated/active_model_version",
             federated_model_version,
             episode,
         )
+        if telemetry is not None:
+            self._log_telemetry_scalars(
+                writer=writer,
+                prefix="train",
+                step=episode,
+                telemetry=telemetry,
+            )
 
     def log_evaluation_episode(
         self,
@@ -574,32 +582,32 @@ class TensorBoardMetricLogger:
                     "TensorBoard platform profit differs from breakdown"
                 )
         writer.add_scalar(
-            f"{prefix}/platform_profit_total",
+            f"{prefix}/economic_profit/total",
             fsum(profits.values()),
             step,
         )
         for platform_id, profit in profits.items():
             writer.add_scalar(
-                f"{prefix}/platform_profit/{platform_id}",
+                f"{prefix}/economic_profit/{platform_id}",
                 profit,
                 step,
             )
         for platform_id, breakdown in breakdowns.items():
             for component, value in breakdown.to_dict().items():
                 writer.add_scalar(
-                    f"{prefix}/platform_profit_breakdown/"
+                    f"{prefix}/economic_profit_component/"
                     f"{component}/{platform_id}",
                     value,
                     step,
                 )
         writer.add_scalar(
-            f"{prefix}/action_reward_total",
+            f"{prefix}/decision_outcome_score/total",
             fsum(rewards.values()),
             step,
         )
         for platform_id, reward in rewards.items():
             writer.add_scalar(
-                f"{prefix}/action_reward/{platform_id}",
+                f"{prefix}/decision_outcome_score/{platform_id}",
                 reward,
                 step,
             )
@@ -633,6 +641,58 @@ class TensorBoardMetricLogger:
                         step,
                     )
         return writer
+
+    @staticmethod
+    def _log_telemetry_scalars(
+        *,
+        writer: Any,
+        prefix: str,
+        step: int,
+        telemetry: Mapping[str, Any],
+    ) -> None:
+        """Write the compact, non-economic DDQN telemetry namespace."""
+
+        for family in ("action_mix", "ddqn"):
+            values_by_platform = telemetry.get(family, {})
+            if not isinstance(values_by_platform, Mapping):
+                raise TypeError(f"telemetry {family} must map platform IDs")
+            for platform_id, values in sorted(values_by_platform.items()):
+                if not isinstance(values, Mapping):
+                    raise TypeError("platform telemetry must be a mapping")
+                for name, value in sorted(values.items()):
+                    if value is not None:
+                        writer.add_scalar(
+                            f"{prefix}/{family}/{name}/{platform_id}",
+                            float(value),
+                            step,
+                        )
+        federated = telemetry.get("federated", {})
+        if not isinstance(federated, Mapping):
+            raise TypeError("telemetry federated must be a mapping")
+        for name, value in sorted(federated.items()):
+            if isinstance(value, Mapping):
+                for platform_id, count in sorted(value.items()):
+                    writer.add_scalar(
+                        f"{prefix}/federated/{name}/{platform_id}",
+                        float(count),
+                        step,
+                    )
+            elif value is not None:
+                writer.add_scalar(
+                    f"{prefix}/federated/{name}", float(value), step
+                )
+        economic_interval = telemetry.get("economic_interval", {})
+        if not isinstance(economic_interval, Mapping):
+            raise TypeError("telemetry economic_interval must be a mapping")
+        for name, values in sorted(economic_interval.items()):
+            if not isinstance(values, Mapping):
+                raise TypeError("economic interval telemetry must map platforms")
+            for platform_id, value in sorted(values.items()):
+                writer.add_scalar(
+                    f"{prefix}/economic_interval/{name}/{platform_id}",
+                    float(value),
+                    step,
+                )
 
     @staticmethod
     def _log_monitoring_scalars(
@@ -678,22 +738,22 @@ class TensorBoardMetricLogger:
             if cumulative_reports is not None:
                 cumulative = cumulative_reports[platform_id].values
                 writer.add_scalar(
-                    f"{prefix}/action_reward_increment/{platform_id}",
+                    f"{prefix}/decision_outcome_score_increment/{platform_id}",
                     report.values.action_reward,
                     step,
                 )
                 writer.add_scalar(
-                    f"{prefix}/platform_profit_increment/{platform_id}",
+                    f"{prefix}/economic_profit_increment/{platform_id}",
                     report.values.platform_profit,
                     step,
                 )
                 writer.add_scalar(
-                    f"{prefix}/action_reward_cumulative/{platform_id}",
+                    f"{prefix}/decision_outcome_score_cumulative/{platform_id}",
                     cumulative.action_reward,
                     step,
                 )
                 writer.add_scalar(
-                    f"{prefix}/platform_profit_cumulative/{platform_id}",
+                    f"{prefix}/economic_profit_cumulative/{platform_id}",
                     cumulative.platform_profit,
                     step,
                 )
