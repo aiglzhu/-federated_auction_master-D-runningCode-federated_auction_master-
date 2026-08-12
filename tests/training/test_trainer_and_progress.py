@@ -2510,15 +2510,20 @@ def test_training_uses_detached_validation_runner_without_reusing_train_world(
         manifest_path=tmp_path / "manifest.json",
     )
 
-    assert run.evaluation_episodes_run == 2
-    assert len(validation_calls) == 2
+    assert run.evaluation_episodes_run == 6
+    assert len(validation_calls) == 6
     assert train_environment.step_calls == 2
     assert all(environment.step_calls == 1 for environment in validation_environments)
     assert trainer.audit_snapshot.episode_count == 2
     assert tuple(
         checkpoint.completed_training_episodes
         for checkpoint, _ in validation_calls
-    ) == (1, 2)
+    ) == (1, 1, 1, 2, 2, 2)
+    expected_panel = tuple(
+        trainer._config.derive_seed(SeedDomain.EVALUATION, stream_index=index)
+        for index in (0, 1, 2)
+    )
+    assert tuple(seed for _, seed in validation_calls) == expected_panel * 2
 
 
 def test_training_schedule_reuses_bar_for_eval_and_checkpoint(

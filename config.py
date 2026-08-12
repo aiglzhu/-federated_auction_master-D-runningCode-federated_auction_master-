@@ -21,8 +21,8 @@ import arguments
 from artifact_schema import MECHANISM_LINEAGE
 
 PROJECT_ROOT = arguments.PROJECT_ROOT
-CONFIG_SCHEMA_VERSION = 21
-CHECKPOINT_CONFIG_SCHEMA_VERSION = 3
+CONFIG_SCHEMA_VERSION = 22
+CHECKPOINT_CONFIG_SCHEMA_VERSION = 4
 CONFIG_RESOLUTION_SCHEMA_VERSION = 1
 
 
@@ -888,7 +888,14 @@ class DDQNConfig:
     warmup_transitions: int = arguments.WARMUP_TRANSITIONS
     epsilon_start: float = arguments.EPSILON_START
     epsilon_end: float = arguments.EPSILON_END
-    epsilon_decay_steps: int = arguments.EPSILON_DECAY_STEPS
+    epsilon_schedule_unit: Literal["nonempty_batch", "decision"] = (
+        arguments.EPSILON_SCHEDULE_UNIT
+    )
+    epsilon_decay_batches: int = arguments.EPSILON_DECAY_BATCHES
+    # Compatibility-only constructor alias.  Current snapshots/checkpoints
+    # retain the explicit unit and batch count; legacy checkpoint schemas are
+    # deliberately rejected.
+    epsilon_decay_steps: int | None = None
     target_sync_interval_steps: int = arguments.TARGET_SYNC_INTERVAL_STEPS
     gradient_clip_norm: float = arguments.GRADIENT_CLIP_NORM
     max_replay_version_age: int = arguments.MAX_REPLAY_VERSION_AGE
@@ -903,7 +910,7 @@ class DDQNConfig:
             ("federated_embedding_dim", self.federated_embedding_dim),
             ("batch_size", self.batch_size),
             ("replay_capacity", self.replay_capacity),
-            ("epsilon_decay_steps", self.epsilon_decay_steps),
+            ("epsilon_decay_batches", self.effective_epsilon_decay_batches),
             ("target_sync_interval_steps", self.target_sync_interval_steps),
         ):
             _require_positive(f"ddqn.{name}", value)
@@ -925,11 +932,34 @@ class DDQNConfig:
         _require_probability("ddqn.epsilon_end", self.epsilon_end)
         if self.epsilon_end > self.epsilon_start:
             raise ValueError("DDQN epsilon_end cannot exceed epsilon_start")
+        if self.epsilon_schedule_unit not in {
+            "nonempty_batch",
+            "decision",
+        }:
+            raise ValueError(
+                "ddqn.epsilon_schedule_unit must be nonempty_batch or decision"
+            )
+        if self.epsilon_decay_steps is not None:
+            _require_positive(
+                "ddqn.epsilon_decay_steps", self.epsilon_decay_steps
+            )
         if self.batch_size > self.replay_capacity:
             raise ValueError("DDQN batch size exceeds replay capacity")
+        if self.warmup_transitions > self.replay_capacity:
+            raise ValueError("DDQN warmup transitions exceed replay capacity")
         _require_positive("ddqn.gradient_clip_norm", self.gradient_clip_norm)
         _require_nonnegative(
             "ddqn.max_replay_version_age", self.max_replay_version_age
+        )
+
+    @property
+    def effective_epsilon_decay_batches(self) -> int:
+        """Return the schedule count, preserving old test constructors only."""
+
+        return (
+            self.epsilon_decay_batches
+            if self.epsilon_decay_steps is None
+            else self.epsilon_decay_steps
         )
 
 
@@ -1031,6 +1061,7 @@ class TrainingConfig:
     max_steps_per_episode: int | None = arguments.MAX_STEPS_PER_EPISODE
     checkpoint_interval_episodes: int = arguments.CHECKPOINT_INTERVAL_EPISODES
     evaluation_interval_episodes: int = arguments.EVALUATION_INTERVAL_EPISODES
+    evaluation_seed_indices: tuple[int, ...] = arguments.EVALUATION_SEED_INDICES
     device: str = arguments.TRAINING_DEVICE
     tensorboard_enabled: bool = arguments.TENSORBOARD_ENABLED
     tensorboard_flush_secs: int = arguments.TENSORBOARD_FLUSH_SECS
@@ -1054,6 +1085,20 @@ class TrainingConfig:
             "training.evaluation_interval_episodes",
             self.evaluation_interval_episodes,
         )
+        if (
+            type(self.evaluation_seed_indices) is not tuple
+            or not self.evaluation_seed_indices
+            or any(
+                type(index) is not int or index < 0
+                for index in self.evaluation_seed_indices
+            )
+            or len(set(self.evaluation_seed_indices)) != len(
+                self.evaluation_seed_indices
+            )
+        ):
+            raise ValueError(
+                "training.evaluation_seed_indices must be unique non-negative ints"
+            )
         if not self.device:
             raise ValueError("training.device must be non-empty")
         if not isinstance(self.tensorboard_enabled, bool):
@@ -1087,6 +1132,14 @@ class TrainingConfig:
                 raise ValueError(
                     f"training.{field_name} must be a positive integer"
                 )
+
+    @property
+    def evaluation_panel_id(self) -> str:
+        """Stable public identity of this fixed validation seed panel."""
+
+        return "evaluation-seeds-" + "-".join(
+            str(index) for index in self.evaluation_seed_indices
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1554,6 +1607,12 @@ class ExperimentConfig:
         auction["mechanism"] = AuctionMechanism(
             auction["mechanism"]
         )
+        training = dict(
+            _require_mapping(payload.pop("training"), "training")
+        )
+        training["evaluation_seed_indices"] = tuple(
+            training["evaluation_seed_indices"]
+        )
 
         config = cls(
             master_seed=int(payload.pop("master_seed")),
@@ -1599,9 +1658,7 @@ class ExperimentConfig:
             ),
             ddqn=DDQNConfig(**ddqn),
             federated=FederatedConfig(**federated),
-            training=TrainingConfig(
-                **_require_mapping(payload.pop("training"), "training")
-            ),
+            training=TrainingConfig(**training),
             progress=ProgressConfig(
                 **_require_mapping(payload.pop("progress"), "progress")
             ),
@@ -1813,7 +1870,7 @@ def smoke_experiment_config(
             warmup_transitions=4,
             epsilon_start=1.0,
             epsilon_end=1.0,
-            epsilon_decay_steps=1,
+            epsilon_decay_batches=1,
             target_sync_interval_steps=2,
         ),
         federated=replace(
@@ -1828,6 +1885,7 @@ def smoke_experiment_config(
             max_steps_per_episode=30,
             checkpoint_interval_episodes=3,
             evaluation_interval_episodes=3,
+            evaluation_seed_indices=(0,),
         ),
     )
     config.validate()
@@ -1942,6 +2000,7 @@ def synthetic_experiment_config(
             max_steps_per_episode=6,
             checkpoint_interval_episodes=2,
             evaluation_interval_episodes=2,
+            evaluation_seed_indices=(0,),
         ),
     )
     config.validate()

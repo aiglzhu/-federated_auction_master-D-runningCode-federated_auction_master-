@@ -870,6 +870,12 @@ class FLTAPlatformPolicy:
         )
         decisions: list[ParcelDecision] = []
         states: dict[str, EncodedDecisionState] = {}
+        batch_started = False
+        if observation.waiting_pickups:
+            begin_batch = getattr(self._agent, "begin_decision_batch", None)
+            if callable(begin_batch):
+                begin_batch(explore=lock.explore)
+                batch_started = True
         if isinstance(sequential, _SequentialDecisionBatch):
             while sequential.has_pending:
                 pickup = sequential.next_pickup()
@@ -924,6 +930,8 @@ class FLTAPlatformPolicy:
         self._last_states_by_parcel_id = MappingProxyType(
             states
         )
+        if batch_started:
+            self._agent.finish_decision_batch(completed=True)
         return PlatformActionBatch(
             frame=observation.frame,
             platform_id=self.platform_id,

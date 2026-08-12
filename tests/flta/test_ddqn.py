@@ -319,15 +319,13 @@ def test_batch_action_selection_matches_serial_and_uses_one_forward() -> None:
     assert forward_calls == 1
 
 
-def test_batch_exploration_consumes_the_same_per_item_rng_stream_as_serial() -> None:
+def test_batch_epsilon_clock_advances_once_and_evaluation_is_inert() -> None:
     config = _config(
         epsilon_start=0.8,
         epsilon_end=0.2,
         epsilon_decay_steps=20,
     )
     batch_agent = _agent(config=config)
-    serial_agent = _agent(config=config, seed_offset=99)
-    serial_agent.load_checkpoint_state(batch_agent.checkpoint_state())
     states = tuple(
         _state(
             value=index / 10,
@@ -336,24 +334,16 @@ def test_batch_exploration_consumes_the_same_per_item_rng_stream_as_serial() -> 
         for index in range(8)
     )
 
-    batched = batch_agent.select_actions_batch(states, explore=True)
-    serial = tuple(
-        serial_agent.select_action(
-            local_observation=state.local_observation,
-            own_release_history=state.own_release_history,
-            federated_embedding=state.federated_embedding,
-            action_mask=state.action_mask,
-            explore=True,
-        )
-        for state in states
-    )
+    batch_agent.select_actions_batch(states[:1], explore=True)
+    first_epsilon = batch_agent.epsilon
+    batch_agent.select_actions_batch(states, explore=True)
+    assert batch_agent.exploration_batch_count == 2
+    assert batch_agent.epsilon < first_epsilon
 
-    assert batched == serial
-    assert batch_agent.environment_steps == serial_agent.environment_steps
-    assert (
-        batch_agent.exploration_rng.bit_generator.state
-        == serial_agent.exploration_rng.bit_generator.state
-    )
+    rng_before = batch_agent.exploration_rng.bit_generator.state
+    batch_agent.select_actions_batch(states, explore=False)
+    assert batch_agent.exploration_batch_count == 2
+    assert batch_agent.exploration_rng.bit_generator.state == rng_before
 
 
 def test_replay_is_platform_private_and_rejects_foreign_batch() -> None:

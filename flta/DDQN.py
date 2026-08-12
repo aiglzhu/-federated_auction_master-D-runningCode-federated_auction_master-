@@ -672,6 +672,7 @@ class PrivateDDQNAgent:
         "_active_federated_round_id",
         "_config",
         "_device",
+        "_active_decision_batch",
         "_environment_steps",
         "_exploration_rng",
         "_optimization_steps",
@@ -720,6 +721,7 @@ class PrivateDDQNAgent:
         )
         self._exploration_rng = np.random.default_rng(exploration_seed)
         self._environment_steps = 0
+        self._active_decision_batch: tuple[bool, float] | None = None
         self._optimization_steps = 0
         self._active_federated_round_id = 0
         self._active_federated_model_version = 0
@@ -778,7 +780,8 @@ class PrivateDDQNAgent:
     def epsilon(self) -> float:
         fraction = min(
             1.0,
-            self._environment_steps / self._config.epsilon_decay_steps,
+            self._environment_steps
+            / self._config.effective_epsilon_decay_batches,
         )
         return (
             self._config.epsilon_start
@@ -789,6 +792,44 @@ class PrivateDDQNAgent:
             )
         )
 
+    @property
+    def exploration_batch_count(self) -> int:
+        """Nonempty behavior-batch count used by the main epsilon clock."""
+
+        return self._environment_steps
+
+    def begin_decision_batch(self, *, explore: bool) -> None:
+        """Freeze epsilon for one nonempty physical platform decision batch."""
+
+        if not isinstance(explore, bool):
+            raise TypeError("explore must be bool")
+        if self._active_decision_batch is not None:
+            raise RuntimeError("a DDQN decision batch is already active")
+        self._active_decision_batch = (explore, self.epsilon)
+
+    def finish_decision_batch(self, *, completed: bool) -> None:
+        """Commit a completed physical batch without touching evaluation state."""
+
+        active = self._active_decision_batch
+        if active is None:
+            raise RuntimeError("no DDQN decision batch is active")
+        self._active_decision_batch = None
+        explore, _ = active
+        if (
+            completed
+            and explore
+            and self._config.epsilon_schedule_unit == "nonempty_batch"
+        ):
+            self._environment_steps += 1
+
+    def _batch_epsilon(self) -> float:
+        active = self._active_decision_batch
+        return self.epsilon if active is None else active[1]
+
+    def _advance_decision_clock(self, *, explore: bool) -> None:
+        if explore and self._config.epsilon_schedule_unit == "decision":
+            self._environment_steps += 1
+
     def select_action(
         self,
         *,
@@ -798,59 +839,57 @@ class PrivateDDQNAgent:
         action_mask: tuple[bool, bool, bool],
         explore: bool,
     ) -> ParcelAction:
-        self._validate_feature_dimensions(
-            local_observation=local_observation,
-            own_release_history=own_release_history,
-            federated_embedding=federated_embedding,
-        )
-        mask = _validated_action_mask(action_mask)
-        legal_actions = np.flatnonzero(np.asarray(mask, dtype=np.bool_))
-        if legal_actions.size == 0:
-            raise ValueError("at least one action must be legal")
-        epsilon = self.epsilon
-        if explore:
-            self._environment_steps += 1
-        if (
-            explore
-            and self._exploration_rng.random() < epsilon
-        ):
-            selected = int(
-                legal_actions[
+        owns_batch = self._active_decision_batch is None
+        if owns_batch:
+            self.begin_decision_batch(explore=explore)
+        completed = False
+        try:
+            self._validate_feature_dimensions(
+                local_observation=local_observation,
+                own_release_history=own_release_history,
+                federated_embedding=federated_embedding,
+            )
+            mask = _validated_action_mask(action_mask)
+            legal_actions = np.flatnonzero(np.asarray(mask, dtype=np.bool_))
+            if legal_actions.size == 0:
+                raise ValueError("at least one action must be legal")
+            epsilon = self._batch_epsilon()
+            if explore and self._exploration_rng.random() < epsilon:
+                action = ParcelAction(
                     int(
-                        self._exploration_rng.integers(
-                            0,
-                            legal_actions.size,
+                        legal_actions[
+                            int(
+                                self._exploration_rng.integers(
+                                    0,
+                                    legal_actions.size,
+                                )
+                            )
+                        ]
+                    )
+                )
+            else:
+                with torch.no_grad():
+                    q_values = self.online_network(
+                        _feature_tensor(local_observation, device=self._device),
+                        _feature_tensor(own_release_history, device=self._device),
+                        _feature_tensor(federated_embedding, device=self._device),
+                    )[0]
+                    mask_tensor = torch.tensor(
+                        mask, dtype=torch.bool, device=self._device
+                    )
+                    action = ParcelAction(
+                        int(
+                            q_values.masked_fill(~mask_tensor, -torch.inf)
+                            .argmax()
+                            .item()
                         )
                     )
-                ]
-            )
-            return ParcelAction(selected)
-        with torch.no_grad():
-            q_values = self.online_network(
-                _feature_tensor(
-                    local_observation,
-                    device=self._device,
-                ),
-                _feature_tensor(
-                    own_release_history,
-                    device=self._device,
-                ),
-                _feature_tensor(
-                    federated_embedding,
-                    device=self._device,
-                ),
-            )[0]
-            mask_tensor = torch.tensor(
-                mask,
-                dtype=torch.bool,
-                device=self._device,
-            )
-            selected = int(
-                q_values.masked_fill(~mask_tensor, -torch.inf)
-                .argmax()
-                .item()
-            )
-        return ParcelAction(selected)
+            self._advance_decision_clock(explore=explore)
+            completed = True
+            return action
+        finally:
+            if owns_batch:
+                self.finish_decision_batch(completed=completed)
 
     def select_actions_batch(
         self,
@@ -863,6 +902,26 @@ class PrivateDDQNAgent:
         copied = tuple(states)
         if not copied:
             return ()
+        owns_batch = self._active_decision_batch is None
+        if owns_batch:
+            self.begin_decision_batch(explore=explore)
+        completed = False
+        try:
+            result = self._select_actions_batch_active(copied, explore=explore)
+            completed = True
+            return result
+        finally:
+            if owns_batch:
+                self.finish_decision_batch(completed=completed)
+
+    def _select_actions_batch_active(
+        self,
+        copied: tuple[EncodedDecisionState, ...],
+        *,
+        explore: bool,
+    ) -> tuple[ParcelAction, ...]:
+        """Select while a caller-owned physical decision batch is active."""
+
         masks: list[tuple[bool, bool, bool]] = []
         selected: list[ParcelAction | None] = [None] * len(copied)
         greedy_indices: list[int] = []
@@ -886,9 +945,7 @@ class PrivateDDQNAgent:
             )
             if legal_actions.size == 0:
                 raise ValueError("at least one action must be legal")
-            epsilon = self.epsilon
-            if explore:
-                self._environment_steps += 1
+            epsilon = self._batch_epsilon()
             if (
                 explore
                 and self._exploration_rng.random() < epsilon
@@ -906,6 +963,7 @@ class PrivateDDQNAgent:
                 selected[index] = ParcelAction(action_index)
             else:
                 greedy_indices.append(index)
+            self._advance_decision_clock(explore=explore)
 
         if greedy_indices:
             with torch.no_grad():
@@ -953,11 +1011,12 @@ class PrivateDDQNAgent:
 
         if any(action is None for action in selected):
             raise AssertionError("batched action selection is incomplete")
-        return tuple(
+        result = tuple(
             action
             for action in selected
             if action is not None
         )
+        return result
 
     def remember_batch(self, batch: DDQNReplayBatch) -> None:
         """Admit one completed physical decision batch."""

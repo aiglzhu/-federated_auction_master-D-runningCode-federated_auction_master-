@@ -96,7 +96,7 @@ from utility import (
 
 _RELEASE_HISTORY_SCHEMA_VERSION = 1
 _RELEASE_HISTORY_BASE_FEATURE_COUNT = 8
-_TRAINER_CHECKPOINT_SCHEMA_VERSION = 3
+_TRAINER_CHECKPOINT_SCHEMA_VERSION = 4
 _DEPRECATED_PROFIT_ALIASES = MappingProxyType(
     {
         "platform_profit_totals": "economic_profit_totals",
@@ -1286,8 +1286,16 @@ class EpisodeTrainingResult:
             replay_age = getattr(replay, "max_model_version_age", None)
             learner[platform_id] = {
                 "epsilon": getattr(agent, "epsilon", None),
+                "exploration_batch_count": getattr(
+                    agent, "exploration_batch_count", None
+                ),
                 "exploration_counter": getattr(
-                    agent, "environment_steps", None
+                    agent, "exploration_batch_count", None
+                ),
+                "epsilon_schedule_unit": getattr(
+                    getattr(agent, "_config", None),
+                    "epsilon_schedule_unit",
+                    None,
                 ),
                 "replay_size": None if replay is None else len(replay),
                 "replay_version_age": (
@@ -1933,6 +1941,8 @@ class MultiPlatformTrainer:
         evaluation_episodes_run = 0
         last_training: EpisodeTrainingResult | None = None
         last_evaluation: EpisodeTrainingResult | None = None
+        last_evaluation_panel: Mapping[str, Any] | None = None
+        selection_candidates: list[Mapping[str, Any]] = []
         checkpoint_paths: list[Path] = []
         run_profit_breakdowns = _zero_profit_breakdowns(
             self._platform_ids
@@ -2089,39 +2099,84 @@ class MultiPlatformTrainer:
                             )
                             == 0
                         ):
-                            evaluation_seed = (
-                                self._config.derive_seed(
+                            checkpoint = deepcopy(self.checkpoint_state())
+                            evaluation_rows: list[Mapping[str, Any]] = []
+                            for seed_index in (
+                                self._config.training.evaluation_seed_indices
+                            ):
+                                evaluation_seed = self._config.derive_seed(
                                     SeedDomain.EVALUATION,
-                                    stream_index=(
-                                        self._completed_training_episodes
-                                    ),
+                                    stream_index=seed_index,
                                 )
-                            )
-                            if self._validation_runner is None:
-                                last_evaluation = self.run_episode(
-                                    seed=evaluation_seed,
-                                    explore=False,
-                                    learning=False,
-                                )
-                            else:
-                                last_evaluation = (
-                                    self._validation_runner(
-                                        deepcopy(
-                                            self.checkpoint_state()
-                                        ),
+                                if self._validation_runner is None:
+                                    result = self.run_episode(
+                                        seed=evaluation_seed,
+                                        explore=False,
+                                        learning=False,
+                                    )
+                                else:
+                                    result = self._validation_runner(
+                                        checkpoint,
                                         evaluation_seed,
                                     )
-                                )
                                 if (
-                                    type(last_evaluation)
-                                    is not EpisodeTrainingResult
-                                    or last_evaluation.learning
+                                    type(result) is not EpisodeTrainingResult
+                                    or result.learning
                                 ):
                                     raise TypeError(
                                         "validation runner must return "
                                         "a non-learning episode result"
                                     )
-                            evaluation_episodes_run += 1
+                                economic_profit = fsum(
+                                    result.platform_profit_totals.values()
+                                )
+                                evaluation_rows.append(
+                                    {
+                                        "seed_index": seed_index,
+                                        "seed": evaluation_seed,
+                                        "economic_profit": economic_profit,
+                                    }
+                                )
+                                last_evaluation = result
+                            evaluation_episodes_run += len(evaluation_rows)
+                            values = tuple(
+                                float(row["economic_profit"])
+                                for row in evaluation_rows
+                            )
+                            mean = fsum(values) / len(values)
+                            std = (
+                                0.0
+                                if len(values) == 1
+                                else (
+                                    fsum((value - mean) ** 2 for value in values)
+                                    / len(values)
+                                )
+                                ** 0.5
+                            )
+                            last_evaluation_panel = {
+                                "panel_id": self._config.training.evaluation_panel_id,
+                                "rows": evaluation_rows,
+                                "economic_profit_mean": mean,
+                                "economic_profit_std": std,
+                            }
+                            if (
+                                self._completed_training_episodes
+                                % self._config.training.checkpoint_interval_episodes
+                                == 0
+                            ):
+                                selection_candidates.append(
+                                    {
+                                        "checkpoint_episode": (
+                                            self._completed_training_episodes
+                                        ),
+                                        "checkpoint_path": str(
+                                            checkpoint_root
+                                            / "trainer-episode-"
+                                            f"{self._completed_training_episodes:06d}.pt"
+                                        ),
+                                        "economic_profit_mean": mean,
+                                    }
+                                )
                             event_log.emit(
                                 "evaluation_completed",
                                 after_episode=(
@@ -2138,6 +2193,7 @@ class MultiPlatformTrainer:
                                     last_evaluation
                                     .monitoring_metrics_dict()
                                 ),
+                                evaluation_panel=last_evaluation_panel,
                             )
                             for step_index, step_metrics in enumerate(
                                 last_evaluation.evaluation_step_metrics
@@ -2281,6 +2337,43 @@ class MultiPlatformTrainer:
                     ] = last_training.profit_report_dict()[
                         "economic_reconciliation"
                     ]
+                if last_evaluation_panel is not None:
+                    run_profit_report["evaluation_panel"] = (
+                        last_evaluation_panel
+                    )
+                if selection_candidates:
+                    best = min(
+                        selection_candidates,
+                        key=lambda candidate: (
+                            -float(candidate["economic_profit_mean"]),
+                            int(candidate["checkpoint_episode"]),
+                        ),
+                    )
+                    selection = {
+                        "master_seed": self._config.master_seed,
+                        "config_hash": self._config.snapshot_fingerprint(),
+                        "panel_id": self._config.training.evaluation_panel_id,
+                        "selection_metric": "economic_profit_mean",
+                        "selection_value": best["economic_profit_mean"],
+                        "tie_rule": "earliest_checkpoint_episode",
+                        "best_checkpoint_path": best["checkpoint_path"],
+                        "candidates": selection_candidates,
+                    }
+                    run_profit_report["model_selection"] = selection
+                    selection_target = manifest_target.with_name(
+                        "selection-manifest.json"
+                    )
+                    selection_target.parent.mkdir(parents=True, exist_ok=True)
+                    selection_target.write_text(
+                        json.dumps(
+                            selection,
+                            ensure_ascii=False,
+                            sort_keys=True,
+                            indent=2,
+                        )
+                        + "\n",
+                        encoding="utf-8",
+                    )
                 if (
                     metric_artifacts is not None
                     and training_episodes_run > 0
