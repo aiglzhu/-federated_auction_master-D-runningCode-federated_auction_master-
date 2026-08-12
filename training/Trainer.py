@@ -1289,14 +1289,6 @@ class EpisodeTrainingResult:
                 "exploration_batch_count": getattr(
                     agent, "exploration_batch_count", None
                 ),
-                "exploration_counter": getattr(
-                    agent, "exploration_batch_count", None
-                ),
-                "epsilon_schedule_unit": getattr(
-                    getattr(agent, "_config", None),
-                    "epsilon_schedule_unit",
-                    None,
-                ),
                 "replay_size": None if replay is None else len(replay),
                 "replay_version_age": (
                     None

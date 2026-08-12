@@ -22,7 +22,7 @@ STATION_CENTERS_PATH = (
     PROJECT_ROOT
     / "dataset/Didichuxing/Chengdu/roadnetwork/regions/region_centers.data"
 )  # 预计算站点中心文件。
-OUTPUT_ROOT = PROJECT_ROOT / "output/chengdu_1h_4platform_10ev"  # 实验输出根目录。
+OUTPUT_ROOT = PROJECT_ROOT / "output/chengdu_1h_4platform_10ev_300p"  # 实验输出根目录。
 CHECKPOINT_DIR = OUTPUT_ROOT / "checkpoints"  # 检查点目录。
 MANIFEST_DIR = OUTPUT_ROOT / "manifests"  # 配置与结果清单目录。
 TRAINING_LOG_PATH = OUTPUT_ROOT / "logs/training.jsonl"  # 训练 JSONL 日志路径。
@@ -79,8 +79,8 @@ SOURCE_CRS = "GCJ-02"  # 原始订单坐标系。
 GRAPH_CRS = "EPSG:4326"  # 路网坐标系。
 COORDINATE_TRANSFORM = "gcj02_to_wgs84"  # 订单到路网的坐标转换。
 MAX_MAP_MATCH_DISTANCE_M = 1_000.0  # 地图匹配最大距离（米）。
-PICKUP_COUNT_PER_PLATFORM = 100  # 每个平台抽取的取件订单数。
-DROPOFF_COUNT_PER_PLATFORM = 25  # 每个平台抽取的送件订单数。
+PICKUP_COUNT_PER_PLATFORM = 300  # 每个平台抽取的取件订单数。
+DROPOFF_COUNT_PER_PLATFORM = 100  # 每个平台抽取的送件订单数。
 ACTIVE_REGIONS_PER_PLATFORM = 10  # 每个平台活跃区域数。
 SPARSE_SAMPLING_CONCENTRATION = 0.7  # 稀疏需求采样集中度。
 MAX_SOURCE_RECORDS = 100_000  # 单次读取的源订单记录上限。
@@ -92,16 +92,16 @@ DATASET_TIMEZONE = "Asia/Shanghai"  # 订单时间戳时区。
 
 # 包裹与车辆
 PICKUP_DEADLINE_POLICY = "fixed"  # 取件截止时间生成策略。
-PICKUP_DEADLINE_MIN_S = 900  # 取件截止最小秒数。
-PICKUP_DEADLINE_MAX_S = 900  # 取件截止最大秒数。
-PICKUP_FARE_AMOUNT = 10.0  # 每个取件包裹收入。
+PICKUP_DEADLINE_MIN_S = 600  # 取件截止最小秒数。
+PICKUP_DEADLINE_MAX_S = 600  # 取件截止最大秒数。
+PICKUP_FARE_AMOUNT = 15.0  # 每个取件包裹收入。
 DROPOFF_FARE_AMOUNT = 0.0  # 每个送件包裹收入。
 FARE_NORMALIZATION_SCALE = 10.0  # 训练和测试固定使用的收益归一化尺度 F_max。
 CAPACITY_UNITS_PER_PARCEL = 1  # 每个包裹占用的车辆容量单位。
 VEHICLES_PER_PLATFORM = 10  # 每个平台默认车辆数。
 EV_SPEED_KM_PER_S = 0.02  # 车辆行驶速度（千米/秒）。
 VEHICLE_CAPACITY = 5  # 单车容量；与需求规模共同形成可观测的本地供需压力。
-SERVICE_RADIUS_KM = 20.0  # 车辆服务半径（千米）。
+SERVICE_RADIUS_KM = 10.0  # 车辆服务半径（千米）。
 DROPOFF_LOAD_TARGET = 2  # 初始化时每车目标送件负载，为多次本地插入保留有限容量。
 EV_INITIAL_DISTRIBUTION = "uniform_station"  # 车辆初始分布策略。
 EV_STATION_WEIGHTS: tuple[float, ...] = ()  # 加权初始分布的站点权重。
@@ -194,7 +194,7 @@ PAIRWISE_MASK_PROVIDER_NAME = "runtime-client-private"  # 运行时成对掩码�
 MASTER_SEED = 20260717  # 总随机种子。
 RANDOM_MODE = "research_reproducible"  # 运行时随机源；研究实验默认可复现。
 FLTA_MODE = "region_non_dp_fl_clear"  # 主流程：区域公开、出价无 DP、清文联邦聚合。
-TOTAL_EPISODES = 1_000  # 总训练 episode 数。
+TOTAL_EPISODES = 500  # 总训练 episode 数。
 MAX_STEPS_PER_EPISODE = None  # 每个 episode 的可选最大步数。
 CHECKPOINT_INTERVAL_EPISODES = 50  # 检查点保存间隔。
 EVALUATION_INTERVAL_EPISODES = 50  # 验证评估间隔。
