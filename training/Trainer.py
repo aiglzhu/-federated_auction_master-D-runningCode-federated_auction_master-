@@ -24,9 +24,11 @@ import torch
 
 from artifact_schema import (
     DATA_SPLIT_MANIFEST_SCHEMA_VERSION,
+    MECHANISM_LINEAGE,
     PROFIT_REPORT_SCHEMA_VERSION,
     TRAINER_MANIFEST_SCHEMA_VERSION,
     behavior_versions,
+    legacy_checkpoint_rejection_message,
     source_control_provenance,
 )
 from config import (
@@ -1191,9 +1193,11 @@ class TrainerCheckpoint:
         str,
         Mapping[str, Any],
     ] = field(default_factory=dict)
+    mechanism_lineage: str = MECHANISM_LINEAGE
 
     def __post_init__(self) -> None:
         _validate_trainer_checkpoint_schema(self.schema_version)
+        _validate_trainer_checkpoint_lineage(self.mechanism_lineage)
         _require_sha256("config_fingerprint", self.config_fingerprint)
         _require_nonnegative_int(
             "completed_training_episodes",
@@ -2851,6 +2855,7 @@ class MultiPlatformTrainer:
                 for platform_id, agent
                 in self._flta.candidate_agents.items()
             },
+            mechanism_lineage=MECHANISM_LINEAGE,
         )
 
     def save_checkpoint(self, path: Path) -> None:
@@ -2896,6 +2901,9 @@ class MultiPlatformTrainer:
             raise TypeError("checkpoint must be TrainerCheckpoint")
         _validate_trainer_checkpoint_schema(
             checkpoint.schema_version
+        )
+        _validate_trainer_checkpoint_lineage(
+            getattr(checkpoint, "mechanism_lineage", None)
         )
         if self.episode_active or self._flta.episode_active:
             raise RuntimeError(
@@ -3046,6 +3054,9 @@ class MultiPlatformTrainer:
             )
         _validate_trainer_checkpoint_schema(
             checkpoint.schema_version
+        )
+        _validate_trainer_checkpoint_lineage(
+            getattr(checkpoint, "mechanism_lineage", None)
         )
         return checkpoint
 
@@ -3652,6 +3663,13 @@ def _validate_trainer_checkpoint_schema(
         or schema_version != _TRAINER_CHECKPOINT_SCHEMA_VERSION
     ):
         raise ValueError("unsupported trainer checkpoint schema")
+
+
+def _validate_trainer_checkpoint_lineage(lineage: object) -> None:
+    if lineage != MECHANISM_LINEAGE:
+        raise ValueError(
+            legacy_checkpoint_rejection_message("trainer", lineage)
+        )
 
 
 def _require_sha256(name: str, value: str) -> None:

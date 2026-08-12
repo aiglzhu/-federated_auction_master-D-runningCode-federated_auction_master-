@@ -1290,11 +1290,12 @@ def test_environment_checkpoint_requires_an_episode_boundary(
     initial = environment.quiescent_checkpoint_state()
     assert isinstance(initial, EnvironmentCheckpoint)
     assert initial.schema_version == 3
+    assert initial.mechanism_lineage == "update-0811-staged"
     assert initial.episode_counter == 0
     assert initial.generated_environment_identity is False
     with pytest.raises(ValueError, match="marker must be bool"):
         replace(initial, generated_environment_identity=1)
-    with pytest.raises(ValueError, match="no identity provenance"):
+    with pytest.raises(ValueError, match="unsupported environment checkpoint schema"):
         replace(
             initial,
             schema_version=1,
@@ -1309,6 +1310,33 @@ def test_environment_checkpoint_requires_an_episode_boundary(
     terminal = environment.step(_actions(environment, p1=()))
     assert terminal.done
     assert environment.quiescent_checkpoint_state().episode_counter == 1
+
+
+def test_environment_checkpoint_rejects_legacy_lineage_before_restore(
+    road_network: RoadNetwork,
+    station_index: StationIndex,
+) -> None:
+    source, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        end_time_s=20,
+    )
+    checkpoint = source.quiescent_checkpoint_state()
+    object.__setattr__(checkpoint, "schema_version", 1)
+    object.__delattr__(checkpoint, "mechanism_lineage")
+    target, *_ = _environment(
+        road_network=road_network,
+        station_index=station_index,
+        end_time_s=20,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="legacy checkpoint-config version 2; target version 3; start a new run",
+    ):
+        target.load_quiescent_checkpoint_state(checkpoint)
+
+    assert target.quiescent_checkpoint_state().episode_counter == 0
 
 
 @pytest.mark.parametrize(
@@ -1326,7 +1354,7 @@ def test_environment_checkpoint_requires_an_episode_boundary(
                 "schema_version": 1,
                 "generated_environment_identity": True,
             },
-            "no identity provenance",
+            "unsupported.*schema",
         ),
     ),
 )
@@ -1480,7 +1508,7 @@ def test_environment_checkpoint_round_trips_campaign_ledger_state(
     assert restored.serving_quality == source.serving_quality
 
 
-def test_legacy_environment_checkpoint_restores_cold_start_ledger(
+def test_legacy_environment_checkpoint_schema_is_rejected(
     road_network: RoadNetwork,
     station_index: StationIndex,
 ) -> None:
@@ -1492,29 +1520,12 @@ def test_legacy_environment_checkpoint_restores_cold_start_ledger(
     )
     _run_cross_episode(source, seed=5)
     current = source.quiescent_checkpoint_state()
-    legacy = replace(
-        current,
-        schema_version=2,
-        serving_quality_ledger_state=None,
-    )
-    restored, *_ = _environment(
-        road_network=road_network,
-        station_index=station_index,
-        p1_pickups=(_pickup("pickup-1"),),
-        end_time_s=20,
-    )
-
-    restored.load_quiescent_checkpoint_state(legacy)
-
-    assert restored.serving_quality.scores_by_platform_id == {
-        "P1": 0.5,
-        "P2": 0.5,
-    }
-    assert (
-        restored.serving_quality
-        .served_for_others_awarded_counts_by_platform_id["P2"]
-        == 0
-    )
+    with pytest.raises(ValueError, match="unsupported environment checkpoint schema"):
+        replace(
+            current,
+            schema_version=2,
+            serving_quality_ledger_state=None,
+        )
     with pytest.raises(ValueError, match="ledger state is missing"):
         replace(current, serving_quality_ledger_state=None)
 
@@ -1542,188 +1553,3 @@ def test_environment_checkpoint_allows_monitoring_toggle(
     restored.load_quiescent_checkpoint_state(checkpoint)
 
     assert restored.reset(seed=9) == original.reset(seed=9)
-
-    monitored_config = _config(
-        end_time_s=20,
-        tensorboard_enabled=True,
-    )
-    source_config = _config(
-        end_time_s=20,
-        tensorboard_enabled=False,
-    )
-    prebehavioral_checkpoint = replace(
-        checkpoint,
-        schema_version=1,
-        environment_id=(
-            "environment:"
-            f"{source_config.snapshot_fingerprint()[:20]}"
-        ),
-        config_fingerprint=source_config.snapshot_fingerprint(),
-        generated_environment_identity=False,
-        serving_quality_ledger_state=None,
-    )
-    prebehavioral_restored, *_ = _environment(
-        road_network=road_network,
-        station_index=station_index,
-        end_time_s=20,
-        tensorboard_enabled=True,
-        environment_id=(
-            "environment:"
-            f"{monitored_config.checkpoint_fingerprint()[:20]}"
-        ),
-        generated_environment_identity=True,
-    )
-
-    prebehavioral_restored.load_quiescent_checkpoint_state(
-        prebehavioral_checkpoint
-    )
-    prebehavioral_observations = prebehavioral_restored.reset(seed=9)
-    assert {
-        observation.frame.environment_id
-        for observation in prebehavioral_observations.values()
-    } == {prebehavioral_checkpoint.environment_id}
-    assert prebehavioral_restored.step(
-        _actions(prebehavioral_restored, p1=())
-    ).done
-    migrated_checkpoint = (
-        prebehavioral_restored.quiescent_checkpoint_state()
-    )
-    assert migrated_checkpoint.config_fingerprint == (
-        monitored_config.checkpoint_fingerprint()
-    )
-    assert migrated_checkpoint.environment_id == (
-        prebehavioral_checkpoint.environment_id
-    )
-    assert migrated_checkpoint.generated_environment_identity is True
-    remigrated, *_ = _environment(
-        road_network=road_network,
-        station_index=station_index,
-        end_time_s=20,
-        tensorboard_enabled=True,
-        tensorboard_flush_secs=3,
-        environment_id=(
-            "environment:"
-            f"{monitored_config.checkpoint_fingerprint()[:20]}"
-        ),
-        generated_environment_identity=True,
-    )
-
-    remigrated.load_quiescent_checkpoint_state(migrated_checkpoint)
-
-    remigrated_observations = remigrated.reset(seed=11)
-    assert {
-        observation.frame.environment_id
-        for observation in remigrated_observations.values()
-    } == {prebehavioral_checkpoint.environment_id}
-    schema_one_migrated_checkpoint = replace(
-        migrated_checkpoint,
-        schema_version=1,
-        generated_environment_identity=False,
-        serving_quality_ledger_state=None,
-    )
-    schema_one_target, *_ = _environment(
-        road_network=road_network,
-        station_index=station_index,
-        end_time_s=20,
-        tensorboard_enabled=True,
-        tensorboard_flush_secs=3,
-        environment_id=(
-            "environment:"
-            f"{monitored_config.checkpoint_fingerprint()[:20]}"
-        ),
-        generated_environment_identity=True,
-    )
-
-    schema_one_target.load_quiescent_checkpoint_state(
-        schema_one_migrated_checkpoint
-    )
-
-    schema_one_observations = schema_one_target.reset(seed=11)
-    assert {
-        observation.frame.environment_id
-        for observation in schema_one_observations.values()
-    } == {prebehavioral_checkpoint.environment_id}
-    unrelated_schema_one_checkpoint = replace(
-        schema_one_migrated_checkpoint,
-        environment_id="explicit-unrelated-run",
-    )
-    unrelated_schema_one_target, *_ = _environment(
-        road_network=road_network,
-        station_index=station_index,
-        end_time_s=20,
-        tensorboard_enabled=True,
-        tensorboard_flush_secs=3,
-        environment_id=(
-            "environment:"
-            f"{monitored_config.checkpoint_fingerprint()[:20]}"
-        ),
-        generated_environment_identity=True,
-    )
-    with pytest.raises(ValueError, match="identity or configuration"):
-        unrelated_schema_one_target.load_quiescent_checkpoint_state(
-            unrelated_schema_one_checkpoint
-        )
-    unrelated_checkpoint = replace(
-        migrated_checkpoint,
-        environment_id="environment:0123456789abcdef0123",
-        generated_environment_identity=False,
-    )
-    unrelated_target, *_ = _environment(
-        road_network=road_network,
-        station_index=station_index,
-        end_time_s=20,
-        tensorboard_enabled=True,
-        tensorboard_flush_secs=3,
-        environment_id=(
-            "environment:"
-            f"{monitored_config.checkpoint_fingerprint()[:20]}"
-        ),
-        generated_environment_identity=True,
-    )
-
-    with pytest.raises(ValueError, match="identity or configuration"):
-        unrelated_target.load_quiescent_checkpoint_state(
-            unrelated_checkpoint
-        )
-
-    legacy_fingerprints = (
-        monitored_config.checkpoint_compatible_fingerprints()
-        - {
-            monitored_config.checkpoint_fingerprint(),
-            monitored_config.snapshot_fingerprint(),
-            source_config.snapshot_fingerprint(),
-        }
-    )
-    assert len(legacy_fingerprints) == 1
-    legacy_fingerprint = next(iter(legacy_fingerprints))
-    legacy_checkpoint = replace(
-        checkpoint,
-        schema_version=1,
-        environment_id=(
-            "environment:"
-            f"{legacy_fingerprint[:20]}"
-        ),
-        config_fingerprint=legacy_fingerprint,
-        generated_environment_identity=False,
-        serving_quality_ledger_state=None,
-    )
-    legacy_restored, *_ = _environment(
-        road_network=road_network,
-        station_index=station_index,
-        end_time_s=20,
-        tensorboard_enabled=True,
-        environment_id=(
-            "environment:"
-            f"{monitored_config.checkpoint_fingerprint()[:20]}"
-        ),
-        generated_environment_identity=True,
-    )
-
-    legacy_restored.load_quiescent_checkpoint_state(
-        legacy_checkpoint
-    )
-    legacy_observations = legacy_restored.reset(seed=9)
-    assert {
-        observation.frame.environment_id
-        for observation in legacy_observations.values()
-    } == {legacy_checkpoint.environment_id}

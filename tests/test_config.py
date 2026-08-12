@@ -1091,6 +1091,22 @@ def test_checkpoint_schema_bump_rejects_pre_mapping_fingerprints() -> None:
     assert legacy_fingerprint not in config.checkpoint_compatible_fingerprints()
 
 
+def test_staged_lineage_is_persisted_and_legacy_config_is_rejected() -> None:
+    config = ExperimentConfig()
+    snapshot = config.to_snapshot_dict()
+
+    assert config_module.CHECKPOINT_CONFIG_SCHEMA_VERSION == 3
+    assert snapshot["mechanism_lineage"] == "update-0811-staged"
+    assert config.checkpoint_compatible_fingerprints() == frozenset(
+        (config.checkpoint_fingerprint(),)
+    )
+
+    legacy_snapshot = dict(snapshot)
+    legacy_snapshot.pop("mechanism_lineage")
+    with pytest.raises(ValueError, match="mechanism lineage"):
+        ExperimentConfig.from_snapshot_dict(legacy_snapshot)
+
+
 @pytest.mark.parametrize("invalid_schema_version", (4.0, True))
 def test_snapshot_schema_version_requires_exact_integer(
     invalid_schema_version: object,

@@ -51,6 +51,7 @@ from flta.DDQN import (
     ParcelTransitionAssembler,
     PrivateDDQNAgent,
 )
+from flta.Auction import ServingQualityLedger
 from flta.FederatedLearning import (
     CrossValueOutcomeSample,
     FederatedClient,
@@ -786,10 +787,17 @@ class _OneStepEnvironment:
                 "environment checkpoint requires an episode boundary"
             )
         return EnvironmentCheckpoint(
-            schema_version=1,
+            schema_version=3,
             environment_id="trainer-env",
             config_fingerprint=self._config_fingerprint,
             episode_counter=self._episode_counter,
+            serving_quality_ledger_state=(
+                ServingQualityLedger(
+                    platform_ids=("P1", "P2"),
+                    window_size=100,
+                    cold_start_score=0.5,
+                ).checkpoint_state()
+            ),
         )
 
     def load_quiescent_checkpoint_state(
@@ -1892,6 +1900,44 @@ def test_trainer_checkpoint_revalidates_schema_before_state_mutation(
     assert all(not agent.remembered for agent in fresh_agents.values())
 
 
+def test_trainer_checkpoint_rejects_legacy_lineage_before_state_mutation() -> None:
+    source, _, _, _ = _trainer_stack()
+    source.run_episode(seed=19, learning=True, explore=False)
+    checkpoint = source.checkpoint_state()
+    object.__setattr__(checkpoint, "mechanism_lineage", "legacy")
+    fresh, _, fresh_agents, _ = _trainer_stack()
+
+    with pytest.raises(
+        ValueError,
+        match="legacy checkpoint-config version 2; target version 3; start a new run",
+    ):
+        fresh.load_checkpoint_state(checkpoint)
+
+    assert fresh.completed_training_episodes == 0
+    assert fresh.global_training_steps == 0
+    assert all(not agent.remembered for agent in fresh_agents.values())
+
+
+def test_trainer_checkpoint_file_rejects_missing_legacy_lineage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    trainer, _, _, _ = _trainer_stack()
+    checkpoint = trainer.checkpoint_state()
+    object.__delattr__(checkpoint, "mechanism_lineage")
+    target = tmp_path / "legacy-trainer.pt"
+    monkeypatch.setattr(
+        "training.Trainer.torch.load",
+        lambda *_args, **_kwargs: checkpoint,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="legacy checkpoint-config version 2; target version 3; start a new run",
+    ):
+        MultiPlatformTrainer.load_checkpoint_file(target)
+
+
 @pytest.mark.parametrize(
     "invalid_schema_version",
     (True, 3),
@@ -1991,10 +2037,7 @@ def test_trainer_checkpoint_allows_monitoring_toggle() -> None:
     assert resumed.completed_training_episodes == 1
     assert resumed.global_training_steps == 1
 
-    source_config = ExperimentConfig.from_snapshot_dict(
-        source.manifest()["config"]
-    )
-    legacy_fingerprint = source_config.snapshot_fingerprint()
+    legacy_fingerprint = source.manifest()["config_fingerprint"]
     legacy_checkpoint = replace(
         checkpoint,
         config_fingerprint=legacy_fingerprint,
@@ -2007,10 +2050,11 @@ def test_trainer_checkpoint_allows_monitoring_toggle() -> None:
         tensorboard_enabled=True,
     )
 
-    legacy_resumed.load_checkpoint_state(legacy_checkpoint)
+    with pytest.raises(ValueError, match="trainer checkpoint config differs"):
+        legacy_resumed.load_checkpoint_state(legacy_checkpoint)
 
-    assert legacy_resumed.completed_training_episodes == 1
-    assert legacy_resumed.global_training_steps == 1
+    assert legacy_resumed.completed_training_episodes == 0
+    assert legacy_resumed.global_training_steps == 0
 
 
 def test_trainer_checkpoint_is_rejected_during_an_episode() -> None:
@@ -2051,6 +2095,7 @@ def test_manifest_has_complete_deterministic_seed_audit(
         == resolved_config_fingerprint
     )
     assert first["behavior_versions"] == {
+        "mechanism_lineage": "update-0811-staged",
         "auction_mechanism": "versioned-auction-v2",
         "reward_schema": 1,
         "profit_report_schema": 1,

@@ -21,7 +21,11 @@ from types import MappingProxyType
 
 import numpy as np
 
-from artifact_schema import DATA_SPLIT_MANIFEST_SCHEMA_VERSION
+from artifact_schema import (
+    DATA_SPLIT_MANIFEST_SCHEMA_VERSION,
+    MECHANISM_LINEAGE,
+    legacy_checkpoint_rejection_message,
+)
 from config import DatasetSplit, ExperimentConfig, SeedDomain
 from env.Domain import (
     Assignment,
@@ -102,7 +106,7 @@ from env.utils.TaskUtils import (
 _TIME_TOLERANCE_S = 1e-9
 _ENVIRONMENT_CHECKPOINT_SCHEMA_VERSION = 3
 _SUPPORTED_ENVIRONMENT_CHECKPOINT_SCHEMA_VERSIONS = frozenset(
-    (1, 2, 3)
+    (3,)
 )
 _GENERATED_ENVIRONMENT_ID_PREFIX = "environment:"
 _GENERATED_ENVIRONMENT_ID_HEX_LENGTH = 20
@@ -144,6 +148,7 @@ class EnvironmentCheckpoint:
     serving_quality_ledger_state: (
         ServingQualityLedgerState | None
     ) = None
+    mechanism_lineage: str = MECHANISM_LINEAGE
 
     def __post_init__(self) -> None:
         self._validate_persisted_fields()
@@ -151,6 +156,14 @@ class EnvironmentCheckpoint:
     def _validate_persisted_fields(self) -> None:
         """Validate constructors and deserialized checkpoints identically."""
 
+        mechanism_lineage = getattr(self, "mechanism_lineage", None)
+        if mechanism_lineage != MECHANISM_LINEAGE:
+            raise ValueError(
+                legacy_checkpoint_rejection_message(
+                    "environment",
+                    mechanism_lineage,
+                )
+            )
         if (
             type(self.schema_version) is not int
             or self.schema_version
@@ -1339,6 +1352,7 @@ class Environment:
             serving_quality_ledger_state=(
                 self._serving_quality_checkpoint_state()
             ),
+            mechanism_lineage=MECHANISM_LINEAGE,
         )
 
     def load_quiescent_checkpoint_state(
@@ -1355,83 +1369,28 @@ class Environment:
             raise RuntimeError(
                 "environment checkpoint must load before the first reset"
             )
-        compatible_fingerprints = (
-            self._config.checkpoint_compatible_fingerprints()
-        )
-        compatible_environment_ids = {self._environment_id}
-        checkpoint_generated_identity = getattr(
-            checkpoint,
-            "generated_environment_identity",
-            False,
-        )
         if (
-            self._generated_environment_identity
-            and not self._strict_generated_environment_identity
-        ):
-            compatible_environment_ids.update(
-                f"environment:{fingerprint[:20]}"
-                for fingerprint in compatible_fingerprints
-            )
-            behavioral_fingerprint_matches = (
-                checkpoint.config_fingerprint
-                == self._config.checkpoint_fingerprint()
-            )
-            generated_id_format_matches = _is_generated_environment_id(
-                checkpoint.environment_id
-            )
-            schema_one_generated_fallback = (
-                checkpoint.schema_version == 1
-                and behavioral_fingerprint_matches
-                and generated_id_format_matches
-            )
-            provenanced_generated_identity = (
-                checkpoint.schema_version >= 2
-                and checkpoint_generated_identity
-                and behavioral_fingerprint_matches
-                and generated_id_format_matches
-            )
-            if (
-                schema_one_generated_fallback
-                or provenanced_generated_identity
-            ):
-                # Compatibility applies only to legacy config-derived IDs.
-                # Prepared split environments use strict data-bound IDs.
-                compatible_environment_ids.add(
-                    checkpoint.environment_id
-                )
-        provenance_compatible = (
-            checkpoint.schema_version == 1
-            or checkpoint_generated_identity
-            == self._generated_environment_identity
-        )
-        if (
-            checkpoint.environment_id
-            not in compatible_environment_ids
+            checkpoint.environment_id != self._environment_id
             or checkpoint.config_fingerprint
-            not in compatible_fingerprints
-            or not provenance_compatible
+            != self._config.checkpoint_fingerprint()
+            or checkpoint.generated_environment_identity
+            != self._generated_environment_identity
         ):
             raise ValueError(
                 "environment checkpoint identity or configuration differs"
             )
-        # Frame identity participates in privacy RNG contexts. Retaining the
-        # accepted legacy identity keeps resumed trajectories reproducible.
+        # Frame identity participates in privacy RNG contexts. Keeping the
+        # validated current identity makes resumed trajectories reproducible.
         self._environment_id = checkpoint.environment_id
         self._episode_counter = checkpoint.episode_counter
-        if checkpoint.schema_version >= 3:
-            ledger_state = checkpoint.serving_quality_ledger_state
-            if ledger_state is None:
-                raise ValueError(
-                    "environment checkpoint ledger state is missing"
-                )
-            self._serving_quality_tracker = (
-                self._serving_quality_tracker_template
-                .restore_checkpoint_state(ledger_state)
+        ledger_state = checkpoint.serving_quality_ledger_state
+        if ledger_state is None:
+            raise ValueError("environment checkpoint ledger state is missing")
+        self._serving_quality_tracker = (
+            self._serving_quality_tracker_template.restore_checkpoint_state(
+                ledger_state
             )
-        else:
-            self._serving_quality_tracker = (
-                self._serving_quality_tracker_template.reset()
-            )
+        )
         self._serving_quality = (
             self._serving_quality_tracker.snapshot()
         )

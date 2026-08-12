@@ -18,10 +18,11 @@ from typing import Any, Literal, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import arguments
+from artifact_schema import MECHANISM_LINEAGE
 
 PROJECT_ROOT = arguments.PROJECT_ROOT
 CONFIG_SCHEMA_VERSION = 20
-CHECKPOINT_CONFIG_SCHEMA_VERSION = 2
+CHECKPOINT_CONFIG_SCHEMA_VERSION = 3
 CONFIG_RESOLUTION_SCHEMA_VERSION = 1
 
 
@@ -1144,6 +1145,7 @@ class ExperimentConfig:
     """Root immutable configuration and stable seed/snapshot interface."""
 
     master_seed: int = arguments.MASTER_SEED
+    mechanism_lineage: str = MECHANISM_LINEAGE
     random_mode: RandomMode = RandomMode(arguments.RANDOM_MODE)
     flta_mode: FLTAMode = FLTAMode(arguments.FLTA_MODE)
     paths: PathConfig = field(default_factory=PathConfig)
@@ -1174,6 +1176,11 @@ class ExperimentConfig:
     def validate(self) -> None:
         if not 0 <= self.master_seed < 2**63:
             raise ValueError("master_seed must fit an unsigned 63-bit integer")
+        if self.mechanism_lineage != MECHANISM_LINEAGE:
+            raise ValueError(
+                "mechanism lineage must be "
+                f"{MECHANISM_LINEAGE!r}"
+            )
         if not isinstance(self.random_mode, RandomMode):
             raise ValueError("random_mode must be a RandomMode")
         if not isinstance(self.flta_mode, FLTAMode):
@@ -1399,39 +1406,14 @@ class ExperimentConfig:
     def checkpoint_compatible_fingerprints(
         self,
     ) -> frozenset[str]:
-        """Accept monitoring-only legacy hashes without weakening data identity."""
+        """Accept only this staged lineage's behavioral fingerprint.
 
-        def fingerprint(snapshot: Mapping[str, Any]) -> str:
-            serialized = json.dumps(
-                snapshot,
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-            return sha256(serialized.encode("utf-8")).hexdigest()
+        Monitoring-only fields are omitted by ``checkpoint_fingerprint()``, so
+        same-lineage monitoring changes remain compatible without retaining any
+        old-mechanism hash exemption.
+        """
 
-        prebehavioral_fingerprints = set()
-        for tensorboard_enabled in (False, True):
-            prebehavioral_snapshot = self.to_snapshot_dict()
-            prebehavioral_snapshot["training"][
-                "tensorboard_enabled"
-            ] = tensorboard_enabled
-            prebehavioral_fingerprints.add(
-                fingerprint(prebehavioral_snapshot)
-            )
-
-        legacy_snapshot = self.to_snapshot_dict()
-        legacy_snapshot["schema_version"] = 7
-        legacy_snapshot["paths"].pop("tensorboard_log_dir")
-        legacy_snapshot["training"].pop("tensorboard_enabled")
-        legacy_snapshot["training"].pop("tensorboard_flush_secs")
-        return frozenset(
-            (
-                self.checkpoint_fingerprint(),
-                fingerprint(legacy_snapshot),
-                *prebehavioral_fingerprints,
-            )
-        )
+        return frozenset((self.checkpoint_fingerprint(),))
 
     @classmethod
     def from_json(cls, serialized: str) -> ExperimentConfig:
@@ -1461,6 +1443,12 @@ class ExperimentConfig:
             or schema_version != CONFIG_SCHEMA_VERSION
         ):
             raise ValueError(f"unsupported config schema version: {schema_version}")
+        mechanism_lineage = payload.pop("mechanism_lineage", None)
+        if mechanism_lineage != MECHANISM_LINEAGE:
+            raise ValueError(
+                "unsupported mechanism lineage: "
+                f"{mechanism_lineage!r}"
+            )
 
         paths = dict(_require_mapping(payload.pop("paths"), "paths"))
         for key in (
@@ -1523,6 +1511,7 @@ class ExperimentConfig:
 
         config = cls(
             master_seed=int(payload.pop("master_seed")),
+            mechanism_lineage=mechanism_lineage,
             random_mode=RandomMode(payload.pop("random_mode")),
             flta_mode=FLTAMode(payload.pop("flta_mode")),
             paths=PathConfig(**paths),

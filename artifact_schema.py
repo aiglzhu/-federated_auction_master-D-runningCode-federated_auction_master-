@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 
 
+MECHANISM_LINEAGE = "update-0811-staged"
 AUCTION_MECHANISM_VERSION = "versioned-auction-v2"
 REWARD_SCHEMA_VERSION = 1
 PROFIT_REPORT_SCHEMA_VERSION = 1
@@ -22,6 +23,7 @@ def behavior_versions() -> dict[str, str | int]:
     """Return a fresh JSON-safe description of behavior-relevant versions."""
 
     return {
+        "mechanism_lineage": MECHANISM_LINEAGE,
         "auction_mechanism": AUCTION_MECHANISM_VERSION,
         "reward_schema": REWARD_SCHEMA_VERSION,
         "profit_report_schema": PROFIT_REPORT_SCHEMA_VERSION,
@@ -35,6 +37,20 @@ def behavior_versions() -> dict[str, str | int]:
         ),
         "trainer_manifest_schema": TRAINER_MANIFEST_SCHEMA_VERSION,
     }
+
+
+def legacy_checkpoint_rejection_message(
+    checkpoint_kind: str,
+    observed_lineage: object,
+) -> str:
+    """Describe the staged-lineage fail-fast boundary for old checkpoints."""
+
+    return (
+        f"{checkpoint_kind} checkpoint rejected: "
+        f"mechanism lineage={observed_lineage!r}; "
+        "legacy checkpoint-config version 2; target version 3; "
+        "start a new run"
+    )
 
 
 def source_control_provenance() -> dict[str, str | bool | None]:

@@ -7,6 +7,7 @@ import subprocess
 
 
 _EXPECTED_BEHAVIOR_VERSIONS = {
+    "mechanism_lineage": "update-0811-staged",
     "auction_mechanism": "versioned-auction-v2",
     "reward_schema": 1,
     "profit_report_schema": 1,

@@ -404,6 +404,7 @@ def test_greedy_eval_writes_config_partition_seed_and_model_manifest(
         ),
     }
     assert payload["behavior_versions"] == {
+        "mechanism_lineage": "update-0811-staged",
         "auction_mechanism": "versioned-auction-v2",
         "reward_schema": 1,
         "profit_report_schema": 1,
