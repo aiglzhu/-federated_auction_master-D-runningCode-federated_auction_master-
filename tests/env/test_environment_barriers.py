@@ -29,7 +29,7 @@ from env.Domain import (
     VerifiedSealedIntent,
 )
 from env.utils.GraphUtils import RoadNetwork
-from env.utils.RouteUtils import InsertionPlanner
+from env.utils.RouteUtils import InsertionPlanner, RouteProjector
 from env.utils.SettlementUtils import (
     CrossReleaseBinding,
     SettlementCommitError,
@@ -1087,7 +1087,9 @@ def test_cross_commit_reuses_the_validated_exact_best_insertion(
         ),
     )
     original_enumerate = InsertionPlanner.enumerate_feasible
+    original_project = RouteProjector.project
     enumeration_count = 0
+    projection_count = 0
 
     def counted_enumerate(
         planner: InsertionPlanner,
@@ -1097,11 +1099,20 @@ def test_cross_commit_reuses_the_validated_exact_best_insertion(
         enumeration_count += 1
         return original_enumerate(planner, **kwargs)
 
+    def counted_project(
+        projector: RouteProjector,
+        **kwargs: object,
+    ) -> object:
+        nonlocal projection_count
+        projection_count += 1
+        return original_project(projector, **kwargs)
+
     monkeypatch.setattr(
         InsertionPlanner,
         "enumerate_feasible",
         counted_enumerate,
     )
+    monkeypatch.setattr(RouteProjector, "project", counted_project)
     bundle = _candidate_bundle(bidder_platform_id="P2")
     bundle = CandidateIntentBundle(
         server_payload=bundle.server_payload,
@@ -1143,6 +1154,9 @@ def test_cross_commit_reuses_the_validated_exact_best_insertion(
     )
 
     assert enumeration_count == 2
+    # Two vehicles each need exactly one cached base and one proposed route
+    # projection; award commit consumes the immutable option without reproject.
+    assert projection_count == 4
     committed_vehicle = result.world.vehicles_by_id[expected.vehicle_id]
     assert committed_vehicle.route_stops == expected.proposed_route_stops
     assert committed_vehicle.route_version == expected.base_route_version + 1

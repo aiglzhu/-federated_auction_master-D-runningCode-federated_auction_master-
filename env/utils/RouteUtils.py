@@ -184,6 +184,8 @@ class FeasibilityChecker:
         option: RouteInsertionOption,
         service_distance_km: float,
         current_time_s: int,
+        proposed_projection: RouteProjection | None = None,
+        base_projection: RouteProjection | None = None,
     ) -> bool:
         if (
             not isinstance(current_time_s, int)
@@ -215,16 +217,23 @@ class FeasibilityChecker:
             )
         ):
             return False
-        projection = self._projector.project(
-            vehicle=vehicle,
-            route_stops=option.proposed_route_stops,
-            current_time_s=current_time_s,
-        )
-        base_projection = self._projector.project(
-            vehicle=vehicle,
-            route_stops=vehicle.route_stops,
-            current_time_s=current_time_s,
-        )
+        projection = proposed_projection
+        if projection is None or (
+            projection.route_stops != option.proposed_route_stops
+        ):
+            projection = self._projector.project(
+                vehicle=vehicle,
+                route_stops=option.proposed_route_stops,
+                current_time_s=current_time_s,
+            )
+        if base_projection is None or (
+            base_projection.route_stops != vehicle.route_stops
+        ):
+            base_projection = self._projector.project(
+                vehicle=vehicle,
+                route_stops=vehicle.route_stops,
+                current_time_s=current_time_s,
+            )
         if projection is None or base_projection is None:
             return False
         expected_extra_distance_km = max(
@@ -312,6 +321,58 @@ class FeasibilityChecker:
             previous_load = load_count
         return True
 
+    @staticmethod
+    def is_current_evidence(
+        *,
+        vehicle: VehicleSnapshot,
+        parcel: PickupPlanningRequest,
+        option: RouteInsertionOption,
+        current_time_s: int,
+    ) -> bool:
+        """Check whether immutable planner evidence still names this state.
+
+        The expensive geometric validation happens when the option is built.
+        A commit in the same frame only needs to reject evidence whose route
+        version, decision time, or canonical route facts have changed.
+        """
+
+        if (
+            option.planning_time_s != current_time_s
+            or option.vehicle_id != vehicle.vehicle_id
+            or option.parcel_id != parcel.parcel_id
+            or option.base_route_version != vehicle.route_version
+            or parcel.arrival_time_s > current_time_s
+        ):
+            return False
+        if (
+            option.proposed_route_stops[:option.insertion_index]
+            + option.proposed_route_stops[option.insertion_index + 1:]
+            != vehicle.route_stops
+        ):
+            return False
+        if (
+            vehicle.active_leg_target_stop_id is not None
+            and (
+                option.insertion_index == 0
+                or option.proposed_route_stops[0].stop_id
+                != vehicle.active_leg_target_stop_id
+            )
+        ):
+            return False
+        previous_load = vehicle.load_count
+        for stop, load_count in zip(
+            option.proposed_route_stops,
+            option.projected_load_counts,
+            strict=True,
+        ):
+            if (
+                load_count != previous_load + stop.load_delta
+                or load_count > vehicle.max_capacity
+            ):
+                return False
+            previous_load = load_count
+        return True
+
 
 class InsertionPlanner:
     """Enumerate exact feasible insertions with an optional safe result cap.
@@ -321,7 +382,12 @@ class InsertionPlanner:
     downstream candidate volume without bypassing feasibility.
     """
 
-    __slots__ = ("_checker", "_insertion_candidate_limit", "_projector")
+    __slots__ = (
+        "_base_projection_by_key",
+        "_checker",
+        "_insertion_candidate_limit",
+        "_projector",
+    )
 
     def __init__(
         self,
@@ -343,6 +409,10 @@ class InsertionPlanner:
         self._projector = RouteProjector(road_network)
         self._checker = FeasibilityChecker(road_network)
         self._insertion_candidate_limit = insertion_candidate_limit
+        self._base_projection_by_key: dict[
+            tuple[str, int, int],
+            tuple[VehicleSnapshot, RouteProjection | None],
+        ] = {}
 
     def enumerate_feasible(
         self,
@@ -366,9 +436,8 @@ class InsertionPlanner:
             )
         ):
             return ()
-        base_projection = self._projector.project(
+        base_projection = self._base_projection(
             vehicle=vehicle,
-            route_stops=vehicle.route_stops,
             current_time_s=current_time_s,
         )
         if base_projection is None:
@@ -443,6 +512,7 @@ class InsertionPlanner:
                 proposed_route_stops=projection.route_stops,
                 projected_arrival_times_s=projection.arrival_times_s,
                 projected_load_counts=projection.load_counts,
+                planning_time_s=current_time_s,
             )
             if self._checker.is_feasible(
                 vehicle=vehicle,
@@ -450,6 +520,8 @@ class InsertionPlanner:
                 option=option,
                 service_distance_km=service_distance_km,
                 current_time_s=current_time_s,
+                proposed_projection=projection,
+                base_projection=base_projection,
             ):
                 feasible.append(option)
         if self._insertion_candidate_limit is None:
@@ -459,6 +531,28 @@ class InsertionPlanner:
                 : self._insertion_candidate_limit
             ]
         )
+
+    def _base_projection(
+        self,
+        *,
+        vehicle: VehicleSnapshot,
+        current_time_s: int,
+    ) -> RouteProjection | None:
+        key = (
+            vehicle.vehicle_id,
+            vehicle.route_version,
+            current_time_s,
+        )
+        cached = self._base_projection_by_key.get(key)
+        if cached is not None and cached[0] == vehicle:
+            return cached[1]
+        projection = self._projector.project(
+            vehicle=vehicle,
+            route_stops=vehicle.route_stops,
+            current_time_s=current_time_s,
+        )
+        self._base_projection_by_key[key] = (vehicle, projection)
+        return projection
 
 
 class RoutePlanningServiceImpl:

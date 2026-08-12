@@ -630,6 +630,13 @@ class SettlementEngine:
             or insertion.base_route_version != vehicle.route_version
         ):
             raise SettlementCommitError("invalid frozen cross assignment")
+        if not self._checker.is_current_evidence(
+            vehicle=vehicle,
+            parcel=self.pickup_request(parcel),
+            option=insertion,
+            current_time_s=world.frame.current_time_s,
+        ):
+            raise SettlementCommitError("stale frozen cross assignment")
         assignment = self._assignment(
             frame=world.frame,
             parcel=parcel,
@@ -1117,6 +1124,13 @@ class SettlementEngine:
         supplied_option: RouteInsertionOption,
         current_time_s: int,
     ) -> RouteInsertionOption | None:
+        if self._checker.is_current_evidence(
+            vehicle=vehicle,
+            parcel=parcel,
+            option=supplied_option,
+            current_time_s=current_time_s,
+        ):
+            return supplied_option
         service_distance_km = (
             self._projector.current_to_node_distance_km(
                 vehicle=vehicle,
@@ -1248,12 +1262,14 @@ class SettlementEngine:
                 in world.committed_tokens
             ):
                 raise SettlementCommitError("malformed auction award")
-            if (
-                vehicle.route_version
-                != private.best_insertion.base_route_version
+            parcel = world.parcels_by_id[private.parcel_id]
+            if not self._checker.is_current_evidence(
+                vehicle=vehicle,
+                parcel=self.pickup_request(parcel),
+                option=private.best_insertion,
+                current_time_s=world.frame.current_time_s,
             ):
                 return None
-            parcel = world.parcels_by_id[private.parcel_id]
             terms_by_intent[award.winner_intent_token] = (
                 self._frozen_cross_terms_from_award(
                     parcel=parcel,

@@ -752,6 +752,9 @@ class RouteInsertionOption:
     proposed_route_stops: tuple[RouteStop, ...]
     projected_arrival_times_s: tuple[float, ...]
     projected_load_counts: tuple[int, ...]
+    # The planning frame makes this immutable private route evidence reusable
+    # only within the same decision time.
+    planning_time_s: int | None = None
 
     def __post_init__(self) -> None:
         _require_ids(parcel_id=self.parcel_id, vehicle_id=self.vehicle_id)
@@ -761,6 +764,8 @@ class RouteInsertionOption:
             "projected_pickup_time_s", self.projected_pickup_time_s
         )
         _require_nonnegative_int("base_route_version", self.base_route_version)
+        if self.planning_time_s is not None:
+            _require_nonnegative_int("planning_time_s", self.planning_time_s)
         for name in (
             "proposed_route_stops",
             "projected_arrival_times_s",
