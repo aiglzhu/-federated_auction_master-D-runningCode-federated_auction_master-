@@ -35,7 +35,7 @@ from env.utils.GraphUtils import (
 )
 from env.utils.TaskUtils import PlatformTaskDataset
 from baseline.Greedy import GreedyLocalMatcher
-from flta.Auction import PaperAuctioneer, ServingQualityLedger
+from flta.Auction import PaperAuctioneer, StaticServingQualityProvider
 from flta.DDQN import PrivateDDQNAgent
 from flta.FLTA import (
     ConfiguredAuthorizedFeatureEncoder,
@@ -340,7 +340,7 @@ def _services(
             for platform_id in config.platform_ids
         },
         auctioneer=_AuctioneerStub(),
-        serving_quality_tracker=_QualityTrackerStub(),
+        serving_quality_provider=_QualityTrackerStub(),
     )
 
 
@@ -725,7 +725,7 @@ def _real_region_only_stack(
         release_sanitizers=sanitizers,
         cross_bidders=bidders,
         auctioneer=PaperAuctioneer(config=config.auction),
-        serving_quality_tracker=ServingQualityLedger.from_config(
+        serving_quality_provider=StaticServingQualityProvider.from_config(
             platform_ids=config.platform_ids,
             config=config.auction,
         ),
@@ -1609,7 +1609,7 @@ def test_services_reject_mismatched_origin_registry_and_privacy_mode() -> None:
                 for platform_id in config.platform_ids
             },
             auctioneer=_AuctioneerStub(),
-            serving_quality_tracker=_QualityTrackerStub(),
+            serving_quality_provider=_QualityTrackerStub(),
         )
 
 

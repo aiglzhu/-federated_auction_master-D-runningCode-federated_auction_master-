@@ -1768,47 +1768,6 @@ class ParcelLifecycleEvent:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class ServingQualityAwardState:
-    assignment_id: str
-    parcel_id: str
-    completed: bool = False
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class ServingQualityPlatformState:
-    platform_id: str
-    rolling_awards: tuple[ServingQualityAwardState, ...]
-    shared_out_committed_count: int
-    served_for_others_awarded_count: int
-    served_for_others_completed_count: int
-    service_opportunity_count: int
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class ServingQualityLedgerState:
-    """Algorithm-neutral, typed campaign checkpoint contract."""
-
-    schema_version: int
-    ledger_version: int
-    window_size: int
-    cold_start_score: float
-    contribution_cap: int
-    platform_states: tuple[ServingQualityPlatformState, ...]
-    assignments: tuple[Assignment, ...]
-    active_assignment_id_by_parcel_id: tuple[
-        tuple[str, str], ...
-    ]
-    completed_assignment_ids: tuple[str, ...]
-
-    @property
-    def seen_assignment_ids(self) -> tuple[str, ...]:
-        return tuple(
-            assignment.assignment_id
-            for assignment in self.assignments
-        )
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
 class PlatformStepResult:
     platform_id: str
     next_observation: PlatformObservation
@@ -2005,26 +1964,10 @@ class Auctioneer(Protocol):
     ) -> tuple[OpaqueAuctionAward, ...]: ...
 
 
-class ServingQualityTracker(Protocol):
-    """Immutable server-ledger state advanced only after a joint step."""
-
-    def reset(self) -> ServingQualityTracker: ...
+class ServingQualityProvider(Protocol):
+    """Read-only public serving-quality input for auction frames."""
 
     def snapshot(self) -> ServingQualitySnapshot: ...
-
-    def checkpoint_state(self) -> ServingQualityLedgerState: ...
-
-    def restore_checkpoint_state(
-        self,
-        state: ServingQualityLedgerState,
-    ) -> ServingQualityTracker: ...
-
-    def advance(
-        self,
-        *,
-        assignments: tuple[Assignment, ...],
-        lifecycle_events: tuple[ParcelLifecycleEvent, ...],
-    ) -> ServingQualityTracker: ...
 
 
 def _freeze_tuple_field(instance: object, field_name: str) -> None:

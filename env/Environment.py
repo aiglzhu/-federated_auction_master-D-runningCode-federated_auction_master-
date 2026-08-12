@@ -63,8 +63,7 @@ from env.Domain import (
     RoutePlanningService,
     SanitizedPublicSnapshot,
     ServingAssignmentReceipt,
-    ServingQualityLedgerState,
-    ServingQualityTracker,
+    ServingQualityProvider,
     ServingQualitySnapshot,
     SettlementLedger,
     StationQueueSnapshot,
@@ -104,9 +103,9 @@ from env.utils.TaskUtils import (
 
 
 _TIME_TOLERANCE_S = 1e-9
-_ENVIRONMENT_CHECKPOINT_SCHEMA_VERSION = 3
+_ENVIRONMENT_CHECKPOINT_SCHEMA_VERSION = 4
 _SUPPORTED_ENVIRONMENT_CHECKPOINT_SCHEMA_VERSIONS = frozenset(
-    (3,)
+    (4,)
 )
 _GENERATED_ENVIRONMENT_ID_PREFIX = "environment:"
 _GENERATED_ENVIRONMENT_ID_HEX_LENGTH = 20
@@ -145,9 +144,6 @@ class EnvironmentCheckpoint:
     config_fingerprint: str
     episode_counter: int
     generated_environment_identity: bool = False
-    serving_quality_ledger_state: (
-        ServingQualityLedgerState | None
-    ) = None
     mechanism_lineage: str = MECHANISM_LINEAGE
 
     def __post_init__(self) -> None:
@@ -220,28 +216,6 @@ class EnvironmentCheckpoint:
             raise ValueError(
                 "schema-1 environment checkpoints have no "
                 "identity provenance"
-            )
-        missing_state = object()
-        ledger_state = getattr(
-            self,
-            "serving_quality_ledger_state",
-            missing_state,
-        )
-        if self.schema_version >= 3:
-            if not isinstance(
-                ledger_state,
-                ServingQualityLedgerState,
-            ):
-                raise ValueError(
-                    "environment checkpoint ledger state is missing"
-                )
-        elif (
-            ledger_state is not missing_state
-            and ledger_state is not None
-        ):
-            raise ValueError(
-                "legacy environment checkpoint cannot contain "
-                "serving-quality ledger state"
             )
 
 
@@ -899,8 +873,6 @@ class Environment:
         "_road_network",
         "_runtime_by_vehicle_id",
         "_serving_quality",
-        "_serving_quality_tracker",
-        "_serving_quality_tracker_template",
         "_settlement",
         "_station_by_node_id",
         "_station_index",
@@ -918,7 +890,7 @@ class Environment:
         release_sanitizers: Mapping[str, ReleaseSanitizer],
         cross_bidders: Mapping[str, CrossBidder],
         auctioneer: Auctioneer,
-        serving_quality_tracker: ServingQualityTracker,
+        serving_quality_provider: ServingQualityProvider,
         environment_id: str,
         generated_environment_identity: bool = False,
         strict_generated_environment_identity: bool = False,
@@ -1042,15 +1014,9 @@ class Environment:
         )
         self._is_closed = False
         self._auctioneer = auctioneer
-        tracker_template = serving_quality_tracker
+        quality_provider = serving_quality_provider
         self._validate_serving_quality_snapshot(
-            tracker_template.snapshot(),
-            platform_ids=platform_ids,
-        )
-        self._serving_quality_tracker_template = tracker_template
-        self._serving_quality_tracker = tracker_template.reset()
-        self._validate_serving_quality_snapshot(
-            self._serving_quality_tracker.snapshot(),
+            quality_provider.snapshot(),
             platform_ids=platform_ids,
         )
         self._environment_id = environment_id
@@ -1093,9 +1059,7 @@ class Environment:
         self._inventory = StationInventory()
         self._runtime_by_vehicle_id: dict[str, VehicleRuntimeState] = {}
         self._metric_aggregator = EventMetricAggregator()
-        self._serving_quality = (
-            self._serving_quality_tracker.snapshot()
-        )
+        self._serving_quality = quality_provider.snapshot()
         self._world: SettlementWorldState | None = None
         self._current_observations: Mapping[
             str,
@@ -1118,7 +1082,7 @@ class Environment:
         release_sanitizers: Mapping[str, ReleaseSanitizer],
         cross_bidders: Mapping[str, CrossBidder],
         auctioneer: Auctioneer,
-        serving_quality_tracker: ServingQualityTracker,
+        serving_quality_provider: ServingQualityProvider,
         environment_id: str = "environment",
         generated_environment_identity: bool = False,
         strict_generated_environment_identity: bool = False,
@@ -1172,7 +1136,7 @@ class Environment:
             strict_generated_environment_identity=(
                 strict_generated_environment_identity
             ),
-            serving_quality_tracker=serving_quality_tracker,
+            serving_quality_provider=serving_quality_provider,
         )
 
     @classmethod
@@ -1210,7 +1174,7 @@ class Environment:
         release_sanitizers: Mapping[str, ReleaseSanitizer],
         cross_bidders: Mapping[str, CrossBidder],
         auctioneer: Auctioneer,
-        serving_quality_tracker: ServingQualityTracker,
+        serving_quality_provider: ServingQualityProvider,
     ) -> Environment:
         """Create mutable episode state from one prepared input set."""
         if (
@@ -1230,7 +1194,7 @@ class Environment:
             release_sanitizers=release_sanitizers,
             cross_bidders=cross_bidders,
             auctioneer=auctioneer,
-            serving_quality_tracker=serving_quality_tracker,
+            serving_quality_provider=serving_quality_provider,
             environment_id=(
                 "environment:"
                 + sha256(
@@ -1253,7 +1217,7 @@ class Environment:
         release_sanitizers: Mapping[str, ReleaseSanitizer],
         cross_bidders: Mapping[str, CrossBidder],
         auctioneer: Auctioneer,
-        serving_quality_tracker: ServingQualityTracker,
+        serving_quality_provider: ServingQualityProvider,
     ) -> Environment:
         """Load and partition the real dataset once, then construct the world."""
         return cls.from_prepared(
@@ -1263,7 +1227,7 @@ class Environment:
             release_sanitizers=release_sanitizers,
             cross_bidders=cross_bidders,
             auctioneer=auctioneer,
-            serving_quality_tracker=serving_quality_tracker,
+            serving_quality_provider=serving_quality_provider,
         )
 
     @property
@@ -1322,20 +1286,6 @@ class Environment:
         """Return the already-frozen frame; never release tasks on read."""
         return self.current_observations
 
-    def _serving_quality_checkpoint_state(
-        self,
-    ) -> ServingQualityLedgerState:
-        state = self._serving_quality_tracker.checkpoint_state()
-        if not isinstance(
-            state,
-            ServingQualityLedgerState,
-        ):
-            raise TypeError(
-                "serving-quality tracker returned invalid "
-                "checkpoint state"
-            )
-        return state
-
     def quiescent_checkpoint_state(self) -> EnvironmentCheckpoint:
         """Checkpoint only where the next operation may be ``reset``."""
         if self._world is not None and not self._done:
@@ -1349,9 +1299,6 @@ class Environment:
             episode_counter=self._episode_counter,
             generated_environment_identity=(
                 self._generated_environment_identity
-            ),
-            serving_quality_ledger_state=(
-                self._serving_quality_checkpoint_state()
             ),
             mechanism_lineage=MECHANISM_LINEAGE,
         )
@@ -1384,21 +1331,6 @@ class Environment:
         # validated current identity makes resumed trajectories reproducible.
         self._environment_id = checkpoint.environment_id
         self._episode_counter = checkpoint.episode_counter
-        ledger_state = checkpoint.serving_quality_ledger_state
-        if ledger_state is None:
-            raise ValueError("environment checkpoint ledger state is missing")
-        self._serving_quality_tracker = (
-            self._serving_quality_tracker_template.restore_checkpoint_state(
-                ledger_state
-            )
-        )
-        self._serving_quality = (
-            self._serving_quality_tracker.snapshot()
-        )
-        self._validate_serving_quality_snapshot(
-            self._serving_quality,
-            platform_ids=self._platform_ids,
-        )
 
     def reset(
         self,
@@ -1428,11 +1360,8 @@ class Environment:
         )
         self._metric_aggregator = EventMetricAggregator()
         self._validate_serving_quality_snapshot(
-            self._serving_quality_tracker.snapshot(),
+            self._serving_quality,
             platform_ids=self._platform_ids,
-        )
-        self._serving_quality = (
-            self._serving_quality_tracker.snapshot()
         )
 
         provisional_frame = self._new_frame(
@@ -1906,26 +1835,12 @@ class Environment:
             platform_results=platform_results,
             done=terminal,
         )
-        working_quality_tracker = (
-            self._serving_quality_tracker.advance(
-                assignments=tuple(all_assignments),
-                lifecycle_events=tuple(all_lifecycle_events),
-            )
-        )
-        working_serving_quality = working_quality_tracker.snapshot()
-        self._validate_serving_quality_snapshot(
-            working_serving_quality,
-            platform_ids=self._platform_ids,
-        )
-
         self._clock = working_clock
         self._world = working_world
         self._runtime_by_vehicle_id = working_runtime
         self._inventory = working_inventory
         self._arrival_stream = working_stream
         self._current_observations = next_observations
-        self._serving_quality_tracker = working_quality_tracker
-        self._serving_quality = working_serving_quality
         for platform_id in self._platform_ids:
             self._platform_environments[platform_id]._publish(
                 next_observations[platform_id]

@@ -805,7 +805,7 @@ class SettlementEngine:
                     public_historical_quality_score=(
                         serving_quality.scores_by_platform_id.get(
                             payload.bidder_platform_id,
-                            self._auction_config.serving_quality_cold_start,
+                            self._auction_config.static_service_quality,
                         )
                     ),
                 )

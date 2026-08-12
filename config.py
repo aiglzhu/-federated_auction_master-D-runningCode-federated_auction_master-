@@ -749,7 +749,7 @@ class EconomicsConfig:
 
 @dataclass(frozen=True, slots=True)
 class AuctionConfig:
-    """Versioned auction coefficients and serving-quality ledger settings."""
+    """Versioned auction coefficients and static public quality input."""
 
     mechanism: AuctionMechanism = AuctionMechanism(arguments.AUCTION_MECHANISM)
     basic_fare_amount: float = arguments.BASIC_FARE_AMOUNT
@@ -766,8 +766,6 @@ class AuctionConfig:
         arguments.CONTRIBUTION_AWARE_CONTRIBUTION_WEIGHT
     )
     min_service_reliability: float = arguments.MIN_SERVICE_RELIABILITY
-    serving_quality_window_size: int = arguments.SERVING_QUALITY_WINDOW_SIZE
-    serving_quality_cold_start: float = arguments.SERVING_QUALITY_COLD_START
     offer_base_ratio: float = arguments.OFFER_BASE_RATIO
     offer_quality_weight_ratio: float = arguments.OFFER_QUALITY_WEIGHT_RATIO
     static_service_quality: float = arguments.STATIC_SERVICE_QUALITY
@@ -814,14 +812,6 @@ class AuctionConfig:
         _require_probability(
             "auction.min_service_reliability",
             self.min_service_reliability,
-        )
-        _require_positive(
-            "auction.serving_quality_window_size",
-            self.serving_quality_window_size,
-        )
-        _require_probability(
-            "auction.serving_quality_cold_start",
-            self.serving_quality_cold_start,
         )
         _require_nonnegative("auction.offer_base_ratio", self.offer_base_ratio)
         _require_nonnegative(

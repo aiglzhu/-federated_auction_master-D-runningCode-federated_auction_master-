@@ -46,7 +46,7 @@ from env.Environment import (
     PreparedEnvironment,
     PreparedEnvironmentSplits,
 )
-from flta.Auction import PaperAuctioneer, ServingQualityLedger
+from flta.Auction import PaperAuctioneer, StaticServingQualityProvider
 from flta.DDQN import PrivateDDQNAgent
 from flta.FLTA import (
     ConfiguredAuthorizedFeatureEncoder,
@@ -1150,7 +1150,7 @@ def _build_environment_services(
             config=config.auction,
             tie_seed=config.master_seed,
         ),
-        serving_quality_tracker=ServingQualityLedger.from_config(
+        serving_quality_provider=StaticServingQualityProvider.from_config(
             platform_ids=platform_ids,
             config=config.auction,
         ),

@@ -51,7 +51,7 @@ from flta.DDQN import (
     ParcelTransitionAssembler,
     PrivateDDQNAgent,
 )
-from flta.Auction import ServingQualityLedger
+from flta.Auction import StaticServingQualityProvider
 from flta.FederatedLearning import (
     CrossValueOutcomeSample,
     FederatedClient,
@@ -791,13 +791,6 @@ class _OneStepEnvironment:
             environment_id="trainer-env",
             config_fingerprint=self._config_fingerprint,
             episode_counter=self._episode_counter,
-            serving_quality_ledger_state=(
-                ServingQualityLedger(
-                    platform_ids=("P1", "P2"),
-                    window_size=100,
-                    cold_start_score=0.5,
-                ).checkpoint_state()
-            ),
         )
 
     def load_quiescent_checkpoint_state(
@@ -1015,7 +1008,7 @@ def _trainer_stack(
             for platform_id in config.platform_ids
         },
         auctioneer=_Auction(),
-        serving_quality_tracker=_Quality(),
+        serving_quality_provider=_Quality(),
     )
     flta = FLTA(
         config=config,
@@ -1656,7 +1649,7 @@ def _federated_trainer_stack(
             for platform_id in config.platform_ids
         },
         auctioneer=_Auction(),
-        serving_quality_tracker=_Quality(),
+        serving_quality_provider=_Quality(),
     )
     flta = FLTA(
         config=config,

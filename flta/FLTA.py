@@ -31,7 +31,7 @@ from env.Domain import (
     PolicyDecisionContext,
     ReleaseSanitizer,
     RouteInsertionOption,
-    ServingQualityTracker,
+    ServingQualityProvider,
     VehicleSnapshot,
 )
 from flta.DDQN import EncodedDecisionState
@@ -656,7 +656,7 @@ class FLTAEnvironmentServices:
     release_sanitizers: Mapping[str, ReleaseSanitizer]
     cross_bidders: Mapping[str, CrossBidder]
     auctioneer: Auctioneer
-    serving_quality_tracker: ServingQualityTracker
+    serving_quality_provider: ServingQualityProvider
 
     def __post_init__(self) -> None:
         if not isinstance(self.mode, FLTAMode):
@@ -782,12 +782,11 @@ class FLTAEnvironmentServices:
                 "platforms cannot share a private token registry"
             )
         _require_callable("auctioneer", self.auctioneer, "settle")
-        for method_name in ("reset", "snapshot", "advance"):
-            _require_callable(
-                "serving quality tracker",
-                self.serving_quality_tracker,
-                method_name,
-            )
+        _require_callable(
+            "serving quality provider",
+            self.serving_quality_provider,
+            "snapshot",
+        )
         object.__setattr__(self, "local_matchers", local_matchers)
         object.__setattr__(
             self,
@@ -803,7 +802,7 @@ class FLTAEnvironmentServices:
             "release_sanitizers": self.release_sanitizers,
             "cross_bidders": self.cross_bidders,
             "auctioneer": self.auctioneer,
-            "serving_quality_tracker": self.serving_quality_tracker,
+            "serving_quality_provider": self.serving_quality_provider,
         }
 
 

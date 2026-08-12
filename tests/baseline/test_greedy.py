@@ -43,7 +43,7 @@ from env.Environment import Environment
 from env.utils.GraphUtils import RoadNetwork, StationIndex
 from env.utils.GraphUtils import Region, RegionIndex
 from env.utils.TaskUtils import PlatformTaskDataset
-from flta.Auction import PaperAuctioneer, ServingQualityLedger
+from flta.Auction import PaperAuctioneer, StaticServingQualityProvider
 from flta.Privacy import (
     DeadlineAwareLocationObfuscator,
     HMACPrivateRandomProvider,
@@ -581,7 +581,7 @@ def test_greedy_policy_and_matcher_run_through_common_environment(
             for platform_id in config.platform_ids
         },
         auctioneer=_NoAuction(),
-        serving_quality_tracker=ServingQualityLedger.from_config(
+        serving_quality_provider=StaticServingQualityProvider.from_config(
             platform_ids=config.platform_ids,
             config=config.auction,
         ),
@@ -771,7 +771,7 @@ def test_greedy_cross_loop_uses_production_paper_privacy_and_auction(
         release_sanitizers=sanitizers,
         cross_bidders=bidders,
         auctioneer=PaperAuctioneer(config=config.auction),
-        serving_quality_tracker=ServingQualityLedger.from_config(
+        serving_quality_provider=StaticServingQualityProvider.from_config(
             platform_ids=config.platform_ids,
             config=config.auction,
         ),
