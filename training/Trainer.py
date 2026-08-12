@@ -96,7 +96,7 @@ from utility import (
 
 _RELEASE_HISTORY_SCHEMA_VERSION = 1
 _RELEASE_HISTORY_BASE_FEATURE_COUNT = 8
-_TRAINER_CHECKPOINT_SCHEMA_VERSION = 2
+_TRAINER_CHECKPOINT_SCHEMA_VERSION = 3
 _DEPRECATED_PROFIT_ALIASES = MappingProxyType(
     {
         "platform_profit_totals": "economic_profit_totals",
@@ -193,6 +193,9 @@ class _PendingDDQNBatch:
             ),
             next_state=next_state,
             done=done,
+            raw_economic_total=self.raw_economic_total,
+            physical_span_steps=self.physical_span_steps,
+            empty_frame_count=self.empty_frame_count,
         )
 
 
@@ -968,6 +971,10 @@ class EpisodeTrainingResult:
     final_federated_round_id: int
     final_federated_model_version: int
     federation_result: FederationRoundResult | None
+    predecision_uncontrolled_profit_totals: Mapping[str, float]
+    finalized_raw_interval_totals: Mapping[str, float]
+    finalized_normalized_replay_reward_totals: Mapping[str, float]
+    economic_reconciliation_errors: Mapping[str, float]
     evaluation_step_metrics: tuple[
         Mapping[str, PlatformMetricValues], ...
     ] = ()
@@ -1024,6 +1031,42 @@ class EpisodeTrainingResult:
                 raise ValueError(
                     "episode platform profit total differs from breakdown"
                 )
+        predecision = _freeze_finite_totals(
+            "predecision_uncontrolled_profit_totals",
+            self.predecision_uncontrolled_profit_totals,
+        )
+        finalized_raw = _freeze_finite_totals(
+            "finalized_raw_interval_totals",
+            self.finalized_raw_interval_totals,
+        )
+        finalized_normalized = _freeze_finite_totals(
+            "finalized_normalized_replay_reward_totals",
+            self.finalized_normalized_replay_reward_totals,
+        )
+        reconciliation_errors = _freeze_finite_totals(
+            "economic_reconciliation_errors",
+            self.economic_reconciliation_errors,
+        )
+        if not (
+            profits.keys()
+            == predecision.keys()
+            == finalized_raw.keys()
+            == finalized_normalized.keys()
+            == reconciliation_errors.keys()
+        ):
+            raise ValueError("episode reconciliation participant sets differ")
+        for platform_id, total in profits.items():
+            expected = fsum(
+                (predecision[platform_id], finalized_raw[platform_id])
+            )
+            error = total - expected
+            if not isclose(
+                reconciliation_errors[platform_id],
+                error,
+                rel_tol=1e-12,
+                abs_tol=1e-9,
+            ) or not isclose(error, 0.0, rel_tol=1e-12, abs_tol=1e-9):
+                raise ValueError("episode economic reconciliation failed")
         monitoring = _freeze_monitoring_metrics(
             self.monitoring_metrics_by_platform,
             platform_ids=tuple(profits),
@@ -1060,6 +1103,26 @@ class EpisodeTrainingResult:
         )
         object.__setattr__(
             self,
+            "predecision_uncontrolled_profit_totals",
+            predecision,
+        )
+        object.__setattr__(
+            self,
+            "finalized_raw_interval_totals",
+            finalized_raw,
+        )
+        object.__setattr__(
+            self,
+            "finalized_normalized_replay_reward_totals",
+            finalized_normalized,
+        )
+        object.__setattr__(
+            self,
+            "economic_reconciliation_errors",
+            reconciliation_errors,
+        )
+        object.__setattr__(
+            self,
             "monitoring_metrics_by_platform",
             monitoring,
         )
@@ -1087,13 +1150,26 @@ class EpisodeTrainingResult:
         return self.action_reward_totals
 
     def profit_report_dict(self) -> dict[str, Any]:
-        return _profit_report_payload(
+        payload = _profit_report_payload(
             platform_profit_totals=self.platform_profit_totals,
             platform_profit_breakdowns=(
                 self.platform_profit_breakdowns
             ),
             action_reward_totals=self.action_reward_totals,
         )
+        payload["economic_reconciliation"] = {
+            "predecision_uncontrolled_profit_totals": dict(
+                self.predecision_uncontrolled_profit_totals
+            ),
+            "finalized_raw_interval_totals": dict(
+                self.finalized_raw_interval_totals
+            ),
+            "finalized_normalized_replay_reward_totals": dict(
+                self.finalized_normalized_replay_reward_totals
+            ),
+            "errors": dict(self.economic_reconciliation_errors),
+        }
+        return payload
 
     def monitoring_metrics_dict(self) -> dict[str, Any]:
         return {
@@ -1357,6 +1433,8 @@ class MultiPlatformTrainer:
         "_data_splits_manifest",
         "_environment",
         "_episode_action_reward_totals",
+        "_episode_finalized_normalized_replay_reward_totals",
+        "_episode_finalized_raw_interval_totals",
         "_episode_monitoring_metrics",
         "_episode_predecision_uncontrolled_profit",
         "_episode_profit_breakdowns",
@@ -1527,6 +1605,12 @@ class MultiPlatformTrainer:
         self._episode_step_count = 0
         self._episode_start_clock_advances = 0
         self._episode_action_reward_totals = {
+            platform_id: 0.0 for platform_id in platform_ids
+        }
+        self._episode_finalized_raw_interval_totals = {
+            platform_id: 0.0 for platform_id in platform_ids
+        }
+        self._episode_finalized_normalized_replay_reward_totals = {
             platform_id: 0.0 for platform_id in platform_ids
         }
         self._episode_monitoring_metrics = {
@@ -2007,6 +2091,12 @@ class MultiPlatformTrainer:
                     platform_profit_breakdowns=run_profit_breakdowns,
                     action_reward_totals=run_action_reward_totals,
                 )
+                if last_training is not None:
+                    run_profit_report[
+                        "last_training_economic_reconciliation"
+                    ] = last_training.profit_report_dict()[
+                        "economic_reconciliation"
+                    ]
                 if (
                     metric_artifacts is not None
                     and training_episodes_run > 0
@@ -2094,6 +2184,14 @@ class MultiPlatformTrainer:
             self._environment.clock_advance_count
         )
         self._episode_action_reward_totals = {
+            platform_id: 0.0
+            for platform_id in self._platform_ids
+        }
+        self._episode_finalized_raw_interval_totals = {
+            platform_id: 0.0
+            for platform_id in self._platform_ids
+        }
+        self._episode_finalized_normalized_replay_reward_totals = {
             platform_id: 0.0
             for platform_id in self._platform_ids
         }
@@ -2534,6 +2632,34 @@ class MultiPlatformTrainer:
             )
             for platform_id in self._platform_ids
         }
+        reconciliation_errors = {
+            platform_id: platform_profit_totals[platform_id] - fsum(
+                (
+                    self._episode_predecision_uncontrolled_profit[
+                        platform_id
+                    ],
+                    self._episode_finalized_raw_interval_totals[
+                        platform_id
+                    ],
+                )
+            )
+            for platform_id in self._platform_ids
+        }
+        for platform_id in self._platform_ids:
+            if not isclose(
+                self._episode_finalized_raw_interval_totals[
+                    platform_id
+                ],
+                self._config.reward.normalization_scale
+                * self._episode_finalized_normalized_replay_reward_totals[
+                    platform_id
+                ],
+                rel_tol=1e-12,
+                abs_tol=1e-9,
+            ):
+                raise RuntimeError(
+                    "normalized replay reward differs from raw interval total"
+                )
         result = EpisodeTrainingResult(
             episode_id=episode_id,
             learning=learning,
@@ -2571,6 +2697,16 @@ class MultiPlatformTrainer:
                 else behavior_lock.federated_model_version
             ),
             federation_result=federation_result,
+            predecision_uncontrolled_profit_totals=(
+                self._episode_predecision_uncontrolled_profit
+            ),
+            finalized_raw_interval_totals=(
+                self._episode_finalized_raw_interval_totals
+            ),
+            finalized_normalized_replay_reward_totals=(
+                self._episode_finalized_normalized_replay_reward_totals
+            ),
+            economic_reconciliation_errors=reconciliation_errors,
             evaluation_step_metrics=tuple(
                 self._evaluation_step_metrics
             ),
@@ -3472,6 +3608,29 @@ class MultiPlatformTrainer:
                 else:
                     pending[platform_id] = current
             output[platform_id] = tuple(built)
+            self._episode_finalized_raw_interval_totals[platform_id] = (
+                fsum(
+                    (
+                        self._episode_finalized_raw_interval_totals[
+                            platform_id
+                        ],
+                        *(
+                            batch.raw_economic_total
+                            for batch in built
+                        ),
+                    )
+                )
+            )
+            self._episode_finalized_normalized_replay_reward_totals[
+                platform_id
+            ] = fsum(
+                (
+                    self._episode_finalized_normalized_replay_reward_totals[
+                        platform_id
+                    ],
+                    *(batch.reward_amount for batch in built),
+                )
+            )
         return MappingProxyType(output)
 
     def _preview_cross_samples(

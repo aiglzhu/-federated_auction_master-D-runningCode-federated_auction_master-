@@ -781,7 +781,7 @@ def test_fixed_seeds_reproduce_actions_updates_and_checkpoint(
     first_stats = first.optimize()
     second_stats = second.optimize()
     checkpoint = tmp_path / "p1-ddqn.pt"
-    assert first.checkpoint_state()["schema_version"] == 2
+    assert first.checkpoint_state()["schema_version"] == 3
     first.save_checkpoint(checkpoint)
     restored = _agent(config=config, seed_offset=999)
     restored.load_checkpoint(checkpoint)
@@ -803,7 +803,7 @@ def test_fixed_seeds_reproduce_actions_updates_and_checkpoint(
 
 @pytest.mark.parametrize(
     "invalid_schema_version",
-    (_MISSING, True, 0, 1, 3),
+    (_MISSING, True, 0, 1, 4),
     ids=("missing", "bool", "zero", "old", "unknown"),
 )
 def test_ddqn_checkpoint_schema_is_rejected_before_state_mutation(

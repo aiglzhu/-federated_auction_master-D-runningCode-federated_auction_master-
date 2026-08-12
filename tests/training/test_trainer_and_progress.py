@@ -591,7 +591,7 @@ class _TrainerAgent:
 
     def checkpoint_state(self) -> dict[str, object]:
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "platform_id": self.platform_id,
             "remembered": self.remembered,
             "active_round_id": self.active_federated_round_id,
@@ -605,7 +605,7 @@ class _TrainerAgent:
         state: Mapping[str, object],
     ) -> None:
         schema_version = state.get("schema_version")
-        if type(schema_version) is not int or schema_version != 2:
+        if type(schema_version) is not int or schema_version != 3:
             raise ValueError("unsupported DDQN checkpoint schema")
         if state.get("platform_id") != self.platform_id:
             raise ValueError("DDQN checkpoint identity differs")
@@ -1580,13 +1580,13 @@ def test_pending_interval_retains_empty_frame_economic_profit() -> None:
     assert result.platform_profit_totals["P1"] == pytest.approx(7.0)
 
 
-def test_predecision_profit_is_not_assigned_to_future_action() -> None:
+def test_episode_reconciliation_covers_predecision_empty_and_terminal() -> None:
     trainer, _, agents, _ = _trainer_stack(
-        terminal_after_steps=2,
-        decision_presence_by_frame=(False, True),
+        terminal_after_steps=3,
+        decision_presence_by_frame=(False, True, False),
         economic_profit_by_platform_and_step={
-            "P1": (3.0, 2.0),
-            "P2": (0.0, 0.0),
+            "P1": (3.0, 2.0, 4.0),
+            "P2": (0.0, 0.0, 0.0),
         },
     )
 
@@ -1596,15 +1596,20 @@ def test_predecision_profit_is_not_assigned_to_future_action() -> None:
         batch.reward_amount * trainer._config.reward.normalization_scale
         for batch in agents["P1"].remembered
     )
-    assert p1_replay_total == pytest.approx(2.0)
+    assert p1_replay_total == pytest.approx(6.0)
     assert (
         trainer._episode_predecision_uncontrolled_profit["P1"]
         == pytest.approx(3.0)
     )
-    assert result.platform_profit_totals["P1"] == pytest.approx(
-        trainer._episode_predecision_uncontrolled_profit["P1"]
-        + p1_replay_total
+    assert result.finalized_raw_interval_totals["P1"] == pytest.approx(6.0)
+    assert (
+        result.finalized_normalized_replay_reward_totals["P1"]
+        == pytest.approx(6.0 / 20.0)
     )
+    assert result.economic_reconciliation_errors == pytest.approx(
+        {"P1": 0.0, "P2": 0.0}
+    )
+    assert result.platform_profit_totals["P1"] == pytest.approx(9.0)
 
 
 def test_trainer_rejects_mixed_context_versions_before_any_action() -> None:
@@ -2233,7 +2238,7 @@ def test_manifest_has_complete_deterministic_seed_audit(
         "reward_schema": 2,
         "profit_report_schema": 2,
         "authorized_fl_feature_schema": 2,
-        "ddqn_checkpoint_schema": 2,
+        "ddqn_checkpoint_schema": 3,
         "data_split_manifest_schema": 1,
         "experiment_manifest_schema": 7,
         "trainer_manifest_schema": 6,

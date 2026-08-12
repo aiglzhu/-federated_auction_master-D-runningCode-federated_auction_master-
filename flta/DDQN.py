@@ -117,6 +117,10 @@ class DDQNReplayBatch:
     reward_amount: float
     next_state: EncodedDecisionState | None
     done: bool
+    # Learner reward stays normalized; the raw interval fields are audit-only.
+    raw_economic_total: float = 0.0
+    physical_span_steps: int = 1
+    empty_frame_count: int = 0
 
     def __post_init__(self) -> None:
         _require_id("platform_id", self.platform_id)
@@ -152,6 +156,18 @@ class DDQNReplayBatch:
                 )
         if not isfinite(float(self.reward_amount)):
             raise ValueError("reward_amount must be finite")
+        if not isfinite(float(self.raw_economic_total)):
+            raise ValueError("raw_economic_total must be finite")
+        if (
+            type(self.physical_span_steps) is not int
+            or self.physical_span_steps <= 0
+        ):
+            raise ValueError("physical_span_steps must be positive int")
+        _require_nonnegative_int("empty_frame_count", self.empty_frame_count)
+        if self.empty_frame_count >= self.physical_span_steps:
+            raise ValueError(
+                "empty_frame_count must leave one decision frame"
+            )
         if not isinstance(self.done, bool):
             raise ValueError("done must be bool")
         if self.done:
