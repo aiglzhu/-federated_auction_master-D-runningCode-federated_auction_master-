@@ -58,10 +58,6 @@ from flta.DDQN import (
     EncodedDecisionState,
     PrivateDDQNAgent,
 )
-from flta.CandidateDDQN import (
-    CandidateDDQNTransition,
-    CandidateUpdateStats,
-)
 from flta.FLTA import FLTA, FLTAContextBuild
 from flta.FederatedLearning import (
     CrossValueOutcomeSample,
@@ -763,42 +759,14 @@ class TrainingStepResult:
         str,
         PlatformMetricValues,
     ]
-    candidate_transitions_by_platform: Mapping[
-        str,
-        tuple[CandidateDDQNTransition, ...],
-    ] = field(default_factory=dict)
-    candidate_update_stats_by_platform: Mapping[
-        str,
-        CandidateUpdateStats | None,
-    ] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         platform_ids = frozenset(self.joint_result.platform_results)
-        if not self.candidate_transitions_by_platform:
-            object.__setattr__(
-                self,
-                "candidate_transitions_by_platform",
-                {
-                    platform_id: ()
-                    for platform_id in platform_ids
-                },
-            )
-        if not self.candidate_update_stats_by_platform:
-            object.__setattr__(
-                self,
-                "candidate_update_stats_by_platform",
-                {
-                    platform_id: None
-                    for platform_id in platform_ids
-                },
-            )
         for name in (
             "action_batches",
             "replay_batches_by_platform",
             "update_stats_by_platform",
             "monitoring_metrics_by_platform",
-            "candidate_transitions_by_platform",
-            "candidate_update_stats_by_platform",
         ):
             values = dict(getattr(self, name))
             if frozenset(values) != platform_ids:
@@ -1473,10 +1441,6 @@ class TrainerCheckpoint:
         str,
         FederatedClientCheckpoint,
     ]
-    candidate_ddqn_states_by_platform: Mapping[
-        str,
-        Mapping[str, Any],
-    ] = field(default_factory=dict)
     mechanism_lineage: str = MECHANISM_LINEAGE
 
     def __post_init__(self) -> None:
@@ -1507,11 +1471,6 @@ class TrainerCheckpoint:
         clients = dict(
             sorted(self.federated_clients_by_platform.items())
         )
-        candidate_ddqn = {
-            platform_id: deepcopy(dict(state))
-            for platform_id, state
-            in sorted(self.candidate_ddqn_states_by_platform.items())
-        }
         platform_sets = {
             frozenset(histories),
             frozenset(samples),
@@ -1529,12 +1488,6 @@ class TrainerCheckpoint:
         elif frozenset(clients) != frozenset(histories):
             raise ValueError(
                 "federated checkpoint client set differs"
-            )
-        if candidate_ddqn and (
-            frozenset(candidate_ddqn) != frozenset(histories)
-        ):
-            raise ValueError(
-                "candidate checkpoint participant set differs"
             )
         object.__setattr__(
             self,
@@ -1555,11 +1508,6 @@ class TrainerCheckpoint:
             self,
             "federated_clients_by_platform",
             clients,
-        )
-        object.__setattr__(
-            self,
-            "candidate_ddqn_states_by_platform",
-            candidate_ddqn,
         )
 
 
@@ -2631,47 +2579,11 @@ class MultiPlatformTrainer:
             release_evidence=resolved_evidence,
             previews=previews,
         )
-        raw_candidate_transitions = {
-            platform_id: (
-                ()
-                if platform_id not in self._flta.candidate_agents
-                else self._flta.candidate_agents[
-                    platform_id
-                ].attribute_terminal_transitions(
-                    records=self._flta.candidate_agents[
-                        platform_id
-                    ].decision_records_for(frame),
-                    serving_receipts=joint_result.platform_results[
-                        platform_id
-                    ].serving_assignment_receipts,
-                )
-            )
-            for platform_id in self._platform_ids
-        }
-        candidate_transitions = {
-            platform_id: tuple(
-                replace(
-                    transition,
-                    reward_amount=normalize_decision_reward(
-                        transition.reward_amount,
-                        self._config.reward.normalization_scale,
-                    ),
-                )
-                for transition in raw_candidate_transitions[platform_id]
-            )
-            for platform_id in self._platform_ids
-        }
         for platform_id in self._platform_ids:
             for replay_batch in replay_batches[platform_id]:
                 self._agents[platform_id].validate_replay_batch(
                     replay_batch
                 )
-            candidate_agent = self._flta.candidate_agents.get(
-                platform_id
-            )
-            if candidate_agent is not None:
-                for transition in candidate_transitions[platform_id]:
-                    candidate_agent.validate_transition(transition)
 
         for platform_id in self._platform_ids:
             histories[platform_id].commit(previews[platform_id])
@@ -2683,52 +2595,23 @@ class MultiPlatformTrainer:
         update_stats: dict[str, DDQNUpdateStats | None] = {
             platform_id: None for platform_id in self._platform_ids
         }
-        candidate_update_stats: dict[
-            str, CandidateUpdateStats | None
-        ] = {
-            platform_id: None for platform_id in self._platform_ids
-        }
         if self._active_learning:
             for platform_id in self._platform_ids:
                 self._agents[platform_id].remember_batches(
                     replay_batches[platform_id]
                 )
-                candidate_agent = self._flta.candidate_agents.get(
-                    platform_id
-                )
-                if candidate_agent is not None:
-                    candidate_agent.remember_batch(
-                        candidate_transitions[platform_id]
-                    )
             for platform_id in self._platform_ids:
                 self._cross_samples[platform_id].extend(
                     samples[platform_id]
                 )
             def optimize_platform(
                 platform_id: str,
-            ) -> tuple[
-                DDQNUpdateStats | None,
-                CandidateUpdateStats | None,
-            ]:
-                update = self._agents[platform_id].optimize()
-                candidate_agent = self._flta.candidate_agents.get(
-                    platform_id
-                )
-                return (
-                    update,
-                    (
-                        candidate_agent.optimize()
-                        if candidate_agent is not None
-                        else None
-                    ),
-                )
+            ) -> DDQNUpdateStats | None:
+                return self._agents[platform_id].optimize()
 
             optimized = self._run_platform_tasks(optimize_platform)
             for platform_id in self._platform_ids:
-                (
-                    update_stats[platform_id],
-                    candidate_update_stats[platform_id],
-                ) = optimized[platform_id]
+                update_stats[platform_id] = optimized[platform_id]
                 if update_stats[platform_id] is not None:
                     self._episode_ddqn_update_stats[platform_id] = (
                         update_stats[platform_id]
@@ -2748,10 +2631,6 @@ class MultiPlatformTrainer:
                     *(
                         resolution.reward_amount
                         for resolution in platform_result.release_resolutions
-                    ),
-                    *(
-                        transition.reward_amount
-                        for transition in raw_candidate_transitions[platform_id]
                     ),
                 )
             )
@@ -2819,12 +2698,6 @@ class MultiPlatformTrainer:
             replay_batches_by_platform=replay_batches,
             update_stats_by_platform=update_stats,
             monitoring_metrics_by_platform=monitoring_metrics,
-            candidate_transitions_by_platform=(
-                candidate_transitions
-            ),
-            candidate_update_stats_by_platform=(
-                candidate_update_stats
-            ),
         )
         for batch in step_result.action_batches.values():
             for decision in batch.decisions:
@@ -3331,11 +3204,6 @@ class MultiPlatformTrainer:
             },
             federated_server=server_checkpoint,
             federated_clients_by_platform=client_checkpoints,
-            candidate_ddqn_states_by_platform={
-                platform_id: agent.checkpoint_state()
-                for platform_id, agent
-                in self._flta.candidate_agents.items()
-            },
             mechanism_lineage=MECHANISM_LINEAGE,
         )
 
@@ -3400,23 +3268,9 @@ class MultiPlatformTrainer:
             raise ValueError(
                 "trainer checkpoint participant set differs"
             )
-        if frozenset(
-            checkpoint.candidate_ddqn_states_by_platform
-        ) != frozenset(self._flta.candidate_agents):
-            raise ValueError(
-                "trainer candidate checkpoint participant set differs"
-            )
         for platform_id in self._platform_ids:
             self._agents[platform_id].validate_checkpoint_state(
                 checkpoint.ddqn_states_by_platform[platform_id]
-            )
-        for platform_id, candidate_agent in (
-            self._flta.candidate_agents.items()
-        ):
-            candidate_agent.validate_checkpoint_state(
-                checkpoint.candidate_ddqn_states_by_platform[
-                    platform_id
-                ]
             )
         if self._config.flta_mode.federation_enabled:
             if (
@@ -3492,14 +3346,6 @@ class MultiPlatformTrainer:
         for platform_id in self._platform_ids:
             self._agents[platform_id].load_checkpoint_state(
                 checkpoint.ddqn_states_by_platform[platform_id]
-            )
-        for platform_id, candidate_agent in (
-            self._flta.candidate_agents.items()
-        ):
-            candidate_agent.load_checkpoint_state(
-                checkpoint.candidate_ddqn_states_by_platform[
-                    platform_id
-                ]
             )
         self._histories = {
             platform_id: OwnReleaseHistoryLedger.from_checkpoint(

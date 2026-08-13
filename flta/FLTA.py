@@ -12,7 +12,7 @@ from math import isfinite
 from types import MappingProxyType
 from typing import Mapping, Protocol
 
-from config import AuctionMechanism, ExperimentConfig, FLTAMode
+from config import ExperimentConfig, FLTAMode
 from env.Domain import (
     Auctioneer,
     CrossBidder,
@@ -35,7 +35,6 @@ from env.Domain import (
     VehicleSnapshot,
 )
 from flta.DDQN import EncodedDecisionState
-from flta.CandidateDDQN import CandidateDDQNAgent
 from flta.FederatedLearning import neutral_federated_embedding
 from env.utils.GraphUtils import RoadNetwork
 from env.utils.RouteUtils import InsertionPlanner
@@ -1148,7 +1147,6 @@ class FLTA:
     __slots__ = (
         "_active_lock",
         "_authorized_feature_encoders",
-        "_candidate_agents",
         "_config",
         "_ddqn_agents",
         "_environment_services",
@@ -1174,9 +1172,6 @@ class FLTA:
             FederatedKnowledgeClient,
         ],
         environment_services: FLTAEnvironmentServices,
-        candidate_agents: Mapping[
-            str, CandidateDDQNAgent
-        ] | None = None,
     ) -> None:
         config.validate()
         platform_ids = config.platform_ids
@@ -1194,23 +1189,6 @@ class FLTA:
             ddqn_agents,
             platform_ids,
         )
-        candidate_enabled = (
-            config.auction.mechanism
-            is AuctionMechanism.CONTRIBUTION_AWARE_V1
-        )
-        supplied_candidate_agents = candidate_agents or {}
-        if candidate_enabled:
-            candidates = _freeze_platform_components(
-                "candidate DDQN agents",
-                supplied_candidate_agents,
-                platform_ids,
-            )
-        else:
-            if supplied_candidate_agents:
-                raise ValueError(
-                    "paper baseline cannot receive candidate DDQN agents"
-                )
-            candidates = MappingProxyType({})
         encoders = _freeze_platform_components(
             "local observation encoders",
             local_observation_encoders,
@@ -1254,7 +1232,6 @@ class FLTA:
             authorized_encoders = MappingProxyType({})
         self._config = config
         self._ddqn_agents = agents
-        self._candidate_agents = candidates
         self._authorized_feature_encoders = authorized_encoders
         self._federated_clients = clients
         self._environment_services = environment_services
@@ -1291,12 +1268,6 @@ class FLTA:
         except KeyError as error:
             raise KeyError(f"unknown platform {platform_id!r}") from error
 
-    @property
-    def candidate_agents(
-        self,
-    ) -> Mapping[str, CandidateDDQNAgent]:
-        return self._candidate_agents
-
     def begin_episode(
         self,
         *,
@@ -1320,14 +1291,6 @@ class FLTA:
         )
         for agent in self._ddqn_agents.values():
             agent.activate_federated_version(
-                federated_round_id=round_id,
-                federated_model_version=model_version,
-            )
-        for agent in self._candidate_agents.values():
-            agent.begin_episode(
-                environment_id=environment_id,
-                episode_id=episode_id,
-                explore=explore,
                 federated_round_id=round_id,
                 federated_model_version=model_version,
             )
@@ -1459,8 +1422,6 @@ class FLTA:
             raise ValueError("episode identity differs")
         for policy in self._policies.values():
             policy._deactivate(episode_id)
-        for agent in self._candidate_agents.values():
-            agent.end_episode(episode_id)
         self._active_lock = None
 
     def _prepare_behavior_version(self) -> tuple[int, int]:

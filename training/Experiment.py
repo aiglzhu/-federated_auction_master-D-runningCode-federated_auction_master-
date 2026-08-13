@@ -34,7 +34,6 @@ from config import (
     ResolvedExperimentConfig,
     SeedDomain,
 )
-from flta.CandidateDDQN import CandidateDDQNAgent
 from env.Domain import (
     DecisionOutcomeCode,
     ParcelAction,
@@ -573,33 +572,6 @@ class _ExecutionTotals:
     cooperation_metrics: Mapping[str, Any]
 
 
-def _build_candidate_agents(
-    *,
-    config: ExperimentConfig,
-    services: FLTAEnvironmentServices,
-    federated_clients: Mapping[str, FederatedClient],
-) -> Mapping[str, CandidateDDQNAgent]:
-    if (
-        config.auction.mechanism
-        is not AuctionMechanism.CONTRIBUTION_AWARE_V1
-    ):
-        return {}
-    agents = {
-        platform_id: CandidateDDQNAgent.from_experiment_config(
-            platform_id=platform_id,
-            experiment_config=config,
-            federated_client=federated_clients.get(platform_id),
-            device=config.training.device,
-        )
-        for platform_id in config.platform_ids
-    }
-    for platform_id, agent in agents.items():
-        services.cross_bidders[
-            platform_id
-        ].install_participation_policy(agent)
-    return agents
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _DetachedValidationRunner:
     """Rebuild a held-out mutable stack for one frozen checkpoint."""
@@ -679,22 +651,6 @@ class _DetachedValidationRunner:
                     randomness.pairwise_key_providers
                 ),
             )
-        candidate_agents = _build_candidate_agents(
-            config=self.config,
-            services=services,
-            federated_clients=clients,
-        )
-        for platform_id, candidate_agent in candidate_agents.items():
-            candidate_agent.validate_checkpoint_state(
-                checkpoint.candidate_ddqn_states_by_platform[
-                    platform_id
-                ]
-            )
-            candidate_agent.load_checkpoint_state(
-                checkpoint.candidate_ddqn_states_by_platform[
-                    platform_id
-                ]
-            )
         local_encoders = {
             platform_id: ConfiguredLocalObservationEncoder(
                 platform_id=platform_id,
@@ -724,7 +680,6 @@ class _DetachedValidationRunner:
             ),
             federated_clients=clients,
             environment_services=services,
-            candidate_agents=candidate_agents,
         )
         detached = MultiPlatformTrainer(
             config=self.config,
@@ -868,11 +823,6 @@ def build_experiment_runtime(
                 runtime_randomness.pairwise_key_providers
             ),
         )
-    candidate_agents = _build_candidate_agents(
-        config=config,
-        services=services,
-        federated_clients=clients,
-    )
     local_encoders = {
         platform_id: ConfiguredLocalObservationEncoder(
             platform_id=platform_id,
@@ -902,7 +852,6 @@ def build_experiment_runtime(
         ),
         federated_clients=clients,
         environment_services=services,
-        candidate_agents=candidate_agents,
     )
     trainer = MultiPlatformTrainer(
         config=config,
