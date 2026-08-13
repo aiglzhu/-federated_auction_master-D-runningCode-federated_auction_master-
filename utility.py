@@ -40,68 +40,12 @@ def local_net_utility(
     return fare_amount - travel_cost(extra_distance_km, cost_per_km)
 
 
-def modeled_execution_cost(
-    fare_amount: float,
-    execution_cost_ratio: float,
-) -> float:
-    """Return the frozen fare-ratio execution cost for one tradable pickup."""
-
-    _require_positive("fare_amount", fare_amount)
-    _require_probability("execution_cost_ratio", execution_cost_ratio)
-    if execution_cost_ratio >= 1:
-        raise ValueError("execution_cost_ratio must be less than 1")
-    return fare_amount * execution_cost_ratio
 
 
-def quality_based_fee_offer(
-    fare_amount: float,
-    static_service_quality: float,
-    offer_base_ratio: float,
-    offer_quality_weight_ratio: float,
-) -> float:
-    """Build a privacy-safe fee offer from fare, static quality and ratios."""
-
-    _require_positive("fare_amount", fare_amount)
-    _require_probability("static_service_quality", static_service_quality)
-    _require_nonnegative("offer_base_ratio", offer_base_ratio)
-    _require_nonnegative(
-        "offer_quality_weight_ratio",
-        offer_quality_weight_ratio,
-    )
-    return fare_amount * (
-        offer_base_ratio
-        + offer_quality_weight_ratio * static_service_quality
-    )
 
 
-def frozen_quality_offer(offer_input: QualityOfferInput) -> float:
-    """Price a quality offer from its narrow, public-only input DTO."""
-
-    if type(offer_input) is not QualityOfferInput:
-        raise TypeError("offer_input must be exactly QualityOfferInput")
-    return quality_based_fee_offer(
-        offer_input.fare_amount,
-        offer_input.static_service_quality,
-        offer_input.offer_base_ratio,
-        offer_input.offer_quality_weight_ratio,
-    )
 
 
-def clear_cooperation_fee(
-    frozen_offer_amounts: Sequence[float],
-    origin_reserve_amount: float,
-) -> float:
-    """Clear a fee from frozen offers and the origin reserve only."""
-
-    if not frozen_offer_amounts:
-        raise ValueError("cooperation fee clearing requires at least one offer")
-    _require_positive("origin_reserve_amount", origin_reserve_amount)
-    offers = tuple(float(offer) for offer in frozen_offer_amounts)
-    for offer in offers:
-        _require_positive("frozen offer amount", offer)
-    if len(offers) == 1:
-        return origin_reserve_amount
-    return max(sorted(offers, reverse=True)[1], origin_reserve_amount)
 
 
 def quality_discounted_bid(
@@ -156,37 +100,6 @@ def potential_service_quality(
     return available_evs_in_region / total_available_evs
 
 
-def paper_private_bid(
-    basic_fare_amount: float,
-    revenue_sharing_ratio: float,
-    parcel_fare_amount: float,
-    true_potential_component: float,
-    true_beta: float,
-    public_historical_quality_score: float,
-    valid_candidate_count: int,
-) -> float:
-    """Paper Eq. (2), including the project's single-candidate branch."""
-    _validate_bid_public_inputs(
-        basic_fare_amount=basic_fare_amount,
-        revenue_sharing_ratio=revenue_sharing_ratio,
-        parcel_fare_amount=parcel_fare_amount,
-        public_historical_quality_score=public_historical_quality_score,
-    )
-    _require_probability(
-        "true_potential_component", true_potential_component
-    )
-    _require_probability("true_beta", true_beta)
-    if true_potential_component + true_beta > 1.0 + 1e-12:
-        raise ValueError("true potential and beta components exceed paper bound")
-    _require_positive_int("valid_candidate_count", valid_candidate_count)
-    shared_revenue = revenue_sharing_ratio * parcel_fare_amount
-    if valid_candidate_count == 1:
-        return basic_fare_amount + shared_revenue
-    quality = (
-        true_potential_component
-        + true_beta * public_historical_quality_score
-    )
-    return basic_fare_amount + quality * shared_revenue
 
 
 def laplace_scale(sensitivity: float, epsilon: float) -> float:
@@ -196,200 +109,18 @@ def laplace_scale(sensitivity: float, epsilon: float) -> float:
     return sensitivity / epsilon
 
 
-def paper_dp_bid(
-    basic_fare_amount: float,
-    revenue_sharing_ratio: float,
-    parcel_fare_amount: float,
-    noisy_potential_component: float,
-    noisy_beta: float,
-    public_historical_quality_score: float,
-) -> float:
-    """Paper Eq. (17) from unbounded, already-noised DP components."""
-    _validate_bid_public_inputs(
-        basic_fare_amount=basic_fare_amount,
-        revenue_sharing_ratio=revenue_sharing_ratio,
-        parcel_fare_amount=parcel_fare_amount,
-        public_historical_quality_score=public_historical_quality_score,
-    )
-    _require_finite("noisy_potential_component", noisy_potential_component)
-    _require_finite("noisy_beta", noisy_beta)
-    quality = (
-        noisy_potential_component
-        + noisy_beta * public_historical_quality_score
-    )
-    return (
-        basic_fare_amount
-        + quality * revenue_sharing_ratio * parcel_fare_amount
-    )
 
 
-def contribution_aware_cost_v1(
-    *,
-    origin_budget_amount: float,
-    noisy_candidate_cost_amount: float,
-    potential_quality: float,
-    service_reliability: float,
-    bounded_contribution: float,
-    potential_quality_weight: float,
-    reliability_weight: float,
-    contribution_weight: float,
-) -> tuple[float, float]:
-    """Return bounded bonus and effective cost for contribution-aware v1.
-
-    The three weights are non-negative monetary bonus coefficients. The total
-    bonus and the noise-adjusted effective cost are both projected into the
-    origin budget interval. This is a new pure scoring formula; it does not
-    alter the paper-baseline bid or payment formulas.
-    """
-
-    _require_nonnegative("origin_budget_amount", origin_budget_amount)
-    _require_finite(
-        "noisy_candidate_cost_amount",
-        noisy_candidate_cost_amount,
-    )
-    for name, value in (
-        ("potential_quality", potential_quality),
-        ("service_reliability", service_reliability),
-        ("bounded_contribution", bounded_contribution),
-    ):
-        _require_probability(name, value)
-    weighted_signals = (
-        (
-            potential_quality,
-            potential_quality_weight,
-            "potential_quality_weight",
-        ),
-        (
-            service_reliability,
-            reliability_weight,
-            "reliability_weight",
-        ),
-        (
-            bounded_contribution,
-            contribution_weight,
-            "contribution_weight",
-        ),
-    )
-    for _, weight, name in weighted_signals:
-        _require_nonnegative(name, weight)
-    bonus_amount = 0.0
-    for signal, weight, _ in weighted_signals:
-        remaining_budget = origin_budget_amount - bonus_amount
-        bonus_amount += min(remaining_budget, signal * weight)
-        if bonus_amount == origin_budget_amount:
-            break
-    effective_cost_amount = min(
-        origin_budget_amount,
-        max(0.0, noisy_candidate_cost_amount - bonus_amount),
-    )
-    return bonus_amount, effective_cost_amount
 
 
-def contribution_aware_threshold_payment_v1(
-    *,
-    winner_raw_cost_amount: float,
-    winner_bonus_amount: float,
-    runner_up_effective_cost_amount: float | None,
-    origin_budget_amount: float,
-) -> float:
-    """Return the IR- and budget-bounded threshold payment for v1.
-
-    Multiple bidders use the runner-up effective cost plus the winner's bonus.
-    A single bidder uses the origin budget as its reserve threshold.
-    """
-
-    _require_nonnegative(
-        "winner_raw_cost_amount",
-        winner_raw_cost_amount,
-    )
-    _require_nonnegative(
-        "winner_bonus_amount",
-        winner_bonus_amount,
-    )
-    _require_nonnegative(
-        "origin_budget_amount",
-        origin_budget_amount,
-    )
-    if winner_raw_cost_amount > origin_budget_amount:
-        raise ValueError("winner raw cost exceeds origin budget")
-    if winner_bonus_amount > origin_budget_amount:
-        raise ValueError("winner bonus exceeds origin budget")
-    if runner_up_effective_cost_amount is None:
-        return origin_budget_amount
-
-    _require_nonnegative(
-        "runner_up_effective_cost_amount",
-        runner_up_effective_cost_amount,
-    )
-    winner_effective_cost_amount = max(
-        0.0,
-        winner_raw_cost_amount - winner_bonus_amount,
-    )
-    if (
-        runner_up_effective_cost_amount
-        < winner_effective_cost_amount
-    ):
-        raise ValueError(
-            "runner-up effective cost is below winner effective cost"
-        )
-    payment_amount = min(
-        origin_budget_amount,
-        runner_up_effective_cost_amount + winner_bonus_amount,
-    )
-    if payment_amount < winner_raw_cost_amount:
-        raise ValueError(
-            "threshold payment violates winner individual rationality"
-        )
-    return payment_amount
 
 
-def reverse_vickrey_payment(
-    sorted_valid_bid_amounts: Sequence[float],
-) -> float:
-    """Return self-payment for one bidder, otherwise the second-lowest bid."""
-    if len(sorted_valid_bid_amounts) == 0:
-        raise ValueError("reverse Vickrey payment requires at least one bid")
-    previous = float(sorted_valid_bid_amounts[0])
-    _require_finite("bid amount", previous)
-    for bid in sorted_valid_bid_amounts[1:]:
-        current = float(bid)
-        _require_finite("bid amount", current)
-        if current < previous:
-            raise ValueError("bid amounts must be sorted in ascending order")
-        previous = current
-    payment_index = 0 if len(sorted_valid_bid_amounts) == 1 else 1
-    return float(sorted_valid_bid_amounts[payment_index])
 
 
-def origin_platform_utility(
-    fare_amount: float,
-    legacy_payment_amount: float,
-) -> float:
-    """Legacy reverse-auction utility; not used by cooperation-fee settlement."""
-
-    _require_nonnegative("fare_amount", fare_amount)
-    _require_finite("legacy_payment_amount", legacy_payment_amount)
-    return fare_amount - legacy_payment_amount
 
 
-def winning_platform_utility(
-    legacy_payment_amount: float,
-    true_private_bid_amount: float,
-) -> float:
-    """Legacy reverse-auction utility; not used by cooperation-fee settlement."""
-
-    _require_finite("legacy_payment_amount", legacy_payment_amount)
-    _require_finite("true_private_bid_amount", true_private_bid_amount)
-    return legacy_payment_amount - true_private_bid_amount
 
 
-def auction_social_welfare(
-    fare_amount: float,
-    true_private_bid_amount: float,
-) -> float:
-    _require_nonnegative("fare_amount", fare_amount)
-    _require_finite("true_private_bid_amount", true_private_bid_amount)
-    return fare_amount - true_private_bid_amount
 
 
 def double_dqn_target(
@@ -489,55 +220,6 @@ def adaptive_fusion_weight(
     return 1.0 / (1.0 + exp(scaled_distance))
 
 
-def decision_attributable_reward(
-    outcome_code: DecisionOutcomeCode,
-    *,
-    local_utility_amount: float,
-    origin_cross_utility_amount: float,
-    wait_delay_penalty_amount: float,
-    local_conflict_penalty_amount: float,
-    expiry_penalty_amount: float,
-    terminal_unserved_penalty_amount: float,
-) -> float:
-    """Map one exclusive decision outcome to its raw, signed reward."""
-    if not isinstance(outcome_code, DecisionOutcomeCode):
-        raise TypeError("outcome_code must be a DecisionOutcomeCode")
-    for name, value in (
-        ("local_utility_amount", local_utility_amount),
-        ("origin_cross_utility_amount", origin_cross_utility_amount),
-        ("wait_delay_penalty_amount", wait_delay_penalty_amount),
-        ("local_conflict_penalty_amount", local_conflict_penalty_amount),
-        ("expiry_penalty_amount", expiry_penalty_amount),
-        ("terminal_unserved_penalty_amount", terminal_unserved_penalty_amount),
-    ):
-        _require_finite(name, value)
-    for name, value in (
-        ("wait_delay_penalty_amount", wait_delay_penalty_amount),
-        ("local_conflict_penalty_amount", local_conflict_penalty_amount),
-        ("expiry_penalty_amount", expiry_penalty_amount),
-        ("terminal_unserved_penalty_amount", terminal_unserved_penalty_amount),
-    ):
-        if value > 0:
-            raise ValueError(f"{name} must be non-positive")
-
-    if outcome_code is DecisionOutcomeCode.LOCAL_COMMITTED:
-        return local_utility_amount
-    if outcome_code is DecisionOutcomeCode.CROSS_COMMITTED:
-        return origin_cross_utility_amount
-    if outcome_code is DecisionOutcomeCode.WAIT_CONTINUES:
-        return wait_delay_penalty_amount
-    if outcome_code in {
-        DecisionOutcomeCode.NO_VALID_BIDDER,
-        DecisionOutcomeCode.PRIVACY_ENCODING_FAILED,
-    }:
-        return 0.0
-    if outcome_code is DecisionOutcomeCode.LOCAL_RESOURCE_CONFLICT:
-        return local_conflict_penalty_amount
-    if outcome_code is DecisionOutcomeCode.EXPIRED:
-        return expiry_penalty_amount
-    if outcome_code is DecisionOutcomeCode.TERMINAL_UNSERVED:
-        return terminal_unserved_penalty_amount
-    raise AssertionError(f"unhandled decision outcome: {outcome_code}")
 
 
 def normalize_decision_reward(
@@ -673,26 +355,8 @@ def economic_profit_from_breakdown(
     )
 
 
-def decision_outcome_score_total(
-    ledger_delta: PlatformLedgerDelta,
-) -> float:
-    """Return diagnostic decision shaping; it is never economic profit."""
-
-    return (
-        ledger_delta.local_utility_amount
-        + ledger_delta.origin_cross_utility_amount
-        + ledger_delta.expiry_penalty_amount
-        + ledger_delta.conflict_penalty_amount
-        + ledger_delta.terminal_unserved_penalty_amount
-    )
 
 
-def decision_attributable_ledger_total(
-    ledger_delta: PlatformLedgerDelta,
-) -> float:
-    """Deprecated compatibility alias for diagnostic decision scoring."""
-
-    return decision_outcome_score_total(ledger_delta)
 
 
 def platform_profit_breakdown(
@@ -714,18 +378,8 @@ def platform_profit_breakdown(
     )
 
 
-def nondecision_ledger_total(ledger_delta: PlatformLedgerDelta) -> float:
-    """Serving/drop-off utility that must not be spread across DDQN actions."""
-    return (
-        ledger_delta.serving_cross_utility_amount
-        + ledger_delta.dropoff_operational_utility_amount
-    )
 
 
-def settled_batch_revenue(ledger_delta: PlatformLedgerDelta) -> float:
-    """Return the frame's realized economic total, never diagnostics."""
-
-    return economic_profit_delta(ledger_delta).total
 
 
 def platform_profit_total(
@@ -757,20 +411,6 @@ def platform_ledger_total(ledger_delta: PlatformLedgerDelta) -> float:
     )
 
 
-def _validate_bid_public_inputs(
-    *,
-    basic_fare_amount: float,
-    revenue_sharing_ratio: float,
-    parcel_fare_amount: float,
-    public_historical_quality_score: float,
-) -> None:
-    _require_nonnegative("basic_fare_amount", basic_fare_amount)
-    _require_probability("revenue_sharing_ratio", revenue_sharing_ratio)
-    _require_nonnegative("parcel_fare_amount", parcel_fare_amount)
-    _require_probability(
-        "public_historical_quality_score",
-        public_historical_quality_score,
-    )
 
 
 def _require_finite(name: str, value: float) -> None:
