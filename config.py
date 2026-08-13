@@ -138,7 +138,6 @@ class AuctionMechanism(str, Enum):
     """Closed auction behavior versions selectable by an experiment."""
 
     PAPER_BASELINE = "paper_baseline"
-    CONTRIBUTION_AWARE_V1 = "contribution_aware_v1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -758,16 +757,6 @@ class AuctionConfig:
     basic_payment_amount: float = arguments.BASIC_PAYMENT_AMOUNT
     potential_quality_weight: float = arguments.POTENTIAL_QUALITY_WEIGHT
     historical_quality_weight: float = arguments.HISTORICAL_QUALITY_WEIGHT
-    contribution_aware_quality_weight: float = (
-        arguments.CONTRIBUTION_AWARE_QUALITY_WEIGHT
-    )
-    contribution_aware_reliability_weight: float = (
-        arguments.CONTRIBUTION_AWARE_RELIABILITY_WEIGHT
-    )
-    contribution_aware_contribution_weight: float = (
-        arguments.CONTRIBUTION_AWARE_CONTRIBUTION_WEIGHT
-    )
-    min_service_reliability: float = arguments.MIN_SERVICE_RELIABILITY
     offer_base_ratio: float = arguments.OFFER_BASE_RATIO
     offer_quality_weight_ratio: float = arguments.OFFER_QUALITY_WEIGHT_RATIO
     static_service_quality: float = arguments.STATIC_SERVICE_QUALITY
@@ -796,29 +785,6 @@ class AuctionConfig:
             raise ValueError("at least one auction quality weight must be positive")
         if self.potential_quality_weight + self.historical_quality_weight > 1:
             raise ValueError("auction quality weights must sum to at most 1")
-        contribution_aware_weights = (
-            self.contribution_aware_quality_weight,
-            self.contribution_aware_reliability_weight,
-            self.contribution_aware_contribution_weight,
-        )
-        for name, value in zip(
-            (
-                "contribution_aware_quality_weight",
-                "contribution_aware_reliability_weight",
-                "contribution_aware_contribution_weight",
-            ),
-            contribution_aware_weights,
-            strict=True,
-        ):
-            _require_nonnegative(f"auction.{name}", value)
-        if sum(contribution_aware_weights) > 1:
-            raise ValueError(
-                "auction contribution-aware weights must sum to at most 1"
-            )
-        _require_probability(
-            "auction.min_service_reliability",
-            self.min_service_reliability,
-        )
         _require_nonnegative("auction.offer_base_ratio", self.offer_base_ratio)
         _require_nonnegative(
             "auction.offer_quality_weight_ratio",

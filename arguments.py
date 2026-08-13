@@ -142,10 +142,6 @@ SHARING_RATE = 0.3  # 反向 Vickrey 报价中的收入分成比例 mu。
 BASIC_PAYMENT_AMOUNT = 2.5  # 反向 Vickrey 报价的基础支付 f_b（调高以保证承接净收益非负）。
 POTENTIAL_QUALITY_WEIGHT = 0.5  # 潜在服务质量权重。
 HISTORICAL_QUALITY_WEIGHT = 0.5  # 历史服务质量权重。
-CONTRIBUTION_AWARE_QUALITY_WEIGHT = 0.1  # 贡献感知机制的质量权重。
-CONTRIBUTION_AWARE_RELIABILITY_WEIGHT = 0.1  # 贡献感知机制的可靠性权重。
-CONTRIBUTION_AWARE_CONTRIBUTION_WEIGHT = 0.1  # 贡献感知机制的贡献权重。
-MIN_SERVICE_RELIABILITY = 0.5  # 服务可靠性准入下限。
 SERVING_QUALITY_WINDOW_SIZE = 100  # 历史服务质量统计窗口。
 SERVING_QUALITY_COLD_START = 0.5  # 历史质量冷启动值。
 
