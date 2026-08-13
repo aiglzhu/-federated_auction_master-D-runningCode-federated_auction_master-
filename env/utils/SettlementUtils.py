@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from hashlib import blake2b
+from math import isclose
 from types import MappingProxyType
 from typing import Mapping
 
@@ -22,6 +23,7 @@ from env.Domain import (
     DecisionOutcome,
     DecisionOutcomeCode,
     DecisionFrameRef,
+    ItemEconomicAttribution,
     LocalAssignmentProposal,
     OpaqueAuctionAward,
     OriginAssignmentReceipt,
@@ -274,6 +276,9 @@ class SettlementResult:
     origin_assignment_receipts: tuple[OriginAssignmentReceipt, ...] = ()
     serving_assignment_receipts: tuple[ServingAssignmentReceipt, ...] = ()
     release_resolutions: tuple[ReleaseResolution, ...] = ()
+    item_economic_attributions: tuple[ItemEconomicAttribution, ...] = field(
+        default=(), repr=False
+    )
 
     def __post_init__(self) -> None:
         for name in (
@@ -285,10 +290,83 @@ class SettlementResult:
             "origin_assignment_receipts",
             "serving_assignment_receipts",
             "release_resolutions",
+            "item_economic_attributions",
         ):
             object.__setattr__(self, name, tuple(getattr(self, name)))
         if self.ledger.frame != self.world.frame:
             raise ValueError("settlement ledger and world use different frames")
+        if any(
+            type(attribution) is not ItemEconomicAttribution
+            for attribution in self.item_economic_attributions
+        ):
+            raise TypeError(
+                "item_economic_attributions must contain private attributions"
+            )
+        attribution_assignment_ids = tuple(
+            attribution.assignment_id
+            for attribution in self.item_economic_attributions
+        )
+        attribution_parcel_ids = tuple(
+            attribution.parcel_id
+            for attribution in self.item_economic_attributions
+        )
+        if (
+            len(set(attribution_assignment_ids))
+            != len(attribution_assignment_ids)
+            or len(set(attribution_parcel_ids))
+            != len(attribution_parcel_ids)
+        ):
+            raise ValueError("economic attribution identities must be unique")
+        assignments_by_id = {
+            assignment.assignment_id: assignment
+            for assignment in self.assignments
+        }
+        for attribution in self.item_economic_attributions:
+            assignment = assignments_by_id.get(attribution.assignment_id)
+            if assignment is None:
+                raise ValueError("economic attribution lacks a result assignment")
+            if (
+                assignment.parcel_id != attribution.parcel_id
+                or assignment.origin_platform_id
+                != attribution.origin_platform_id
+                or assignment.committed_time_s != attribution.committed_time_s
+            ):
+                raise ValueError("economic attribution contradicts assignment")
+            is_cross = (
+                assignment.origin_platform_id
+                != assignment.serving_platform_id
+            )
+            if (attribution.action is ParcelAction.LOCAL) == is_cross:
+                raise ValueError("economic attribution action contradicts assignment")
+            if attribution.action is ParcelAction.LOCAL:
+                if (
+                    assignment.frozen_fare_amount is None
+                    or assignment.frozen_travel_cost_amount is None
+                ):
+                    raise ValueError(
+                        "LOCAL attribution requires frozen assignment economics"
+                    )
+                expected_amount = (
+                    assignment.frozen_fare_amount
+                    - assignment.frozen_travel_cost_amount
+                )
+            else:
+                if assignment.cross_economic_terms is None:
+                    raise ValueError(
+                        "RELEASE attribution requires frozen cross economics"
+                    )
+                expected_amount = cross_origin_utility(
+                    assignment.cross_economic_terms
+                )
+            if not isclose(
+                attribution.raw_item_economic_reward_amount,
+                expected_amount,
+                rel_tol=1e-12,
+                abs_tol=1e-9,
+            ):
+                raise ValueError(
+                    "economic attribution amount contradicts assignment"
+                )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -441,6 +519,7 @@ class SettlementEngine:
         rejections: list[SettlementRejection] = []
         decision_outcomes: list[DecisionOutcome] = []
         origin_receipts: list[OriginAssignmentReceipt] = []
+        item_economic_attributions: list[ItemEconomicAttribution] = []
         ledger_by_platform: dict[str, PlatformLedgerDelta] = {}
 
         ordered_proposals = sorted(
@@ -564,14 +643,25 @@ class SettlementEngine:
             )
             commit_token = _local_commit_token(proposal.proposal_token)
             committed_tokens.add(commit_token)
+            local_utility_amount = local_net_utility(
+                parcel.fare_amount,
+                option.extra_distance_km,
+                self._reward_config.travel_cost_per_km,
+            )
             ledger_by_platform[parcel.origin_platform_id] = _add_ledger(
                 ledger_by_platform.get(parcel.origin_platform_id),
                 platform_id=parcel.origin_platform_id,
-                local_utility_amount=local_net_utility(
-                    parcel.fare_amount,
-                    option.extra_distance_km,
-                    self._reward_config.travel_cost_per_km,
-                ),
+                local_utility_amount=local_utility_amount,
+            )
+            item_economic_attributions.append(
+                ItemEconomicAttribution(
+                    assignment_id=assignment.assignment_id,
+                    parcel_id=parcel.parcel_id,
+                    origin_platform_id=parcel.origin_platform_id,
+                    action=ParcelAction.LOCAL,
+                    raw_item_economic_reward_amount=local_utility_amount,
+                    committed_time_s=world.frame.current_time_s,
+                )
             )
             decision_outcomes.append(
                 DecisionOutcome(
@@ -600,6 +690,7 @@ class SettlementEngine:
             rejections=tuple(rejections),
             decision_outcomes=tuple(decision_outcomes),
             origin_assignment_receipts=tuple(origin_receipts),
+            item_economic_attributions=tuple(item_economic_attributions),
         )
 
     def commit_cross_assignment(
@@ -700,10 +791,11 @@ class SettlementEngine:
             changed=True,
         )
         ledger_by_platform: dict[str, PlatformLedgerDelta] = {}
+        origin_utility_amount = cross_origin_utility(terms)
         ledger_by_platform[parcel.origin_platform_id] = _add_ledger(
             ledger_by_platform.get(parcel.origin_platform_id),
             platform_id=parcel.origin_platform_id,
-            origin_cross_utility_amount=cross_origin_utility(terms),
+            origin_cross_utility_amount=origin_utility_amount,
         )
         ledger_by_platform[serving_platform_id] = _add_ledger(
             ledger_by_platform.get(serving_platform_id),
@@ -724,6 +816,16 @@ class SettlementEngine:
                 ),
             ),
             ledger=_ledger(world.frame, ledger_by_platform),
+            item_economic_attributions=(
+                ItemEconomicAttribution(
+                    assignment_id=assignment.assignment_id,
+                    parcel_id=parcel.parcel_id,
+                    origin_platform_id=parcel.origin_platform_id,
+                    action=ParcelAction.RELEASE,
+                    raw_item_economic_reward_amount=origin_utility_amount,
+                    committed_time_s=world.frame.current_time_s,
+                ),
+            ),
         )
 
     def verify_cross_intents(

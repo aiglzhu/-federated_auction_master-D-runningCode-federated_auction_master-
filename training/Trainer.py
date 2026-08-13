@@ -11,7 +11,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 from math import fsum, isclose, isfinite
@@ -39,7 +39,6 @@ from config import (
 )
 from env.Domain import (
     DecisionFrameRef,
-    DecisionOutcome,
     DecisionOutcomeCode,
     JointStepResult,
     OriginAssignmentReceipt,
@@ -130,69 +129,108 @@ class ReleaseDecisionEvidence:
             object.__setattr__(self, "authorized_features", values)
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, kw_only=True)
 class _PendingDDQNBatch:
-    """A settled physical batch awaiting the next nonempty first state."""
+    """One physical cohort with fixed ordered successors and delayed credit."""
 
     platform_id: str
     decision_frame_id: str
     behavior_federated_round_id: int
     behavior_federated_model_version: int
     items: tuple[DDQNDecisionItem, ...]
-    raw_economic_total: float
+    raw_item_economic_amounts: list[float | None]
+    raw_tail_residual_amount: float
     physical_span_steps: int
     empty_frame_count: int
+    tail_next_state: EncodedDecisionState | None = None
+    tail_done: bool = False
+    tail_successor_resolved: bool = False
 
-    def accrue_economic(
+    def __post_init__(self) -> None:
+        if len(self.raw_item_economic_amounts) != len(self.items):
+            raise ValueError("pending item economics must match items")
+        if not self.items:
+            raise ValueError("pending cohort must contain items")
+
+    def accrue_tail_residual(
         self,
         *,
-        economic_total: float,
+        residual_amount: float,
         empty_frame: bool,
-    ) -> _PendingDDQNBatch:
-        """Return this action interval extended by one physical frame."""
+    ) -> None:
+        """Extend only this cohort's physical tail interval."""
 
-        if not isfinite(economic_total):
-            raise ValueError("economic_total must be finite")
-        return replace(
-            self,
-            raw_economic_total=fsum(
-                (self.raw_economic_total, economic_total)
-            ),
-            physical_span_steps=self.physical_span_steps + 1,
-            empty_frame_count=(
-                self.empty_frame_count + 1
-                if empty_frame
-                else self.empty_frame_count
-            ),
+        if not isfinite(residual_amount):
+            raise ValueError("tail residual must be finite")
+        self.raw_tail_residual_amount = fsum(
+            (self.raw_tail_residual_amount, residual_amount)
+        )
+        if empty_frame:
+            self.physical_span_steps += 1
+            self.empty_frame_count += 1
+
+    def resolve_item(self, *, parcel_id: str, amount: float) -> None:
+        if not isfinite(amount):
+            raise ValueError("item economic amount must be finite")
+        for index, item in enumerate(self.items):
+            if item.parcel_id == parcel_id:
+                if self.raw_item_economic_amounts[index] is not None:
+                    raise ValueError("item economic credit was already resolved")
+                self.raw_item_economic_amounts[index] = amount
+                return
+        raise KeyError("economic attribution parcel is not in cohort")
+
+    def resolve_tail(
+        self,
+        *,
+        next_state: EncodedDecisionState | None,
+        done: bool,
+    ) -> None:
+        if self.tail_successor_resolved:
+            raise ValueError("cohort tail successor was already resolved")
+        if done != (next_state is None):
+            raise ValueError("cohort terminal tail must omit successor")
+        self.tail_next_state = next_state
+        self.tail_done = done
+        self.tail_successor_resolved = True
+
+    @property
+    def ready(self) -> bool:
+        return (
+            self.tail_successor_resolved
+            and all(amount is not None for amount in self.raw_item_economic_amounts)
         )
 
     def finalize(
         self,
         *,
-        next_state: EncodedDecisionState | None,
-        done: bool,
         normalization_scale: float,
     ) -> DDQNReplayBatch:
+        if not self.ready:
+            raise RuntimeError("cannot finalize unresolved DDQN cohort")
         transitions = tuple(
             DDQNItemTransition(
                 item=item,
                 reward_amount=normalize_decision_reward(
-                    (
-                        self.raw_economic_total
+                    float(self.raw_item_economic_amounts[index])
+                    + (
+                        self.raw_tail_residual_amount
                         if index == len(self.items) - 1
                         else 0.0
                     ),
                     normalization_scale,
                 ),
                 next_state=(
-                    next_state
+                    self.tail_next_state
                     if index == len(self.items) - 1
                     else self.items[index + 1].state
                 ),
-                done=done if index == len(self.items) - 1 else False,
-                raw_item_economic_amount=0.0,
+                done=self.tail_done if index == len(self.items) - 1 else False,
+                raw_item_economic_amount=float(
+                    self.raw_item_economic_amounts[index]
+                ),
                 raw_tail_residual_amount=(
-                    self.raw_economic_total
+                    self.raw_tail_residual_amount
                     if index == len(self.items) - 1
                     else 0.0
                 ),
@@ -212,6 +250,20 @@ class _PendingDDQNBatch:
             physical_span_steps=self.physical_span_steps,
             empty_frame_count=self.empty_frame_count,
         )
+
+
+@dataclass(slots=True)
+class _PendingDDQNCohorts:
+    """Per-platform delayed-credit queue; only ``open_tail`` spans frames."""
+
+    cohorts: list[_PendingDDQNBatch] = field(default_factory=list)
+    open_tail: _PendingDDQNBatch | None = None
+    release_items_by_parcel_id: dict[str, _PendingDDQNBatch] = field(
+        default_factory=dict
+    )
+    attributed_release_assignment_ids_by_parcel: dict[str, str] = field(
+        default_factory=dict
+    )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1735,7 +1787,7 @@ class MultiPlatformTrainer:
         ] | None = None
         self._pending_ddqn_batches: dict[
             str,
-            _PendingDDQNBatch | None,
+            _PendingDDQNCohorts,
         ] | None = None
         self._episode_step_count = 0
         self._episode_start_clock_advances = 0
@@ -2412,7 +2464,7 @@ class MultiPlatformTrainer:
             platform_id: {} for platform_id in self._platform_ids
         }
         self._pending_ddqn_batches = {
-            platform_id: None
+            platform_id: _PendingDDQNCohorts()
             for platform_id in self._platform_ids
         }
         self._episode_step_count = 0
@@ -2643,7 +2695,10 @@ class MultiPlatformTrainer:
             platform_result = joint_result.platform_results[platform_id]
             step_decision_outcome_score = fsum(
                 (
-                    *(outcome.reward_amount for outcome in platform_result.decision_outcomes),
+                    *(
+                        outcome.reward_amount
+                        for outcome in platform_result.decision_outcomes
+                    ),
                     *(
                         adjustment.reward_adjustment_amount
                         for adjustment in platform_result.boundary_adjustments
@@ -2782,7 +2837,12 @@ class MultiPlatformTrainer:
                 for platform_id in self._platform_ids
             )
             or any(
-                pending_ddqn[platform_id] is not None
+                pending_ddqn[platform_id].cohorts
+                or pending_ddqn[platform_id].open_tail is not None
+                or pending_ddqn[platform_id].release_items_by_parcel_id
+                or pending_ddqn[
+                    platform_id
+                ].attributed_release_assignment_ids_by_parcel
                 for platform_id in self._platform_ids
             )
         ):
@@ -3644,14 +3704,15 @@ class MultiPlatformTrainer:
         ],
         action_batches: Mapping[str, PlatformActionBatch],
     ) -> Mapping[str, tuple[DDQNReplayBatch, ...]]:
-        """Bootstrap prior batches from the next real nonempty first state."""
+        """Freeze open-tail successors at the next real decision state."""
 
         pending = self._require_pending_ddqn_batches()
         completed: dict[str, tuple[DDQNReplayBatch, ...]] = {}
         for platform_id in self._platform_ids:
             decisions = action_batches[platform_id].decisions
-            pending_batch = pending[platform_id]
-            if pending_batch is None or not decisions:
+            cohorts = pending[platform_id]
+            open_tail = cohorts.open_tail
+            if open_tail is None or not decisions:
                 completed[platform_id] = ()
                 continue
             first_parcel_id = decisions[0].parcel_id
@@ -3661,16 +3722,12 @@ class MultiPlatformTrainer:
                 raise ValueError(
                     "next nonempty batch has no first behavior state"
                 ) from error
-            completed[platform_id] = (
-                pending_batch.finalize(
-                    next_state=next_state,
-                    done=False,
-                    normalization_scale=(
-                        self._config.reward.normalization_scale
-                    ),
-                ),
+            open_tail.resolve_tail(next_state=next_state, done=False)
+            cohorts.open_tail = None
+            completed[platform_id] = self._finalize_ready_ddqn_cohorts(
+                platform_id=platform_id,
+                cohorts=cohorts,
             )
-            pending[platform_id] = None
         return MappingProxyType(completed)
 
     def _advance_ddqn_batches(
@@ -3684,18 +3741,20 @@ class MultiPlatformTrainer:
         joint_result: JointStepResult,
         completed: Mapping[str, tuple[DDQNReplayBatch, ...]],
     ) -> Mapping[str, tuple[DDQNReplayBatch, ...]]:
-        """Attribute each physical economic delta to its preceding action."""
+        """Resolve direct item credit and attribute residual only to tails."""
 
         pending = self._require_pending_ddqn_batches()
         output: dict[str, tuple[DDQNReplayBatch, ...]] = {}
         for platform_id in self._platform_ids:
             built = list(completed[platform_id])
             decisions = action_batches[platform_id].decisions
+            platform_result = joint_result.platform_results[platform_id]
             economic_total = economic_profit_delta(
-                joint_result.platform_results[platform_id].ledger_delta
+                platform_result.ledger_delta
             ).total
+            cohorts = pending[platform_id]
             if decisions:
-                if pending[platform_id] is not None:
+                if cohorts.open_tail is not None:
                     raise AssertionError(
                         "nonempty batch did not resolve its predecessor"
                     )
@@ -3721,23 +3780,124 @@ class MultiPlatformTrainer:
                         first_state.behavior_federated_model_version
                     ),
                     items=items,
-                    raw_economic_total=economic_total,
+                    raw_item_economic_amounts=[
+                        None
+                        if item.action in {
+                            ParcelAction.LOCAL,
+                            ParcelAction.RELEASE,
+                        }
+                        else 0.0
+                        for item in items
+                    ],
+                    raw_tail_residual_amount=0.0,
                     physical_span_steps=1,
                     empty_frame_count=0,
                 )
-                if joint_result.done:
-                    built.append(
-                        current.finalize(
-                            next_state=None,
-                            done=True,
-                            normalization_scale=(
-                                self._config.reward.normalization_scale
-                            ),
+                cohorts.cohorts.append(current)
+                for item in items:
+                    if item.action is ParcelAction.RELEASE:
+                        if (
+                            item.parcel_id in cohorts.release_items_by_parcel_id
+                            or item.parcel_id
+                            in cohorts.attributed_release_assignment_ids_by_parcel
+                        ):
+                            raise ValueError("RELEASE item credit is already pending")
+                        cohorts.release_items_by_parcel_id[item.parcel_id] = current
+                tail = current
+            else:
+                tail = cohorts.open_tail
+
+            attributed_total = 0.0
+            for attribution in platform_result.item_economic_attributions:
+                attributed_total = fsum(
+                    (
+                        attributed_total,
+                        attribution.raw_item_economic_reward_amount,
+                    )
+                )
+                if attribution.action is ParcelAction.LOCAL:
+                    if not decisions:
+                        raise RuntimeError("LOCAL attribution lacks current cohort")
+                    current.resolve_item(
+                        parcel_id=attribution.parcel_id,
+                        amount=attribution.raw_item_economic_reward_amount,
+                    )
+                elif attribution.action is ParcelAction.RELEASE:
+                    try:
+                        release_batch = cohorts.release_items_by_parcel_id[
+                            attribution.parcel_id
+                        ]
+                    except KeyError as error:
+                        raise RuntimeError(
+                            "RELEASE attribution lacks pending item"
+                        ) from error
+                    release_batch.resolve_item(
+                        parcel_id=attribution.parcel_id,
+                        amount=attribution.raw_item_economic_reward_amount,
+                    )
+                    del cohorts.release_items_by_parcel_id[attribution.parcel_id]
+                    if (
+                        attribution.parcel_id
+                        in cohorts.attributed_release_assignment_ids_by_parcel
+                    ):
+                        raise RuntimeError(
+                            "RELEASE attribution was emitted more than once"
+                        )
+                    cohorts.attributed_release_assignment_ids_by_parcel[
+                        attribution.parcel_id
+                    ] = attribution.assignment_id
+                else:
+                    raise AssertionError("settlement emitted unsupported item action")
+
+            if decisions:
+                for item, amount in zip(
+                    current.items,
+                    current.raw_item_economic_amounts,
+                    strict=True,
+                ):
+                    if item.action is ParcelAction.LOCAL and amount is None:
+                        current.resolve_item(parcel_id=item.parcel_id, amount=0.0)
+
+            for resolution in platform_result.release_resolutions:
+                release_batch = cohorts.release_items_by_parcel_id.get(
+                    resolution.parcel_id
+                )
+                if release_batch is None:
+                    attributed_assignment_id = (
+                        cohorts.attributed_release_assignment_ids_by_parcel.get(
+                            resolution.parcel_id
                         )
                     )
-                else:
-                    pending[platform_id] = current
-            elif pending[platform_id] is None:
+                    if attributed_assignment_id is None:
+                        raise RuntimeError(
+                            "RELEASE resolution lacks pending economic credit"
+                        )
+                    if (
+                        resolution.assignment_id is not None
+                        and resolution.assignment_id != attributed_assignment_id
+                    ):
+                        raise RuntimeError(
+                            "RELEASE resolution assignment contradicts attribution"
+                        )
+                    del cohorts.attributed_release_assignment_ids_by_parcel[
+                        resolution.parcel_id
+                    ]
+                    continue
+                if (
+                    resolution.outcome_code
+                    is DecisionOutcomeCode.CROSS_SERVICE_COMPLETED
+                ):
+                    raise RuntimeError(
+                        "completed RELEASE lacks direct economic attribution"
+                    )
+                release_batch.resolve_item(
+                    parcel_id=resolution.parcel_id,
+                    amount=0.0,
+                )
+                del cohorts.release_items_by_parcel_id[resolution.parcel_id]
+
+            residual = economic_total - attributed_total
+            if tail is None:
                 self._episode_predecision_uncontrolled_profit[
                     platform_id
                 ] = fsum(
@@ -3745,27 +3905,35 @@ class MultiPlatformTrainer:
                         self._episode_predecision_uncontrolled_profit[
                             platform_id
                         ],
-                        economic_total,
+                        residual,
                     )
                 )
             else:
-                current = pending[platform_id].accrue_economic(
-                    economic_total=economic_total,
-                    empty_frame=True,
+                tail.accrue_tail_residual(
+                    residual_amount=residual,
+                    empty_frame=not bool(decisions),
                 )
-                if joint_result.done:
-                    built.append(
-                        current.finalize(
-                            next_state=None,
-                            done=True,
-                            normalization_scale=(
-                                self._config.reward.normalization_scale
-                            ),
-                        )
+            if joint_result.done:
+                if tail is not None:
+                    tail.resolve_tail(next_state=None, done=True)
+                    cohorts.open_tail = None
+                for parcel_id, release_batch in tuple(
+                    cohorts.release_items_by_parcel_id.items()
+                ):
+                    release_batch.resolve_item(parcel_id=parcel_id, amount=0.0)
+                    del cohorts.release_items_by_parcel_id[parcel_id]
+                if cohorts.attributed_release_assignment_ids_by_parcel:
+                    raise RuntimeError(
+                        "terminal episode retained attributed RELEASE lifecycle"
                     )
-                    pending[platform_id] = None
-                else:
-                    pending[platform_id] = current
+            elif decisions:
+                cohorts.open_tail = current
+            built.extend(
+                self._finalize_ready_ddqn_cohorts(
+                    platform_id=platform_id,
+                    cohorts=cohorts,
+                )
+            )
             output[platform_id] = tuple(built)
             self._episode_finalized_raw_interval_totals[platform_id] = (
                 fsum(
@@ -3794,6 +3962,28 @@ class MultiPlatformTrainer:
                 batch.empty_frame_count for batch in built
             )
         return MappingProxyType(output)
+
+    def _finalize_ready_ddqn_cohorts(
+        self,
+        *,
+        platform_id: str,
+        cohorts: _PendingDDQNCohorts,
+    ) -> tuple[DDQNReplayBatch, ...]:
+        ready: list[DDQNReplayBatch] = []
+        retained: list[_PendingDDQNBatch] = []
+        for cohort in cohorts.cohorts:
+            if cohort.platform_id != platform_id:
+                raise AssertionError("pending DDQN cohort belongs to another platform")
+            if cohort.ready:
+                ready.append(
+                    cohort.finalize(
+                        normalization_scale=self._config.reward.normalization_scale
+                    )
+                )
+            else:
+                retained.append(cohort)
+        cohorts.cohorts = retained
+        return tuple(ready)
 
     def _preview_cross_samples(
         self,
@@ -3888,7 +4078,7 @@ class MultiPlatformTrainer:
 
     def _require_pending_ddqn_batches(
         self,
-    ) -> dict[str, _PendingDDQNBatch | None]:
+    ) -> dict[str, _PendingDDQNCohorts]:
         if self._pending_ddqn_batches is None:
             raise RuntimeError("trainer has no active DDQN batches")
         return self._pending_ddqn_batches

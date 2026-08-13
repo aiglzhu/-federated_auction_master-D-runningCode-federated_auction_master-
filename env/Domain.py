@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Hashable, Iterable
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
-from math import isclose, isfinite
+from math import fsum, isclose, isfinite
 from types import MappingProxyType
 from typing import Mapping, Protocol
 
@@ -1722,6 +1722,41 @@ class SettlementLedger:
         _require_unique("ledger platform", (item.platform_id for item in self.entries))
 
 
+@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
+class ItemEconomicAttribution:
+    """Private origin-side economic credit emitted by settlement.
+
+    Trusted coordinator record, private to the origin platform.  It is absent
+    from public auction descriptors, metrics, and federated inputs.
+    """
+
+    assignment_id: str
+    parcel_id: str
+    origin_platform_id: str
+    action: ParcelAction
+    raw_item_economic_reward_amount: float
+    committed_time_s: int
+
+    def __post_init__(self) -> None:
+        _require_ids(
+            assignment_id=self.assignment_id,
+            parcel_id=self.parcel_id,
+            origin_platform_id=self.origin_platform_id,
+        )
+        if not isinstance(self.action, ParcelAction):
+            raise TypeError("economic attribution action must be ParcelAction")
+        if self.action not in {
+            ParcelAction.LOCAL,
+            ParcelAction.RELEASE,
+        }:
+            raise ValueError("economic attribution action must be LOCAL or RELEASE")
+        _require_finite(
+            "raw_item_economic_reward_amount",
+            self.raw_item_economic_reward_amount,
+        )
+        _require_nonnegative_int("committed_time_s", self.committed_time_s)
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ParcelLifecycleEvent:
     parcel_id: str
@@ -1759,6 +1794,9 @@ class PlatformStepResult:
     ledger_delta: PlatformLedgerDelta
     done: bool
     release_resolutions: tuple[ReleaseResolution, ...] = ()
+    item_economic_attributions: tuple[ItemEconomicAttribution, ...] = field(
+        default=(), repr=False
+    )
 
     def __post_init__(self) -> None:
         _require_id("platform_id", self.platform_id)
@@ -1773,8 +1811,16 @@ class PlatformStepResult:
             "origin_assignment_receipts",
             "serving_assignment_receipts",
             "release_resolutions",
+            "item_economic_attributions",
         ):
             _freeze_tuple_field(self, name)
+        if any(
+            type(attribution) is not ItemEconomicAttribution
+            for attribution in self.item_economic_attributions
+        ):
+            raise TypeError(
+                "item_economic_attributions must contain private attributions"
+            )
         if any(
             outcome.origin_platform_id != self.platform_id
             for outcome in self.decision_outcomes
@@ -1790,6 +1836,11 @@ class PlatformStepResult:
             for resolution in self.release_resolutions
         ):
             raise ValueError("release resolution belongs to another platform")
+        if any(
+            attribution.origin_platform_id != self.platform_id
+            for attribution in self.item_economic_attributions
+        ):
+            raise ValueError("economic attribution belongs to another platform")
         if any(
             receipt.serving_platform_id != self.platform_id
             for receipt in self.serving_assignment_receipts
@@ -1807,6 +1858,14 @@ class PlatformStepResult:
             (item.parcel_id for item in self.release_resolutions),
         )
         _require_unique(
+            "economic attribution assignment",
+            (item.assignment_id for item in self.item_economic_attributions),
+        )
+        _require_unique(
+            "economic attribution parcel",
+            (item.parcel_id for item in self.item_economic_attributions),
+        )
+        _require_unique(
             "origin assignment receipt",
             (item.assignment_id for item in self.origin_assignment_receipts),
         )
@@ -1814,6 +1873,28 @@ class PlatformStepResult:
             "serving assignment receipt",
             (item.assignment_id for item in self.serving_assignment_receipts),
         )
+        local_attributed = fsum(
+            item.raw_item_economic_reward_amount
+            for item in self.item_economic_attributions
+            if item.action is ParcelAction.LOCAL
+        )
+        cross_attributed = fsum(
+            item.raw_item_economic_reward_amount
+            for item in self.item_economic_attributions
+            if item.action is ParcelAction.RELEASE
+        )
+        if not isclose(
+            local_attributed,
+            self.ledger_delta.local_utility_amount,
+            rel_tol=1e-12,
+            abs_tol=1e-9,
+        ) or not isclose(
+            cross_attributed,
+            self.ledger_delta.origin_cross_utility_amount,
+            rel_tol=1e-12,
+            abs_tol=1e-9,
+        ):
+            raise ValueError("economic attributions contradict platform ledger")
         committed_outcomes = {
             item.parcel_id: item.outcome_code
             for item in self.decision_outcomes

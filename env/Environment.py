@@ -36,6 +36,7 @@ from env.Domain import (
     DecisionFrameRef,
     DecisionOutcome,
     DecisionOutcomeCode,
+    ItemEconomicAttribution,
     JointStepResult,
     LocalAssignmentProposal,
     LocalMatcher,
@@ -1476,6 +1477,12 @@ class Environment:
         ] = {
             platform_id: [] for platform_id in self._platform_ids
         }
+        item_economic_attributions_by_platform: dict[
+            str,
+            list[ItemEconomicAttribution],
+        ] = {
+            platform_id: [] for platform_id in self._platform_ids
+        }
         ledger_book = _LedgerBook(self._platform_ids)
         all_assignments: list[Assignment] = []
         all_lifecycle_events: list[ParcelLifecycleEvent] = []
@@ -1512,6 +1519,9 @@ class Environment:
             origin_receipts_by_platform=origin_receipts_by_platform,
             serving_receipts_by_platform=serving_receipts_by_platform,
             release_resolutions_by_platform=release_resolutions_by_platform,
+            item_economic_attributions_by_platform=(
+                item_economic_attributions_by_platform
+            ),
             ledger_book=ledger_book,
             assignments=all_assignments,
             lifecycle_events=all_lifecycle_events,
@@ -1696,6 +1706,9 @@ class Environment:
                 release_resolutions_by_platform=(
                     release_resolutions_by_platform
                 ),
+                item_economic_attributions_by_platform=(
+                    item_economic_attributions_by_platform
+                ),
                 ledger_book=ledger_book,
                 assignments=all_assignments,
                 lifecycle_events=all_lifecycle_events,
@@ -1737,6 +1750,9 @@ class Environment:
             origin_receipts_by_platform=origin_receipts_by_platform,
             serving_receipts_by_platform=serving_receipts_by_platform,
             release_resolutions_by_platform=release_resolutions_by_platform,
+            item_economic_attributions_by_platform=(
+                item_economic_attributions_by_platform
+            ),
             ledger_book=ledger_book,
             assignments=all_assignments,
             lifecycle_events=all_lifecycle_events,
@@ -1845,6 +1861,15 @@ class Environment:
                         release_resolutions_by_platform[platform_id],
                         key=lambda item: _parcel_truth_priority(
                             working_world.parcels_by_id[item.parcel_id]
+                        ),
+                    )
+                ),
+                item_economic_attributions=tuple(
+                    sorted(
+                        item_economic_attributions_by_platform[platform_id],
+                        key=lambda item: (
+                            item.committed_time_s,
+                            item.assignment_id,
                         ),
                     )
                 ),
@@ -3140,6 +3165,10 @@ class Environment:
             str,
             list[ReleaseResolution],
         ],
+        item_economic_attributions_by_platform: dict[
+            str,
+            list[ItemEconomicAttribution],
+        ],
         ledger_book: _LedgerBook,
         assignments: list[Assignment],
         lifecycle_events: list[ParcelLifecycleEvent],
@@ -3167,6 +3196,10 @@ class Environment:
             release_resolutions_by_platform[
                 resolution.origin_platform_id
             ].append(resolution)
+        for attribution in result.item_economic_attributions:
+            item_economic_attributions_by_platform[
+                attribution.origin_platform_id
+            ].append(attribution)
 
     @staticmethod
     def _assert_complete_decision_outcomes(

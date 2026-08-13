@@ -122,7 +122,7 @@ def test_local_margin_stays_out_of_authorized_federated_features() -> None:
 
 def test_local_margin_migrates_checkpoint_schema_and_rejects_old_state() -> None:
     assert MECHANISM_LINEAGE == "update-0813-local-margin-item-credit"
-    assert DDQN_CHECKPOINT_SCHEMA_VERSION == 6
+    assert DDQN_CHECKPOINT_SCHEMA_VERSION == 7
     assert CHECKPOINT_CONFIG_SCHEMA_VERSION == 5
     assert CONFIG_SCHEMA_VERSION == 23
     agent = PrivateDDQNAgent(
@@ -133,7 +133,7 @@ def test_local_margin_migrates_checkpoint_schema_and_rejects_old_state() -> None
         replay_seed=3,
     )
     legacy_state = agent.checkpoint_state()
-    legacy_state["schema_version"] = 5
+    legacy_state["schema_version"] = 6
     with pytest.raises(ValueError, match="checkpoint schema"):
         agent.load_checkpoint_state(legacy_state)
 
