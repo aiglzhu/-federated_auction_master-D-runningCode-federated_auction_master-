@@ -101,24 +101,63 @@ class DDQNDecisionItem:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class DDQNReplayBatch:
-    """One physical synchronized platform transition for DDQN replay.
+class DDQNItemTransition:
+    """One parcel-level TD target inside a physical replay batch.
 
-    All parcel actions in a platform-frame share the realized normalized batch
-    reward and successor decision state.  The item tuple intentionally retains
-    the behavior order, which makes replay data reproducible and auditable.
+    ``raw_item_economic_amount`` is the decision's direct economic attribution.
+    ``raw_tail_residual_amount`` is permitted only for the final decision in a
+    physical batch, so uncontrolled interval economics are counted exactly once.
+    """
+
+    item: DDQNDecisionItem
+    reward_amount: float
+    next_state: EncodedDecisionState | None
+    done: bool
+    raw_item_economic_amount: float = 0.0
+    raw_tail_residual_amount: float = 0.0
+
+    def __post_init__(self) -> None:
+        if type(self.item) is not DDQNDecisionItem:
+            raise TypeError("item transition requires a DDQNDecisionItem")
+        for name in (
+            "reward_amount",
+            "raw_item_economic_amount",
+            "raw_tail_residual_amount",
+        ):
+            if not isfinite(float(getattr(self, name))):
+                raise ValueError(f"{name} must be finite")
+        if not isinstance(self.done, bool):
+            raise ValueError("done must be bool")
+        if self.done:
+            if self.next_state is not None:
+                raise ValueError("terminal item transition must not have next_state")
+        else:
+            if type(self.next_state) is not EncodedDecisionState:
+                raise ValueError(
+                    "nonterminal item transition requires next_state"
+                )
+            if self.next_state.platform_id != self.item.state.platform_id:
+                raise ValueError("item transition next_state contradicts platform")
+            if not any(self.next_state.action_mask):
+                raise ValueError(
+                    "nonterminal item transition requires a legal next action"
+                )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DDQNReplayBatch:
+    """One physical synchronized platform replay envelope.
+
+    The envelope is the replay sampling and loss-weighting unit.  Every
+    contained transition retains its own reward and successor, in the original
+    parcel decision order.
     """
 
     platform_id: str
     decision_frame_id: str
     behavior_federated_round_id: int
     behavior_federated_model_version: int
-    items: tuple[DDQNDecisionItem, ...]
-    reward_amount: float
-    next_state: EncodedDecisionState | None
-    done: bool
-    # Learner reward stays normalized; the raw interval fields are audit-only.
-    raw_economic_total: float = 0.0
+    transitions: tuple[DDQNItemTransition, ...]
     physical_span_steps: int = 1
     empty_frame_count: int = 0
 
@@ -133,11 +172,12 @@ class DDQNReplayBatch:
             "behavior_federated_model_version",
             self.behavior_federated_model_version,
         )
-        items = tuple(self.items)
-        if not items:
-            raise ValueError("replay batch must contain at least one item")
-        if any(type(item) is not DDQNDecisionItem for item in items):
-            raise TypeError("replay batch items must be DDQNDecisionItem")
+        transitions = tuple(self.transitions)
+        if not transitions:
+            raise ValueError("replay batch must contain at least one transition")
+        if any(type(item) is not DDQNItemTransition for item in transitions):
+            raise TypeError("replay batch transitions must be DDQNItemTransition")
+        items = tuple(transition.item for transition in transitions)
         parcel_ids = tuple(item.parcel_id for item in items)
         if len(set(parcel_ids)) != len(parcel_ids):
             raise ValueError("replay batch cannot repeat a parcel")
@@ -154,10 +194,6 @@ class DDQNReplayBatch:
                 raise ValueError(
                     "replay batch items must share platform, frame, and version"
                 )
-        if not isfinite(float(self.reward_amount)):
-            raise ValueError("reward_amount must be finite")
-        if not isfinite(float(self.raw_economic_total)):
-            raise ValueError("raw_economic_total must be finite")
         if (
             type(self.physical_span_steps) is not int
             or self.physical_span_steps <= 0
@@ -168,21 +204,54 @@ class DDQNReplayBatch:
             raise ValueError(
                 "empty_frame_count must leave one decision frame"
             )
-        if not isinstance(self.done, bool):
-            raise ValueError("done must be bool")
-        if self.done:
-            if self.next_state is not None:
-                raise ValueError("terminal replay batch must not have next_state")
-        else:
-            if type(self.next_state) is not EncodedDecisionState:
-                raise ValueError("nonterminal replay batch requires next_state")
-            if self.next_state.platform_id != self.platform_id:
-                raise ValueError("replay batch next_state contradicts platform")
-            if not any(self.next_state.action_mask):
-                raise ValueError(
-                    "nonterminal replay batch requires a legal next action"
-                )
-        object.__setattr__(self, "items", items)
+        for index, transition in enumerate(transitions):
+            is_tail = index == len(transitions) - 1
+            if not is_tail:
+                if transition.done:
+                    raise ValueError("only the tail transition may be terminal")
+                if transition.raw_tail_residual_amount != 0.0:
+                    raise ValueError(
+                        "only the tail transition may carry residual economics"
+                    )
+                if transition.next_state != transitions[index + 1].item.state:
+                    raise ValueError(
+                        "non-tail successor must be the next ordered item state"
+                    )
+        object.__setattr__(self, "transitions", transitions)
+
+    @property
+    def items(self) -> tuple[DDQNDecisionItem, ...]:
+        """Ordered items retained for audit and physical-batch accounting."""
+
+        return tuple(transition.item for transition in self.transitions)
+
+    @property
+    def reward_amount(self) -> float:
+        """Aggregate normalized reward for audit; learning stays item-level."""
+
+        return fsum(transition.reward_amount for transition in self.transitions)
+
+    @property
+    def raw_economic_total(self) -> float:
+        """Aggregate raw economics for interval-conservation audits."""
+
+        return fsum(
+            transition.raw_item_economic_amount
+            + transition.raw_tail_residual_amount
+            for transition in self.transitions
+        )
+
+    @property
+    def next_state(self) -> EncodedDecisionState | None:
+        """Tail successor retained for audit; learning uses each successor."""
+
+        return self.transitions[-1].next_state
+
+    @property
+    def done(self) -> bool:
+        """Whether the tail, rather than an individual parcel, ends the episode."""
+
+        return self.transitions[-1].done
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1050,18 +1119,23 @@ class PrivateDDQNAgent:
             != self._active_federated_model_version
         ):
             raise ValueError("replay batch uses an inactive behavior version")
-        for item in batch.items:
+        for transition in batch.transitions:
+            item = transition.item
             self._validate_feature_dimensions(
                 local_observation=item.state.local_observation,
                 own_release_history=item.state.own_release_history,
                 federated_embedding=item.state.federated_embedding,
             )
-        if batch.next_state is not None:
-            self._validate_feature_dimensions(
-                local_observation=batch.next_state.local_observation,
-                own_release_history=batch.next_state.own_release_history,
-                federated_embedding=batch.next_state.federated_embedding,
-            )
+            if transition.next_state is not None:
+                self._validate_feature_dimensions(
+                    local_observation=transition.next_state.local_observation,
+                    own_release_history=(
+                        transition.next_state.own_release_history
+                    ),
+                    federated_embedding=(
+                        transition.next_state.federated_embedding
+                    ),
+                )
 
     def activate_federated_version(
         self,
@@ -1103,7 +1177,12 @@ class PrivateDDQNAgent:
         if len(self._replay) < minimum_size:
             return None
         batches = self._replay.sample(self._config.batch_size)
-        items = tuple(item for batch in batches for item in batch.items)
+        transitions = tuple(
+            transition
+            for batch in batches
+            for transition in batch.transitions
+        )
+        items = tuple(transition.item for transition in transitions)
         local = _batch_tensor(
             (item.state.local_observation for item in items),
             device=self._device,
@@ -1116,13 +1195,13 @@ class PrivateDDQNAgent:
             (item.state.federated_embedding for item in items),
             device=self._device,
         )
-        # Terminal batches do not own a successor.  Their arbitrary feature
+        # Terminal items do not own a successor. Their arbitrary feature
         # placeholder is masked out by ``done`` before the target is used.
         successor_states = tuple(
-            batch.next_state
-            if batch.next_state is not None
-            else batch.items[0].state
-            for batch in batches
+            transition.next_state
+            if transition.next_state is not None
+            else transition.item.state
+            for transition in transitions
         )
         next_local = _batch_tensor(
             (state.local_observation for state in successor_states),
@@ -1142,21 +1221,21 @@ class PrivateDDQNAgent:
             device=self._device,
         )
         rewards = torch.tensor(
-            [batch.reward_amount for batch in batches],
+            [transition.reward_amount for transition in transitions],
             dtype=torch.float32,
             device=self._device,
         )
         dones = torch.tensor(
-            [batch.done for batch in batches],
+            [transition.done for transition in transitions],
             dtype=torch.bool,
             device=self._device,
         )
         next_masks = torch.tensor(
             [
                 (False, False, False)
-                if batch.next_state is None
-                else batch.next_state.action_mask
-                for batch in batches
+                if transition.next_state is None
+                else transition.next_state.action_mask
+                for transition in transitions
             ],
             dtype=torch.bool,
             device=self._device,
@@ -1178,7 +1257,7 @@ class PrivateDDQNAgent:
                 next_history,
                 next_embedding,
             )
-            batch_targets = double_dqn_target(
+            item_targets = double_dqn_target(
                 reward=rewards,
                 done=dones,
                 gamma=self._config.gamma,
@@ -1186,14 +1265,6 @@ class PrivateDDQNAgent:
                 target_next_q=next_target_q,
                 next_action_mask=next_masks,
             )
-        item_targets = torch.repeat_interleave(
-            batch_targets,
-            torch.tensor(
-                [len(batch.items) for batch in batches],
-                dtype=torch.long,
-                device=self._device,
-            ),
-        )
         item_losses = functional.smooth_l1_loss(
             predicted,
             item_targets,
@@ -1224,7 +1295,14 @@ class PrivateDDQNAgent:
         return DDQNUpdateStats(
             optimization_step=self._optimization_steps,
             loss_amount=float(loss.detach().item()),
-            mean_target_amount=float(batch_targets.mean().item()),
+            mean_target_amount=float(
+                torch.stack(
+                    tuple(
+                        item_targets[offset : offset + len(batch.items)].mean()
+                        for offset, batch in _batch_offsets(batches)
+                    )
+                ).mean().item()
+            ),
             gradient_norm=float(gradient_norm),
             target_synced=target_synced,
         )

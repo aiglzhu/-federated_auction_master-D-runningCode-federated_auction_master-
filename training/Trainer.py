@@ -53,6 +53,7 @@ from env.Domain import (
 from env.Environment import Environment, EnvironmentCheckpoint
 from flta.DDQN import (
     DDQNDecisionItem,
+    DDQNItemTransition,
     DDQNReplayBatch,
     DDQNUpdateStats,
     EncodedDecisionState,
@@ -172,6 +173,32 @@ class _PendingDDQNBatch:
         done: bool,
         normalization_scale: float,
     ) -> DDQNReplayBatch:
+        transitions = tuple(
+            DDQNItemTransition(
+                item=item,
+                reward_amount=normalize_decision_reward(
+                    (
+                        self.raw_economic_total
+                        if index == len(self.items) - 1
+                        else 0.0
+                    ),
+                    normalization_scale,
+                ),
+                next_state=(
+                    next_state
+                    if index == len(self.items) - 1
+                    else self.items[index + 1].state
+                ),
+                done=done if index == len(self.items) - 1 else False,
+                raw_item_economic_amount=0.0,
+                raw_tail_residual_amount=(
+                    self.raw_economic_total
+                    if index == len(self.items) - 1
+                    else 0.0
+                ),
+            )
+            for index, item in enumerate(self.items)
+        )
         return DDQNReplayBatch(
             platform_id=self.platform_id,
             decision_frame_id=self.decision_frame_id,
@@ -181,14 +208,7 @@ class _PendingDDQNBatch:
             behavior_federated_model_version=(
                 self.behavior_federated_model_version
             ),
-            items=self.items,
-            reward_amount=normalize_decision_reward(
-                self.raw_economic_total,
-                normalization_scale,
-            ),
-            next_state=next_state,
-            done=done,
-            raw_economic_total=self.raw_economic_total,
+            transitions=transitions,
             physical_span_steps=self.physical_span_steps,
             empty_frame_count=self.empty_frame_count,
         )

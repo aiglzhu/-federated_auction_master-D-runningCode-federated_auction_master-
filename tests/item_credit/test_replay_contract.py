@@ -1,0 +1,233 @@
+"""Lean regression tests for item-level physical-batch DDQN replay."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+import torch
+
+from config import DDQNConfig
+from env.Domain import ParcelAction
+from flta.DDQN import (
+    DDQNDecisionItem,
+    DDQNItemTransition,
+    DDQNReplayBatch,
+    EncodedDecisionState,
+    PrivateDDQNAgent,
+)
+from training.Trainer import _PendingDDQNBatch
+
+
+def test_replay_batch_keeps_ordered_item_successors_and_tail_residual() -> None:
+    first = _item(parcel_id="parcel-1", frame="frame-1", value=0.1)
+    second = _item(parcel_id="parcel-2", frame="frame-1", value=0.2)
+    future = _state(frame="frame-2", value=0.3)
+    batch = DDQNReplayBatch(
+        platform_id="P1",
+        decision_frame_id="frame-1",
+        behavior_federated_round_id=0,
+        behavior_federated_model_version=0,
+        transitions=(
+            DDQNItemTransition(
+                item=first,
+                reward_amount=0.25,
+                next_state=second.state,
+                done=False,
+                raw_item_economic_amount=2.5,
+            ),
+            DDQNItemTransition(
+                item=second,
+                reward_amount=-0.5,
+                next_state=future,
+                done=False,
+                raw_item_economic_amount=-1.0,
+                raw_tail_residual_amount=-4.0,
+            ),
+        ),
+    )
+
+    assert batch.items == (first, second)
+    assert batch.reward_amount == pytest.approx(-0.25)
+    assert batch.raw_economic_total == pytest.approx(-2.5)
+    assert batch.next_state == future
+    assert batch.done is False
+
+    with pytest.raises(ValueError, match="next ordered item"):
+        DDQNReplayBatch(
+            platform_id="P1",
+            decision_frame_id="frame-1",
+            behavior_federated_round_id=0,
+            behavior_federated_model_version=0,
+            transitions=(
+                DDQNItemTransition(
+                    item=first,
+                    reward_amount=0.0,
+                    next_state=future,
+                    done=False,
+                ),
+                DDQNItemTransition(
+                    item=second,
+                    reward_amount=0.0,
+                    next_state=None,
+                    done=True,
+                ),
+            ),
+        )
+
+
+def test_terminal_batch_ends_only_at_tail() -> None:
+    item = _item(parcel_id="parcel-1", frame="frame-1", value=0.1)
+    batch = DDQNReplayBatch(
+        platform_id="P1",
+        decision_frame_id="frame-1",
+        behavior_federated_round_id=0,
+        behavior_federated_model_version=0,
+        transitions=(
+            DDQNItemTransition(
+                item=item,
+                reward_amount=0.0,
+                next_state=None,
+                done=True,
+                raw_tail_residual_amount=1.0,
+            ),
+        ),
+    )
+
+    assert batch.done is True
+    assert batch.next_state is None
+
+
+def test_trainer_finalizes_aggregate_economics_once_as_tail_residual() -> None:
+    first = _item(parcel_id="parcel-1", frame="frame-1", value=0.1)
+    second = _item(parcel_id="parcel-2", frame="frame-1", value=0.2)
+    future = _state(frame="frame-2", value=0.3)
+
+    batch = _PendingDDQNBatch(
+        platform_id="P1",
+        decision_frame_id="frame-1",
+        behavior_federated_round_id=0,
+        behavior_federated_model_version=0,
+        items=(first, second),
+        raw_economic_total=5.0,
+        physical_span_steps=1,
+        empty_frame_count=0,
+    ).finalize(
+        next_state=future,
+        done=False,
+        normalization_scale=10.0,
+    )
+
+    assert tuple(item.reward_amount for item in batch.transitions) == (0.0, 0.5)
+    assert tuple(
+        item.raw_tail_residual_amount for item in batch.transitions
+    ) == (0.0, 5.0)
+    assert batch.raw_economic_total == 5.0
+    assert batch.reward_amount == 0.5
+    assert batch.transitions[0].next_state == second.state
+    assert batch.transitions[1].next_state == future
+
+
+def test_optimizer_uses_each_item_target_but_weights_physical_batches_equally(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = replace(
+        DDQNConfig(),
+        batch_size=2,
+        replay_capacity=4,
+        warmup_transitions=2,
+        hidden_dims=(4,),
+    )
+    agent = PrivateDDQNAgent(
+        platform_id="P1",
+        config=config,
+        initialization_seed=1,
+        exploration_seed=2,
+        replay_seed=3,
+    )
+    first = _batch(
+        frame="frame-1",
+        values=(0.1, 0.2),
+        rewards=(1.0, 3.0),
+    )
+    second = _batch(
+        frame="frame-2",
+        values=(0.3,),
+        rewards=(10.0,),
+    )
+    agent.remember_batches((first, second))
+    captured: dict[str, torch.Tensor] = {}
+
+    def target(**kwargs: torch.Tensor | float) -> torch.Tensor:
+        reward = kwargs["reward"]
+        assert isinstance(reward, torch.Tensor)
+        captured["reward"] = reward.detach().cpu()
+        return reward
+
+    monkeypatch.setattr("flta.DDQN.double_dqn_target", target)
+    stats = agent.optimize()
+
+    assert stats is not None
+    assert sorted(captured["reward"].tolist()) == [1.0, 3.0, 10.0]
+    # Batch means are 2 and 10, then averaged. Flattened item weighting would
+    # instead produce 14 / 3 and fail this assertion.
+    assert stats.mean_target_amount == pytest.approx(6.0)
+
+
+def _batch(
+    *,
+    frame: str,
+    values: tuple[float, ...],
+    rewards: tuple[float, ...],
+) -> DDQNReplayBatch:
+    assert values and len(values) == len(rewards)
+    items = tuple(
+        _item(
+            parcel_id=f"{frame}-{index}",
+            frame=frame,
+            value=value,
+        )
+        for index, value in enumerate(values)
+    )
+    future = _state(frame=f"{frame}-next", value=0.9)
+    return DDQNReplayBatch(
+        platform_id="P1",
+        decision_frame_id=frame,
+        behavior_federated_round_id=0,
+        behavior_federated_model_version=0,
+        transitions=tuple(
+            DDQNItemTransition(
+                item=item,
+                reward_amount=rewards[index],
+                next_state=(
+                    future
+                    if index == len(items) - 1
+                    else items[index + 1].state
+                ),
+                done=False,
+            )
+            for index, item in enumerate(items)
+        ),
+    )
+
+
+def _item(*, parcel_id: str, frame: str, value: float) -> DDQNDecisionItem:
+    return DDQNDecisionItem(
+        parcel_id=parcel_id,
+        state=_state(frame=frame, value=value),
+        action=ParcelAction.WAIT,
+    )
+
+
+def _state(*, frame: str, value: float) -> EncodedDecisionState:
+    return EncodedDecisionState(
+        platform_id="P1",
+        local_observation=(value,) * 6,
+        own_release_history=(),
+        federated_embedding=(value,),
+        action_mask=(True, True, True),
+        environment_time_s=0,
+        decision_frame_id=frame,
+        behavior_federated_round_id=0,
+        behavior_federated_model_version=0,
+    )
