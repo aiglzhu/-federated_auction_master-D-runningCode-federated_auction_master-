@@ -6,12 +6,12 @@ from pathlib import Path
 import subprocess
 
 
-MECHANISM_LINEAGE = "update-0811-staged"
+MECHANISM_LINEAGE = "update-0813-local-margin-item-credit"
 AUCTION_MECHANISM_VERSION = "versioned-auction-v2"
 REWARD_SCHEMA_VERSION = 2
 PROFIT_REPORT_SCHEMA_VERSION = 2
 AUTHORIZED_FL_FEATURE_SCHEMA_VERSION = 2
-DDQN_CHECKPOINT_SCHEMA_VERSION = 4
+DDQN_CHECKPOINT_SCHEMA_VERSION = 5
 DATA_SPLIT_MANIFEST_SCHEMA_VERSION = 1
 EXPERIMENT_MANIFEST_SCHEMA_VERSION = 8
 TRAINER_MANIFEST_SCHEMA_VERSION = 7
@@ -48,7 +48,7 @@ def legacy_checkpoint_rejection_message(
     return (
         f"{checkpoint_kind} checkpoint rejected: "
         f"mechanism lineage={observed_lineage!r}; "
-        "legacy checkpoint-config version 2; target version 3; "
+        "checkpoint schema/config predates the current mechanism; "
         "start a new run"
     )
 

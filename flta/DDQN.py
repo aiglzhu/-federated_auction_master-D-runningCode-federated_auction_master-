@@ -33,7 +33,7 @@ _ACTION_COUNT = len(ParcelAction)
 class EncodedDecisionState:
     """Behavior-time policy input with a frozen federated version.
 
-    Production policy state is split as ``(5 local, 0 history, 1 scalar)``.
+    Production policy state is split as ``(6 local, 0 history, 1 scalar)``.
     The history field remains in this immutable replay contract so RELEASE
     evidence can stay auditable without becoming a Q-network input.
     """

@@ -38,6 +38,7 @@ from flta.DDQN import EncodedDecisionState
 from flta.FederatedLearning import neutral_federated_embedding
 from env.utils.GraphUtils import RoadNetwork
 from env.utils.RouteUtils import InsertionPlanner
+from utility import local_net_utility
 
 
 class DDQNDecisionAgent(Protocol):
@@ -141,7 +142,7 @@ class FederatedKnowledgeClient(Protocol):
 
 
 class ConfiguredLocalObservationEncoder:
-    """Build the five private non-federated DDQN attributes.
+    """Build the six private non-federated DDQN attributes.
 
     Exact resource-contention features are intentionally produced by a
     per-frame sequential planner, not by an order-independent batch encoder.
@@ -154,7 +155,7 @@ class ConfiguredLocalObservationEncoder:
         "platform_id",
     )
 
-    _FEATURE_COUNT = 5
+    _FEATURE_COUNT = 6
 
     def __init__(
         self,
@@ -169,7 +170,7 @@ class ConfiguredLocalObservationEncoder:
             raise ValueError("local encoder platform is not configured")
         if config.ddqn.local_feature_dim != self._FEATURE_COUNT:
             raise ValueError(
-                "production DDQN local_feature_dim must be exactly five"
+                "production DDQN local_feature_dim must be exactly six"
             )
         self.platform_id = platform_id
         self._config = config
@@ -304,7 +305,7 @@ class _SequentialDecisionBatch:
     def local_features_for(
         self,
         pickup: ParcelDecisionObservation,
-    ) -> tuple[float, float, float, float, float]:
+    ) -> tuple[float, float, float, float, float, float]:
         self._require_pending(pickup)
         component_parcels, component_vehicle_ids = (
             self._component_for(pickup.parcel_id)
@@ -326,12 +327,25 @@ class _SequentialDecisionBatch:
             for vehicle_id in component_vehicle_ids
         )
         demand = len(component_parcels)
+        # The shadow planner already enumerated these exact private options.
+        # Reading their best marginal utility must not plan or query routes.
+        options = self._edges_by_parcel_id[pickup.parcel_id]
+        best_option = (
+            min(options.values(), key=_insertion_priority)
+            if options
+            else None
+        )
         return (
             _current_time_feature(self._observation, self._config),
             _normalized_pickup_fare(pickup, self._config),
             _pickup_urgency(pickup, self._observation, self._config),
             mean_urgency,
             demand / (demand + assignment_capacity),
+            _normalized_local_marginal_net_utility(
+                pickup=pickup,
+                option=best_option,
+                config=self._config,
+            ),
         )
 
     def action_mask_for(
@@ -1566,7 +1580,7 @@ def _fallback_local_features(
     pickup: ParcelDecisionObservation,
     observation: PlatformObservation,
     config: ExperimentConfig,
-) -> tuple[float, float, float, float, float]:
+) -> tuple[float, float, float, float, float, float]:
     """Minimal standalone encoding used outside a sequential decision call."""
     urgency = _pickup_urgency(pickup, observation, config)
     return (
@@ -1575,7 +1589,29 @@ def _fallback_local_features(
         urgency,
         urgency,
         1.0,
+        # Standalone encoders have no sequential cached route evidence.
+        # The LOCAL action mask remains the sole feasibility authority.
+        0.0,
     )
+
+
+def _normalized_local_marginal_net_utility(
+    *,
+    pickup: ParcelDecisionObservation,
+    option: RouteInsertionOption | None,
+    config: ExperimentConfig,
+) -> float:
+    """Encode cached best LOCAL net utility without new route planning."""
+
+    if option is None:
+        return 0.0
+    net_utility = local_net_utility(
+        pickup.fare_amount,
+        option.extra_distance_km,
+        config.reward.travel_cost_per_km,
+    )
+    normalized = net_utility / config.parcel.fare_normalization_scale
+    return min(1.0, max(-1.0, normalized))
 
 
 def _current_time_feature(
