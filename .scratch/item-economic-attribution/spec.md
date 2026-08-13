@@ -1,6 +1,6 @@
 # Item-level economic attribution
 
-Status: ready-for-agent
+Status: complete
 
 ## Goal
 
@@ -42,3 +42,13 @@ Status: ready-for-agent
 - serving 收益只进 tail residual，不伪装为 origin item 的直接收益。
 - 私有路线、距离、成本或边际收益不进入公共/拍卖/联邦接口。
 - 旧 checkpoint 因新状态/replay schema fail-fast。
+
+## Verification (2026-08-14)
+
+- `tests/item_credit`：13 passed，覆盖 7 维私有网络输入、逐 item target、延迟
+  RELEASE 回填、账本守恒、checkpoint schema 7 和联邦四维授权边界。
+- 本地边际特征与 settlement attribution 均有 planner/shortest-path fail-fast 测试；
+  特征读取前后路网 cache 不变。
+- Synthetic FLTA 完成 2 episodes 训练、schema 7 checkpoint 保存/恢复及 validation
+  eval；最终两平台 `economic_reconciliation_errors` 均为 `0.0`。
+- 定向 Ruff、`py_compile` 与 `git diff --check` 通过。
