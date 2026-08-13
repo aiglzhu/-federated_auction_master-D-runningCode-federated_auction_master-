@@ -49,7 +49,7 @@ _Avoid_: Screened bidder, released platform
 _Avoid_: Candidate platform, verified candidate
 
 **Cross Assignment（跨平台分配）**:
-将释放包裹从跨平台匹配池原子地转移给服务平台并冻结合作合同事实的结果；它本身不确认经济利润。
+将释放包裹从跨平台匹配池原子地转移给服务平台并冻结合作合同事实的结果；它本身即确认净经济利润。
 _Avoid_: Release decision
 
 **Public Lot Descriptor（公开包裹描述符）**:
@@ -60,33 +60,41 @@ _Avoid_: Public route evidence, public cost record
 客户订单产生的合同收入；它是公开模糊 offer 和冻结经济合同的收入基数。
 _Avoid_: Cooperation fee, operating profit
 
-**Cooperation-Fee Offer（合作费 offer）**:
-筛选竞价者愿意在获得 CROSS 服务权后向原平台支付的最高合作费；其数值仅由 fare、静态服务质量和全局 ratio 决定。
-_Avoid_: Cost-derived offer, route-cost bid
+**Bid（报价）**:
+候选平台对某个公开包裹给出的反向 Vickrey 报价，只用于排序（最低报价中标）；`bid = f_b + (1 - q_P)·μ·f_τ`，`q_P` 越高报价越低、越容易中标。
+_Avoid_: Asking price, cooperation-fee offer
 
-**Clearing Cooperation Fee（清算合作费）**:
-获胜服务平台最终向原平台支付的合作费；它由冻结的 cooperation-fee offers 和原平台 reserve 决定。
-_Avoid_: Self-paying fee, legacy settlement amount
+**Payment（支付 p）**:
+原平台支付给中标服务平台的金额；反向 Vickrey 下为次低报价，单候选时等于中标者自身报价。
+_Avoid_: Clearing cooperation fee, self-payment amount
 
-**Modeled Execution Cost（参数化执行成本）**:
-按冻结的 fare-ratio 会计模型计算的成本，用于经济合同和利润报告；它不是准确路线成本或真实全生命周期运营成本。
-_Avoid_: True route cost, incremental insertion cost
+**Sharing Rate（分成比例 μ）**:
+原平台在报价中分配的收入分成比例，主模式 `μ = 0.3`。
+_Avoid_: Revenue-sharing ratio, offer base ratio
+
+**Travel Cost（行驶成本 ϑ·Δd）**:
+单位里程能耗成本 `ϑ` 乘以插入包裹造成的额外绕行距离 `Δd`；LOCAL 与 serving 收益都直接内嵌该成本。
+_Avoid_: Modeled execution cost, fare-ratio cost
 
 **Cross Economic Terms（跨平台经济合同）**:
-在 CROSS assignment 时冻结的 fare、modeled execution cost、winning offer、clearing cooperation fee、双方 margin、参与方与合同版本。
+在 CROSS assignment 时冻结的 fare、winning bid、payment p、travel cost、双方净收益、参与方与合同版本。
 _Avoid_: Repriced settlement, dynamic payment
 
 **Economic Profit（经济利润）**:
-由实际服务完成恰好一次确认的唯一货币账本增量；WAIT、expiry、terminal-unserved、冲突和 assignment 本身不产生经济利润。
+在匹配（assignment）成功时恰好一次结算的净货币收益；LOCAL=`f_τ−ϑ·Δd`、origin=`f_τ−p`、serving=`p−ϑ·Δd`。WAIT、expiry、terminal-unserved、冲突为 0。
 _Avoid_: Action reward, diagnostic score
 
 **Decision Outcome Score（决策结果诊断分）**:
 描述 WAIT、冲突、边界或其他非货币决策结果的诊断量，不是经济利润或 Q-value。
 _Avoid_: Profit, reward target
 
-**Static Service Quality（静态服务质量）**:
-在主机制中 federation-wide 固定且公开的服务质量标量，用于模糊 offer；它不是由历史完成记录动态更新的信誉。
-_Avoid_: Dynamic quality ledger, learned reputation
+**Potential Service Quality（潜在服务质量 ξ_P）**:
+由包裹所在区域的可用 EV 与总可用 EV 的比例构造的区域级质量；用于报价折扣，不暴露精确位置。
+_Avoid_: Static service quality, exact-location quality
+
+**Historical Service Quality（历史服务质量 ξ̄_P）**:
+由平台自身实时完成表现更新的服务质量；用于报价折扣，质量越高报价越低。
+_Avoid_: Static service quality, dynamic quality ledger
 
 **Federated Cross-Value（联邦跨平台价值）**:
 基于动作前授权上下文估计的、释放包裹给原平台带来的归一化最终收益。
