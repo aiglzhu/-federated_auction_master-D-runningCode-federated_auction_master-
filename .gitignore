@@ -33,3 +33,6 @@ docs/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Local test suite (kept out of the slimmed repository)
+tests/
