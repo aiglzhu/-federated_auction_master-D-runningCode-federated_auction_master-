@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from contextlib import nullcontext
 from hashlib import sha256
 import json
+import random
 from typing import Protocol
 
 import networkx as nx
@@ -330,6 +331,9 @@ def _synthetic_pool(
     per_kind = max(required, config.regions.region_count * 4)
     orders: list[CanonicalOrder] = []
     node_ids = road_network.node_ids
+    platform_rng = random.Random(f"{split.value}:{platform_id}")
+    node_order = list(range(len(node_ids)))
+    platform_rng.shuffle(node_order)
     specs = (
         (
             "pickup",
@@ -344,8 +348,10 @@ def _synthetic_pool(
     )
     for kind, start_s, duration_s in specs:
         for index in range(per_kind):
-            node_id = node_ids[index % len(node_ids)]
-            other_id = node_ids[(index + 1) % len(node_ids)]
+            node_id = node_ids[node_order[index % len(node_order)]]
+            other_id = node_ids[
+                node_order[(index + 1) % len(node_order)]
+            ]
             source_id = sources[index % len(sources)]
             order_id = f"{split.value}:{platform_id}:{kind}:{index:08d}"
             orders.append(
@@ -356,7 +362,8 @@ def _synthetic_pool(
                     raw_order_id=order_id,
                     start_epoch_s=start_s,
                     arrival_time_s=(
-                        start_s + index % max(1, duration_s)
+                        start_s
+                        + int(platform_rng.random() * duration_s)
                     ),
                     pickup_location=road_network.location(node_id),
                     dropoff_location=road_network.location(other_id),
