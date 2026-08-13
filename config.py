@@ -1280,9 +1280,9 @@ class ExperimentConfig:
                 "mechanism lineage must be "
                 f"{MECHANISM_LINEAGE!r}"
             )
-        if self.economics_contract_version != "cooperation-fee-v1":
+        if self.economics_contract_version != "reverse-vickrey-v1":
             raise ValueError(
-                "economics_contract_version must be 'cooperation-fee-v1'"
+                "economics_contract_version must be 'reverse-vickrey-v1'"
             )
         if not isinstance(self.random_mode, RandomMode):
             raise ValueError("random_mode must be a RandomMode")

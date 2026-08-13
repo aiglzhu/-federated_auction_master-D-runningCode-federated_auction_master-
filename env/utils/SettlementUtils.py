@@ -52,7 +52,8 @@ from env.utils.RouteUtils import (
 from utility import (
     cross_origin_utility,
     cross_serving_utility,
-    modeled_execution_cost,
+    local_net_utility,
+    travel_cost,
 )
 
 
@@ -522,6 +523,10 @@ class SettlementEngine:
                 vehicle_id=vehicle.vehicle_id,
                 last_transition_time_s=world.frame.current_time_s,
             )
+            local_travel_cost = travel_cost(
+                option.extra_distance_km,
+                self._reward_config.travel_cost_per_km,
+            )
             assignment = self._assignment(
                 frame=world.frame,
                 parcel=parcel,
@@ -529,13 +534,8 @@ class SettlementEngine:
                 vehicle_id=vehicle.vehicle_id,
                 committed_route_version=vehicle.route_version + 1,
                 frozen_fare_amount=parcel.fare_amount,
-                frozen_modeled_execution_cost_amount=(
-                    modeled_execution_cost(
-                        parcel.fare_amount,
-                        self._economics_config.execution_cost_ratio,
-                    )
-                ),
-                economics_contract_version="cooperation-fee-v1",
+                frozen_travel_cost_amount=local_travel_cost,
+                economics_contract_version="reverse-vickrey-v1",
             )
             if assignment.assignment_id in assignments_by_id:
                 rejections.append(
@@ -564,6 +564,15 @@ class SettlementEngine:
             )
             commit_token = _local_commit_token(proposal.proposal_token)
             committed_tokens.add(commit_token)
+            ledger_by_platform[parcel.origin_platform_id] = _add_ledger(
+                ledger_by_platform.get(parcel.origin_platform_id),
+                platform_id=parcel.origin_platform_id,
+                local_utility_amount=local_net_utility(
+                    parcel.fare_amount,
+                    option.extra_distance_km,
+                    self._reward_config.travel_cost_per_km,
+                ),
+            )
             decision_outcomes.append(
                 DecisionOutcome(
                     parcel_id=parcel.parcel_id,
@@ -644,12 +653,12 @@ class SettlementEngine:
             vehicle_id=vehicle_id,
             committed_route_version=vehicle.route_version + 1,
             frozen_fare_amount=terms.fare_amount,
-            frozen_modeled_execution_cost_amount=(
-                terms.modeled_execution_cost_amount
-            ),
+            frozen_travel_cost_amount=terms.travel_cost_amount,
             economics_contract_version=terms.contract_version,
             cross_economic_terms=terms,
             cross_parcel_token=parcel_token,
+            cross_payment_amount=terms.payment_amount,
+            cross_serving_utility_amount=cross_serving_utility(terms),
         )
         if assignment.assignment_id in world.assignments_by_id:
             raise SettlementCommitError("assignment was already committed")
@@ -690,6 +699,17 @@ class SettlementEngine:
             committed_tokens=committed_tokens,
             changed=True,
         )
+        ledger_by_platform: dict[str, PlatformLedgerDelta] = {}
+        ledger_by_platform[parcel.origin_platform_id] = _add_ledger(
+            ledger_by_platform.get(parcel.origin_platform_id),
+            platform_id=parcel.origin_platform_id,
+            origin_cross_utility_amount=cross_origin_utility(terms),
+        )
+        ledger_by_platform[serving_platform_id] = _add_ledger(
+            ledger_by_platform.get(serving_platform_id),
+            platform_id=serving_platform_id,
+            serving_cross_utility_amount=cross_serving_utility(terms),
+        )
         return SettlementResult(
             world=next_world,
             assignments=(assignment,),
@@ -703,7 +723,7 @@ class SettlementEngine:
                     event_time_s=world.frame.current_time_s,
                 ),
             ),
-            ledger=_ledger(world.frame, {}),
+            ledger=_ledger(world.frame, ledger_by_platform),
         )
 
     def verify_cross_intents(
@@ -930,7 +950,6 @@ class SettlementEngine:
             for assignment in world.assignments_by_id.values()
         }
         settled_assignments = dict(world.assignments_by_id)
-        ledger_by_platform: dict[str, PlatformLedgerDelta] = {}
         origin_receipts: list[OriginAssignmentReceipt] = []
         serving_receipts: list[ServingAssignmentReceipt] = []
         resolutions: list[ReleaseResolution] = []
@@ -950,39 +969,21 @@ class SettlementEngine:
             if assignment.cross_economic_terms is None:
                 if (
                     assignment.frozen_fare_amount is None
-                    or assignment.frozen_modeled_execution_cost_amount is None
+                    or assignment.frozen_travel_cost_amount is None
                 ):
                     raise AssertionError("local assignment lost frozen economics")
-                ledger_by_platform[parcel.origin_platform_id] = _add_ledger(
-                    ledger_by_platform.get(parcel.origin_platform_id),
-                    platform_id=parcel.origin_platform_id,
-                    local_utility_amount=(
-                        assignment.frozen_fare_amount
-                        - assignment.frozen_modeled_execution_cost_amount
-                    ),
-                )
             else:
                 if assignment.cross_parcel_token is None:
                     raise AssertionError("cross assignment lost frozen token")
                 terms = assignment.cross_economic_terms
                 origin_utility_amount = cross_origin_utility(terms)
                 serving_utility_amount = cross_serving_utility(terms)
-                ledger_by_platform[parcel.origin_platform_id] = _add_ledger(
-                    ledger_by_platform.get(parcel.origin_platform_id),
-                    platform_id=parcel.origin_platform_id,
-                    origin_cross_utility_amount=origin_utility_amount,
-                )
-                ledger_by_platform[assignment.serving_platform_id] = _add_ledger(
-                    ledger_by_platform.get(assignment.serving_platform_id),
-                    platform_id=assignment.serving_platform_id,
-                    serving_cross_utility_amount=serving_utility_amount,
-                )
                 resolutions.append(
                     ReleaseResolution(
                         parcel_id=parcel.parcel_id,
                         origin_platform_id=parcel.origin_platform_id,
                         outcome_code=DecisionOutcomeCode.CROSS_SERVICE_COMPLETED,
-                        reward_amount=origin_utility_amount,
+                        reward_amount=0.0,
                         resolved_time_s=resolved_time_s,
                         assignment_id=assignment.assignment_id,
                     )
@@ -995,10 +996,7 @@ class SettlementEngine:
                             DecisionOutcomeCode.CROSS_SERVICE_COMPLETED
                         ),
                         origin_utility_amount=origin_utility_amount,
-                        # P2.3 will rename this legacy receipt field.
-                        cooperation_fee_amount=(
-                            terms.clearing_cooperation_fee_amount
-                        ),
+                        cooperation_fee_amount=terms.payment_amount,
                         committed_time_s=resolved_time_s,
                     )
                 )
@@ -1009,9 +1007,7 @@ class SettlementEngine:
                         serving_platform_id=assignment.serving_platform_id,
                         vehicle_id=assignment.vehicle_id,
                         winner_utility_amount=serving_utility_amount,
-                        cooperation_fee_amount=(
-                            terms.clearing_cooperation_fee_amount
-                        ),
+                        cooperation_fee_amount=terms.payment_amount,
                         committed_time_s=resolved_time_s,
                     )
                 )
@@ -1031,7 +1027,7 @@ class SettlementEngine:
             world=next_world,
             assignments=(),
             lifecycle_events=(),
-            ledger=_ledger(world.frame, ledger_by_platform),
+            ledger=_ledger(world.frame, {}),
             origin_assignment_receipts=tuple(origin_receipts),
             serving_assignment_receipts=tuple(serving_receipts),
             release_resolutions=tuple(resolutions),
@@ -1274,6 +1270,9 @@ class SettlementEngine:
                 self._frozen_cross_terms_from_award(
                     parcel=parcel,
                     award=award,
+                    extra_distance_km=(
+                        private.best_insertion.extra_distance_km
+                    ),
                 )
             )
             seen_parcels.add(award.parcel_token)
@@ -1285,41 +1284,25 @@ class SettlementEngine:
         *,
         parcel: Parcel,
         award: OpaqueAuctionAward,
+        extra_distance_km: float,
     ) -> CrossEconomicTerms:
-        """Bind a quality-cleared award to the configured fare-ratio contract."""
+        """Bind a reverse-Vickrey award to frozen net utility terms."""
 
-        if (
-            award.frozen_winner_offer_amount is None
-            or award.clearing_cooperation_fee_amount is None
-        ):
-            raise SettlementCommitError(
-                "cross award is missing frozen cooperation-fee terms"
-            )
         fare_amount = parcel.fare_amount
         try:
             return CrossEconomicTerms(
                 fare_amount=fare_amount,
-                modeled_execution_cost_amount=modeled_execution_cost(
-                    fare_amount,
-                    self._economics_config.execution_cost_ratio,
+                payment_amount=award.payment_amount,
+                travel_cost_amount=travel_cost(
+                    extra_distance_km,
+                    self._reward_config.travel_cost_per_km,
                 ),
-                winner_offer_amount=award.frozen_winner_offer_amount,
-                clearing_cooperation_fee_amount=(
-                    award.clearing_cooperation_fee_amount
-                ),
-                origin_min_margin_amount=(
-                    fare_amount
-                    * self._economics_config.origin_min_margin_ratio
-                ),
-                serving_min_margin_amount=(
-                    fare_amount
-                    * self._economics_config.serving_min_margin_ratio
-                ),
-                contract_version="cooperation-fee-v1",
+                winner_bid_amount=award.winner_bid_amount,
+                contract_version="reverse-vickrey-v1",
             )
         except ValueError as error:
             raise SettlementCommitError(
-                "cross award violates the frozen cooperation-fee contract"
+                "cross award violates the reverse-Vickrey contract"
             ) from error
 
     @staticmethod
@@ -1331,11 +1314,11 @@ class SettlementEngine:
         vehicle_id: str,
         committed_route_version: int | None = None,
         frozen_fare_amount: float | None = None,
-        frozen_modeled_execution_cost_amount: float | None = None,
+        frozen_travel_cost_amount: float | None = None,
         economics_contract_version: str | None = None,
         cross_economic_terms: CrossEconomicTerms | None = None,
         cross_parcel_token: str | None = None,
-        cross_cooperation_fee_amount: float | None = None,
+        cross_payment_amount: float | None = None,
         cross_serving_utility_amount: float | None = None,
     ) -> Assignment:
         assignment_id = _opaque_token(
@@ -1356,13 +1339,11 @@ class SettlementEngine:
             committed_time_s=frame.current_time_s,
             committed_route_version=committed_route_version,
             frozen_fare_amount=frozen_fare_amount,
-            frozen_modeled_execution_cost_amount=(
-                frozen_modeled_execution_cost_amount
-            ),
+            frozen_travel_cost_amount=frozen_travel_cost_amount,
             economics_contract_version=economics_contract_version,
             cross_economic_terms=cross_economic_terms,
             cross_parcel_token=cross_parcel_token,
-            cross_cooperation_fee_amount=cross_cooperation_fee_amount,
+            cross_payment_amount=cross_payment_amount,
             cross_serving_utility_amount=cross_serving_utility_amount,
         )
 

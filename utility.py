@@ -123,25 +123,21 @@ def quality_discounted_bid(
 
 
 def cross_origin_utility(terms: CrossEconomicTerms) -> float:
-    """Derive the origin model utility from frozen contract terms."""
+    """Origin net utility = fare minus payment to the winner."""
 
-    return terms.clearing_cooperation_fee_amount
+    return terms.fare_amount - terms.payment_amount
 
 
 def cross_serving_utility(terms: CrossEconomicTerms) -> float:
-    """Derive the serving model utility from frozen contract terms."""
+    """Serving net utility = payment minus the winner's travel cost."""
 
-    return (
-        terms.fare_amount
-        - terms.clearing_cooperation_fee_amount
-        - terms.modeled_execution_cost_amount
-    )
+    return terms.payment_amount - terms.travel_cost_amount
 
 
 def cross_combined_utility(terms: CrossEconomicTerms) -> float:
-    """Derive the bilateral model utility from frozen contract terms."""
+    """Bilateral net welfare = fare minus the winner's travel cost."""
 
-    return terms.fare_amount - terms.modeled_execution_cost_amount
+    return terms.fare_amount - terms.travel_cost_amount
 
 
 def potential_service_quality(

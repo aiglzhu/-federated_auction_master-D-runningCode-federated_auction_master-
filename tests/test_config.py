@@ -54,8 +54,8 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
     assert config.random_mode is RandomMode.RESEARCH_REPRODUCIBLE
     assert config.federated.participant_platform_ids == config.platform_ids
     assert config.parcel.pickup_deadline_policy == "fixed"
-    assert config.parcel.pickup_deadline_min_s == 900
-    assert config.parcel.pickup_deadline_max_s == 900
+    assert config.parcel.pickup_deadline_min_s == 600
+    assert config.parcel.pickup_deadline_max_s == 600
     assert config.parcel.fare_normalization_scale == 10.0
     assert config.routing.candidate_ev_limit is None
     assert config.routing.insertion_candidate_limit is None
@@ -86,13 +86,13 @@ def test_default_config_is_valid_frozen_and_complete() -> None:
         "P3": ("order_20161103", "order_20161107"),
         "P4": ("order_20161104", "order_20161108"),
     }
-    assert config.dataset.pickup_count_per_platform == 100
-    assert config.dataset.dropoff_count_per_platform == 25
+    assert config.dataset.pickup_count_per_platform == 300
+    assert config.dataset.dropoff_count_per_platform == 100
     assert config.ev.vehicles_per_platform == 10
     assert config.simulation.platform_num * (
         config.dataset.pickup_count_per_platform
         + config.dataset.dropoff_count_per_platform
-    ) == 500
+    ) == 1600
     assert config.dataset.sparse_sampling_concentration > 0
     assert config.paths.training_log_path.name == "training.jsonl"
     assert config.paths.tensorboard_log_dir.name == "tensorboard"
@@ -142,7 +142,7 @@ def test_experiment_defaults_reference_the_central_arguments_module() -> None:
     assert config.federated.shared_hidden_dims == arguments.SHARED_HIDDEN_DIMS
     assert config.training.total_episodes == arguments.TOTAL_EPISODES
     assert config.progress.min_interval_s == arguments.PROGRESS_MIN_INTERVAL_S
-    assert config.economics_contract_version == "cooperation-fee-v1"
+    assert config.economics_contract_version == "reverse-vickrey-v1"
     assert config.economics.cost_model == "fare_ratio"
     assert config.economics.execution_cost_ratio == pytest.approx(0.30)
     assert config.auction.static_service_quality == pytest.approx(0.50)
@@ -173,7 +173,7 @@ def test_auction_mechanism_config_is_closed_validated_and_round_trips() -> None:
         AuctionConfig().mechanism
         is config_module.AuctionMechanism.PAPER_BASELINE
     )
-    assert snapshot["schema_version"] == 21
+    assert snapshot["schema_version"] == 22
     assert (
         snapshot["auction"]["mechanism"]
         == "contribution_aware_v1"
@@ -618,7 +618,7 @@ def test_snapshot_round_trip_preserves_types_and_excludes_secrets() -> None:
 
     assert restored == config
     assert restored.greedy == config.greedy
-    assert snapshot["schema_version"] == 21
+    assert snapshot["schema_version"] == 22
     assert restored.flta_mode is FLTAMode.REGION_NON_DP_FL_CLEAR
     assert isinstance(restored.paths.dataset_root, Path)
     assert isinstance(restored.paths.training_log_path, Path)
@@ -956,7 +956,7 @@ def test_resolved_config_manifest_is_json_safe_and_omits_source_path() -> None:
         == ExperimentConfig().snapshot_fingerprint()
     )
     assert manifest["resolved_config"] == ExperimentConfig().to_snapshot_dict()
-    assert manifest["derived"] == {"total_parcels": 500}
+    assert manifest["derived"] == {"total_parcels": 1600}
     assert "source_path" not in serialized
 
 
@@ -1137,7 +1137,7 @@ def test_staged_lineage_is_persisted_and_legacy_config_is_rejected() -> None:
     config = ExperimentConfig()
     snapshot = config.to_snapshot_dict()
 
-    assert config_module.CHECKPOINT_CONFIG_SCHEMA_VERSION == 3
+    assert config_module.CHECKPOINT_CONFIG_SCHEMA_VERSION == 4
     assert snapshot["mechanism_lineage"] == "update-0811-staged"
     assert config.checkpoint_compatible_fingerprints() == frozenset(
         (config.checkpoint_fingerprint(),)

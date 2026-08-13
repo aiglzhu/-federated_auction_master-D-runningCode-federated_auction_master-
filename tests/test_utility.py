@@ -17,7 +17,6 @@ from utility import (
     add_platform_profit_breakdowns,
     adaptive_fusion_weight,
     auction_social_welfare,
-    clear_cooperation_fee,
     cross_combined_utility,
     cross_origin_utility,
     cross_serving_utility,
@@ -27,7 +26,6 @@ from utility import (
     federated_sample_weight,
     laplace_scale,
     local_net_utility,
-    modeled_execution_cost,
     nondecision_ledger_total,
     normalize_decision_reward,
     normalize_elapsed_delay,
@@ -40,7 +38,7 @@ from utility import (
     platform_ledger_total,
     settled_batch_revenue,
     potential_service_quality,
-    quality_based_fee_offer,
+    quality_discounted_bid,
     reverse_vickrey_payment,
     travel_cost,
     winning_platform_utility,
@@ -53,47 +51,45 @@ def test_local_utility_formula_uses_exact_extra_distance() -> None:
     assert local_net_utility(1.0, 3.0, 1.0) == pytest.approx(-2.0)
 
 
-def test_cooperation_fee_contract_uses_only_fare_quality_and_frozen_terms() -> None:
-    assert modeled_execution_cost(10.0, 0.30) == pytest.approx(3.0)
-    assert quality_based_fee_offer(10.0, 0.0, 0.20, 0.20) == pytest.approx(2.0)
-    assert quality_based_fee_offer(10.0, 1.0, 0.20, 0.20) == pytest.approx(4.0)
-    assert clear_cooperation_fee((2.0,), 1.0) == pytest.approx(1.0)
-    assert clear_cooperation_fee((4.0, 2.0, 3.0), 1.0) == pytest.approx(3.0)
+def test_reverse_vickrey_bid_and_net_terms() -> None:
+    assert quality_discounted_bid(10.0, 2.0, 0.3, 0.0) == pytest.approx(5.0)
+    assert quality_discounted_bid(10.0, 2.0, 0.3, 1.0) == pytest.approx(2.0)
 
     terms = CrossEconomicTerms(
         fare_amount=10.0,
-        modeled_execution_cost_amount=3.0,
-        winner_offer_amount=4.0,
-        clearing_cooperation_fee_amount=3.0,
-        origin_min_margin_amount=1.0,
-        serving_min_margin_amount=1.0,
-        contract_version="cooperation-fee-v1",
+        payment_amount=3.0,
+        travel_cost_amount=1.0,
+        winner_bid_amount=2.0,
+        contract_version="reverse-vickrey-v1",
     )
 
-    assert cross_origin_utility(terms) == pytest.approx(3.0)
-    assert cross_serving_utility(terms) == pytest.approx(4.0)
-    assert cross_combined_utility(terms) == pytest.approx(7.0)
+    assert cross_origin_utility(terms) == pytest.approx(7.0)
+    assert cross_serving_utility(terms) == pytest.approx(2.0)
+    assert cross_combined_utility(terms) == pytest.approx(9.0)
 
 
 @pytest.mark.parametrize(
     "factory",
     (
-        lambda: modeled_execution_cost(0.0, 0.30),
-        lambda: modeled_execution_cost(10.0, 1.0),
-        lambda: quality_based_fee_offer(10.0, -0.01, 0.20, 0.20),
-        lambda: clear_cooperation_fee((2.0,), 0.0),
+        lambda: quality_discounted_bid(10.0, -0.01, 0.3, 0.5),
+        lambda: quality_discounted_bid(10.0, 2.0, 1.1, 0.5),
         lambda: CrossEconomicTerms(
             fare_amount=10.0,
-            modeled_execution_cost_amount=3.0,
-            winner_offer_amount=2.0,
-            clearing_cooperation_fee_amount=2.0,
-            origin_min_margin_amount=1.0,
-            serving_min_margin_amount=5.1,
-            contract_version="cooperation-fee-v1",
+            payment_amount=11.0,
+            travel_cost_amount=1.0,
+            winner_bid_amount=1.0,
+            contract_version="reverse-vickrey-v1",
+        ),
+        lambda: CrossEconomicTerms(
+            fare_amount=10.0,
+            payment_amount=1.0,
+            travel_cost_amount=2.0,
+            winner_bid_amount=1.0,
+            contract_version="reverse-vickrey-v1",
         ),
     ),
 )
-def test_cooperation_fee_contract_rejects_invalid_boundary_values(factory: object) -> None:
+def test_reverse_vickrey_contract_rejects_invalid_boundary_values(factory: object) -> None:
     with pytest.raises(ValueError):
         factory()  # type: ignore[operator]
 

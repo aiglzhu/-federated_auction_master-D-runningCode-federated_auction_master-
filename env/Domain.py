@@ -1308,11 +1308,10 @@ class OpaqueAuctionAward:
     parcel_token: str
     winner_intent_token: str
     winner_platform_id: str
-    cooperation_fee_amount: float
+    payment_amount: float
+    winner_bid_amount: float
     valid_bidder_count: int
     decision_frame_id: str
-    frozen_winner_offer_amount: float | None = None
-    clearing_cooperation_fee_amount: float | None = None
 
     def __post_init__(self) -> None:
         _require_ids(
@@ -1321,92 +1320,62 @@ class OpaqueAuctionAward:
             winner_platform_id=self.winner_platform_id,
             decision_frame_id=self.decision_frame_id,
         )
-        _require_finite("cooperation_fee_amount", self.cooperation_fee_amount)
+        _require_nonnegative_finite("payment_amount", self.payment_amount)
+        _require_nonnegative_finite("winner_bid_amount", self.winner_bid_amount)
         _require_positive_int("valid_bidder_count", self.valid_bidder_count)
-        frozen_terms = (
-            self.frozen_winner_offer_amount,
-            self.clearing_cooperation_fee_amount,
-        )
-        if any(value is not None for value in frozen_terms):
-            if any(value is None for value in frozen_terms):
-                raise ValueError("frozen auction terms must be complete")
-            assert self.frozen_winner_offer_amount is not None
-            assert self.clearing_cooperation_fee_amount is not None
-            _require_positive_finite(
-                "frozen_winner_offer_amount",
-                self.frozen_winner_offer_amount,
-            )
-            _require_positive_finite(
-                "clearing_cooperation_fee_amount",
-                self.clearing_cooperation_fee_amount,
-            )
-            if (
-                self.clearing_cooperation_fee_amount
-                > self.frozen_winner_offer_amount
-            ):
-                raise ValueError(
-                    "clearing cooperation fee exceeds frozen winner offer"
-                )
+        if self.payment_amount < self.winner_bid_amount and not isclose(
+            self.payment_amount,
+            self.winner_bid_amount,
+            rel_tol=1e-9,
+            abs_tol=1e-9,
+        ):
+            raise ValueError("payment is below winner bid")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CrossEconomicTerms:
-    """Frozen, route-independent terms for one cooperation-fee contract."""
+    """Frozen terms for one reverse-Vickrey cross contract."""
 
     fare_amount: float
-    modeled_execution_cost_amount: float
-    winner_offer_amount: float
-    clearing_cooperation_fee_amount: float
-    origin_min_margin_amount: float
-    serving_min_margin_amount: float
+    payment_amount: float
+    travel_cost_amount: float
+    winner_bid_amount: float
     contract_version: str
 
     def __post_init__(self) -> None:
         _require_positive_finite("fare_amount", self.fare_amount)
         _require_nonnegative_finite(
-            "modeled_execution_cost_amount",
-            self.modeled_execution_cost_amount,
+            "payment_amount",
+            self.payment_amount,
         )
-        _require_positive_finite("winner_offer_amount", self.winner_offer_amount)
-        _require_positive_finite(
-            "clearing_cooperation_fee_amount",
-            self.clearing_cooperation_fee_amount,
+        _require_nonnegative_finite(
+            "travel_cost_amount",
+            self.travel_cost_amount,
         )
-        _require_positive_finite(
-            "origin_min_margin_amount",
-            self.origin_min_margin_amount,
+        _require_nonnegative_finite(
+            "winner_bid_amount",
+            self.winner_bid_amount,
         )
-        _require_positive_finite(
-            "serving_min_margin_amount",
-            self.serving_min_margin_amount,
-        )
-        if self.contract_version != "cooperation-fee-v1":
+        if self.contract_version != "reverse-vickrey-v1":
             raise ValueError(
-                "contract_version must be 'cooperation-fee-v1'"
+                "contract_version must be 'reverse-vickrey-v1'"
             )
-        if self.modeled_execution_cost_amount >= self.fare_amount:
-            raise ValueError("modeled execution cost must be below fare")
-        if self.clearing_cooperation_fee_amount > self.winner_offer_amount:
-            raise ValueError("clearing cooperation fee exceeds winner offer")
-        if self.clearing_cooperation_fee_amount < self.origin_min_margin_amount and not isclose(
-            self.clearing_cooperation_fee_amount,
-            self.origin_min_margin_amount,
+        if self.payment_amount > self.fare_amount:
+            raise ValueError("payment exceeds fare")
+        if self.payment_amount < self.travel_cost_amount and not isclose(
+            self.payment_amount,
+            self.travel_cost_amount,
             rel_tol=1e-9,
             abs_tol=1e-9,
         ):
-            raise ValueError("origin utility is below its minimum margin")
-        serving_utility_amount = (
-            self.fare_amount
-            - self.clearing_cooperation_fee_amount
-            - self.modeled_execution_cost_amount
-        )
-        if serving_utility_amount < self.serving_min_margin_amount and not isclose(
-            serving_utility_amount,
-            self.serving_min_margin_amount,
+            raise ValueError("serving net utility is negative")
+        if self.winner_bid_amount > self.payment_amount and not isclose(
+            self.winner_bid_amount,
+            self.payment_amount,
             rel_tol=1e-9,
             abs_tol=1e-9,
         ):
-            raise ValueError("serving utility is below its minimum margin")
+            raise ValueError("payment is below winner bid")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1419,11 +1388,11 @@ class Assignment:
     committed_time_s: int
     committed_route_version: int | None = None
     frozen_fare_amount: float | None = None
-    frozen_modeled_execution_cost_amount: float | None = None
+    frozen_travel_cost_amount: float | None = None
     economics_contract_version: str | None = None
     cross_economic_terms: CrossEconomicTerms | None = None
     cross_parcel_token: str | None = None
-    cross_cooperation_fee_amount: float | None = None
+    cross_payment_amount: float | None = None
     cross_serving_utility_amount: float | None = None
     economics_settled: bool = False
 
@@ -1439,26 +1408,26 @@ class Assignment:
         _require_bool("economics_settled", self.economics_settled)
         frozen_economic_fields = (
             self.frozen_fare_amount,
-            self.frozen_modeled_execution_cost_amount,
+            self.frozen_travel_cost_amount,
             self.economics_contract_version,
         )
         if any(item is not None for item in frozen_economic_fields):
             if any(item is None for item in frozen_economic_fields):
                 raise ValueError("frozen assignment economics must be complete")
             assert self.frozen_fare_amount is not None
-            assert self.frozen_modeled_execution_cost_amount is not None
+            assert self.frozen_travel_cost_amount is not None
             assert self.economics_contract_version is not None
             _require_positive_finite(
                 "frozen_fare_amount",
                 self.frozen_fare_amount,
             )
             _require_nonnegative_finite(
-                "frozen_modeled_execution_cost_amount",
-                self.frozen_modeled_execution_cost_amount,
+                "frozen_travel_cost_amount",
+                self.frozen_travel_cost_amount,
             )
-            if self.economics_contract_version != "cooperation-fee-v1":
+            if self.economics_contract_version != "reverse-vickrey-v1":
                 raise ValueError(
-                    "economics_contract_version must be 'cooperation-fee-v1'"
+                    "economics_contract_version must be 'reverse-vickrey-v1'"
                 )
         if self.committed_route_version is not None:
             _require_positive_int(
@@ -1472,14 +1441,14 @@ class Assignment:
                 raise ValueError("cross assignment must freeze its economics")
             if (
                 self.frozen_fare_amount != self.cross_economic_terms.fare_amount
-                or self.frozen_modeled_execution_cost_amount
-                != self.cross_economic_terms.modeled_execution_cost_amount
+                or self.frozen_travel_cost_amount
+                != self.cross_economic_terms.travel_cost_amount
                 or self.economics_contract_version
                 != self.cross_economic_terms.contract_version
             ):
                 raise ValueError("cross economic terms contradict assignment")
         legacy_cross_fields = (
-            self.cross_cooperation_fee_amount,
+            self.cross_payment_amount,
             self.cross_serving_utility_amount,
         )
         if any(item is not None for item in legacy_cross_fields):
@@ -1489,12 +1458,12 @@ class Assignment:
             ):
                 raise ValueError("cross assignment facts must be complete")
             assert self.cross_parcel_token is not None
-            assert self.cross_cooperation_fee_amount is not None
+            assert self.cross_payment_amount is not None
             assert self.cross_serving_utility_amount is not None
             _require_id("cross_parcel_token", self.cross_parcel_token)
             _require_finite(
-                "cross_cooperation_fee_amount",
-                self.cross_cooperation_fee_amount,
+                "cross_payment_amount",
+                self.cross_payment_amount,
             )
             _require_finite(
                 "cross_serving_utility_amount",

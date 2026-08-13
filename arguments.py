@@ -124,7 +124,7 @@ ECONOMICS_COST_MODEL = "fare_ratio"  # 统一成本模型；LOCAL/CROSS 都按�
 EXECUTION_COST_RATIO = 0.30  # 参数化执行成本比例 kappa，C_model = kappa * fare。
 ORIGIN_MIN_MARGIN_RATIO = 0.10  # 原平台合作费的最低严格正利润比例。
 SERVING_MIN_MARGIN_RATIO = 0.10  # 承接平台的最低严格正利润比例。
-ECONOMICS_CONTRACT_VERSION = "cooperation-fee-v1"  # 冻结合作费合同版本。
+ECONOMICS_CONTRACT_VERSION = "reverse-vickrey-v1"  # 反向 Vickrey 净收益合同版本。
 OFFER_BASE_RATIO = 0.20  # 模糊合作费 offer 的基础比例。
 OFFER_QUALITY_WEIGHT_RATIO = 0.20  # 静态服务质量对 offer 的全局权重。
 STATIC_SERVICE_QUALITY = 0.50  # 主模式全平台共享的静态服务质量。

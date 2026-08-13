@@ -47,9 +47,9 @@ from env.Domain import (
 )
 from env.utils.GraphUtils import RegionIndex, StationIndex
 from utility import (
-    frozen_quality_offer,
     laplace_scale,
     potential_service_quality,
+    quality_discounted_bid,
 )
 
 
@@ -1627,6 +1627,11 @@ class PaperCrossBidder:
             true_beta = (
                 self._auction_config.historical_quality_weight
             )
+            weighted_quality = (
+                true_potential_component
+                + self._auction_config.historical_quality_weight
+                * self._auction_config.static_service_quality
+            )
             nonce = PrivacyQueryNonce(
                 episode_id=public_snapshot.frame.episode_id,
                 decision_frame_id=(
@@ -1650,21 +1655,15 @@ class PaperCrossBidder:
                         decision_frame_id=(
                             descriptor.decision_frame_id
                         ),
-                        frozen_offer_amount=frozen_quality_offer(
-                            QualityOfferInput(
-                                fare_amount=descriptor.fare_amount,
-                                static_service_quality=(
-                                    self._auction_config
-                                    .static_service_quality
-                                ),
-                                offer_base_ratio=(
-                                    self._auction_config.offer_base_ratio
-                                ),
-                                offer_quality_weight_ratio=(
-                                    self._auction_config
-                                    .offer_quality_weight_ratio
-                                ),
-                            )
+                        frozen_offer_amount=quality_discounted_bid(
+                            fare_amount=descriptor.fare_amount,
+                            basic_payment_amount=(
+                                self._auction_config.basic_payment_amount
+                            ),
+                            sharing_rate=(
+                                self._auction_config.sharing_rate
+                            ),
+                            weighted_quality=weighted_quality,
                         ),
                     ),
                     private_receipt=CandidatePrivateReceipt(

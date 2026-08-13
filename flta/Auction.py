@@ -124,7 +124,8 @@ class PaperAuctioneer:
                     parcel_token=parcel_token,
                     winner_intent_token=winner.intent_token,
                     winner_platform_id=winner.bidder_platform_id,
-                    cooperation_fee_amount=payment,
+                    payment_amount=payment,
+                    winner_bid_amount=ranked[0][0],
                     valid_bidder_count=len(ranked),
                     decision_frame_id=lot.decision_frame_id,
                 )
@@ -137,11 +138,11 @@ class PaperAuctioneer:
         lots_by_token: Mapping[str, OpaqueAuctionLot],
         verified_opaque_intents: tuple[VerifiedSealedIntent, ...],
     ) -> tuple[OpaqueAuctionAward, ...]:
-        """Rank frozen quality offers without consulting private state.
+        """Reverse-Vickrey ranking over frozen quality-discounted bids.
 
-        The single reserve and multi-runner-up clearing semantics are frozen
-        here.  Exact route feasibility remains a private validation concern;
-        neither it nor the obfuscated Region enters the offer or ranking.
+        Lowest bid wins; the winner is paid the second-lowest bid (or its own
+        bid when it is the only candidate).  Exact route feasibility remains a
+        private validation concern.
         """
 
         intents_by_lot = self._validate_and_group_intents(
@@ -157,41 +158,30 @@ class PaperAuctioneer:
                 continue
             ranked = sorted(
                 intents,
-                key=lambda item: item.server_payload.frozen_offer_amount,
-                reverse=True,
+                key=lambda item: (
+                    item.server_payload.frozen_offer_amount,
+                    item.server_payload.intent_token,
+                ),
             )
             winner_intent = self._seeded_tie_winner(lot=lot, ranked=ranked)
             winner = winner_intent.server_payload
-            offer_amount = winner.frozen_offer_amount
-            assert offer_amount is not None
-            reserve_amount = (
-                lot.fare_amount * self._config.offer_base_ratio
+            winner_bid = winner.frozen_offer_amount
+            assert winner_bid is not None
+            payment = (
+                winner_bid
+                if len(ranked) == 1
+                else ranked[1].server_payload.frozen_offer_amount
             )
-            # P1.1 validates the positive-margin endpoints; this defensive
-            # check only rejects incompatible staged inputs rather than
-            # synthesising a fallback price.
-            if reserve_amount <= 0.0:
-                raise ValueError("quality-offer reserve must be positive")
-            clearing_amount = clear_cooperation_fee(
-                tuple(
-                    item.server_payload.frozen_offer_amount
-                    for item in ranked
-                    if item.server_payload.frozen_offer_amount is not None
-                ),
-                reserve_amount,
-            )
+            assert payment is not None
             awards.append(
                 OpaqueAuctionAward(
                     parcel_token=parcel_token,
                     winner_intent_token=winner.intent_token,
                     winner_platform_id=winner.bidder_platform_id,
-                    # Retained only as an assignment-free P1.2 compatibility
-                    # bridge. P1.3 consumes the explicit frozen fields.
-                    cooperation_fee_amount=clearing_amount,
+                    payment_amount=payment,
+                    winner_bid_amount=winner_bid,
                     valid_bidder_count=len(ranked),
                     decision_frame_id=lot.decision_frame_id,
-                    frozen_winner_offer_amount=offer_amount,
-                    clearing_cooperation_fee_amount=clearing_amount,
                 )
             )
         return tuple(awards)
@@ -342,7 +332,8 @@ class PaperAuctioneer:
                     parcel_token=parcel_token,
                     winner_intent_token=winner.intent_token,
                     winner_platform_id=winner.bidder_platform_id,
-                    cooperation_fee_amount=payment,
+                    payment_amount=payment,
+                    winner_bid_amount=ranked[0][3],
                     valid_bidder_count=len(ranked),
                     decision_frame_id=lot.decision_frame_id,
                 )
