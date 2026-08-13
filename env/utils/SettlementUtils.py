@@ -983,7 +983,7 @@ class SettlementEngine:
                         parcel_id=parcel.parcel_id,
                         origin_platform_id=parcel.origin_platform_id,
                         outcome_code=DecisionOutcomeCode.CROSS_SERVICE_COMPLETED,
-                        reward_amount=0.0,
+                        reward_amount=origin_utility_amount,
                         resolved_time_s=resolved_time_s,
                         assignment_id=assignment.assignment_id,
                     )
