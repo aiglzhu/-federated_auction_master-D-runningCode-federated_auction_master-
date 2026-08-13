@@ -33,6 +33,8 @@ CROSS serving（winner 承接方）: serving reward = p − ϑ·Δd(τ, v_winner
 
 ## 状态与学习
 
+> 本节关于六维状态与 batch-shared return 的决定由 ADR-0006 取代；本 ADR 的反向 Vickrey、匹配即入账、净收益和隐私合同继续有效。
+
 - DDQN 状态为论文 Eq. 7 的 6 维：5 本地（时间、归一化 fare、紧迫度、分量平均紧迫度、供需压力比）+ 1 联邦 cross-value `z`。
 - 移除 `OwnReleaseHistoryLedger` / `release_history`（论文状态不含），移除 `CandidateDDQN`（bid 不学习）。
 - 模型选择与报告以净收益 `economic_profit_mean` 为唯一主指标；诊断分改名 `decision_outcome_score`，不作为 RL return。

@@ -100,8 +100,24 @@ _Avoid_: Static service quality, dynamic quality ledger
 基于动作前授权上下文估计的、释放包裹给原平台带来的归一化最终收益。
 _Avoid_: Global observation, bidding policy
 
+**Private LOCAL Marginal Net Utility（私有本地边际净收益）**:
+当前平台在批次内顺序状态下，以最佳精确可行插入承接包裹所得到的净收益；它只属于原平台私有策略状态，不得进入公开描述符、报价、拍卖或联邦特征。
+_Avoid_: Public route value, cross bid input
+
+**Item Economic Reward（逐项经济收益）**:
+可由某个原平台包裹动作直接、唯一证明来源的经济利润；LOCAL 净收益归对应 LOCAL，origin cross 净收益归触发交易的 RELEASE。
+_Avoid_: Shared batch reward, decision outcome score
+
+**Tail Residual（批尾剩余收益）**:
+在物理批次屏障处实现、但没有对应原平台包裹动作来源的经济利润；未学习 BID 时的 serving cross 收益属于该项，并在批尾恰好一次进入平台回报。
+_Avoid_: Averaged item reward, dropped platform profit
+
+**Sequential Item Successor（顺序逐项后继）**:
+当前包裹动作应用于私有顺序状态后出现的下一个真实包裹决策状态；只有 episode 不再存在平台决策状态时才是 terminal。
+_Avoid_: Shared batch successor, parcel lifecycle terminal
+
 **Resource-Contention Component（资源竞争分量）**:
-当前平台的精确可行 parcel--EV 二分图中包含待决策包裹的连通分量；六维 DDQN 状态中的平均紧迫度和资源压力只在该分量内计算，并随 batch 内顺序动作更新。
+当前平台的精确可行 parcel--EV 二分图中包含待决策包裹的连通分量；七维 DDQN 状态中的平均紧迫度、资源压力和私有本地边际净收益随 batch 内顺序动作更新。
 _Avoid_: Whole-batch aggregate, cross-platform fleet
 
 **Station（站点）**:
