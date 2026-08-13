@@ -101,7 +101,6 @@ _DEPRECATED_PROFIT_ALIASES = MappingProxyType(
     {
         "platform_profit_totals": "economic_profit_totals",
         "platform_profit_breakdowns": "economic_profit_components",
-        "action_reward_totals": "decision_outcome_score_totals",
         "platform_reward_totals": "decision_outcome_score_totals",
     }
 )
@@ -937,7 +936,7 @@ def _profit_report_payload(
         str,
         PlatformProfitBreakdown,
     ],
-    action_reward_totals: Mapping[str, float],
+    decision_outcome_score_totals: Mapping[str, float],
 ) -> dict[str, Any]:
     return {
         "profit_report_schema_version": PROFIT_REPORT_SCHEMA_VERSION,
@@ -947,7 +946,7 @@ def _profit_report_payload(
             for platform_id, breakdown
             in platform_profit_breakdowns.items()
         },
-        "decision_outcome_score_totals": dict(action_reward_totals),
+        "decision_outcome_score_totals": dict(decision_outcome_score_totals),
         # Compatibility aliases remain readable for one schema generation;
         # canonical consumers must use the three fields above.
         "platform_profit_totals": dict(platform_profit_totals),
@@ -956,8 +955,8 @@ def _profit_report_payload(
             for platform_id, breakdown
             in platform_profit_breakdowns.items()
         },
-        "action_reward_totals": dict(action_reward_totals),
-        "platform_reward_totals": dict(action_reward_totals),
+        "decision_outcome_score_totals": dict(decision_outcome_score_totals),
+        "platform_reward_totals": dict(decision_outcome_score_totals),
         "deprecated_aliases": dict(_DEPRECATED_PROFIT_ALIASES),
     }
 
@@ -975,7 +974,7 @@ class EpisodeTrainingResult:
         str,
         PlatformProfitBreakdown,
     ]
-    action_reward_totals: Mapping[str, float]
+    decision_outcome_score_totals: Mapping[str, float]
     monitoring_metrics_by_platform: Mapping[
         str,
         PlatformMetricValues,
@@ -1025,8 +1024,8 @@ class EpisodeTrainingResult:
             self.platform_profit_breakdowns
         )
         rewards = _freeze_finite_totals(
-            "action_reward_totals",
-            self.action_reward_totals,
+            "decision_outcome_score_totals",
+            self.decision_outcome_score_totals,
         )
         if not (
             profits.keys()
@@ -1153,7 +1152,7 @@ class EpisodeTrainingResult:
         )
         object.__setattr__(
             self,
-            "action_reward_totals",
+            "decision_outcome_score_totals",
             rewards,
         )
         object.__setattr__(
@@ -1217,7 +1216,7 @@ class EpisodeTrainingResult:
     @property
     def platform_reward_totals(self) -> Mapping[str, float]:
         """Deprecated alias for action-attributable rewards."""
-        return self.action_reward_totals
+        return self.decision_outcome_score_totals
 
     def profit_report_dict(self) -> dict[str, Any]:
         payload = _profit_report_payload(
@@ -1225,7 +1224,7 @@ class EpisodeTrainingResult:
             platform_profit_breakdowns=(
                 self.platform_profit_breakdowns
             ),
-            action_reward_totals=self.action_reward_totals,
+            decision_outcome_score_totals=self.decision_outcome_score_totals,
         )
         payload["economic_reconciliation"] = {
             "predecision_uncontrolled_profit_totals": dict(
@@ -1356,7 +1355,7 @@ class TrainingRunResult:
         str,
         PlatformProfitBreakdown,
     ]
-    action_reward_totals: Mapping[str, float]
+    decision_outcome_score_totals: Mapping[str, float]
     last_training_episode: EpisodeTrainingResult | None
     last_evaluation_episode: EpisodeTrainingResult | None
     checkpoint_paths: tuple[Path, ...]
@@ -1397,8 +1396,8 @@ class TrainingRunResult:
             self.platform_profit_breakdowns
         )
         rewards = _freeze_finite_totals(
-            "action_reward_totals",
-            self.action_reward_totals,
+            "decision_outcome_score_totals",
+            self.decision_outcome_score_totals,
         )
         if not (
             profits.keys()
@@ -1424,7 +1423,7 @@ class TrainingRunResult:
             "platform_profit_breakdowns",
             breakdowns,
         )
-        object.__setattr__(self, "action_reward_totals", rewards)
+        object.__setattr__(self, "decision_outcome_score_totals", rewards)
         object.__setattr__(
             self,
             "checkpoint_paths",
@@ -1439,7 +1438,7 @@ class TrainingRunResult:
     @property
     def platform_reward_totals(self) -> Mapping[str, float]:
         """Deprecated alias for action-attributable rewards."""
-        return self.action_reward_totals
+        return self.decision_outcome_score_totals
 
     def profit_report_dict(self) -> dict[str, Any]:
         return _profit_report_payload(
@@ -1447,7 +1446,7 @@ class TrainingRunResult:
             platform_profit_breakdowns=(
                 self.platform_profit_breakdowns
             ),
-            action_reward_totals=self.action_reward_totals,
+            decision_outcome_score_totals=self.decision_outcome_score_totals,
         )
 
 
@@ -1597,7 +1596,7 @@ class MultiPlatformTrainer:
         "_cross_samples",
         "_data_splits_manifest",
         "_environment",
-        "_episode_action_reward_totals",
+        "_episode_decision_outcome_score_totals",
         "_episode_action_counts",
         "_episode_finalized_empty_frame_counts",
         "_episode_ddqn_update_stats",
@@ -1772,7 +1771,7 @@ class MultiPlatformTrainer:
         ] | None = None
         self._episode_step_count = 0
         self._episode_start_clock_advances = 0
-        self._episode_action_reward_totals = {
+        self._episode_decision_outcome_score_totals = {
             platform_id: 0.0 for platform_id in platform_ids
         }
         self._episode_action_counts = {
@@ -1939,7 +1938,7 @@ class MultiPlatformTrainer:
         run_profit_breakdowns = _zero_profit_breakdowns(
             self._platform_ids
         )
-        run_action_reward_totals = {
+        run_decision_outcome_score_totals = {
             platform_id: 0.0
             for platform_id in self._platform_ids
         }
@@ -2003,14 +2002,14 @@ class MultiPlatformTrainer:
                                     ],
                                 )
                             )
-                            run_action_reward_totals[platform_id] = (
+                            run_decision_outcome_score_totals[platform_id] = (
                                 fsum(
                                     (
-                                        run_action_reward_totals[
+                                        run_decision_outcome_score_totals[
                                             platform_id
                                         ],
                                         last_training
-                                        .action_reward_totals[
+                                        .decision_outcome_score_totals[
                                             platform_id
                                         ],
                                     )
@@ -2056,8 +2055,8 @@ class MultiPlatformTrainer:
                                 last_training
                                 .platform_profit_breakdowns
                             ),
-                            action_reward_totals=(
-                                last_training.action_reward_totals
+                            decision_outcome_score_totals=(
+                                last_training.decision_outcome_score_totals
                             ),
                             federated_model_version=(
                                 last_training
@@ -2215,8 +2214,8 @@ class MultiPlatformTrainer:
                                     last_evaluation
                                     .platform_profit_breakdowns
                                 ),
-                                action_reward_totals=(
-                                    last_evaluation.action_reward_totals
+                                decision_outcome_score_totals=(
+                                    last_evaluation.decision_outcome_score_totals
                                 ),
                                 cooperation_metrics=(
                                     last_evaluation.cooperation_metrics
@@ -2294,10 +2293,10 @@ class MultiPlatformTrainer:
                                     last_training
                                     .final_federated_model_version
                                 ),
-                                "action_reward": round(
+                                "decision_outcome_score": round(
                                     fsum(
                                         last_training
-                                        .action_reward_totals.values()
+                                        .decision_outcome_score_totals.values()
                                     ),
                                     4,
                                 ),
@@ -2321,7 +2320,7 @@ class MultiPlatformTrainer:
                 run_profit_report = _profit_report_payload(
                     platform_profit_totals=run_profit_totals,
                     platform_profit_breakdowns=run_profit_breakdowns,
-                    action_reward_totals=run_action_reward_totals,
+                    decision_outcome_score_totals=run_decision_outcome_score_totals,
                 )
                 if last_training is not None:
                     run_profit_report[
@@ -2402,7 +2401,7 @@ class MultiPlatformTrainer:
             ),
             platform_profit_totals=run_profit_totals,
             platform_profit_breakdowns=run_profit_breakdowns,
-            action_reward_totals=run_action_reward_totals,
+            decision_outcome_score_totals=run_decision_outcome_score_totals,
             last_training_episode=last_training,
             last_evaluation_episode=last_evaluation,
             checkpoint_paths=tuple(checkpoint_paths),
@@ -2452,7 +2451,7 @@ class MultiPlatformTrainer:
         self._episode_start_clock_advances = (
             self._environment.clock_advance_count
         )
-        self._episode_action_reward_totals = {
+        self._episode_decision_outcome_score_totals = {
             platform_id: 0.0
             for platform_id in self._platform_ids
         }
@@ -2739,7 +2738,7 @@ class MultiPlatformTrainer:
         monitoring_metrics: dict[str, PlatformMetricValues] = {}
         for platform_id in self._platform_ids:
             platform_result = joint_result.platform_results[platform_id]
-            step_action_reward = fsum(
+            step_decision_outcome_score = fsum(
                 (
                     *(outcome.reward_amount for outcome in platform_result.decision_outcomes),
                     *(
@@ -2756,10 +2755,10 @@ class MultiPlatformTrainer:
                     ),
                 )
             )
-            self._episode_action_reward_totals[platform_id] = fsum(
+            self._episode_decision_outcome_score_totals[platform_id] = fsum(
                 (
-                    self._episode_action_reward_totals[platform_id],
-                    step_action_reward,
+                    self._episode_decision_outcome_score_totals[platform_id],
+                    step_decision_outcome_score,
                 )
             )
             ledger_delta = joint_result.platform_results[
@@ -2768,7 +2767,7 @@ class MultiPlatformTrainer:
             step_breakdown = platform_profit_breakdown(ledger_delta)
             decisions = action_batches[platform_id].decisions
             step_metrics = PlatformMetricValues(
-                action_reward=step_action_reward,
+                decision_outcome_score=step_decision_outcome_score,
                 platform_profit=platform_profit_total(step_breakdown),
                 decision_count=len(decisions),
                 release_count=sum(
@@ -2959,8 +2958,8 @@ class MultiPlatformTrainer:
             platform_profit_breakdowns=(
                 self._episode_profit_breakdowns
             ),
-            action_reward_totals=(
-                self._episode_action_reward_totals
+            decision_outcome_score_totals=(
+                self._episode_decision_outcome_score_totals
             ),
             monitoring_metrics_by_platform=(
                 self._episode_monitoring_metrics

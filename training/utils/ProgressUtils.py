@@ -438,7 +438,7 @@ class TensorBoardMetricLogger:
             str,
             PlatformProfitBreakdown,
         ],
-        action_reward_totals: Mapping[str, float],
+        decision_outcome_score_totals: Mapping[str, float],
         federated_model_version: int,
         cooperation_metrics: Mapping[str, Any] | None = None,
         monitoring_metrics_by_platform: Mapping[
@@ -451,7 +451,7 @@ class TensorBoardMetricLogger:
             step=episode,
             platform_profit_totals=platform_profit_totals,
             platform_profit_breakdowns=platform_profit_breakdowns,
-            action_reward_totals=action_reward_totals,
+            decision_outcome_score_totals=decision_outcome_score_totals,
             cooperation_metrics=cooperation_metrics,
             monitoring_metrics_by_platform=(
                 monitoring_metrics_by_platform
@@ -486,7 +486,7 @@ class TensorBoardMetricLogger:
             str,
             PlatformProfitBreakdown,
         ],
-        action_reward_totals: Mapping[str, float],
+        decision_outcome_score_totals: Mapping[str, float],
         cooperation_metrics: Mapping[str, Any] | None = None,
         monitoring_metrics_by_platform: Mapping[
             str, PlatformMetricValues
@@ -497,7 +497,7 @@ class TensorBoardMetricLogger:
             step=after_episode,
             platform_profit_totals=platform_profit_totals,
             platform_profit_breakdowns=platform_profit_breakdowns,
-            action_reward_totals=action_reward_totals,
+            decision_outcome_score_totals=decision_outcome_score_totals,
             cooperation_metrics=cooperation_metrics,
             monitoring_metrics_by_platform=(
                 monitoring_metrics_by_platform
@@ -546,7 +546,7 @@ class TensorBoardMetricLogger:
             str,
             PlatformProfitBreakdown,
         ],
-        action_reward_totals: Mapping[str, float],
+        decision_outcome_score_totals: Mapping[str, float],
         cooperation_metrics: Mapping[str, Any] | None,
         monitoring_metrics_by_platform: Mapping[
             str, PlatformMetricValues
@@ -564,7 +564,7 @@ class TensorBoardMetricLogger:
         rewards = {
             str(platform_id): float(value)
             for platform_id, value
-            in sorted(action_reward_totals.items())
+            in sorted(decision_outcome_score_totals.items())
         }
         if not (
             profits.keys()
@@ -746,7 +746,7 @@ class TensorBoardMetricLogger:
                 cumulative = cumulative_reports[platform_id].values
                 writer.add_scalar(
                     f"{prefix}/decision_outcome_score_increment/{platform_id}",
-                    report.values.action_reward,
+                    report.values.decision_outcome_score,
                     step,
                 )
                 writer.add_scalar(
@@ -756,7 +756,7 @@ class TensorBoardMetricLogger:
                 )
                 writer.add_scalar(
                     f"{prefix}/decision_outcome_score_cumulative/{platform_id}",
-                    cumulative.action_reward,
+                    cumulative.decision_outcome_score,
                     step,
                 )
                 writer.add_scalar(

@@ -331,7 +331,7 @@ def _profit_report_dict(
         str,
         PlatformProfitBreakdown,
     ],
-    action_reward_totals: Mapping[str, float],
+    decision_outcome_score_totals: Mapping[str, float],
 ) -> dict[str, Any]:
     return {
         "profit_report_schema_version": PROFIT_REPORT_SCHEMA_VERSION,
@@ -341,19 +341,18 @@ def _profit_report_dict(
             for platform_id, breakdown
             in platform_profit_breakdowns.items()
         },
-        "decision_outcome_score_totals": dict(action_reward_totals),
+        "decision_outcome_score_totals": dict(decision_outcome_score_totals),
         "platform_profit_totals": dict(platform_profit_totals),
         "platform_profit_breakdowns": {
             platform_id: breakdown.to_dict()
             for platform_id, breakdown
             in platform_profit_breakdowns.items()
         },
-        "action_reward_totals": dict(action_reward_totals),
-        "platform_reward_totals": dict(action_reward_totals),
+        "decision_outcome_score_totals": dict(decision_outcome_score_totals),
+        "platform_reward_totals": dict(decision_outcome_score_totals),
         "deprecated_aliases": {
             "platform_profit_totals": "economic_profit_totals",
             "platform_profit_breakdowns": "economic_profit_components",
-            "action_reward_totals": "decision_outcome_score_totals",
             "platform_reward_totals": "decision_outcome_score_totals",
         },
     }
@@ -378,7 +377,7 @@ class ExperimentRunSummary:
         str,
         PlatformProfitBreakdown,
     ]
-    action_reward_totals: Mapping[str, float]
+    decision_outcome_score_totals: Mapping[str, float]
     process_audit: Mapping[str, Any]
     cooperation_metrics: Mapping[str, Any]
 
@@ -408,7 +407,7 @@ class ExperimentRunSummary:
         rewards = {
             platform_id: float(value)
             for platform_id, value
-            in sorted(self.action_reward_totals.items())
+            in sorted(self.decision_outcome_score_totals.items())
         }
         if any(
             not isinstance(platform_id, str)
@@ -454,7 +453,7 @@ class ExperimentRunSummary:
         )
         object.__setattr__(
             self,
-            "action_reward_totals",
+            "decision_outcome_score_totals",
             MappingProxyType(rewards),
         )
         object.__setattr__(
@@ -526,7 +525,7 @@ class ExperimentRunSummary:
                 in self.platform_profit_breakdowns.items()
             },
             "decision_outcome_score_totals": dict(
-                self.action_reward_totals
+                self.decision_outcome_score_totals
             ),
             "platform_profit_totals": dict(
                 self.platform_profit_totals
@@ -536,16 +535,15 @@ class ExperimentRunSummary:
                 for platform_id, breakdown
                 in self.platform_profit_breakdowns.items()
             },
-            "action_reward_totals": dict(
-                self.action_reward_totals
+            "decision_outcome_score_totals": dict(
+                self.decision_outcome_score_totals
             ),
             "platform_reward_totals": dict(
-                self.action_reward_totals
+                self.decision_outcome_score_totals
             ),
             "deprecated_aliases": {
                 "platform_profit_totals": "economic_profit_totals",
                 "platform_profit_breakdowns": "economic_profit_components",
-                "action_reward_totals": "decision_outcome_score_totals",
                 "platform_reward_totals": "decision_outcome_score_totals",
             },
             "process_audit": dict(self.process_audit),
@@ -557,7 +555,7 @@ class ExperimentRunSummary:
     @property
     def platform_reward_totals(self) -> Mapping[str, float]:
         """Deprecated alias for action-attributable rewards."""
-        return self.action_reward_totals
+        return self.decision_outcome_score_totals
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -570,7 +568,7 @@ class _ExecutionTotals:
         str,
         PlatformProfitBreakdown,
     ]
-    action_reward_totals: Mapping[str, float]
+    decision_outcome_score_totals: Mapping[str, float]
     process_audit: Mapping[str, Any]
     cooperation_metrics: Mapping[str, Any]
 
@@ -1059,7 +1057,7 @@ def execute_experiment(
         platform_profit_breakdowns=(
             totals.platform_profit_breakdowns
         ),
-        action_reward_totals=totals.action_reward_totals,
+        decision_outcome_score_totals=totals.decision_outcome_score_totals,
         process_audit=totals.process_audit,
         cooperation_metrics=totals.cooperation_metrics,
     )
@@ -1387,7 +1385,7 @@ def _execute_flta(
             platform_profit_breakdowns=(
                 result.platform_profit_breakdowns
             ),
-            action_reward_totals=result.action_reward_totals,
+            decision_outcome_score_totals=result.decision_outcome_score_totals,
             process_audit=trainer.audit_snapshot.to_dict(),
             cooperation_metrics=(
                 runtime.environment.serving_quality.to_dict()
@@ -1467,7 +1465,7 @@ def _execute_flta(
                 platform_profit_breakdowns=(
                     result.platform_profit_breakdowns
                 ),
-                action_reward_totals=result.action_reward_totals,
+                decision_outcome_score_totals=result.decision_outcome_score_totals,
                 cooperation_metrics=result.cooperation_metrics,
                 monitoring_metrics_by_platform=(
                     result.monitoring_metrics_by_platform
@@ -1501,7 +1499,7 @@ def _execute_flta(
         platform_profit_breakdowns=(
             result.platform_profit_breakdowns
         ),
-        action_reward_totals=result.action_reward_totals,
+        decision_outcome_score_totals=result.decision_outcome_score_totals,
         process_audit=trainer.audit_snapshot.to_dict(),
         cooperation_metrics=result.cooperation_metrics,
     )
@@ -1559,7 +1557,7 @@ def _execute_greedy(
         / f"{artifact_stem}.jsonl"
     )
     total_steps = 0
-    action_rewards = _zero_rewards(config)
+    decision_outcome_scores = _zero_rewards(config)
     profit_breakdowns = _zero_profit_breakdowns(config)
     action_counts = {action.name: 0 for action in ParcelAction}
     outcome_counts = {
@@ -1596,7 +1594,7 @@ def _execute_greedy(
                 )
                 (
                     steps,
-                    episode_action_rewards,
+                    episode_decision_outcome_scores,
                     episode_profit_breakdowns,
                     episode_actions,
                     episode_outcomes,
@@ -1617,11 +1615,11 @@ def _execute_greedy(
                     outcome_counts[name] += count
                 for name, count in episode_lifecycle.items():
                     lifecycle_counts[name] += count
-                action_rewards = {
+                decision_outcome_scores = {
                     platform_id: fsum(
                         (
-                            action_rewards[platform_id],
-                            episode_action_rewards[platform_id],
+                            decision_outcome_scores[platform_id],
+                            episode_decision_outcome_scores[platform_id],
                         )
                     )
                     for platform_id in config.platform_ids
@@ -1650,8 +1648,8 @@ def _execute_greedy(
                         platform_profit_breakdowns=(
                             episode_profit_breakdowns
                         ),
-                        action_reward_totals=(
-                            episode_action_rewards
+                        decision_outcome_score_totals=(
+                            episode_decision_outcome_scores
                         ),
                     ),
                     cooperation_metrics=(
@@ -1680,7 +1678,7 @@ def _execute_greedy(
         global_step_count=total_steps,
         platform_profit_totals=profit_totals,
         platform_profit_breakdowns=profit_breakdowns,
-        action_reward_totals=action_rewards,
+        decision_outcome_score_totals=decision_outcome_scores,
         process_audit={
             "episode_count": episode_count,
             "joint_step_count": total_steps,

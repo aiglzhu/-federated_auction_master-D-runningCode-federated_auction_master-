@@ -20,7 +20,7 @@ DEFAULT_PLATFORM_IDS = ("P1", "P2", "P3", "P4")
 ALL_PLATFORM_ID = "ALL"
 
 _METRIC_COLUMNS = (
-    "action_reward",
+    "decision_outcome_score",
     "platform_profit",
     "decision_count",
     "release_count",
@@ -42,7 +42,7 @@ _METRIC_COLUMNS = (
 class PlatformMetricValues:
     """Raw metrics for one platform during one physical step or episode."""
 
-    action_reward: float
+    decision_outcome_score: float
     platform_profit: float
     decision_count: int
     release_count: int
@@ -53,7 +53,7 @@ class PlatformMetricValues:
 
     def __post_init__(self) -> None:
         for name in (
-            "action_reward",
+            "decision_outcome_score",
             "platform_profit",
             "local_utility_amount",
             "origin_cross_utility_amount",
@@ -77,7 +77,7 @@ class PlatformMetricValues:
         """Return the neutral, JSON-safe accumulator value."""
 
         return cls(
-            action_reward=0.0,
+            decision_outcome_score=0.0,
             platform_profit=0.0,
             decision_count=0,
             release_count=0,
@@ -91,7 +91,7 @@ class PlatformMetricValues:
         if type(other) is not PlatformMetricValues:
             return NotImplemented
         return PlatformMetricValues(
-            action_reward=self.action_reward + other.action_reward,
+            decision_outcome_score=self.decision_outcome_score + other.decision_outcome_score,
             platform_profit=self.platform_profit + other.platform_profit,
             decision_count=self.decision_count + other.decision_count,
             release_count=self.release_count + other.release_count,
@@ -151,7 +151,7 @@ class MetricReport:
     def as_csv_fields(self) -> dict[str, float | int]:
         values = self.values
         return {
-            "action_reward": float(values.action_reward),
+            "decision_outcome_score": float(values.decision_outcome_score),
             "platform_profit": float(values.platform_profit),
             "decision_count": values.decision_count,
             "release_count": values.release_count,
@@ -205,8 +205,8 @@ def build_metric_reports(
         reports[platform_id] = _report_for_values(values)
 
     all_values = PlatformMetricValues(
-        action_reward=sum(
-            report.values.action_reward for report in reports.values()
+        decision_outcome_score=sum(
+            report.values.decision_outcome_score for report in reports.values()
         ),
         platform_profit=sum(
             report.values.platform_profit for report in reports.values()
@@ -329,7 +329,7 @@ class TrainingMetricArtifactManager:
             prefix="train",
             smoothing_window=smoothing_window,
             series=(
-                ("action_reward", "Action reward", False),
+                ("decision_outcome_score", "Action reward", False),
                 ("platform_profit", "Platform profit", False),
                 ("release_action_rate", "Release action rate", False),
                 (
@@ -385,9 +385,9 @@ class TrainingMetricArtifactManager:
             prefix=stem,
             smoothing_window=smoothing_window,
             series=(
-                ("action_reward", "Action reward per step", False),
+                ("decision_outcome_score", "Action reward per step", False),
                 ("platform_profit", "Platform profit per step", False),
-                ("action_reward", "Cumulative action reward", True),
+                ("decision_outcome_score", "Cumulative action reward", True),
                 ("platform_profit", "Cumulative platform profit", True),
                 ("release_action_rate", "Release action rate", False),
                 (
@@ -426,7 +426,7 @@ class TrainingMetricArtifactManager:
                     continue
                 episode = int(row["episode"])
                 values = PlatformMetricValues(
-                    action_reward=float(row["action_reward"]),
+                    decision_outcome_score=float(row["decision_outcome_score"]),
                     platform_profit=float(row["platform_profit"]),
                     decision_count=int(row["decision_count"]),
                     release_count=int(row["release_count"]),
