@@ -35,4 +35,6 @@ docs/
 Thumbs.db
 
 # Local test suite (kept out of the slimmed repository)
-tests/
+tests/*
+!tests/item_credit/
+!tests/item_credit/*.py
