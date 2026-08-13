@@ -1745,15 +1745,12 @@ class Environment:
             self._cross_completed_by_platform[
                 receipt.serving_platform_id
             ] += 1
-        max_completed = max(
-            1,
-            max(self._cross_completed_by_platform.values(), default=0),
-        )
         updated_scores = {
-            platform_id: max(
-                0.05,
-                self._cross_completed_by_platform[platform_id]
-                / max_completed,
+            platform_id: (
+                self._cross_completed_by_platform[platform_id] + 1
+            )
+            / (
+                self._cross_completed_by_platform[platform_id] + 2
             )
             for platform_id in self._platform_ids
         }
