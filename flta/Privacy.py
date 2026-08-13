@@ -1630,7 +1630,7 @@ class PaperCrossBidder:
             weighted_quality = (
                 true_potential_component
                 + self._auction_config.historical_quality_weight
-                * self._auction_config.static_service_quality
+                * own_planning_state.historical_service_quality
             )
             nonce = PrivacyQueryNonce(
                 episode_id=public_snapshot.frame.episode_id,

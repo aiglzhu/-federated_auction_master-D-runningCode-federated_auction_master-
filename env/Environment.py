@@ -849,6 +849,7 @@ class Environment:
         "_auctioneer",
         "_clock",
         "_config",
+        "_cross_completed_by_platform",
         "_cross_intent_executor",
         "_cross_bidders",
         "_current_observations",
@@ -1060,6 +1061,9 @@ class Environment:
         self._runtime_by_vehicle_id: dict[str, VehicleRuntimeState] = {}
         self._metric_aggregator = EventMetricAggregator()
         self._serving_quality = quality_provider.snapshot()
+        self._cross_completed_by_platform = {
+            platform_id: 0 for platform_id in self._platform_ids
+        }
         self._world: SettlementWorldState | None = None
         self._current_observations: Mapping[
             str,
@@ -1737,6 +1741,27 @@ class Environment:
             assignments=all_assignments,
             lifecycle_events=all_lifecycle_events,
         )
+        for receipt in completion_result.serving_assignment_receipts:
+            self._cross_completed_by_platform[
+                receipt.serving_platform_id
+            ] += 1
+        max_completed = max(
+            1,
+            max(self._cross_completed_by_platform.values(), default=0),
+        )
+        updated_scores = {
+            platform_id: max(
+                0.05,
+                self._cross_completed_by_platform[platform_id]
+                / max_completed,
+            )
+            for platform_id in self._platform_ids
+        }
+        self._serving_quality = ServingQualitySnapshot(
+            ledger_version=self._serving_quality.ledger_version + 1,
+            scores_by_platform_id=updated_scores,
+            service_reliability_by_platform_id=updated_scores,
+        )
         for event in movement_events:
             if event.event_type is DynamicsEventType.DROPOFF_DELIVERED:
                 platform_id = working_world.parcels_by_id[
@@ -2080,6 +2105,11 @@ class Environment:
             planning_state = PlatformPlanningSnapshot(
                 frame=world.frame,
                 platform_id=platform_id,
+                historical_service_quality=(
+                    self._serving_quality.scores_by_platform_id[
+                        platform_id
+                    ]
+                ),
                 vehicles=tuple(
                     sorted(
                         (

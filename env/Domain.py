@@ -690,9 +690,14 @@ class PlatformPlanningSnapshot:
     frame: DecisionFrameRef
     platform_id: str
     vehicles: tuple[VehicleSnapshot, ...]
+    historical_service_quality: float = 0.5
 
     def __post_init__(self) -> None:
         _require_id("platform_id", self.platform_id)
+        _require_probability(
+            "historical_service_quality",
+            self.historical_service_quality,
+        )
         _freeze_tuple_field(self, "vehicles")
         if any(vehicle.platform_id != self.platform_id for vehicle in self.vehicles):
             raise ValueError("planning snapshot mixes platform vehicles")
