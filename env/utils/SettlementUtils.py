@@ -805,14 +805,6 @@ class SettlementEngine:
             )
             if best_insertion is None:
                 continue
-            if (
-                travel_cost(
-                    best_insertion.extra_distance_km,
-                    self._reward_config.travel_cost_per_km,
-                )
-                > self._auction_config.basic_payment_amount
-            ):
-                continue
 
             eligibility_token = _opaque_token(
                 "eligibility",
