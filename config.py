@@ -754,6 +754,8 @@ class AuctionConfig:
     mechanism: AuctionMechanism = AuctionMechanism(arguments.AUCTION_MECHANISM)
     basic_fare_amount: float = arguments.BASIC_FARE_AMOUNT
     revenue_sharing_ratio: float = arguments.REVENUE_SHARING_RATIO
+    sharing_rate: float = arguments.SHARING_RATE
+    basic_payment_amount: float = arguments.BASIC_PAYMENT_AMOUNT
     potential_quality_weight: float = arguments.POTENTIAL_QUALITY_WEIGHT
     historical_quality_weight: float = arguments.HISTORICAL_QUALITY_WEIGHT
     contribution_aware_quality_weight: float = (
@@ -777,9 +779,13 @@ class AuctionConfig:
                 "auction.mechanism must be an AuctionMechanism"
             )
         _require_nonnegative("auction.basic_fare_amount", self.basic_fare_amount)
+        _require_nonnegative(
+            "auction.basic_payment_amount", self.basic_payment_amount
+        )
         _require_probability(
             "auction.revenue_sharing_ratio", self.revenue_sharing_ratio
         )
+        _require_probability("auction.sharing_rate", self.sharing_rate)
         _require_nonnegative(
             "auction.potential_quality_weight", self.potential_quality_weight
         )

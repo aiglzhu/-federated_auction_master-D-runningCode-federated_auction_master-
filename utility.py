@@ -104,6 +104,24 @@ def clear_cooperation_fee(
     return max(sorted(offers, reverse=True)[1], origin_reserve_amount)
 
 
+def quality_discounted_bid(
+    fare_amount: float,
+    basic_payment_amount: float,
+    sharing_rate: float,
+    weighted_quality: float,
+) -> float:
+    """Reverse-Vickrey bid: higher quality lowers the bid so it wins."""
+
+    _require_positive("fare_amount", fare_amount)
+    _require_nonnegative("basic_payment_amount", basic_payment_amount)
+    _require_probability("sharing_rate", sharing_rate)
+    _require_probability("weighted_quality", weighted_quality)
+    return (
+        basic_payment_amount
+        + (1.0 - weighted_quality) * sharing_rate * fare_amount
+    )
+
+
 def cross_origin_utility(terms: CrossEconomicTerms) -> float:
     """Derive the origin model utility from frozen contract terms."""
 
