@@ -49,11 +49,13 @@ class StationDispatchTrigger(str, Enum):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class VehicleRuntimeState:
-    """A public snapshot plus private parcel-type membership."""
+    """A public snapshot plus private parcel membership and capacity units."""
 
     snapshot: VehicleSnapshot
     onboard_pickup_parcel_ids: tuple[str, ...]
     onboard_dropoff_parcel_ids: tuple[str, ...]
+    onboard_pickup_capacity_units: tuple[int, ...] = ()
+    onboard_dropoff_capacity_units: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -68,6 +70,22 @@ class VehicleRuntimeState:
         )
         pickup_ids = self.onboard_pickup_parcel_ids
         dropoff_ids = self.onboard_dropoff_parcel_ids
+        pickup_capacity_units = tuple(self.onboard_pickup_capacity_units)
+        dropoff_capacity_units = tuple(self.onboard_dropoff_capacity_units)
+        if not pickup_capacity_units and pickup_ids:
+            pickup_capacity_units = (1,) * len(pickup_ids)
+        if not dropoff_capacity_units and dropoff_ids:
+            dropoff_capacity_units = (1,) * len(dropoff_ids)
+        object.__setattr__(
+            self,
+            "onboard_pickup_capacity_units",
+            pickup_capacity_units,
+        )
+        object.__setattr__(
+            self,
+            "onboard_dropoff_capacity_units",
+            dropoff_capacity_units,
+        )
         if len(set(pickup_ids)) != len(pickup_ids):
             raise ValueError("duplicate onboard pickup parcel")
         if len(set(dropoff_ids)) != len(dropoff_ids):
@@ -76,9 +94,22 @@ class VehicleRuntimeState:
             raise ValueError("parcel cannot be both pickup and drop-off")
         if self.snapshot.onboard_parcel_ids != pickup_ids + dropoff_ids:
             raise ValueError("snapshot onboard IDs disagree with runtime state")
-        if self.snapshot.load_count != len(pickup_ids) + len(dropoff_ids):
+        if len(pickup_capacity_units) != len(pickup_ids) or len(
+            dropoff_capacity_units
+        ) != len(dropoff_ids):
+            raise ValueError("onboard parcel IDs and capacities must align")
+        if any(
+            not isinstance(value, int)
+            or isinstance(value, bool)
+            or value <= 0
+            for value in (*pickup_capacity_units, *dropoff_capacity_units)
+        ):
+            raise ValueError("onboard capacities must be positive integers")
+        if self.snapshot.load_count != sum(
+            (*pickup_capacity_units, *dropoff_capacity_units)
+        ):
             raise ValueError(
-                "vehicle load must equal its unit-capacity onboard parcels"
+                "vehicle load must equal its onboard capacity units"
             )
         if self.snapshot.status is VehicleStatus.RETURNING:
             if dropoff_ids:
@@ -236,10 +267,9 @@ class StationInventory:
         station_id: str,
         origin_platform_id: str,
         available_at_s: float,
-        parcel_limit: int,
         capacity_limit: int,
     ) -> tuple[Parcel, ...]:
-        if parcel_limit <= 0 or capacity_limit <= 0:
+        if capacity_limit <= 0:
             return ()
         selected: list[Parcel] = []
         used_capacity = 0
@@ -248,8 +278,6 @@ class StationInventory:
             (),
         ):
             if parcel.arrival_time_s > available_at_s + _TIME_TOLERANCE_S:
-                break
-            if len(selected) >= parcel_limit:
                 break
             if used_capacity + parcel.capacity_units > capacity_limit:
                 break
@@ -416,6 +444,18 @@ class VehicleDynamics:
             for parcel_id in vehicle.onboard_dropoff_parcel_ids
             if parcel_id != parcel.parcel_id
         )
+        dropoff_index = vehicle.onboard_dropoff_parcel_ids.index(
+            parcel.parcel_id
+        )
+        if (
+            vehicle.onboard_dropoff_capacity_units[dropoff_index]
+            != parcel.capacity_units
+        ):
+            raise ValueError("drop-off runtime capacity disagrees with parcel")
+        next_dropoff_capacities = (
+            vehicle.onboard_dropoff_capacity_units[:dropoff_index]
+            + vehicle.onboard_dropoff_capacity_units[dropoff_index + 1 :]
+        )
         next_status = (
             VehicleStatus.EN_ROUTE if next_route else VehicleStatus.IDLE
         )
@@ -435,6 +475,10 @@ class VehicleDynamics:
             snapshot=next_snapshot,
             onboard_pickup_parcel_ids=vehicle.onboard_pickup_parcel_ids,
             onboard_dropoff_parcel_ids=next_dropoffs,
+            onboard_pickup_capacity_units=(
+                vehicle.onboard_pickup_capacity_units
+            ),
+            onboard_dropoff_capacity_units=next_dropoff_capacities,
         )
         return VehicleTransition(
             vehicle=next_vehicle,
@@ -476,6 +520,10 @@ class VehicleDynamics:
             raise ValueError("pickup would exceed vehicle capacity")
         next_pickups = (
             vehicle.onboard_pickup_parcel_ids + (parcel.parcel_id,)
+        )
+        next_pickup_capacities = (
+            vehicle.onboard_pickup_capacity_units
+            + (parcel.capacity_units,)
         )
         next_status = (
             VehicleStatus.EN_ROUTE if next_route else VehicleStatus.IDLE
@@ -541,6 +589,10 @@ class VehicleDynamics:
                 onboard_pickup_parcel_ids=next_pickups,
                 onboard_dropoff_parcel_ids=(
                     vehicle.onboard_dropoff_parcel_ids
+                ),
+                onboard_pickup_capacity_units=next_pickup_capacities,
+                onboard_dropoff_capacity_units=(
+                    vehicle.onboard_dropoff_capacity_units
                 ),
             ),
             events=tuple(events),
@@ -625,8 +677,10 @@ class StationDispatcher:
             station_id=station.station_id,
             origin_platform_id=snapshot.platform_id,
             available_at_s=arrival.arrival_time_s,
-            parcel_limit=self._dropoff_load_target,
-            capacity_limit=snapshot.max_capacity,
+            capacity_limit=min(
+                self._dropoff_load_target,
+                snapshot.max_capacity,
+            ),
         )
         loaded_ids = tuple(parcel.parcel_id for parcel in loaded)
         loaded_capacity = sum(parcel.capacity_units for parcel in loaded)
@@ -651,6 +705,10 @@ class StationDispatcher:
             snapshot=next_snapshot,
             onboard_pickup_parcel_ids=(),
             onboard_dropoff_parcel_ids=loaded_ids,
+            onboard_pickup_capacity_units=(),
+            onboard_dropoff_capacity_units=tuple(
+                parcel.capacity_units for parcel in loaded
+            ),
         )
         events = tuple(
             DynamicsEvent(

@@ -3271,6 +3271,8 @@ def _normalize_runtime_vehicle(
         )
     pickup_ids: list[str] = []
     dropoff_ids: list[str] = []
+    pickup_capacity_units: list[int] = []
+    dropoff_capacity_units: list[int] = []
     for parcel_id in vehicle.onboard_parcel_ids:
         try:
             parcel = parcels_by_id[parcel_id]
@@ -3278,15 +3280,18 @@ def _normalize_runtime_vehicle(
             raise ValueError(
                 "initial onboard parcel is absent from platform datasets"
             ) from error
-        (
-            pickup_ids
-            if parcel.parcel_type is ParcelType.PICKUP
-            else dropoff_ids
-        ).append(parcel_id)
+        if parcel.parcel_type is ParcelType.PICKUP:
+            pickup_ids.append(parcel_id)
+            pickup_capacity_units.append(parcel.capacity_units)
+        else:
+            dropoff_ids.append(parcel_id)
+            dropoff_capacity_units.append(parcel.capacity_units)
     return VehicleRuntimeState(
         snapshot=vehicle,
         onboard_pickup_parcel_ids=tuple(pickup_ids),
         onboard_dropoff_parcel_ids=tuple(dropoff_ids),
+        onboard_pickup_capacity_units=tuple(pickup_capacity_units),
+        onboard_dropoff_capacity_units=tuple(dropoff_capacity_units),
     )
 
 
