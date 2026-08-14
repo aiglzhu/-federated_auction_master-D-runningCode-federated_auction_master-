@@ -47,6 +47,22 @@ def test_private_q_input_matches_configured_state_dimensions() -> None:
     assert first_linear.in_features == 7
 
 
+def test_default_local_margin_preserves_continuous_cost_signal() -> None:
+    config = ExperimentConfig()
+
+    assert config.parcel.fare_normalization_scale == 20.0
+    assert (
+        config.parcel.pickup_fare_amount
+        / config.parcel.fare_normalization_scale
+    ) < 1.0
+
+    with pytest.raises(ValueError, match="must cover configured fares"):
+        replace(
+            config.parcel,
+            fare_normalization_scale=10.0,
+        ).validate()
+
+
 def test_cached_local_margin_is_exact_and_reads_no_new_route_evidence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -121,10 +137,10 @@ def test_local_margin_stays_out_of_authorized_federated_features() -> None:
 
 
 def test_local_margin_migrates_checkpoint_schema_and_rejects_old_state() -> None:
-    assert MECHANISM_LINEAGE == "update-0813-local-margin-item-credit"
-    assert DDQN_CHECKPOINT_SCHEMA_VERSION == 7
-    assert CHECKPOINT_CONFIG_SCHEMA_VERSION == 5
-    assert CONFIG_SCHEMA_VERSION == 23
+    assert MECHANISM_LINEAGE == "update-0814-platform-profit-stability"
+    assert DDQN_CHECKPOINT_SCHEMA_VERSION == 8
+    assert CHECKPOINT_CONFIG_SCHEMA_VERSION == 6
+    assert CONFIG_SCHEMA_VERSION == 24
     agent = PrivateDDQNAgent(
         platform_id="P1",
         config=DDQNConfig(),
@@ -133,7 +149,7 @@ def test_local_margin_migrates_checkpoint_schema_and_rejects_old_state() -> None
         replay_seed=3,
     )
     legacy_state = agent.checkpoint_state()
-    legacy_state["schema_version"] = 6
+    legacy_state["schema_version"] = 7
     with pytest.raises(ValueError, match="checkpoint schema"):
         agent.load_checkpoint_state(legacy_state)
 
@@ -150,7 +166,11 @@ def _sequential_fixture(
     base = ExperimentConfig()
     config = replace(
         base,
-        parcel=replace(base.parcel, fare_normalization_scale=10.0),
+        parcel=replace(
+            base.parcel,
+            pickup_fare_amount=5.0,
+            fare_normalization_scale=10.0,
+        ),
         reward=replace(base.reward, travel_cost_per_km=1.0),
     )
     graph = nx.MultiDiGraph()

@@ -9,7 +9,7 @@ partially-supersedes: ADR-0005 state and learning
 
 ## 状态
 
-主策略状态为 7 维：原有 5 个本地特征、1 个私有本地边际净收益特征和 1 个联邦 cross-value `z`。新增特征定义为当前 sequential shadow 中实际会选择的最佳精确可行插入净收益 `f_tau - theta * delta_d`，除以 `fare_normalization_scale` 后截断到 `[-1, 1]`；LOCAL 不可行时编码为 `0`，动作 mask 始终是可行性的唯一权威。
+主策略状态为 7 维：原有 5 个本地特征、1 个私有本地边际净收益特征和 1 个联邦 cross-value `z`。新增特征定义为当前 sequential shadow 中实际会选择的最佳精确可行插入净收益 `f_tau - theta * delta_d`，除以 `fare_normalization_scale` 后截断到 `[-1, 1]`；该尺度必须覆盖配置中的最大单票 fare，不得将所有可行 LOCAL 饱和为 `1`。LOCAL 不可行时编码为 `0`，动作 mask 始终是可行性的唯一权威。
 
 该特征只读取 sequential shadow 已枚举的 insertion evidence。状态编码不得新增最短路径查询、第二套 planner 或重复插入枚举；LOCAL 后为剩余包裹刷新 shadow evidence 属于既有顺序决策语义。该值不得进入公开描述符、bid、auction、联邦输入或公开审计产物。
 

@@ -21,8 +21,8 @@ import arguments
 from artifact_schema import MECHANISM_LINEAGE
 
 PROJECT_ROOT = arguments.PROJECT_ROOT
-CONFIG_SCHEMA_VERSION = 23
-CHECKPOINT_CONFIG_SCHEMA_VERSION = 5
+CONFIG_SCHEMA_VERSION = 24
+CHECKPOINT_CONFIG_SCHEMA_VERSION = 6
 CONFIG_RESOLUTION_SCHEMA_VERSION = 1
 
 
@@ -490,6 +490,13 @@ class ParcelConfig:
             "parcel.fare_normalization_scale",
             self.fare_normalization_scale,
         )
+        if self.fare_normalization_scale < max(
+            self.pickup_fare_amount,
+            self.dropoff_fare_amount,
+        ):
+            raise ValueError(
+                "parcel.fare_normalization_scale must cover configured fares"
+            )
         _require_positive(
             "parcel.capacity_units_per_parcel", self.capacity_units_per_parcel
         )
