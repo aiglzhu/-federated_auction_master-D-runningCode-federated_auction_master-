@@ -25,13 +25,13 @@ from env.Domain import GeoPoint, Parcel, ParcelType
 from env.utils.GraphUtils import RegionIndex, RoadNetwork, StationIndex
 
 
-_MANIFEST_SCHEMA_VERSION = 2
+_MANIFEST_SCHEMA_VERSION = 3
 _PARTITION_ALGORITHM_VERSION = "platform-source-local-sparse-v2"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CanonicalOrder:
-    """Task-relevant source data; the ignored trip end is intentionally absent."""
+    """Task-relevant source data with optional parcel-v2 attributes."""
 
     canonical_order_id: str
     semantic_order_id: str
@@ -41,6 +41,9 @@ class CanonicalOrder:
     arrival_time_s: int
     pickup_location: GeoPoint
     dropoff_location: GeoPoint
+    parcel_type: ParcelType | None = None
+    fare_amount: float | None = None
+    capacity_units: int | None = None
 
     def __post_init__(self) -> None:
         for name, value in (
@@ -53,6 +56,21 @@ class CanonicalOrder:
                 raise ValueError(f"{name} must be non-empty")
         if self.start_epoch_s < 0 or self.arrival_time_s < 0:
             raise ValueError("order timestamps must be non-negative")
+        attributes = (self.parcel_type, self.fare_amount, self.capacity_units)
+        if any(value is None for value in attributes):
+            if not all(value is None for value in attributes):
+                raise ValueError("parcel-v2 attributes must be all present or absent")
+            return
+        if not isinstance(self.parcel_type, ParcelType):
+            raise TypeError("parcel_type must be a ParcelType")
+        if not isfinite(self.fare_amount) or self.fare_amount < 0.0:
+            raise ValueError("fare_amount must be finite and non-negative")
+        if (
+            not isinstance(self.capacity_units, int)
+            or isinstance(self.capacity_units, bool)
+            or self.capacity_units <= 0
+        ):
+            raise ValueError("capacity_units must be a positive integer")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -159,6 +177,8 @@ class ManifestEntry:
     location: GeoPoint
     region_id: str
     dispatch_station_id: str | None
+    fare_amount: float | None = None
+    capacity_units: int | None = None
 
     def __post_init__(self) -> None:
         for name, value in (
@@ -173,6 +193,18 @@ class ManifestEntry:
                 raise ValueError(f"{name} must be non-empty")
         if self.arrival_time_s < 0:
             raise ValueError("arrival_time_s must be non-negative")
+        if (self.fare_amount is None) != (self.capacity_units is None):
+            raise ValueError("manifest fare and capacity must be present together")
+        if self.fare_amount is not None and (
+            not isfinite(self.fare_amount) or self.fare_amount < 0.0
+        ):
+            raise ValueError("manifest fare must be finite and non-negative")
+        if self.capacity_units is not None and (
+            not isinstance(self.capacity_units, int)
+            or isinstance(self.capacity_units, bool)
+            or self.capacity_units <= 0
+        ):
+            raise ValueError("manifest capacity must be a positive integer")
         if self.parcel_type is ParcelType.PICKUP:
             if self.dispatch_station_id is not None:
                 raise ValueError("pickup manifest entry cannot name a station")
@@ -369,6 +401,8 @@ class PartitionManifest:
                     "latitude_deg": entry.location.latitude_deg,
                     "region_id": entry.region_id,
                     "dispatch_station_id": entry.dispatch_station_id,
+                    "fare_amount": entry.fare_amount,
+                    "capacity_units": entry.capacity_units,
                 }
             )
             for entry in self.entries
@@ -434,6 +468,16 @@ class PartitionManifest:
                     ),
                     region_id=payload["region_id"],
                     dispatch_station_id=payload["dispatch_station_id"],
+                    fare_amount=(
+                        None
+                        if payload["fare_amount"] is None
+                        else float(payload["fare_amount"])
+                    ),
+                    capacity_units=(
+                        None
+                        if payload["capacity_units"] is None
+                        else int(payload["capacity_units"])
+                    ),
                 )
             )
         if int(header.get("entry_count", -1)) != len(entries):
@@ -533,10 +577,7 @@ def read_canonical_orders(
     paths: Sequence[Path],
     dataset_config: DatasetConfig,
 ) -> tuple[CanonicalOrder, ...]:
-    """Read strict seven-column Chengdu rows into a stable semantic pool.
-
-    Column three (``end_ts``/``trip_end``) is deliberately never parsed.
-    """
+    """Read the configured strict Chengdu schema into a stable semantic pool."""
     by_canonical_id: dict[str, CanonicalOrder] = {}
     selection_heap: list[tuple[int, str]] = []
     for order in _iter_canonical_orders(paths, dataset_config):
@@ -834,15 +875,18 @@ def _iter_canonical_orders(
         raise ValueError("source file basenames must be unique partitions")
 
     timezone = ZoneInfo(dataset_config.timezone)
+    is_parcel_v2 = dataset_config.schema_name == "didi_chengdu_parcel_v2"
+    expected_columns = 10 if is_parcel_v2 else 7
     for path in ordered_paths:
         if not path.is_file():
             raise FileNotFoundError(f"order source does not exist: {path}")
         with path.open("r", encoding="utf-8", newline="") as stream:
             reader = csv.reader(stream, strict=True)
             for line_number, row in enumerate(reader, start=1):
-                if len(row) != 7:
+                if len(row) != expected_columns:
                     raise ValueError(
-                        f"{path}:{line_number}: expected exactly 7 columns, "
+                        f"{path}:{line_number}: expected exactly "
+                        f"{expected_columns} columns, "
                         f"found {len(row)}"
                     )
                 raw_order_id = row[0].strip()
@@ -852,6 +896,9 @@ def _iter_canonical_orders(
                     )
                 try:
                     start_epoch_s = int(row[1])
+                    end_epoch_s = (
+                        int(row[2]) if is_parcel_v2 else start_epoch_s
+                    )
                     raw_pickup = GeoPoint(
                         longitude_deg=float(row[3]),
                         latitude_deg=float(row[4]),
@@ -868,6 +915,42 @@ def _iter_canonical_orders(
                     raise ValueError(
                         f"{path}:{line_number}: start_ts must be non-negative"
                     )
+                if end_epoch_s < start_epoch_s:
+                    raise ValueError(
+                        f"{path}:{line_number}: end_ts precedes start_ts"
+                    )
+                parcel_type: ParcelType | None = None
+                fare_amount: float | None = None
+                capacity_units: int | None = None
+                if is_parcel_v2:
+                    try:
+                        tag = int(row[7])
+                        fare_amount = float(row[8])
+                        capacity_units = int(row[9])
+                    except (TypeError, ValueError) as error:
+                        raise ValueError(
+                            f"{path}:{line_number}: invalid parcel-v2 field"
+                        ) from error
+                    if tag not in {0, 1}:
+                        raise ValueError(
+                            f"{path}:{line_number}: tag must be 0 or 1"
+                        )
+                    parcel_type = (
+                        ParcelType.PICKUP if tag == 0 else ParcelType.DROPOFF
+                    )
+                    if not isfinite(fare_amount) or (
+                        parcel_type is ParcelType.PICKUP
+                        and not 10.0 <= fare_amount <= 15.0
+                    ) or (
+                        parcel_type is ParcelType.DROPOFF and fare_amount != 0.0
+                    ):
+                        raise ValueError(
+                            f"{path}:{line_number}: fare violates parcel-v2 schema"
+                        )
+                    if not 2 <= capacity_units <= 10:
+                        raise ValueError(
+                            f"{path}:{line_number}: capacity violates parcel-v2 schema"
+                        )
                 arrival_time_s = _local_seconds_of_day(
                     start_epoch_s,
                     timezone,
@@ -886,16 +969,23 @@ def _iter_canonical_orders(
                 ):
                     continue
 
-                semantic_payload = _canonical_json(
-                    [
-                        raw_order_id,
-                        start_epoch_s,
-                        _canonical_float(raw_pickup.longitude_deg),
-                        _canonical_float(raw_pickup.latitude_deg),
-                        _canonical_float(raw_dropoff.longitude_deg),
-                        _canonical_float(raw_dropoff.latitude_deg),
-                    ]
-                )
+                semantic_fields: list[object] = [
+                    raw_order_id,
+                    start_epoch_s,
+                    _canonical_float(raw_pickup.longitude_deg),
+                    _canonical_float(raw_pickup.latitude_deg),
+                    _canonical_float(raw_dropoff.longitude_deg),
+                    _canonical_float(raw_dropoff.latitude_deg),
+                ]
+                if is_parcel_v2:
+                    semantic_fields.extend(
+                        (
+                            parcel_type.value,
+                            _canonical_float(fare_amount),
+                            capacity_units,
+                        )
+                    )
+                semantic_payload = _canonical_json(semantic_fields)
                 semantic_order_id = sha256(
                     semantic_payload.encode("utf-8")
                 ).hexdigest()
@@ -910,6 +1000,9 @@ def _iter_canonical_orders(
                     arrival_time_s=arrival_time_s,
                     pickup_location=_transform_source_point(raw_pickup),
                     dropoff_location=_transform_source_point(raw_dropoff),
+                    parcel_type=parcel_type,
+                    fare_amount=fare_amount,
+                    capacity_units=capacity_units,
                 )
 
 
@@ -1140,6 +1233,8 @@ def build_partition_manifest(
                         location=candidate.location,
                         region_id=candidate.region_id,
                         dispatch_station_id=candidate.dispatch_station_id,
+                        fare_amount=candidate.order.fare_amount,
+                        capacity_units=candidate.order.capacity_units,
                     )
                 )
 
@@ -1263,6 +1358,8 @@ def build_platform_source_partition_manifest(
                         location=candidate.location,
                         region_id=candidate.region_id,
                         dispatch_station_id=candidate.dispatch_station_id,
+                        fare_amount=candidate.order.fare_amount,
+                        capacity_units=candidate.order.capacity_units,
                     )
                 )
     return PartitionManifest(
@@ -1309,12 +1406,20 @@ def materialize_parcels(
                 arrival_time_s=entry.arrival_time_s,
                 deadline_s=deadline_s,
                 fare_amount=(
-                    parcel_config.pickup_fare_amount
-                    if is_pickup
-                    else parcel_config.dropoff_fare_amount
+                    entry.fare_amount
+                    if entry.fare_amount is not None
+                    else (
+                        parcel_config.pickup_fare_amount
+                        if is_pickup
+                        else parcel_config.dropoff_fare_amount
+                    )
                 ),
                 dispatch_station_id=entry.dispatch_station_id,
-                capacity_units=parcel_config.capacity_units_per_parcel,
+                capacity_units=(
+                    entry.capacity_units
+                    if entry.capacity_units is not None
+                    else parcel_config.capacity_units_per_parcel
+                ),
             )
         )
     return tuple(sorted(parcels, key=_parcel_arrival_key))
@@ -1386,7 +1491,8 @@ def _locate_candidates(
         eligible_orders = tuple(
             order
             for order in orders
-            if _in_half_open_window(
+            if (order.parcel_type is None or order.parcel_type is parcel_type)
+            and _in_half_open_window(
                 order.arrival_time_s,
                 (
                     dataset_config.pickup_window_start_s

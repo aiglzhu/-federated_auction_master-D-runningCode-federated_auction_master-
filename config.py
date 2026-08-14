@@ -256,6 +256,7 @@ class DatasetConfig:
     adapter: Literal["chengdu", "synthetic"] = arguments.DATASET_ADAPTER
     schema_name: Literal[
         "didi_chengdu_order_v1",
+        "didi_chengdu_parcel_v2",
         "synthetic_order_v1",
     ] = arguments.DATASET_SCHEMA_NAME
     train_source_files: tuple[str, ...] = arguments.TRAIN_SOURCE_FILES
@@ -382,6 +383,7 @@ class DatasetConfig:
             self.schema_name,
         ) not in {
             ("chengdu", "didi_chengdu_order_v1"),
+            ("chengdu", "didi_chengdu_parcel_v2"),
             ("synthetic", "synthetic_order_v1"),
         }:
             raise ValueError(

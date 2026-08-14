@@ -55,7 +55,7 @@ class EnvironmentPreparationAdapter(Protocol):
 
 class ChengduPreparationAdapter:
     name = "chengdu"
-    version = "chengdu-v1"
+    version = "chengdu-v2"
 
     def prepare(
         self,
