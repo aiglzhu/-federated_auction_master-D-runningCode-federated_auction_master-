@@ -17,6 +17,7 @@ from flta.DDQN import (
     PrivateDDQNAgent,
 )
 from training.Trainer import _PendingDDQNBatch
+from utility import double_dqn_target
 
 
 def test_replay_batch_keeps_ordered_item_successors_and_tail_residual() -> None:
@@ -110,6 +111,7 @@ def test_trainer_finalizes_direct_and_tail_economics_once() -> None:
         behavior_federated_model_version=0,
         items=(first, second),
         raw_item_economic_amounts=[2.0, None],
+        raw_item_action_penalty_amounts=[0.0, 0.0],
         raw_tail_residual_amount=5.0,
         physical_span_steps=1,
         empty_frame_count=0,
@@ -134,6 +136,47 @@ def test_trainer_finalizes_direct_and_tail_economics_once() -> None:
     assert replay.reward_amount == pytest.approx(0.6)
     assert replay.transitions[0].next_state == second.state
     assert replay.transitions[1].next_state == future
+
+
+def test_wait_penalty_is_item_attributable_and_not_economic_profit() -> None:
+    waited = _item(parcel_id="parcel-wait", frame="frame-1", value=0.1)
+    batch = _PendingDDQNBatch(
+        platform_id="P1",
+        decision_frame_id="frame-1",
+        behavior_federated_round_id=0,
+        behavior_federated_model_version=0,
+        items=(waited,),
+        raw_item_economic_amounts=[0.0],
+        raw_item_action_penalty_amounts=[-0.5],
+        raw_tail_residual_amount=0.0,
+        physical_span_steps=1,
+        empty_frame_count=0,
+    )
+    batch.resolve_tail(next_state=_state(frame="frame-2", value=0.2), done=False)
+
+    replay = batch.finalize(normalization_scale=20.0)
+
+    transition = replay.transitions[0]
+    assert transition.reward_amount == pytest.approx(-0.025)
+    assert transition.raw_item_economic_amount == 0.0
+    assert transition.raw_action_penalty_amount == -0.5
+    assert replay.raw_economic_total == 0.0
+    assert replay.raw_action_penalty_total == -0.5
+    assert replay.raw_learning_reward_total == -0.5
+
+
+def test_physical_discount_ignores_item_order_and_uses_elapsed_steps() -> None:
+    targets = double_dqn_target(
+        reward=torch.tensor((1.0, 1.0)),
+        done=torch.tensor((False, False)),
+        gamma=0.5,
+        bootstrap_steps=torch.tensor((0, 2), dtype=torch.long),
+        online_next_q=torch.tensor(((3.0, 2.0, 1.0), (3.0, 2.0, 1.0))),
+        target_next_q=torch.tensor(((8.0, 7.0, 6.0), (8.0, 7.0, 6.0))),
+        next_action_mask=torch.tensor(((True, True, True), (True, True, True))),
+    )
+
+    assert torch.allclose(targets, torch.tensor((9.0, 3.0)))
 
 
 def test_optimizer_uses_each_item_target_but_weights_physical_batches_equally(
@@ -170,6 +213,9 @@ def test_optimizer_uses_each_item_target_but_weights_physical_batches_equally(
         reward = kwargs["reward"]
         assert isinstance(reward, torch.Tensor)
         captured["reward"] = reward.detach().cpu()
+        steps = kwargs["bootstrap_steps"]
+        assert isinstance(steps, torch.Tensor)
+        captured["bootstrap_steps"] = steps.detach().cpu()
         return reward
 
     monkeypatch.setattr("flta.DDQN.double_dqn_target", target)
@@ -177,6 +223,13 @@ def test_optimizer_uses_each_item_target_but_weights_physical_batches_equally(
 
     assert stats is not None
     assert sorted(captured["reward"].tolist()) == [1.0, 3.0, 10.0]
+    assert dict(
+        zip(
+            captured["reward"].tolist(),
+            captured["bootstrap_steps"].tolist(),
+            strict=True,
+        )
+    ) == {1.0: 0, 3.0: 1, 10.0: 1}
     # Batch means are 2 and 10, then averaged. Flattened item weighting would
     # instead produce 14 / 3 and fail this assertion.
     assert stats.mean_target_amount == pytest.approx(6.0)

@@ -21,8 +21,8 @@ import arguments
 from artifact_schema import MECHANISM_LINEAGE
 
 PROJECT_ROOT = arguments.PROJECT_ROOT
-CONFIG_SCHEMA_VERSION = 25
-CHECKPOINT_CONFIG_SCHEMA_VERSION = 7
+CONFIG_SCHEMA_VERSION = 26
+CHECKPOINT_CONFIG_SCHEMA_VERSION = 8
 CONFIG_RESOLUTION_SCHEMA_VERSION = 1
 
 
@@ -908,10 +908,9 @@ class DDQNConfig:
         if not self.hidden_dims or any(size <= 0 for size in self.hidden_dims):
             raise ValueError("ddqn.hidden_dims must contain positive sizes")
         _require_probability("ddqn.gamma", self.gamma)
-        if self.gamma != 1.0:
+        if self.gamma >= 1.0:
             raise ValueError(
-                "ddqn.gamma must be 1.0 in the finite-horizon main mode; "
-                "physical-span discount ablation is deferred"
+                "ddqn.gamma must be less than 1.0 for physical-time discounting"
             )
         _require_positive("ddqn.learning_rate", self.learning_rate)
         _require_nonnegative("ddqn.warmup_transitions", self.warmup_transitions)

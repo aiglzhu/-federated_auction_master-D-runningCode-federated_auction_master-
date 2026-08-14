@@ -127,19 +127,22 @@ def double_dqn_target(
     reward: Tensor,
     done: Tensor,
     gamma: float,
+    bootstrap_steps: Tensor,
     online_next_q: Tensor,
     target_next_q: Tensor,
     next_action_mask: Tensor,
 ) -> Tensor:
-    """Double-DQN target: online argmax, target-network evaluation."""
+    """Double-DQN target discounted only across elapsed physical steps.
+
+    Ordered items in one decision frame use ``bootstrap_steps=0``; only the
+    physical batch tail spans simulation steps.  Parcel order therefore does
+    not create an artificial time preference.
+    """
     import torch
 
     _require_finite("gamma", gamma)
-    if gamma != 1.0:
-        raise ValueError(
-            "gamma must be 1.0 in the finite-horizon main mode; "
-            "physical-span discount ablation is deferred"
-        )
+    if not 0 <= gamma < 1:
+        raise ValueError("gamma must be in [0, 1)")
     if online_next_q.ndim != 2 or online_next_q.shape[1] != 3:
         raise ValueError("online_next_q must have shape [batch, 3]")
     if target_next_q.shape != online_next_q.shape:
@@ -149,10 +152,22 @@ def double_dqn_target(
     batch_size = online_next_q.shape[0]
     if batch_size == 0:
         raise ValueError("DDQN target batch cannot be empty")
-    if reward.shape != (batch_size,) or done.shape != (batch_size,):
-        raise ValueError("reward and done must have shape [batch]")
-    if next_action_mask.dtype != torch.bool or done.dtype != torch.bool:
-        raise TypeError("action mask and done tensors must be boolean")
+    if (
+        reward.shape != (batch_size,)
+        or done.shape != (batch_size,)
+        or bootstrap_steps.shape != (batch_size,)
+    ):
+        raise ValueError(
+            "reward, done, and bootstrap_steps must have shape [batch]"
+        )
+    if (
+        next_action_mask.dtype != torch.bool
+        or done.dtype != torch.bool
+        or bootstrap_steps.dtype != torch.long
+    ):
+        raise TypeError(
+            "action mask and done must be boolean; bootstrap_steps must be int64"
+        )
     if not (
         reward.is_floating_point()
         and online_next_q.is_floating_point()
@@ -163,6 +178,7 @@ def double_dqn_target(
         reward.dtype == online_next_q.dtype == target_next_q.dtype
         and reward.device
         == done.device
+        == bootstrap_steps.device
         == online_next_q.device
         == target_next_q.device
         == next_action_mask.device
@@ -170,6 +186,8 @@ def double_dqn_target(
         raise ValueError("DDQN target tensors must share dtype and device")
     if not bool(torch.isfinite(reward).all()):
         raise ValueError("reward must be finite")
+    if bool((bootstrap_steps < 0).any()):
+        raise ValueError("bootstrap_steps must be non-negative")
     if not bool(torch.isfinite(online_next_q[next_action_mask]).all()):
         raise ValueError("legal online Q values must be finite")
     if not bool(torch.isfinite(target_next_q[next_action_mask]).all()):
@@ -190,7 +208,11 @@ def double_dqn_target(
             torch.zeros_like(selected_target_q),
             selected_target_q,
         )
-        return (reward + bootstrap).detach()
+        discount = torch.pow(
+            torch.full_like(reward, float(gamma)),
+            bootstrap_steps,
+        )
+        return (reward + discount * bootstrap).detach()
 
 
 def federated_sample_weight(

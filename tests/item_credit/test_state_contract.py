@@ -136,11 +136,11 @@ def test_local_margin_stays_out_of_authorized_federated_features() -> None:
     assert len(local) == config.ddqn.local_feature_dim == 6
 
 
-def test_local_margin_migrates_checkpoint_schema_and_rejects_old_state() -> None:
-    assert MECHANISM_LINEAGE == "update-0814-chengdu-parcel-v2"
-    assert DDQN_CHECKPOINT_SCHEMA_VERSION == 8
-    assert CHECKPOINT_CONFIG_SCHEMA_VERSION == 7
-    assert CONFIG_SCHEMA_VERSION == 25
+def test_reward_discount_migrates_checkpoint_schema_and_rejects_old_state() -> None:
+    assert MECHANISM_LINEAGE == "update-0814-physical-discount-wait-penalty"
+    assert DDQN_CHECKPOINT_SCHEMA_VERSION == 9
+    assert CHECKPOINT_CONFIG_SCHEMA_VERSION == 8
+    assert CONFIG_SCHEMA_VERSION == 26
     agent = PrivateDDQNAgent(
         platform_id="P1",
         config=DDQNConfig(),
@@ -149,7 +149,7 @@ def test_local_margin_migrates_checkpoint_schema_and_rejects_old_state() -> None
         replay_seed=3,
     )
     legacy_state = agent.checkpoint_state()
-    legacy_state["schema_version"] = 7
+    legacy_state["schema_version"] = 8
     with pytest.raises(ValueError, match="checkpoint schema"):
         agent.load_checkpoint_state(legacy_state)
 

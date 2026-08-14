@@ -105,6 +105,8 @@ class DDQNItemTransition:
     """One parcel-level TD target inside a physical replay batch.
 
     ``raw_item_economic_amount`` is the decision's direct economic attribution.
+    ``raw_action_penalty_amount`` is a decision-attributable WAIT, conflict,
+    expiry, or terminal penalty and is deliberately kept out of economic PnL.
     ``raw_tail_residual_amount`` is permitted only for the final decision in a
     physical batch, so uncontrolled interval economics are counted exactly once.
     """
@@ -114,6 +116,7 @@ class DDQNItemTransition:
     next_state: EncodedDecisionState | None
     done: bool
     raw_item_economic_amount: float = 0.0
+    raw_action_penalty_amount: float = 0.0
     raw_tail_residual_amount: float = 0.0
 
     def __post_init__(self) -> None:
@@ -122,6 +125,7 @@ class DDQNItemTransition:
         for name in (
             "reward_amount",
             "raw_item_economic_amount",
+            "raw_action_penalty_amount",
             "raw_tail_residual_amount",
         ):
             if not isfinite(float(getattr(self, name))):
@@ -240,6 +244,21 @@ class DDQNReplayBatch:
             + transition.raw_tail_residual_amount
             for transition in self.transitions
         )
+
+    @property
+    def raw_action_penalty_total(self) -> float:
+        """Decision-attributable penalties excluded from platform PnL."""
+
+        return fsum(
+            transition.raw_action_penalty_amount
+            for transition in self.transitions
+        )
+
+    @property
+    def raw_learning_reward_total(self) -> float:
+        """Unnormalized reward represented by this replay batch."""
+
+        return self.raw_economic_total + self.raw_action_penalty_total
 
     @property
     def next_state(self) -> EncodedDecisionState | None:
@@ -1257,10 +1276,24 @@ class PrivateDDQNAgent:
                 next_history,
                 next_embedding,
             )
+            bootstrap_steps = torch.tensor(
+                [
+                    (
+                        batch.physical_span_steps
+                        if index == len(batch.transitions) - 1
+                        else 0
+                    )
+                    for batch in batches
+                    for index, _transition in enumerate(batch.transitions)
+                ],
+                dtype=torch.long,
+                device=self._device,
+            )
             item_targets = double_dqn_target(
                 reward=rewards,
                 done=dones,
                 gamma=self._config.gamma,
+                bootstrap_steps=bootstrap_steps,
                 online_next_q=next_online_q,
                 target_next_q=next_target_q,
                 next_action_mask=next_masks,

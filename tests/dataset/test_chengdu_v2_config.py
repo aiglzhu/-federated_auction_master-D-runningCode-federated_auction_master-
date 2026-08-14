@@ -17,10 +17,10 @@ def test_default_config_uses_parameterized_chengdu_v2_day() -> None:
     assert config.paths.dataset_root.name == "parcel_v2"
     assert config.dataset.schema_name == "didi_chengdu_parcel_v2"
     assert config.dataset.arrival_window_start_s == 8 * 60 * 60
-    assert config.dataset.arrival_window_end_s == 22 * 60 * 60
+    assert config.dataset.arrival_window_end_s == 9 * 60 * 60
     assert config.parcel.pickup_deadline_min_s == 900
     assert config.parcel.pickup_deadline_max_s == 900
-    assert config.simulation.end_time_s == 22 * 60 * 60 + 900
+    assert config.simulation.end_time_s == 9 * 60 * 60 + 900
     assert not hasattr(config.parcel, "pickup_fare_amount")
     assert not hasattr(config.parcel, "capacity_units_per_parcel")
     assert DATA_SPLIT_MANIFEST_SCHEMA_VERSION == 2

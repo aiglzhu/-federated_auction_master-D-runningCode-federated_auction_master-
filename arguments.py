@@ -22,7 +22,7 @@ STATION_CENTERS_PATH = (
     PROJECT_ROOT
     / "dataset/Didichuxing/Chengdu/roadnetwork/regions/region_centers.data"
 )  # 预计算站点中心文件。
-OUTPUT_ROOT = PROJECT_ROOT / "output/chengdu_14h_4platform_10ev_300p_v2"  # 实验输出根目录。
+OUTPUT_ROOT = PROJECT_ROOT / "output/chengdu_1h_4platform_10ev_500p_v2"  # 实验输出根目录。
 CHECKPOINT_DIR = OUTPUT_ROOT / "checkpoints"  # 检查点目录。
 MANIFEST_DIR = OUTPUT_ROOT / "manifests"  # 配置与结果清单目录。
 TRAINING_LOG_PATH = OUTPUT_ROOT / "logs/training.jsonl"  # 训练 JSONL 日志路径。
@@ -79,13 +79,13 @@ SOURCE_CRS = "GCJ-02"  # 原始订单坐标系。
 GRAPH_CRS = "EPSG:4326"  # 路网坐标系。
 COORDINATE_TRANSFORM = "gcj02_to_wgs84"  # 订单到路网的坐标转换。
 MAX_MAP_MATCH_DISTANCE_M = 1_000.0  # 地图匹配最大距离（米）。
-PICKUP_COUNT_PER_PLATFORM = 300  # 每个平台抽取的取件订单数。
+PICKUP_COUNT_PER_PLATFORM = 400  # 每个平台抽取的取件订单数。
 DROPOFF_COUNT_PER_PLATFORM = 100  # 每个平台抽取的送件订单数。
 ACTIVE_REGIONS_PER_PLATFORM = 10  # 每个平台活跃区域数。
 SPARSE_SAMPLING_CONCENTRATION = 0.7  # 稀疏需求采样集中度。
 MAX_SOURCE_RECORDS = 2_000  # 每平台/切分进入地图匹配的稳定候选池上限。
 ARRIVAL_WINDOW_START_S = 8 * 60 * 60  # 统一到达窗口起始秒数。
-ARRIVAL_WINDOW_END_S = 22 * 60 * 60  # 统一到达窗口结束秒数（半开区间）。
+ARRIVAL_WINDOW_END_S = 9 * 60 * 60  # 统一到达窗口结束秒数（半开区间）。
 DATASET_TIMEZONE = "Asia/Shanghai"  # 订单时间戳时区。
 
 # 包裹与车辆
@@ -158,7 +158,7 @@ RELEASE_HISTORY_DIM = 0  # RELEASE 历史仅用于审计和联邦标签，不输
 RELEASE_HISTORY_WINDOW_SIZE = 100  # RELEASE 历史窗口长度。
 FEDERATED_EMBEDDING_DIM = 1  # 联邦跨平台价值标量维度。
 DDQN_HIDDEN_DIMS = (64, 64)  # DDQN 隐藏层维度。
-DDQN_GAMMA = 1.0  # 有限时域主模式：仅由 terminal 截断，不折扣经济区间收益。
+DDQN_GAMMA = 0.95  # 每个物理仿真步的折扣；同一决策帧内的顺序 item 不额外折扣。
 DDQN_LEARNING_RATE = 0.001  # DDQN 学习率。
 DDQN_BATCH_SIZE = 64  # 每次 DDQN 更新均匀采样的已完成物理批次数。
 REPLAY_CAPACITY = 100_000  # 每个平台保留的已完成物理批次数上限。

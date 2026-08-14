@@ -82,7 +82,7 @@ conda run -n flta-win python run_experiment.py `
   --print-resolved-config
 ```
 
-当前默认 workload 为 4 平台、每平台 `300 pickup + 100 drop-off`，共 1600 个包裹，
+当前默认 workload 为 4 平台、每平台 `400 pickup + 100 drop-off`，共 2000 个包裹，
 训练 500 episodes。建议每次实验显式指定独立的 `--output-root`。
 
 ## 4. 训练命令
@@ -92,7 +92,7 @@ conda run -n flta-win python run_experiment.py `
 ```powershell
 conda run -n flta-win python run_experiment.py `
   --mode train --method flta `
-  --output-root output/formal-1600
+  --output-root output/formal-2000
 ```
 
 没有 CUDA 时显式切换到 CPU：
@@ -236,25 +236,45 @@ conda run -n flta-win python run_experiment.py `
 
 ## 7. 当前关键默认值
 
+DDQN 的学习奖励与平台经济利润分开记账。对顺序 item `j`：
+
+```text
+r_j = (economic_j + action_penalty_j + tail_residual_j) / 20
+```
+
+- `economic_j`：LOCAL 的本地净收益，或回填到原 RELEASE 的 origin CROSS 净收益；
+- `action_penalty_j`：WAIT 每次 `-0.5`，本地冲突 `-1`，过期/终局未服务 `-10`；
+- `tail_residual_j`：只允许出现在 physical batch 的最后一个 item，承载服务其他平台、drop-off 等无法直接归因到 origin 动作的经济增量；
+- action penalty 进入 DDQN reward，但不计入平台 economic profit。
+
+Double-DQN target 定义为：
+
+```text
+y_j = r_j + (1 - done_j) * gamma^delta_steps_j * Q_target(s'_j, argmax Q_online)
+```
+
+其中 `gamma=0.95`。同一决策帧中的非尾 item 使用 `delta_steps=0`，batch 尾部使用实际跨越的 20 秒仿真步数；因此折扣只表示物理时间，不依赖同一 batch 内 parcel 的排列位置。
+
 | 项目 | 默认值 |
 |---|---:|
 | dataset / schema | `chengdu` / `didi_chengdu_parcel_v2` |
 | 平台数 | 4 |
-| 每平台 pickup / drop-off | 300 / 100 |
-| 总包裹数 | 1600 |
+| 每平台 pickup / drop-off | 400 / 100 |
+| 总包裹数 | 2000 |
 | 每平台 EV / 单车容量 | 10 / 50容量单位 |
 | pickup fare / 包裹容量 | 10.00–15.00 / 2–10 |
-| 需求时间窗 | `[08:00, 22:00)` |
-| 仿真窗口 / step | 08:00–22:15 / 20 s |
+| 需求时间窗 | `[08:00, 09:00)` |
+| 仿真窗口 / step | 08:00–09:15 / 20 s |
 | pickup deadline | 固定900 s |
 | episodes | 500 |
 | validation / checkpoint | 每 50 episodes |
 | validation panel seeds | `(0, 1, 2)` |
 | FL round / local epochs | 10 episodes / 1 |
-| DDQN gamma | 1.0 |
+| DDQN gamma | 0.95（仅跨物理仿真步；同帧 item 不折扣） |
+| WAIT 延迟惩罚 | 每次 WAIT `-0.5`，直接归给对应 item |
 | epsilon | `1.0 → 0.05`，35,000 nonempty batches |
 | device / master seed | `cuda` / `20260717` |
-| 默认输出根 | `output/chengdu_14h_4platform_10ev_300p_v2` |
+| 默认输出根 | `output/chengdu_1h_4platform_10ev_500p_v2` |
 
 ## 8. 输出
 

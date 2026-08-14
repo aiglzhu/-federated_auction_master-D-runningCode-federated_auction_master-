@@ -139,6 +139,7 @@ class _PendingDDQNBatch:
     behavior_federated_model_version: int
     items: tuple[DDQNDecisionItem, ...]
     raw_item_economic_amounts: list[float | None]
+    raw_item_action_penalty_amounts: list[float]
     raw_tail_residual_amount: float
     physical_span_steps: int
     empty_frame_count: int
@@ -149,6 +150,13 @@ class _PendingDDQNBatch:
     def __post_init__(self) -> None:
         if len(self.raw_item_economic_amounts) != len(self.items):
             raise ValueError("pending item economics must match items")
+        if len(self.raw_item_action_penalty_amounts) != len(self.items):
+            raise ValueError("pending item penalties must match items")
+        if any(
+            not isfinite(amount)
+            for amount in self.raw_item_action_penalty_amounts
+        ):
+            raise ValueError("pending item penalties must be finite")
         if not self.items:
             raise ValueError("pending cohort must contain items")
 
@@ -213,6 +221,7 @@ class _PendingDDQNBatch:
                 item=item,
                 reward_amount=normalize_decision_reward(
                     float(self.raw_item_economic_amounts[index])
+                    + self.raw_item_action_penalty_amounts[index]
                     + (
                         self.raw_tail_residual_amount
                         if index == len(self.items) - 1
@@ -228,6 +237,9 @@ class _PendingDDQNBatch:
                 done=self.tail_done if index == len(self.items) - 1 else False,
                 raw_item_economic_amount=float(
                     self.raw_item_economic_amounts[index]
+                ),
+                raw_action_penalty_amount=(
+                    self.raw_item_action_penalty_amounts[index]
                 ),
                 raw_tail_residual_amount=(
                     self.raw_tail_residual_amount
@@ -1620,6 +1632,7 @@ class MultiPlatformTrainer:
         "_episode_action_counts",
         "_episode_finalized_empty_frame_counts",
         "_episode_ddqn_update_stats",
+        "_episode_finalized_raw_action_penalty_totals",
         "_episode_finalized_normalized_replay_reward_totals",
         "_episode_finalized_raw_interval_totals",
         "_episode_monitoring_metrics",
@@ -1805,6 +1818,9 @@ class MultiPlatformTrainer:
             platform_id: None for platform_id in platform_ids
         }
         self._episode_finalized_raw_interval_totals = {
+            platform_id: 0.0 for platform_id in platform_ids
+        }
+        self._episode_finalized_raw_action_penalty_totals = {
             platform_id: 0.0 for platform_id in platform_ids
         }
         self._episode_finalized_normalized_replay_reward_totals = {
@@ -2489,6 +2505,10 @@ class MultiPlatformTrainer:
             platform_id: 0.0
             for platform_id in self._platform_ids
         }
+        self._episode_finalized_raw_action_penalty_totals = {
+            platform_id: 0.0
+            for platform_id in self._platform_ids
+        }
         self._episode_finalized_normalized_replay_reward_totals = {
             platform_id: 0.0
             for platform_id in self._platform_ids
@@ -2886,9 +2906,16 @@ class MultiPlatformTrainer:
         }
         for platform_id in self._platform_ids:
             if not isclose(
-                self._episode_finalized_raw_interval_totals[
-                    platform_id
-                ],
+                fsum(
+                    (
+                        self._episode_finalized_raw_interval_totals[
+                            platform_id
+                        ],
+                        self._episode_finalized_raw_action_penalty_totals[
+                            platform_id
+                        ],
+                    )
+                ),
                 self._config.reward.normalization_scale
                 * self._episode_finalized_normalized_replay_reward_totals[
                     platform_id
@@ -2897,7 +2924,8 @@ class MultiPlatformTrainer:
                 abs_tol=1e-9,
             ):
                 raise RuntimeError(
-                    "normalized replay reward differs from raw interval total"
+                    "normalized replay reward differs from economics plus "
+                    "decision penalties"
                 )
         result = EpisodeTrainingResult(
             episode_id=episode_id,
@@ -3767,6 +3795,56 @@ class MultiPlatformTrainer:
                     )
                     for decision in decisions
                 )
+                outcomes_by_parcel = {
+                    outcome.parcel_id: outcome
+                    for outcome in platform_result.decision_outcomes
+                    if outcome.parcel_id
+                    in {decision.parcel_id for decision in decisions}
+                }
+                if len(outcomes_by_parcel) != len(decisions):
+                    raise RuntimeError(
+                        "every current DDQN item requires one decision outcome"
+                    )
+                adjustments_by_parcel = {
+                    adjustment.parcel_id: adjustment
+                    for adjustment in platform_result.boundary_adjustments
+                    if adjustment.parcel_id
+                    in {decision.parcel_id for decision in decisions}
+                }
+                raw_item_action_penalty_amounts: list[float] = []
+                penalty_outcomes = {
+                    DecisionOutcomeCode.WAIT_CONTINUES,
+                    DecisionOutcomeCode.LOCAL_RESOURCE_CONFLICT,
+                }
+                for decision in decisions:
+                    outcome = outcomes_by_parcel[decision.parcel_id]
+                    if outcome.action is not decision.action:
+                        raise RuntimeError(
+                            "decision outcome action contradicts DDQN item"
+                        )
+                    penalty_amount = 0.0
+                    if outcome.outcome_code in penalty_outcomes:
+                        penalty_amount = outcome.reward_amount
+                    elif not isclose(
+                        outcome.reward_amount,
+                        0.0,
+                        rel_tol=0.0,
+                        abs_tol=1e-12,
+                    ):
+                        raise RuntimeError(
+                            "economic outcome reward must use typed item attribution"
+                        )
+                    adjustment = adjustments_by_parcel.get(
+                        decision.parcel_id
+                    )
+                    if adjustment is not None:
+                        penalty_amount = fsum(
+                            (
+                                penalty_amount,
+                                adjustment.reward_adjustment_amount,
+                            )
+                        )
+                    raw_item_action_penalty_amounts.append(penalty_amount)
                 first_state = items[0].state
                 current = _PendingDDQNBatch(
                     platform_id=platform_id,
@@ -3789,6 +3867,9 @@ class MultiPlatformTrainer:
                         else 0.0
                         for item in items
                     ],
+                    raw_item_action_penalty_amounts=(
+                        raw_item_action_penalty_amounts
+                    ),
                     raw_tail_residual_amount=0.0,
                     physical_span_steps=1,
                     empty_frame_count=0,
@@ -3943,6 +4024,19 @@ class MultiPlatformTrainer:
                         ],
                         *(
                             batch.raw_economic_total
+                            for batch in built
+                        ),
+                    )
+                )
+            )
+            self._episode_finalized_raw_action_penalty_totals[platform_id] = (
+                fsum(
+                    (
+                        self._episode_finalized_raw_action_penalty_totals[
+                            platform_id
+                        ],
+                        *(
+                            batch.raw_action_penalty_total
                             for batch in built
                         ),
                     )

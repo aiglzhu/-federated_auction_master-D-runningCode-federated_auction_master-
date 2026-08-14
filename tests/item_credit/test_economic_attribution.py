@@ -181,6 +181,7 @@ def _cohort(items: tuple[DDQNDecisionItem, ...]) -> _PendingDDQNBatch:
             None if item.action is ParcelAction.RELEASE else 0.0
             for item in items
         ],
+        raw_item_action_penalty_amounts=[0.0 for _item in items],
         raw_tail_residual_amount=0.0,
         physical_span_steps=1,
         empty_frame_count=0,
