@@ -14,13 +14,13 @@
 
 ```powershell
 conda env create -f environment.yml
-conda run -n flta-win python run_experiment.py --help
+conda run -n flta python run_experiment.py --help
 ```
 
 环境已存在时更新：
 
 ```powershell
-conda env update -n flta-win -f environment.yml --prune
+conda env update -n flta -f environment.yml --prune
 ```
 
 要求 Python 3.11。默认环境包含 PyTorch 2.5.1、CUDA 12.1、TensorBoard、NumPy、
@@ -48,7 +48,7 @@ dataset/Didichuxing/Chengdu/roadnetwork/regions/region_centers.data
 生成带 `tag/fare/capacity` 的确定性 v2 数据。相同 seed 与原始文件会逐字节复现：
 
 ```powershell
-conda run -n flta-win python dataset/prepare_chengdu_parcel_v2.py `
+conda run -n flta python dataset/prepare_chengdu_parcel_v2.py `
   --source-root dataset/Didichuxing/Chengdu/dataset `
   --output-root dataset/Didichuxing/Chengdu/parcel_v2 `
   --seed 20250308
@@ -77,7 +77,7 @@ Test-Path dataset/Didichuxing/Chengdu/roadnetwork/regions/region_centers.data
 `--print-resolved-config` 输出完整配置与 override 审计，然后退出，不启动训练：
 
 ```powershell
-conda run -n flta-win python run_experiment.py `
+conda run -n flta python run_experiment.py `
   --mode train --method flta `
   --print-resolved-config
 ```
@@ -90,7 +90,7 @@ conda run -n flta-win python run_experiment.py `
 当前正式默认：
 
 ```powershell
-conda run -n flta-win python run_experiment.py `
+conda run -n flta python run_experiment.py `
   --mode train --method flta `
   --output-root output/formal-2000
 ```
@@ -98,7 +98,7 @@ conda run -n flta-win python run_experiment.py `
 没有 CUDA 时显式切换到 CPU：
 
 ```powershell
-conda run -n flta-win python run_experiment.py `
+conda run -n flta python run_experiment.py `
   --mode train --method flta `
   --output-root output/formal-1600-cpu `
   --set 'training.device="cpu"'
@@ -107,7 +107,7 @@ conda run -n flta-win python run_experiment.py `
 标准规模：4 × `(100 + 25)` = 500 个包裹：
 
 ```powershell
-conda run -n flta-win python run_experiment.py `
+conda run -n flta python run_experiment.py `
   --mode train --method flta `
   --output-root output/standard-500 `
   --set dataset.pickup_count_per_platform=100 `
@@ -117,7 +117,7 @@ conda run -n flta-win python run_experiment.py `
 压力规模：4 × `(400 + 100)` = 2000 个包裹：
 
 ```powershell
-conda run -n flta-win python run_experiment.py `
+conda run -n flta python run_experiment.py `
   --mode train --method flta `
   --output-root output/stress-2000 `
   --set dataset.pickup_count_per_platform=400 `
@@ -127,7 +127,7 @@ conda run -n flta-win python run_experiment.py `
 快速真实数据闭环：
 
 ```powershell
-conda run -n flta-win python run_experiment.py `
+conda run -n flta python run_experiment.py `
   --mode train --method flta --smoke `
   --output-root output/smoke
 ```
@@ -135,7 +135,7 @@ conda run -n flta-win python run_experiment.py `
 没有成都数据时运行 synthetic 闭环：
 
 ```powershell
-conda run -n flta-win python run_experiment.py `
+conda run -n flta python run_experiment.py `
   --mode train --method flta --synthetic `
   --output-root output/synthetic
 ```
@@ -151,7 +151,7 @@ smoke/synthetic 后继续使用 `--set`，但不要用这种方式生成正式 s
 PowerShell 中的字符串 JSON 建议放在单引号内：
 
 ```powershell
-conda run -n flta-win python run_experiment.py `
+conda run -n flta python run_experiment.py `
   --mode train --method flta `
   --set training.total_episodes=50 `
   --set training.tensorboard_enabled=false `
@@ -182,7 +182,7 @@ conda run -n flta-win python run_experiment.py `
 例如将窗口改为08:00–10:00时，应同时设置：
 
 ```powershell
-conda run -n flta-win python run_experiment.py `
+conda run -n flta python run_experiment.py `
   --mode train --method flta `
   --set dataset.arrival_window_end_s=36000 `
   --set simulation.end_time_s=36900 `
@@ -192,7 +192,7 @@ conda run -n flta-win python run_experiment.py `
 也可使用完整、严格 schema-versioned JSON 配置：
 
 ```powershell
-conda run -n flta-win python run_experiment.py `
+conda run -n flta python run_experiment.py `
   --mode train --method flta `
   --config path/to/config.json `
   --print-resolved-config
@@ -203,7 +203,7 @@ conda run -n flta-win python run_experiment.py `
 从 checkpoint 恢复训练时，配置必须兼容：
 
 ```powershell
-conda run -n flta-win python run_experiment.py `
+conda run -n flta python run_experiment.py `
   --mode train --method flta `
   --output-root output/formal-1600 `
   --checkpoint output/formal-1600/checkpoints/flta-train/trainer-episode-000250.pt
@@ -215,7 +215,7 @@ conda run -n flta-win python run_experiment.py `
 在 validation split 上无探索评估：
 
 ```powershell
-conda run -n flta-win python run_experiment.py `
+conda run -n flta python run_experiment.py `
   --mode eval --method flta `
   --output-root output/formal-1600 `
   --checkpoint output/formal-1600/checkpoints/flta-train/trainer-episode-000500.pt
@@ -224,7 +224,7 @@ conda run -n flta-win python run_experiment.py `
 held-out test 需要显式解锁，并应使用新的冻结输出目录：
 
 ```powershell
-conda run -n flta-win python run_experiment.py `
+conda run -n flta python run_experiment.py `
   --mode test --method flta --allow-final-test `
   --output-root output/formal-1600-test `
   --checkpoint output/formal-1600/checkpoints/flta-train/trainer-episode-000500.pt
@@ -291,5 +291,5 @@ tensorboard/   TensorBoard events（tensorboard_enabled=true 时）
 查看 TensorBoard：
 
 ```powershell
-conda run -n flta-win tensorboard --logdir output/formal-1600/tensorboard
+conda run -n flta tensorboard --logdir output/formal-2000/tensorboard
 ```

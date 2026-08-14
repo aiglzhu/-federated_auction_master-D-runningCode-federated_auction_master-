@@ -1,4 +1,4 @@
-name: flta-win
+name: flta
 channels:
   - pytorch
   - nvidia
