@@ -28,7 +28,7 @@ SciPy、NetworkX、Matplotlib 和 tqdm。
 
 ## 2. 成都数据
 
-原始订单不提交到 Git。默认目录需包含 30 个订单文件：
+原始订单不提交到 Git。先将30个原始订单文件放在：
 
 ```text
 dataset/Didichuxing/Chengdu/dataset/
@@ -45,11 +45,26 @@ dataset/Didichuxing/Chengdu/roadnetwork/regions/region_nodes.data
 dataset/Didichuxing/Chengdu/roadnetwork/regions/region_centers.data
 ```
 
+生成带 `tag/fare/capacity` 的确定性 v2 数据。相同 seed 与原始文件会逐字节复现：
+
+```powershell
+conda run -n flta-win python dataset/prepare_chengdu_parcel_v2.py `
+  --source-root dataset/Didichuxing/Chengdu/dataset `
+  --output-root dataset/Didichuxing/Chengdu/parcel_v2 `
+  --seed 20250308
+```
+
+默认训练读取 `parcel_v2/`。原始7列会保留，派生文件追加 `tag,fare,capacity`；
+`metadata.json` 记录生成规则、实际比例和源文件 SHA-256。`tag=0` 为 pickup，fare
+为10.00–15.00；`tag=1` 为 drop-off，fare 为0；容量均为2–10。
+
 PowerShell 快速检查：
 
 ```powershell
 Test-Path dataset/Didichuxing/Chengdu/dataset/order_20161101
 Test-Path dataset/Didichuxing/Chengdu/dataset/order_20161130
+Test-Path dataset/Didichuxing/Chengdu/parcel_v2/metadata.json
+Test-Path dataset/Didichuxing/Chengdu/parcel_v2/order_20161130
 Test-Path dataset/Didichuxing/Chengdu/roadnetwork/chengdu.graphml
 Test-Path dataset/Didichuxing/Chengdu/roadnetwork/regions/region_nodes.data
 Test-Path dataset/Didichuxing/Chengdu/roadnetwork/regions/region_centers.data
@@ -153,12 +168,26 @@ conda run -n flta-win python run_experiment.py `
 | 使用 CPU | `--set 'training.device="cpu"'` |
 | 关闭 TensorBoard | `--set training.tensorboard_enabled=false` |
 | 修改 pickup/drop-off | `--set dataset.pickup_count_per_platform=...` |
+| 修改到达窗口 | `--set dataset.arrival_window_start_s=...`、`--set dataset.arrival_window_end_s=...` |
+| 修改仿真终点 | `--set simulation.end_time_s=...` |
 | 修改车辆数 | `--set ev.vehicles_per_platform=...` |
 | 精确枚举全部候选 EV | `--set routing.candidate_ev_limit=null` |
 | 限制候选 EV 数 | `--set routing.candidate_ev_limit=10` |
 
 `--output-root`、`--master-seed`、`--tensorboard/--no-tensorboard` 已是专用覆盖项，
 不要再用 `--set` 重复覆盖对应路径。
+
+窗口使用半开区间，且必须满足：
+`simulation.end_time_s >= dataset.arrival_window_end_s + parcel.pickup_deadline_max_s`。
+例如将窗口改为08:00–10:00时，应同时设置：
+
+```powershell
+conda run -n flta-win python run_experiment.py `
+  --mode train --method flta `
+  --set dataset.arrival_window_end_s=36000 `
+  --set simulation.end_time_s=36900 `
+  --print-resolved-config
+```
 
 也可使用完整、严格 schema-versioned JSON 配置：
 
@@ -209,13 +238,15 @@ conda run -n flta-win python run_experiment.py `
 
 | 项目 | 默认值 |
 |---|---:|
-| dataset / schema | `chengdu` / `didi_chengdu_order_v1` |
+| dataset / schema | `chengdu` / `didi_chengdu_parcel_v2` |
 | 平台数 | 4 |
 | 每平台 pickup / drop-off | 300 / 100 |
 | 总包裹数 | 1600 |
-| 每平台 EV / 单车容量 | 10 / 5 |
-| 需求时间窗 | 08:00–09:00 |
-| 仿真窗口 / step | 08:00–09:15 / 20 s |
+| 每平台 EV / 单车容量 | 10 / 50容量单位 |
+| pickup fare / 包裹容量 | 10.00–15.00 / 2–10 |
+| 需求时间窗 | `[08:00, 22:00)` |
+| 仿真窗口 / step | 08:00–22:15 / 20 s |
+| pickup deadline | 固定900 s |
 | episodes | 500 |
 | validation / checkpoint | 每 50 episodes |
 | validation panel seeds | `(0, 1, 2)` |
@@ -223,7 +254,7 @@ conda run -n flta-win python run_experiment.py `
 | DDQN gamma | 1.0 |
 | epsilon | `1.0 → 0.05`，35,000 nonempty batches |
 | device / master seed | `cuda` / `20260717` |
-| 默认输出根 | `output/chengdu_1h_4platform_10ev_300p` |
+| 默认输出根 | `output/chengdu_14h_4platform_10ev_300p_v2` |
 
 ## 8. 输出
 
