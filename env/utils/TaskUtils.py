@@ -955,17 +955,11 @@ def _iter_canonical_orders(
                     start_epoch_s,
                     timezone,
                 )
-                if not (
-                    _in_half_open_window(
-                        arrival_time_s,
-                        dataset_config.pickup_window_start_s,
-                        dataset_config.pickup_window_duration_s,
-                    )
-                    or _in_half_open_window(
-                        arrival_time_s,
-                        dataset_config.dropoff_window_start_s,
-                        dataset_config.dropoff_window_duration_s,
-                    )
+                if not _in_half_open_window(
+                    arrival_time_s,
+                    dataset_config.arrival_window_start_s,
+                    dataset_config.arrival_window_end_s
+                    - dataset_config.arrival_window_start_s,
                 ):
                     continue
 
@@ -1409,16 +1403,16 @@ def materialize_parcels(
                     entry.fare_amount
                     if entry.fare_amount is not None
                     else (
-                        parcel_config.pickup_fare_amount
+                        parcel_config.synthetic_pickup_fare_amount
                         if is_pickup
-                        else parcel_config.dropoff_fare_amount
+                        else parcel_config.synthetic_dropoff_fare_amount
                     )
                 ),
                 dispatch_station_id=entry.dispatch_station_id,
                 capacity_units=(
                     entry.capacity_units
                     if entry.capacity_units is not None
-                    else parcel_config.capacity_units_per_parcel
+                    else parcel_config.synthetic_capacity_units_per_parcel
                 ),
             )
         )
@@ -1494,16 +1488,9 @@ def _locate_candidates(
             if (order.parcel_type is None or order.parcel_type is parcel_type)
             and _in_half_open_window(
                 order.arrival_time_s,
-                (
-                    dataset_config.pickup_window_start_s
-                    if parcel_type is ParcelType.PICKUP
-                    else dataset_config.dropoff_window_start_s
-                ),
-                (
-                    dataset_config.pickup_window_duration_s
-                    if parcel_type is ParcelType.PICKUP
-                    else dataset_config.dropoff_window_duration_s
-                ),
+                dataset_config.arrival_window_start_s,
+                dataset_config.arrival_window_end_s
+                - dataset_config.arrival_window_start_s,
             )
         )
         service_points = tuple(

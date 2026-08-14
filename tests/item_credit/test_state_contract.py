@@ -52,7 +52,7 @@ def test_default_local_margin_preserves_continuous_cost_signal() -> None:
 
     assert config.parcel.fare_normalization_scale == 20.0
     assert (
-        config.parcel.pickup_fare_amount
+        config.parcel.synthetic_pickup_fare_amount
         / config.parcel.fare_normalization_scale
     ) < 1.0
 
@@ -137,10 +137,10 @@ def test_local_margin_stays_out_of_authorized_federated_features() -> None:
 
 
 def test_local_margin_migrates_checkpoint_schema_and_rejects_old_state() -> None:
-    assert MECHANISM_LINEAGE == "update-0814-platform-profit-stability"
+    assert MECHANISM_LINEAGE == "update-0814-chengdu-parcel-v2"
     assert DDQN_CHECKPOINT_SCHEMA_VERSION == 8
-    assert CHECKPOINT_CONFIG_SCHEMA_VERSION == 6
-    assert CONFIG_SCHEMA_VERSION == 24
+    assert CHECKPOINT_CONFIG_SCHEMA_VERSION == 7
+    assert CONFIG_SCHEMA_VERSION == 25
     agent = PrivateDDQNAgent(
         platform_id="P1",
         config=DDQNConfig(),
@@ -166,9 +166,15 @@ def _sequential_fixture(
     base = ExperimentConfig()
     config = replace(
         base,
+        dataset=replace(
+            base.dataset,
+            name="synthetic",
+            adapter="synthetic",
+            schema_name="synthetic_order_v1",
+        ),
         parcel=replace(
             base.parcel,
-            pickup_fare_amount=5.0,
+            synthetic_pickup_fare_amount=5.0,
             fare_normalization_scale=10.0,
         ),
         reward=replace(base.reward, travel_cost_per_km=1.0),

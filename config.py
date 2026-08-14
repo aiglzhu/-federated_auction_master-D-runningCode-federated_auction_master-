@@ -21,8 +21,8 @@ import arguments
 from artifact_schema import MECHANISM_LINEAGE
 
 PROJECT_ROOT = arguments.PROJECT_ROOT
-CONFIG_SCHEMA_VERSION = 24
-CHECKPOINT_CONFIG_SCHEMA_VERSION = 6
+CONFIG_SCHEMA_VERSION = 25
+CHECKPOINT_CONFIG_SCHEMA_VERSION = 7
 CONFIG_RESOLUTION_SCHEMA_VERSION = 1
 
 
@@ -255,7 +255,6 @@ class DatasetConfig:
     name: str = arguments.DATASET_NAME
     adapter: Literal["chengdu", "synthetic"] = arguments.DATASET_ADAPTER
     schema_name: Literal[
-        "didi_chengdu_order_v1",
         "didi_chengdu_parcel_v2",
         "synthetic_order_v1",
     ] = arguments.DATASET_SCHEMA_NAME
@@ -285,10 +284,8 @@ class DatasetConfig:
     active_regions_per_platform: int = arguments.ACTIVE_REGIONS_PER_PLATFORM
     sparse_sampling_concentration: float = arguments.SPARSE_SAMPLING_CONCENTRATION
     max_source_records: int = arguments.MAX_SOURCE_RECORDS
-    pickup_window_start_s: int = arguments.PICKUP_WINDOW_START_S
-    pickup_window_duration_s: int = arguments.PICKUP_WINDOW_DURATION_S
-    dropoff_window_start_s: int = arguments.DROPOFF_WINDOW_START_S
-    dropoff_window_duration_s: int = arguments.DROPOFF_WINDOW_DURATION_S
+    arrival_window_start_s: int = arguments.ARRIVAL_WINDOW_START_S
+    arrival_window_end_s: int = arguments.ARRIVAL_WINDOW_END_S
     timezone: str = arguments.DATASET_TIMEZONE
 
     def validate(self) -> None:
@@ -382,7 +379,6 @@ class DatasetConfig:
             self.adapter,
             self.schema_name,
         ) not in {
-            ("chengdu", "didi_chengdu_order_v1"),
             ("chengdu", "didi_chengdu_parcel_v2"),
             ("synthetic", "synthetic_order_v1"),
         }:
@@ -413,22 +409,19 @@ class DatasetConfig:
             self.sparse_sampling_concentration,
         )
         _require_positive("dataset.max_source_records", self.max_source_records)
-        for name, value in (
-            ("pickup_window_start_s", self.pickup_window_start_s),
-            ("dropoff_window_start_s", self.dropoff_window_start_s),
+        _require_nonnegative(
+            "dataset.arrival_window_start_s",
+            self.arrival_window_start_s,
+        )
+        if not (
+            self.arrival_window_start_s
+            < self.arrival_window_end_s
+            <= 24 * 60 * 60
         ):
-            _require_nonnegative(f"dataset.{name}", value)
-        for name, value in (
-            ("pickup_window_duration_s", self.pickup_window_duration_s),
-            ("dropoff_window_duration_s", self.dropoff_window_duration_s),
-        ):
-            _require_positive(f"dataset.{name}", value)
-        for start_s, duration_s in (
-            (self.pickup_window_start_s, self.pickup_window_duration_s),
-            (self.dropoff_window_start_s, self.dropoff_window_duration_s),
-        ):
-            if start_s + duration_s > 24 * 60 * 60:
-                raise ValueError("dataset windows must fit within one day")
+            raise ValueError(
+                "dataset arrival window must be a non-empty interval "
+                "within one day"
+            )
         try:
             ZoneInfo(self.timezone)
         except ZoneInfoNotFoundError as error:
@@ -461,17 +454,23 @@ class DatasetConfig:
 
 @dataclass(frozen=True, slots=True)
 class ParcelConfig:
-    """Parcel capacity, fares, and generated pickup deadline policy."""
+    """Pickup deadlines, feature scaling, and synthetic parcel defaults."""
 
     pickup_deadline_policy: Literal["fixed", "uniform"] = (
         arguments.PICKUP_DEADLINE_POLICY
     )
     pickup_deadline_min_s: int = arguments.PICKUP_DEADLINE_MIN_S
     pickup_deadline_max_s: int = arguments.PICKUP_DEADLINE_MAX_S
-    pickup_fare_amount: float = arguments.PICKUP_FARE_AMOUNT
-    dropoff_fare_amount: float = arguments.DROPOFF_FARE_AMOUNT
+    synthetic_pickup_fare_amount: float = (
+        arguments.SYNTHETIC_PICKUP_FARE_AMOUNT
+    )
+    synthetic_dropoff_fare_amount: float = (
+        arguments.SYNTHETIC_DROPOFF_FARE_AMOUNT
+    )
     fare_normalization_scale: float = arguments.FARE_NORMALIZATION_SCALE
-    capacity_units_per_parcel: int = arguments.CAPACITY_UNITS_PER_PARCEL
+    synthetic_capacity_units_per_parcel: int = (
+        arguments.SYNTHETIC_CAPACITY_UNITS_PER_PARCEL
+    )
 
     def validate(self) -> None:
         if self.pickup_deadline_policy not in {"fixed", "uniform"}:
@@ -486,21 +485,28 @@ class ParcelConfig:
             and self.pickup_deadline_min_s != self.pickup_deadline_max_s
         ):
             raise ValueError("fixed pickup deadline requires equal min/max values")
-        _require_nonnegative("parcel.pickup_fare_amount", self.pickup_fare_amount)
-        _require_nonnegative("parcel.dropoff_fare_amount", self.dropoff_fare_amount)
+        _require_nonnegative(
+            "parcel.synthetic_pickup_fare_amount",
+            self.synthetic_pickup_fare_amount,
+        )
+        _require_nonnegative(
+            "parcel.synthetic_dropoff_fare_amount",
+            self.synthetic_dropoff_fare_amount,
+        )
         _require_positive(
             "parcel.fare_normalization_scale",
             self.fare_normalization_scale,
         )
         if self.fare_normalization_scale < max(
-            self.pickup_fare_amount,
-            self.dropoff_fare_amount,
+            self.synthetic_pickup_fare_amount,
+            self.synthetic_dropoff_fare_amount,
         ):
             raise ValueError(
                 "parcel.fare_normalization_scale must cover configured fares"
             )
         _require_positive(
-            "parcel.capacity_units_per_parcel", self.capacity_units_per_parcel
+            "parcel.synthetic_capacity_units_per_parcel",
+            self.synthetic_capacity_units_per_parcel,
         )
 
 
@@ -1342,27 +1348,26 @@ class ExperimentConfig:
             raise ValueError(
                 "requested platform records exceed its source limit"
             )
-        for window_start_s, window_duration_s in (
-            (
-                self.dataset.pickup_window_start_s,
-                self.dataset.pickup_window_duration_s,
-            ),
-            (
-                self.dataset.dropoff_window_start_s,
-                self.dataset.dropoff_window_duration_s,
-            ),
-        ):
-            if window_start_s < self.simulation.start_time_s:
-                raise ValueError("dataset window starts before simulation")
-            if window_start_s + window_duration_s > self.simulation.end_time_s:
-                raise ValueError("dataset window ends after simulation")
         if (
-            self.dataset.pickup_window_start_s
-            + self.dataset.pickup_window_duration_s
+            self.dataset.arrival_window_start_s
+            < self.simulation.start_time_s
+        ):
+            raise ValueError("dataset window starts before simulation")
+        if self.dataset.arrival_window_end_s > self.simulation.end_time_s:
+            raise ValueError("dataset window ends after simulation")
+        if (
+            self.dataset.arrival_window_end_s
             + self.parcel.pickup_deadline_max_s
             > self.simulation.end_time_s
         ):
             raise ValueError("simulation horizon does not cover pickup deadlines")
+        if (
+            self.dataset.schema_name == "didi_chengdu_parcel_v2"
+            and self.parcel.fare_normalization_scale < 15.0
+        ):
+            raise ValueError(
+                "parcel.fare_normalization_scale must cover Chengdu v2 fares"
+            )
         if self.federated.participant_platform_ids != self.platform_ids:
             raise ValueError("federated participant set must match platform IDs")
         if (
@@ -1804,10 +1809,8 @@ def smoke_experiment_config(
             pickup_count_per_platform=12,
             dropoff_count_per_platform=3,
             active_regions_per_platform=5,
-            pickup_window_start_s=7 * 60 * 60,
-            pickup_window_duration_s=5 * 60,
-            dropoff_window_start_s=7 * 60 * 60,
-            dropoff_window_duration_s=5 * 60,
+            arrival_window_start_s=7 * 60 * 60,
+            arrival_window_end_s=7 * 60 * 60 + 5 * 60,
         ),
         parcel=replace(
             base.parcel,
@@ -1818,16 +1821,16 @@ def smoke_experiment_config(
         ev=replace(
             base.ev,
             vehicles_per_platform=3,
-            vehicle_capacity=2,
-            dropoff_load_target=1,
+            vehicle_capacity=50,
+            dropoff_load_target=50,
             platform_overrides=(
                 PlatformEVConfig(
                     platform_id="P3",
                     vehicles_per_platform=6,
                     speed_km_per_s=base.ev.speed_km_per_s,
-                    vehicle_capacity=2,
+                    vehicle_capacity=50,
                     service_radius_km=base.ev.service_radius_km,
-                    dropoff_load_target=1,
+                    dropoff_load_target=50,
                     initial_distribution=base.ev.initial_distribution,
                     station_weights=base.ev.station_weights,
                 ),
@@ -1835,9 +1838,9 @@ def smoke_experiment_config(
                     platform_id="P4",
                     vehicles_per_platform=6,
                     speed_km_per_s=base.ev.speed_km_per_s,
-                    vehicle_capacity=2,
+                    vehicle_capacity=50,
                     service_radius_km=base.ev.service_radius_km,
-                    dropoff_load_target=1,
+                    dropoff_load_target=50,
                     initial_distribution=base.ev.initial_distribution,
                     station_weights=base.ev.station_weights,
                 ),
@@ -1935,10 +1938,8 @@ def synthetic_experiment_config(
             pickup_count_per_platform=2,
             dropoff_count_per_platform=2,
             active_regions_per_platform=1,
-            pickup_window_start_s=0,
-            pickup_window_duration_s=60,
-            dropoff_window_start_s=0,
-            dropoff_window_duration_s=60,
+            arrival_window_start_s=0,
+            arrival_window_end_s=60,
         ),
         parcel=replace(
             base.parcel,

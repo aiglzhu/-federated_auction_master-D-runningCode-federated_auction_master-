@@ -93,6 +93,7 @@ class ChengduPreparationAdapter:
                 station_index,
             )
         with _stage(stage_reporter, "dataset_parse"):
+            _validate_chengdu_parcel_metadata(config)
             pools = load_platform_order_splits(
                 config.paths.dataset_root,
                 config.dataset,
@@ -107,6 +108,44 @@ class ChengduPreparationAdapter:
             adapter=self,
             stage_reporter=stage_reporter,
         )
+
+
+def _validate_chengdu_parcel_metadata(config: ExperimentConfig) -> None:
+    if config.dataset.schema_name != "didi_chengdu_parcel_v2":
+        return
+    metadata_path = config.paths.dataset_root / "metadata.json"
+    if not metadata_path.is_file():
+        raise FileNotFoundError(
+            f"Chengdu parcel-v2 metadata is missing: {metadata_path}"
+        )
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError("Chengdu parcel-v2 metadata is invalid") from error
+    if (
+        metadata.get("schema_name") != "didi_chengdu_parcel_v2"
+        or metadata.get("schema_version") != 1
+        or metadata.get("fare_rule")
+        != {
+            "pickup_cents_min": 1000,
+            "pickup_cents_max": 1500,
+            "dropoff_cents": 0,
+        }
+        or metadata.get("capacity_rule") != {"minimum": 2, "maximum": 10}
+    ):
+        raise ValueError("Chengdu parcel-v2 metadata contract does not match")
+    configured_sources = {
+        source_file
+        for split in DatasetSplit
+        for source_file in config.dataset.source_files_for(split)
+    }
+    metadata_sources = {
+        item.get("source_file")
+        for item in metadata.get("sources", ())
+        if isinstance(item, dict)
+    }
+    if not configured_sources.issubset(metadata_sources):
+        raise ValueError("Chengdu parcel-v2 metadata omits configured sources")
 
 
 class SyntheticPreparationAdapter:
@@ -334,19 +373,12 @@ def _synthetic_pool(
     platform_rng = random.Random(f"{split.value}:{platform_id}")
     node_order = list(range(len(node_ids)))
     platform_rng.shuffle(node_order)
-    specs = (
-        (
-            "pickup",
-            config.dataset.pickup_window_start_s,
-            config.dataset.pickup_window_duration_s,
-        ),
-        (
-            "dropoff",
-            config.dataset.dropoff_window_start_s,
-            config.dataset.dropoff_window_duration_s,
-        ),
+    start_s = config.dataset.arrival_window_start_s
+    duration_s = (
+        config.dataset.arrival_window_end_s
+        - config.dataset.arrival_window_start_s
     )
-    for kind, start_s, duration_s in specs:
+    for kind in ("pickup", "dropoff"):
         for index in range(per_kind):
             node_id = node_ids[node_order[index % len(node_order)]]
             other_id = node_ids[

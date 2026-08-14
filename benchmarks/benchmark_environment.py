@@ -205,13 +205,12 @@ def profile_config(
             active_regions_per_platform=(
                 profile.active_regions_per_platform
             ),
-            pickup_window_duration_s=(
-                profile.simulation_duration_s
-                - base.parcel.pickup_deadline_max_s
-            ),
-            dropoff_window_duration_s=(
-                profile.simulation_duration_s
-                - base.parcel.pickup_deadline_max_s
+            arrival_window_end_s=(
+                base.dataset.arrival_window_start_s
+                + (
+                    profile.simulation_duration_s
+                    - base.parcel.pickup_deadline_max_s
+                )
             ),
         ),
         ev=replace(

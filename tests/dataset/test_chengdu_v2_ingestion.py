@@ -23,10 +23,8 @@ def _v2_config() -> DatasetConfig:
     return replace(
         DatasetConfig(),
         schema_name="didi_chengdu_parcel_v2",
-        pickup_window_start_s=0,
-        pickup_window_duration_s=86_400,
-        dropoff_window_start_s=0,
-        dropoff_window_duration_s=86_400,
+        arrival_window_start_s=0,
+        arrival_window_end_s=86_400,
     )
 
 
@@ -116,8 +114,8 @@ def test_manifest_round_trip_materializes_per_parcel_economics(
         manifest=restored,
         parcel_config=replace(
             ParcelConfig(),
-            pickup_fare_amount=1.0,
-            capacity_units_per_parcel=1,
+            synthetic_pickup_fare_amount=1.0,
+            synthetic_capacity_units_per_parcel=1,
         ),
         master_seed=7,
     )[0]

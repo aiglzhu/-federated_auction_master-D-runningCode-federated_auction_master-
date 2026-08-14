@@ -10,7 +10,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent
 
 # 路径与产物
-DATASET_ROOT = PROJECT_ROOT / "dataset/Didichuxing/Chengdu/dataset"  # 成都订单数据目录。
+DATASET_ROOT = PROJECT_ROOT / "dataset/Didichuxing/Chengdu/parcel_v2"  # 成都派生包裹目录。
 GRAPH_PATH = (
     PROJECT_ROOT / "dataset/Didichuxing/Chengdu/roadnetwork/chengdu.graphml"
 )  # 路网 GraphML 文件。
@@ -22,7 +22,7 @@ STATION_CENTERS_PATH = (
     PROJECT_ROOT
     / "dataset/Didichuxing/Chengdu/roadnetwork/regions/region_centers.data"
 )  # 预计算站点中心文件。
-OUTPUT_ROOT = PROJECT_ROOT / "output/chengdu_1h_4platform_10ev_300p"  # 实验输出根目录。
+OUTPUT_ROOT = PROJECT_ROOT / "output/chengdu_14h_4platform_10ev_300p_v2"  # 实验输出根目录。
 CHECKPOINT_DIR = OUTPUT_ROOT / "checkpoints"  # 检查点目录。
 MANIFEST_DIR = OUTPUT_ROOT / "manifests"  # 配置与结果清单目录。
 TRAINING_LOG_PATH = OUTPUT_ROOT / "logs/training.jsonl"  # 训练 JSONL 日志路径。
@@ -42,7 +42,7 @@ STATION_GENERATION_METHOD = "precomputed_region_centers"  # 站点生成方式�
 # 数据集与需求采样
 DATASET_NAME = "chengdu"  # 数据集名称。
 DATASET_ADAPTER = "chengdu"  # 数据集适配器。
-DATASET_SCHEMA_NAME = "didi_chengdu_order_v1"  # 输入订单数据 schema。
+DATASET_SCHEMA_NAME = "didi_chengdu_parcel_v2"  # 输入包裹数据 schema。
 TRAIN_SOURCE_FILES = tuple(f"order_201611{day:02d}" for day in range(1, 11))  # 训练集源文件。
 VALIDATION_SOURCE_FILES = tuple(
     f"order_201611{day:02d}" for day in range(11, 21)
@@ -83,21 +83,19 @@ PICKUP_COUNT_PER_PLATFORM = 300  # 每个平台抽取的取件订单数。
 DROPOFF_COUNT_PER_PLATFORM = 100  # 每个平台抽取的送件订单数。
 ACTIVE_REGIONS_PER_PLATFORM = 10  # 每个平台活跃区域数。
 SPARSE_SAMPLING_CONCENTRATION = 0.7  # 稀疏需求采样集中度。
-MAX_SOURCE_RECORDS = 100_000  # 单次读取的源订单记录上限。
-PICKUP_WINDOW_START_S = 8 * 60 * 60  # 取件窗口起始秒数。
-PICKUP_WINDOW_DURATION_S = 60 * 60  # 取件窗口持续秒数。
-DROPOFF_WINDOW_START_S = 8 * 60 * 60  # 送件窗口起始秒数。
-DROPOFF_WINDOW_DURATION_S = 60 * 60  # 送件窗口持续秒数。
+MAX_SOURCE_RECORDS = 2_000  # 每平台/切分进入地图匹配的稳定候选池上限。
+ARRIVAL_WINDOW_START_S = 8 * 60 * 60  # 统一到达窗口起始秒数。
+ARRIVAL_WINDOW_END_S = 22 * 60 * 60  # 统一到达窗口结束秒数（半开区间）。
 DATASET_TIMEZONE = "Asia/Shanghai"  # 订单时间戳时区。
 
 # 包裹与车辆
 PICKUP_DEADLINE_POLICY = "fixed"  # 取件截止时间生成策略。
-PICKUP_DEADLINE_MIN_S = 600  # 取件截止最小秒数。
-PICKUP_DEADLINE_MAX_S = 600  # 取件截止最大秒数。
-PICKUP_FARE_AMOUNT = 15.0  # 每个取件包裹收入。
-DROPOFF_FARE_AMOUNT = 0.0  # 每个送件包裹收入。
+PICKUP_DEADLINE_MIN_S = 900  # 取件截止最小秒数。
+PICKUP_DEADLINE_MAX_S = 900  # 取件截止最大秒数。
+SYNTHETIC_PICKUP_FARE_AMOUNT = 15.0  # synthetic 取件收入。
+SYNTHETIC_DROPOFF_FARE_AMOUNT = 0.0  # synthetic 送件收入。
 FARE_NORMALIZATION_SCALE = 20.0  # 收益特征尺度 F_max；必须不小于最大单票 fare，避免 LOCAL 边际收益饱和。
-CAPACITY_UNITS_PER_PARCEL = 1  # 每个包裹占用的车辆容量单位。
+SYNTHETIC_CAPACITY_UNITS_PER_PARCEL = 1  # synthetic 包裹容量单位。
 VEHICLES_PER_PLATFORM = 10  # 每个平台默认车辆数。
 EV_SPEED_KM_PER_S = 0.02  # 车辆行驶速度（千米/秒）。
 VEHICLE_CAPACITY = 50  # 单车容量单位上限。
@@ -114,7 +112,7 @@ MIN_LOCAL_NET_UTILITY_AMOUNT = 0.0  # 本地贪心接受的最小净效用。
 RELEASE_DEADLINE_SLACK_THRESHOLD_S = 300  # 转交前所需最小截止富余秒数。
 PLATFORM_NUM = 4  # 参与仿真的平台数量。
 SIMULATION_START_TIME_S = 8 * 60 * 60  # 仿真起始秒数。
-SIMULATION_END_TIME_S = 8 * 60 * 60 + 60 * 60 + 15 * 60  # 仿真结束秒数。
+SIMULATION_END_TIME_S = ARRIVAL_WINDOW_END_S + PICKUP_DEADLINE_MAX_S  # 仿真结束秒数。
 SIMULATION_STEP_SIZE_S = 20  # 全局逻辑时钟步长（秒）。
 
 # 奖励与拍卖
