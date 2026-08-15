@@ -79,6 +79,30 @@ def test_replay_batch_keeps_item_owned_successors_without_tail_residual() -> Non
             successor_parcel_id="other-parcel",
         )
 
+    with pytest.raises(ValueError, match="ordered return"):
+        DDQNReplayBatch(
+            platform_id="P1",
+            decision_frame_id="frame-1",
+            behavior_federated_round_id=0,
+            behavior_federated_model_version=0,
+            transitions=(
+                DDQNItemTransition(
+                    item=first,
+                    reward_amount=0.0,
+                    next_state=second.state,
+                    done=False,
+                    successor_parcel_id="wrong-parcel",
+                ),
+                DDQNItemTransition(
+                    item=second,
+                    reward_amount=0.0,
+                    next_state=future,
+                    done=False,
+                    successor_parcel_id="future-parcel",
+                ),
+            ),
+        )
+
 
 def test_terminal_batch_ends_only_at_tail() -> None:
     item = _item(parcel_id="parcel-1", frame="frame-1", value=0.1)

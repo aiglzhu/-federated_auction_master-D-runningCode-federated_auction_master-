@@ -74,6 +74,7 @@ from training.utils.ProgressUtils import (
     TensorBoardMetricLogger,
     TerminalProgress,
 )
+from performance import PerformanceProfiler
 from training.utils.MetricPlotUtils import (
     PlatformMetricValues,
     TrainingMetricArtifactManager,
@@ -1693,6 +1694,7 @@ class MultiPlatformTrainer:
         "_histories",
         "_is_closed",
         "_platform_ids",
+        "_profiler",
         "_pending_ddqn_batches",
         "_pending_release_evidence",
         "_stage_reporter",
@@ -1783,6 +1785,11 @@ class MultiPlatformTrainer:
         )
         self._environment = environment
         self._flta = flta
+        self._profiler = getattr(
+            flta,
+            "performance_profiler",
+            PerformanceProfiler.from_environment(),
+        )
         self._platform_ids = platform_ids
         self._context_executor = None
         self._is_closed = False
@@ -1900,6 +1907,12 @@ class MultiPlatformTrainer:
     @property
     def global_training_steps(self) -> int:
         return self._global_training_steps
+
+    @property
+    def performance_profile(self) -> Mapping[str, object]:
+        """Return opt-in counters for the current trainer runtime."""
+
+        return self._profiler.snapshot()
 
     @property
     def audit_snapshot(self) -> TrainingAuditSnapshot:
@@ -2581,8 +2594,15 @@ class MultiPlatformTrainer:
         return observations
 
     def step(self) -> TrainingStepResult:
+        """Run one physical step and optionally measure its wall time."""
+
+        with self._profiler.measure("trainer_step"):
+            return self._step_impl()
+
+    def _step_impl(self) -> TrainingStepResult:
         """Collect all actions, settle once, then enqueue and optimize."""
 
+        self._profiler.count("trainer_steps")
         episode_id = self._require_active_episode()
         histories = self._require_active_histories()
         observations = self._environment.observe()
@@ -2599,12 +2619,6 @@ class MultiPlatformTrainer:
             },
         )
         self._validate_context_barrier(builds, frame)
-        bootstrap_states = {
-            platform_id: self._flta.policy_for(
-                platform_id
-            ).encode_states(builds[platform_id].context)
-            for platform_id in self._platform_ids
-        }
         action_batches = self._run_platform_tasks(
             lambda platform_id: self._flta.policy_for(
                 platform_id
@@ -2645,7 +2659,6 @@ class MultiPlatformTrainer:
         }
         completed_replay_batches = self._resolve_pending_ddqn_batches(
             current_states=current_states,
-            bootstrap_states=bootstrap_states,
             action_batches=action_batches,
         )
         for platform_id in self._platform_ids:
@@ -3792,13 +3805,15 @@ class MultiPlatformTrainer:
             str,
             Mapping[str, EncodedDecisionState],
         ],
-        bootstrap_states: Mapping[
-            str,
-            Mapping[str, EncodedDecisionState],
-        ],
         action_batches: Mapping[str, PlatformActionBatch],
     ) -> Mapping[str, tuple[DDQNReplayBatch, ...]]:
-        """Resolve item-owned WAIT and physical-tail successors."""
+        """Resolve WAIT and physical-tail successors from real behavior states.
+
+        The current decision batch is the only authoritative successor-state
+        source.  Re-encoding the complete frame here would rebuild the
+        sequential route shadow a second time and could produce a state that
+        was never presented to the behavior policy.
+        """
 
         pending = self._require_pending_ddqn_batches()
         completed: dict[str, tuple[DDQNReplayBatch, ...]] = {}
@@ -3812,7 +3827,7 @@ class MultiPlatformTrainer:
             for parcel_id, wait_batch in tuple(
                 cohorts.pending_wait_by_parcel_id.items()
             ):
-                next_state = bootstrap_states[platform_id].get(parcel_id)
+                next_state = current_states[platform_id].get(parcel_id)
                 next_action = next_actions.get(parcel_id)
                 wait_count = cohorts.wait_streak_by_parcel_id.get(
                     parcel_id,
@@ -4158,6 +4173,10 @@ class MultiPlatformTrainer:
                 )
             )
             output[platform_id] = tuple(built)
+            self._profiler.count(
+                "replay_batches_completed",
+                len(output[platform_id]),
+            )
             self._episode_finalized_own_action_credit_totals[platform_id] = (
                 fsum(
                     (

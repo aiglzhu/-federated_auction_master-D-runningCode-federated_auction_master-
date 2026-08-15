@@ -23,6 +23,7 @@ from env.Domain import (
     ParcelAction,
     ReleaseResolution,
 )
+from performance import PerformanceProfiler
 from utility import double_dqn_target
 
 
@@ -218,6 +219,20 @@ class DDQNReplayBatch:
             ):
                 raise ValueError(
                     "replay batch items must share platform, frame, and version"
+                )
+        for index, transition in enumerate(transitions[:-1]):
+            if (
+                transition.done
+                or transition.item.action is ParcelAction.WAIT
+                or transition.next_state is None
+                or transition.next_state.decision_frame_id
+                != self.decision_frame_id
+            ):
+                continue
+            expected_successor = transitions[index + 1].item.parcel_id
+            if transition.successor_parcel_id != expected_successor:
+                raise ValueError(
+                    "same-frame non-WAIT successor must follow ordered return"
                 )
         if (
             type(self.physical_span_steps) is not int
@@ -773,6 +788,7 @@ class PrivateDDQNAgent:
         "_local_reference_ema",
         "_local_reference_count",
         "_optimization_steps",
+        "_profiler",
         "_replay",
         "_wait_prior_diagnostics",
         "online_network",
@@ -825,6 +841,7 @@ class PrivateDDQNAgent:
         self._wait_prior_diagnostics: dict[str, float | int] = {}
         self.reset_wait_prior_diagnostics()
         self._optimization_steps = 0
+        self._profiler = PerformanceProfiler()
         self._active_federated_round_id = 0
         self._active_federated_model_version = 0
 
@@ -922,6 +939,12 @@ class PrivateDDQNAgent:
 
         if self._local_reference_ema is not None:
             return self._local_reference_ema
+        # The synthetic anchor is only a cold-start aid.  Once replay has
+        # reached the configured warm-up boundary without observing a LOCAL
+        # attribution, stop inventing a persistent value reference and let
+        # the learned WAIT value stand on its own.
+        if len(self._replay) >= max(1, self._config.warmup_transitions):
+            return 0.0
         return (
             self._config.wait_optimistic_prior_cold_start_amount
             / self._config.reward_normalization_scale
@@ -1000,6 +1023,16 @@ class PrivateDDQNAgent:
             "wait_count_before_local_sum": 0.0,
             "wait_count_before_release_sum": 0.0,
         }
+
+    def attach_performance_profiler(
+        self,
+        profiler: PerformanceProfiler,
+    ) -> None:
+        """Share the FLTA runtime's opt-in profiler with this learner."""
+
+        if not isinstance(profiler, PerformanceProfiler):
+            raise TypeError("profiler must be a PerformanceProfiler")
+        self._profiler = profiler
 
     def begin_decision_batch(self, *, explore: bool) -> None:
         """Freeze epsilon for one nonempty physical platform decision batch."""
@@ -1139,6 +1172,7 @@ class PrivateDDQNAgent:
         masks: list[tuple[bool, bool, bool]] = []
         selected: list[ParcelAction | None] = [None] * len(copied)
         greedy_indices: list[int] = []
+        prior_weights: list[float] = [0.0] * len(copied)
         for index, state in enumerate(copied):
             if (
                 type(state) is not EncodedDecisionState
@@ -1177,6 +1211,11 @@ class PrivateDDQNAgent:
                 selected[index] = ParcelAction(action_index)
             else:
                 greedy_indices.append(index)
+                prior_weights[index] = (
+                    self.wait_optimistic_prior_weight
+                    if explore
+                    else 0.0
+                )
             self._advance_decision_clock(explore=explore)
 
         if greedy_indices:
@@ -1204,21 +1243,94 @@ class PrivateDDQNAgent:
                         device=self._device,
                     ),
                 )
-                action_indices = []
-                for row, index in enumerate(greedy_indices):
-                    behavior_q_values = self._behavior_q_values(
-                        q_values[row],
-                        state=copied[index],
-                        explore=explore,
+                mask_tensor = torch.as_tensor(
+                    tuple(masks[index] for index in greedy_indices),
+                    dtype=torch.bool,
+                    device=q_values.device,
+                )
+                behavior_q_values = q_values
+                wait_index = int(ParcelAction.WAIT)
+                local_index = int(ParcelAction.LOCAL)
+                wait_legal = mask_tensor[:, wait_index]
+                weights = torch.as_tensor(
+                    tuple(prior_weights[index] for index in greedy_indices),
+                    dtype=q_values.dtype,
+                    device=q_values.device,
+                )
+                prior_rows = wait_legal & (weights > 0.0)
+                if bool(prior_rows.any()):
+                    local_references = torch.as_tensor(
+                        tuple(
+                            self._local_reference_for_state(copied[index])
+                            for index in greedy_indices
+                        ),
+                        dtype=q_values.dtype,
+                        device=q_values.device,
                     )
-                    action_indices.append(
-                        int(
-                            self._masked_argmax(
-                                behavior_q_values,
-                                masks[index],
-                            )
+                    raw_wait = q_values[:, wait_index]
+                    anchors = local_references - (
+                        self._config.wait_optimistic_prior_cost_amount
+                        / self._config.reward_normalization_scale
+                    )
+                    adjusted_wait = raw_wait + weights * torch.relu(
+                        anchors - raw_wait
+                    )
+                    behavior_q_values = q_values.clone()
+                    behavior_q_values[:, wait_index] = torch.where(
+                        prior_rows,
+                        adjusted_wait,
+                        raw_wait,
+                    )
+                    raw_masked = q_values.masked_fill(
+                        ~mask_tensor,
+                        -torch.inf,
+                    )
+                    behavior_masked = behavior_q_values.masked_fill(
+                        ~mask_tensor,
+                        -torch.inf,
+                    )
+                    raw_actions = raw_masked.argmax(dim=1)
+                    behavior_actions = behavior_masked.argmax(dim=1)
+                    prior_values = torch.stack(
+                        (
+                            raw_wait[prior_rows].sum(),
+                            adjusted_wait[prior_rows].sum(),
+                            anchors[prior_rows].sum(),
+                            weights[prior_rows].sum(),
+                            (prior_rows & mask_tensor[:, local_index]).sum(),
+                            (prior_rows & ~mask_tensor[:, local_index]).sum(),
+                            prior_rows.sum(),
+                            (raw_actions[prior_rows]
+                             != behavior_actions[prior_rows]).sum(),
                         )
+                    ).detach().cpu().tolist()
+                    diagnostics = self._wait_prior_diagnostics
+                    diagnostics["raw_q_wait_sum"] += prior_values[0]
+                    diagnostics["behavior_q_wait_sum"] += prior_values[1]
+                    diagnostics["wait_prior_anchor_sum"] += prior_values[2]
+                    diagnostics["wait_prior_weight_sum"] += prior_values[3]
+                    diagnostics["wait_local_feasible_count"] += int(
+                        prior_values[4]
                     )
+                    diagnostics["wait_local_infeasible_count"] += int(
+                        prior_values[5]
+                    )
+                    diagnostics["wait_prior_applied_count"] += int(
+                        prior_values[6]
+                    )
+                    diagnostics["wait_prior_action_flip_count"] += int(
+                        prior_values[7]
+                    )
+                action_indices = (
+                    behavior_q_values.masked_fill(
+                        ~mask_tensor,
+                        -torch.inf,
+                    )
+                    .argmax(dim=1)
+                    .detach()
+                    .cpu()
+                    .tolist()
+                )
             for index, action_index in zip(
                 greedy_indices,
                 action_indices,
@@ -1244,6 +1356,7 @@ class PrivateDDQNAgent:
         q_values: torch.Tensor,
         action_mask: tuple[bool, bool, bool],
     ) -> ParcelAction:
+        self._profiler.count("q_argmax")
         mask_tensor = torch.tensor(
             action_mask,
             dtype=torch.bool,
@@ -1269,6 +1382,7 @@ class PrivateDDQNAgent:
             or not state.action_mask[int(ParcelAction.WAIT)]
         ):
             return q_values
+        self._profiler.count("cpu_conversions")
         raw_wait = float(q_values[int(ParcelAction.WAIT)].detach().item())
         local_feasible = state.action_mask[int(ParcelAction.LOCAL)]
         self._wait_prior_diagnostics[

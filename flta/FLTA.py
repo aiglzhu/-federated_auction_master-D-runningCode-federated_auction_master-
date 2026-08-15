@@ -38,6 +38,7 @@ from flta.DDQN import EncodedDecisionState
 from flta.FederatedLearning import neutral_federated_embedding
 from env.utils.GraphUtils import RoadNetwork
 from env.utils.RouteUtils import InsertionPlanner
+from performance import PerformanceProfiler
 from utility import local_net_utility
 
 
@@ -222,6 +223,8 @@ class ConfiguredLocalObservationEncoder:
     def begin_sequential_batch(
         self,
         observation: PlatformObservation,
+        *,
+        profiler: PerformanceProfiler | None = None,
     ) -> _SequentialDecisionBatch:
         """Create a private shadow planner for one fixed physical frame."""
         _validate_platform_observation(self.platform_id, observation)
@@ -231,6 +234,7 @@ class ConfiguredLocalObservationEncoder:
             platform_id=self.platform_id,
             road_node_ids=self._road_node_ids,
             observation=observation,
+            profiler=profiler,
         )
 
 
@@ -246,6 +250,7 @@ class _SequentialDecisionBatch:
         "_edges_by_parcel_id",
         "_observation",
         "_pending_by_parcel_id",
+        "_profiler",
         "_planner",
         "_road_node_ids",
         "_vehicles_by_id",
@@ -260,12 +265,14 @@ class _SequentialDecisionBatch:
         platform_id: str,
         road_node_ids: frozenset[str],
         observation: PlatformObservation,
+        profiler: PerformanceProfiler | None = None,
     ) -> None:
         self.platform_id = platform_id
         self._config = config
         self._planner = planner
         self._road_node_ids = road_node_ids
         self._observation = observation
+        self._profiler = profiler or PerformanceProfiler()
         self._pending_by_parcel_id = {
             pickup.parcel_id: pickup
             for pickup in observation.waiting_pickups
@@ -433,6 +440,7 @@ class _SequentialDecisionBatch:
             deadline_s=pickup.deadline_s,
             capacity_units=pickup.capacity_units,
         )
+        self._profiler.count("route_planning")
         options = self._planner.enumerate_feasible(
             parcel=request,
             vehicle=vehicle,
@@ -828,6 +836,7 @@ class FLTAPlatformPolicy:
         "_encoder",
         "_last_decision_frame_id",
         "_last_states_by_parcel_id",
+        "_profiler",
         "_step_size_s",
         "platform_id",
     )
@@ -839,6 +848,7 @@ class FLTAPlatformPolicy:
         agent: DDQNDecisionAgent,
         encoder: LocalObservationEncoder,
         step_size_s: int,
+        profiler: PerformanceProfiler | None = None,
     ) -> None:
         _require_id("platform_id", platform_id)
         if (
@@ -857,6 +867,7 @@ class FLTAPlatformPolicy:
         self.platform_id = platform_id
         self._agent = agent
         self._encoder = encoder
+        self._profiler = profiler or PerformanceProfiler()
         self._step_size_s = step_size_s
         self._active_lock: FLTABehaviorLock | None = None
         self._last_decision_frame_id: str | None = None
@@ -870,17 +881,11 @@ class FLTAPlatformPolicy:
         context: PolicyDecisionContext,
     ) -> PlatformActionBatch:
         lock = self._require_context_lock(context)
+        self._profiler.count("decision_batches")
         observation = context.raw_environment_observation
-        sequential_factory = getattr(
-            self._encoder,
-            "begin_sequential_batch",
-            None,
-        )
-        sequential = (
-            sequential_factory(observation)
-            if callable(sequential_factory)
-            else None
-        )
+        sequential = self._begin_sequential_batch(observation)
+        if isinstance(sequential, _SequentialDecisionBatch):
+            self._profiler.count("sequential_batches")
         decisions: list[ParcelDecision] = []
         states: dict[str, EncodedDecisionState] = {}
         batch_started = False
@@ -892,6 +897,7 @@ class FLTAPlatformPolicy:
         if isinstance(sequential, _SequentialDecisionBatch):
             while sequential.has_pending:
                 pickup = sequential.next_pickup()
+                self._profiler.count("state_encodings")
                 state = self._state_for(
                     pickup=pickup,
                     context=context,
@@ -902,6 +908,7 @@ class FLTAPlatformPolicy:
                         step_size_s=self._step_size_s,
                     ),
                 )
+                self._profiler.count("action_selections")
                 action = self._select_action(state, explore=lock.explore)
                 states[pickup.parcel_id] = state
                 decisions.append(
@@ -916,6 +923,7 @@ class FLTAPlatformPolicy:
                 observation.waiting_pickups,
                 key=_pickup_order_key,
             ):
+                self._profiler.count("state_encodings")
                 state = self._state_for(
                     pickup=pickup,
                     context=context,
@@ -932,6 +940,7 @@ class FLTAPlatformPolicy:
                         observation=observation,
                     ),
                 )
+                self._profiler.count("action_selections")
                 action = self._select_action(state, explore=lock.explore)
                 states[pickup.parcel_id] = state
                 decisions.append(
@@ -963,23 +972,16 @@ class FLTAPlatformPolicy:
         so every surviving parcel has one reproducible next-frame state.
         """
         lock = self._require_context_lock(context)
+        self._profiler.count("bootstrap_state_encodings")
         observation = context.raw_environment_observation
         if not observation.waiting_pickups:
             return MappingProxyType({})
-        sequential_factory = getattr(
-            self._encoder,
-            "begin_sequential_batch",
-            None,
-        )
-        sequential = (
-            sequential_factory(observation)
-            if callable(sequential_factory)
-            else None
-        )
+        sequential = self._begin_sequential_batch(observation)
         states: dict[str, EncodedDecisionState] = {}
         if isinstance(sequential, _SequentialDecisionBatch):
             while sequential.has_pending:
                 pickup = sequential.next_pickup()
+                self._profiler.count("state_encodings")
                 states[pickup.parcel_id] = self._state_for(
                     pickup=pickup,
                     context=context,
@@ -996,6 +998,7 @@ class FLTAPlatformPolicy:
                 observation.waiting_pickups,
                 key=_pickup_order_key,
             ):
+                self._profiler.count("state_encodings")
                 states[pickup.parcel_id] = self._state_for(
                     pickup=pickup,
                     context=context,
@@ -1048,6 +1051,17 @@ class FLTAPlatformPolicy:
                 lock.federated_model_version
             ),
         )
+
+    def _begin_sequential_batch(
+        self,
+        observation: PlatformObservation,
+    ) -> object | None:
+        factory = getattr(self._encoder, "begin_sequential_batch", None)
+        if not callable(factory):
+            return None
+        if isinstance(self._encoder, ConfiguredLocalObservationEncoder):
+            return factory(observation, profiler=self._profiler)
+        return factory(observation)
 
     def _select_action(
         self,
@@ -1166,6 +1180,7 @@ class FLTA:
         "_environment_services",
         "_federated_clients",
         "_policies",
+        "_profiler",
     )
 
     def __init__(
@@ -1186,6 +1201,7 @@ class FLTA:
             FederatedKnowledgeClient,
         ],
         environment_services: FLTAEnvironmentServices,
+        profiler: PerformanceProfiler | None = None,
     ) -> None:
         config.validate()
         platform_ids = config.platform_ids
@@ -1249,6 +1265,15 @@ class FLTA:
         self._authorized_feature_encoders = authorized_encoders
         self._federated_clients = clients
         self._environment_services = environment_services
+        self._profiler = profiler or PerformanceProfiler.from_environment()
+        for agent in agents.values():
+            attach_profiler = getattr(
+                agent,
+                "attach_performance_profiler",
+                None,
+            )
+            if callable(attach_profiler):
+                attach_profiler(self._profiler)
         self._policies = MappingProxyType(
             {
                 platform_id: FLTAPlatformPolicy(
@@ -1256,6 +1281,7 @@ class FLTA:
                     agent=agents[platform_id],
                     encoder=encoders[platform_id],
                     step_size_s=config.simulation.step_size_s,
+                    profiler=self._profiler,
                 )
                 for platform_id in platform_ids
             }
@@ -1281,6 +1307,12 @@ class FLTA:
             return self._policies[platform_id]
         except KeyError as error:
             raise KeyError(f"unknown platform {platform_id!r}") from error
+
+    @property
+    def performance_profiler(self) -> PerformanceProfiler:
+        """Return the profiler shared by all platform policies."""
+
+        return self._profiler
 
     def begin_episode(
         self,

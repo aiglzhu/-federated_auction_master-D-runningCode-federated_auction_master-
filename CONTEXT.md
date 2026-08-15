@@ -116,6 +116,14 @@ _Avoid_: Tail residual credit, dropped platform profit
 每条 DDQN item transition 自己持有的下一决策状态及 successor identity；WAIT 的非终止后继必须是同一 parcel 的下一次真实决策状态，不能由物理批次顺序推断。
 _Avoid_: Shared batch successor, ordered WAIT successor
 
+**Ordered Platform Return（平台有序回传）**:
+ 同一物理决策批次内，LOCAL/RELEASE 的非终止 successor 必须指向 transition 序列中的下一项；跨批次尾项必须显式指向下一非空批次的首个真实行为状态。WAIT 使用 Item-owned Successor 的 same-parcel continuation 规则。
+_Avoid_: Implicit batch-neighbor bootstrap, synthetic bootstrap state
+
+**Training Performance Profile（训练性能剖面）**:
+ 仅在显式开启 profiling 时收集的低开销计数与聚合耗时，包括决策批次、状态编码、路线规划、action selection、Q argmax、CPU 转换、replay 完成和 trainer step；默认关闭且不得改变训练语义。
+_Avoid_: Per-sample logging, wall-clock-driven learning behavior
+
 **WAIT Optimistic Prior（WAIT 乐观先验）**:
 仅在训练期、WAIT 合法且先验权重大于零时用于行为选择的临时 optimistic anchor；不改变环境 reward、replay reward、Double-DQN target、网络输出或 evaluation policy，并按 nonempty batch clock 衰减到零。
 _Avoid_: Synthetic WAIT reward, evaluation bonus

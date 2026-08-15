@@ -52,7 +52,9 @@ def test_repeated_waits_form_a_same_parcel_chain() -> None:
 
 def test_real_training_replay_uses_same_parcel_wait_successors(
     tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("FLTA_PROFILE", "1")
     config = synthetic_experiment_config(output_root=tmp_path / "run")
     runtime = build_experiment_runtime(
         config=config,
@@ -77,6 +79,15 @@ def test_real_training_replay_uses_same_parcel_wait_successors(
             transition.successor_parcel_id == transition.item.parcel_id
             for transition in waits
         )
+        profile = trainer.performance_profile
+        counts = profile["counts"]
+        assert counts["decision_batches"] > 0
+        assert counts["state_encodings"] == counts["action_selections"]
+        assert counts.get("bootstrap_state_encodings", 0) == 0
+        assert counts["replay_batches_completed"] >= 0
+        assert counts.get("q_argmax", 0) >= 0
+        assert counts.get("cpu_conversions", 0) >= 0
+        assert profile["timings_ms"]["trainer_step"] >= 0.0
     finally:
         runtime.close()
 
@@ -236,6 +247,23 @@ def test_wait_prior_decay_and_checkpoint_restore_are_clocked_by_batches() -> Non
     assert restored.local_value_reference == pytest.approx(
         agent.local_value_reference
     )
+
+
+def test_wait_prior_uses_the_maximum_configured_cold_start_amount() -> None:
+    config = replace(
+        DDQNConfig(),
+        wait_optimistic_prior_cold_start_amount=12.0,
+        warmup_transitions=10,
+    )
+    agent = PrivateDDQNAgent(
+        platform_id="P1",
+        config=config,
+        initialization_seed=1,
+        exploration_seed=2,
+        replay_seed=3,
+    )
+
+    assert agent.local_value_reference == pytest.approx(12.0 / 20.0)
 
 
 def _pending(item: DDQNDecisionItem) -> _PendingDDQNBatch:

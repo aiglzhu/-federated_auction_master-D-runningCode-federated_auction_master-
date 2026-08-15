@@ -5,9 +5,11 @@ from training.utils.ProgressUtils import (
     TensorBoardMetricLogger,
     TerminalProgress,
 )
+from training.utils.PerformanceUtils import PerformanceProfiler
 
 __all__ = [
     "JsonlEventLogger",
     "TensorBoardMetricLogger",
     "TerminalProgress",
+    "PerformanceProfiler",
 ]
