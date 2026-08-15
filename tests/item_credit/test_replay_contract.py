@@ -20,9 +20,19 @@ from training.Trainer import _PendingDDQNBatch
 from utility import double_dqn_target
 
 
-def test_replay_batch_keeps_ordered_item_successors_and_tail_residual() -> None:
-    first = _item(parcel_id="parcel-1", frame="frame-1", value=0.1)
-    second = _item(parcel_id="parcel-2", frame="frame-1", value=0.2)
+def test_replay_batch_keeps_item_owned_successors_without_tail_residual() -> None:
+    first = _item(
+        parcel_id="parcel-1",
+        frame="frame-1",
+        value=0.1,
+        action=ParcelAction.LOCAL,
+    )
+    second = _item(
+        parcel_id="parcel-2",
+        frame="frame-1",
+        value=0.2,
+        action=ParcelAction.RELEASE,
+    )
     future = _state(frame="frame-2", value=0.3)
     batch = DDQNReplayBatch(
         platform_id="P1",
@@ -36,6 +46,7 @@ def test_replay_batch_keeps_ordered_item_successors_and_tail_residual() -> None:
                 next_state=second.state,
                 done=False,
                 raw_item_economic_amount=2.5,
+                successor_parcel_id="parcel-2",
             ),
             DDQNItemTransition(
                 item=second,
@@ -43,37 +54,29 @@ def test_replay_batch_keeps_ordered_item_successors_and_tail_residual() -> None:
                 next_state=future,
                 done=False,
                 raw_item_economic_amount=-1.0,
-                raw_tail_residual_amount=-4.0,
+                successor_parcel_id="future-parcel",
             ),
         ),
     )
 
     assert batch.items == (first, second)
     assert batch.reward_amount == pytest.approx(-0.25)
-    assert batch.raw_economic_total == pytest.approx(-2.5)
+    assert batch.raw_economic_total == pytest.approx(1.5)
     assert batch.next_state == future
     assert batch.done is False
 
-    with pytest.raises(ValueError, match="next ordered item"):
-        DDQNReplayBatch(
-            platform_id="P1",
-            decision_frame_id="frame-1",
-            behavior_federated_round_id=0,
-            behavior_federated_model_version=0,
-            transitions=(
-                DDQNItemTransition(
-                    item=first,
-                    reward_amount=0.0,
-                    next_state=future,
-                    done=False,
-                ),
-                DDQNItemTransition(
-                    item=second,
-                    reward_amount=0.0,
-                    next_state=None,
-                    done=True,
-                ),
-            ),
+    invalid_wait = _item(
+        parcel_id="wait-parcel",
+        frame="frame-1",
+        value=0.4,
+    )
+    with pytest.raises(ValueError, match="WAIT successor"):
+        DDQNItemTransition(
+            item=invalid_wait,
+            reward_amount=0.0,
+            next_state=future,
+            done=False,
+            successor_parcel_id="other-parcel",
         )
 
 
@@ -90,7 +93,6 @@ def test_terminal_batch_ends_only_at_tail() -> None:
                 reward_amount=0.0,
                 next_state=None,
                 done=True,
-                raw_tail_residual_amount=1.0,
             ),
         ),
     )
@@ -100,8 +102,18 @@ def test_terminal_batch_ends_only_at_tail() -> None:
 
 
 def test_trainer_finalizes_direct_and_tail_economics_once() -> None:
-    first = _item(parcel_id="parcel-1", frame="frame-1", value=0.1)
-    second = _item(parcel_id="parcel-2", frame="frame-1", value=0.2)
+    first = _item(
+        parcel_id="parcel-1",
+        frame="frame-1",
+        value=0.1,
+        action=ParcelAction.LOCAL,
+    )
+    second = _item(
+        parcel_id="parcel-2",
+        frame="frame-1",
+        value=0.2,
+        action=ParcelAction.RELEASE,
+    )
     future = _state(frame="frame-2", value=0.3)
 
     batch = _PendingDDQNBatch(
@@ -112,30 +124,29 @@ def test_trainer_finalizes_direct_and_tail_economics_once() -> None:
         items=(first, second),
         raw_item_economic_amounts=[2.0, None],
         raw_item_action_penalty_amounts=[0.0, 0.0],
-        raw_tail_residual_amount=5.0,
         physical_span_steps=1,
         empty_frame_count=0,
     )
     batch.resolve_item(parcel_id="parcel-2", amount=-1.0)
     batch.resolve_tail(
         next_state=future,
+        next_parcel_id="future-parcel",
         done=False,
     )
     replay = batch.finalize(
         normalization_scale=10.0,
     )
 
-    assert tuple(item.reward_amount for item in replay.transitions) == (0.2, 0.4)
+    assert tuple(item.reward_amount for item in replay.transitions) == (0.2, -0.1)
     assert tuple(
         item.raw_item_economic_amount for item in replay.transitions
     ) == (2.0, -1.0)
-    assert tuple(
-        item.raw_tail_residual_amount for item in replay.transitions
-    ) == (0.0, 5.0)
-    assert replay.raw_economic_total == 6.0
-    assert replay.reward_amount == pytest.approx(0.6)
+    assert replay.raw_economic_total == 1.0
+    assert replay.reward_amount == pytest.approx(0.1)
     assert replay.transitions[0].next_state == second.state
     assert replay.transitions[1].next_state == future
+    assert replay.transitions[0].successor_parcel_id == "parcel-2"
+    assert replay.transitions[1].successor_parcel_id == "future-parcel"
 
 
 def test_wait_penalty_is_item_attributable_and_not_economic_profit() -> None:
@@ -148,11 +159,14 @@ def test_wait_penalty_is_item_attributable_and_not_economic_profit() -> None:
         items=(waited,),
         raw_item_economic_amounts=[0.0],
         raw_item_action_penalty_amounts=[-0.5],
-        raw_tail_residual_amount=0.0,
         physical_span_steps=1,
         empty_frame_count=0,
     )
-    batch.resolve_tail(next_state=_state(frame="frame-2", value=0.2), done=False)
+    batch.resolve_wait_successor(
+        parcel_id="parcel-wait",
+        next_state=_state(frame="frame-2", value=0.2),
+        done=False,
+    )
 
     replay = batch.finalize(normalization_scale=20.0)
 
@@ -163,6 +177,7 @@ def test_wait_penalty_is_item_attributable_and_not_economic_profit() -> None:
     assert replay.raw_economic_total == 0.0
     assert replay.raw_action_penalty_total == -0.5
     assert replay.raw_learning_reward_total == -0.5
+    assert transition.successor_parcel_id == "parcel-wait"
 
 
 def test_physical_discount_ignores_item_order_and_uses_elapsed_steps() -> None:
@@ -247,6 +262,7 @@ def _batch(
             parcel_id=f"{frame}-{index}",
             frame=frame,
             value=value,
+            action=ParcelAction.LOCAL,
         )
         for index, value in enumerate(values)
     )
@@ -266,17 +282,29 @@ def _batch(
                     else items[index + 1].state
                 ),
                 done=False,
+                successor_parcel_id=(
+                    "future-parcel"
+                    if index == len(items) - 1
+                    else items[index + 1].parcel_id
+                ),
+                bootstrap_steps=(1 if index == len(items) - 1 else 0),
             )
             for index, item in enumerate(items)
         ),
     )
 
 
-def _item(*, parcel_id: str, frame: str, value: float) -> DDQNDecisionItem:
+def _item(
+    *,
+    parcel_id: str,
+    frame: str,
+    value: float,
+    action: ParcelAction = ParcelAction.WAIT,
+) -> DDQNDecisionItem:
     return DDQNDecisionItem(
         parcel_id=parcel_id,
         state=_state(frame=frame, value=value),
-        action=ParcelAction.WAIT,
+        action=action,
     )
 
 

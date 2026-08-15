@@ -14,7 +14,7 @@ from training.Experiment import ExperimentMethod, build_experiment_runtime
 from training.Trainer import _PendingDDQNBatch, _PendingDDQNCohorts
 
 
-def test_synthetic_episode_reconciles_direct_credit_and_tail_residual(
+def test_synthetic_episode_reconciles_direct_credit_and_non_action_profit(
     tmp_path: Path,
 ) -> None:
     config = synthetic_experiment_config(output_root=tmp_path / "run")
@@ -55,7 +55,7 @@ def test_synthetic_episode_reconciles_direct_credit_and_tail_residual(
         result = trainer.finish_episode()
 
         direct_release_total = 0.0
-        tail_residual_total = 0.0
+        non_action_profit_total = 0.0
         for platform_id, agent in runtime.ddqn_agents.items():
             replay_state = agent.replay.state_dict()
             batches = tuple(
@@ -78,10 +78,6 @@ def test_synthetic_episode_reconciles_direct_credit_and_tail_residual(
                 for transition in transitions
                 if transition.item.action is ParcelAction.RELEASE
             )
-            tail_residual = fsum(
-                transition.raw_tail_residual_amount
-                for transition in transitions
-            )
             breakdown = result.platform_profit_breakdowns[platform_id]
             assert local_direct == pytest.approx(
                 breakdown.local_utility_amount
@@ -93,8 +89,7 @@ def test_synthetic_episode_reconciles_direct_credit_and_tail_residual(
                 (
                     local_direct,
                     release_direct,
-                    tail_residual,
-                    result.predecision_uncontrolled_profit_totals[
+                    result.non_action_platform_profit_totals[
                         platform_id
                     ],
                 )
@@ -102,8 +97,14 @@ def test_synthetic_episode_reconciles_direct_credit_and_tail_residual(
             assert result.economic_reconciliation_errors[
                 platform_id
             ] == pytest.approx(0.0)
+            assert all(
+                not hasattr(transition, "raw_tail_residual_amount")
+                for transition in transitions
+            )
             direct_release_total += release_direct
-            tail_residual_total += tail_residual
+            non_action_profit_total += result.non_action_platform_profit_totals[
+                platform_id
+            ]
     finally:
         runtime.close()
 
@@ -111,10 +112,10 @@ def test_synthetic_episode_reconciles_direct_credit_and_tail_residual(
     assert set(release_attributions) <= release_decisions
     assert completed_releases == release_attributions
     assert direct_release_total > 0.0
-    assert tail_residual_total > 0.0
+    assert non_action_profit_total > 0.0
 
 
-def test_delayed_release_credit_stays_on_old_item_and_serving_on_current_tail() -> None:
+def test_serving_profit_never_enters_any_own_action_credit() -> None:
     release = _item("released", "frame-1", ParcelAction.RELEASE, 0.1)
     current = _item("current", "frame-2", ParcelAction.WAIT, 0.2)
     old = _cohort((release,))
@@ -125,29 +126,32 @@ def test_delayed_release_credit_stays_on_old_item_and_serving_on_current_tail() 
     )
 
     # The old cohort gets its next physical state before a later assignment.
-    old.resolve_tail(next_state=current.state, done=False)
+    old.resolve_tail(
+        next_state=current.state,
+        next_parcel_id="current",
+        done=False,
+    )
     old.resolve_item(parcel_id="released", amount=7.0)
     del cohorts.release_items_by_parcel_id["released"]
     cohorts.attributed_release_assignment_ids_by_parcel[
         "released"
     ] = "assignment-1"
-    # Serving-side/non-origin economics belong to the realization frame's tail,
-    # not to the old RELEASE or the current WAIT item's direct attribution.
-    current_cohort.accrue_tail_residual(
-        residual_amount=2.0,
-        empty_frame=False,
+    # Serving-side/non-origin economics are accounted by the platform ledger,
+    # never by the current WAIT or the old RELEASE item.
+    current_cohort.resolve_wait_successor(
+        parcel_id="current",
+        next_state=None,
+        done=True,
     )
-    current_cohort.resolve_tail(next_state=None, done=True)
 
     release_replay = old.finalize(normalization_scale=10.0)
     current_replay = current_cohort.finalize(normalization_scale=10.0)
     assert release_replay.transitions[0].raw_item_economic_amount == 7.0
-    assert release_replay.transitions[0].raw_tail_residual_amount == 0.0
     assert release_replay.transitions[0].reward_amount == pytest.approx(0.7)
     assert release_replay.transitions[0].next_state == current.state
     assert current_replay.transitions[0].raw_item_economic_amount == 0.0
-    assert current_replay.transitions[0].raw_tail_residual_amount == 2.0
-    assert current_replay.transitions[0].reward_amount == pytest.approx(0.2)
+    assert current_replay.transitions[0].reward_amount == pytest.approx(0.0)
+    assert current_replay.transitions[0].done is True
     assert current_replay.physical_span_steps == 1
 
 
@@ -157,9 +161,13 @@ def test_release_expiry_resolves_zero_without_changing_internal_successor() -> N
     later = _state("frame-2", 0.3)
     cohort = _cohort((released, waited))
 
-    # Expiry is a zero direct reward, while the replay chain stays ordered.
+    # Expiry is a zero direct reward, while WAIT keeps its own successor.
     cohort.resolve_item(parcel_id="released", amount=0.0)
-    cohort.resolve_tail(next_state=later, done=False)
+    cohort.resolve_wait_successor(
+        parcel_id="waited",
+        next_state=later,
+        done=False,
+    )
     replay = cohort.finalize(normalization_scale=10.0)
 
     assert tuple(
@@ -168,6 +176,7 @@ def test_release_expiry_resolves_zero_without_changing_internal_successor() -> N
     ) == (0.0, 0.0)
     assert replay.transitions[0].next_state == waited.state
     assert replay.transitions[1].next_state == later
+    assert replay.transitions[1].successor_parcel_id == "waited"
 
 
 def _cohort(items: tuple[DDQNDecisionItem, ...]) -> _PendingDDQNBatch:
@@ -182,7 +191,6 @@ def _cohort(items: tuple[DDQNDecisionItem, ...]) -> _PendingDDQNBatch:
             for item in items
         ],
         raw_item_action_penalty_amounts=[0.0 for _item in items],
-        raw_tail_residual_amount=0.0,
         physical_span_steps=1,
         empty_frame_count=0,
     )

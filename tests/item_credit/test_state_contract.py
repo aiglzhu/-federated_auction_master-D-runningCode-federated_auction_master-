@@ -137,10 +137,10 @@ def test_local_margin_stays_out_of_authorized_federated_features() -> None:
 
 
 def test_reward_discount_migrates_checkpoint_schema_and_rejects_old_state() -> None:
-    assert MECHANISM_LINEAGE == "update-0814-physical-discount-wait-penalty"
-    assert DDQN_CHECKPOINT_SCHEMA_VERSION == 9
-    assert CHECKPOINT_CONFIG_SCHEMA_VERSION == 8
-    assert CONFIG_SCHEMA_VERSION == 26
+    assert MECHANISM_LINEAGE == "update-0815-credit-wait-prior"
+    assert DDQN_CHECKPOINT_SCHEMA_VERSION == 10
+    assert CHECKPOINT_CONFIG_SCHEMA_VERSION == 9
+    assert CONFIG_SCHEMA_VERSION == 27
     agent = PrivateDDQNAgent(
         platform_id="P1",
         config=DDQNConfig(),
@@ -149,7 +149,7 @@ def test_reward_discount_migrates_checkpoint_schema_and_rejects_old_state() -> N
         replay_seed=3,
     )
     legacy_state = agent.checkpoint_state()
-    legacy_state["schema_version"] = 8
+    legacy_state["schema_version"] = 9
     with pytest.raises(ValueError, match="checkpoint schema"):
         agent.load_checkpoint_state(legacy_state)
 
@@ -177,6 +177,7 @@ def _sequential_fixture(
             synthetic_pickup_fare_amount=5.0,
             fare_normalization_scale=10.0,
         ),
+        ddqn=replace(base.ddqn, fare_normalization_scale=10.0),
         reward=replace(base.reward, travel_cost_per_km=1.0),
     )
     graph = nx.MultiDiGraph()
