@@ -666,13 +666,20 @@ class TensorBoardMetricLogger:
             for platform_id, values in sorted(values_by_platform.items()):
                 if not isinstance(values, Mapping):
                     raise TypeError("platform telemetry must be a mapping")
-                for name, value in sorted(values.items()):
-                    if value is not None:
-                        writer.add_scalar(
-                            f"{prefix}/{family}/{name}/{platform_id}",
-                            float(value),
-                            step,
-                        )
+                pending = [((), values)]
+                while pending:
+                    path, current = pending.pop()
+                    for name, value in sorted(current.items(), reverse=True):
+                        next_path = (*path, str(name))
+                        if isinstance(value, Mapping):
+                            pending.append((next_path, value))
+                        elif value is not None:
+                            writer.add_scalar(
+                                f"{prefix}/{family}/"
+                                f"{'/'.join(next_path)}/{platform_id}",
+                                float(value),
+                                step,
+                            )
         federated = telemetry.get("federated", {})
         if not isinstance(federated, Mapping):
             raise TypeError("telemetry federated must be a mapping")
