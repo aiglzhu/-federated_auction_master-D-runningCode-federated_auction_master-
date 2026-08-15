@@ -107,8 +107,9 @@ class DDQNItemTransition:
     ``raw_item_economic_amount`` is the decision's direct economic attribution.
     ``raw_action_penalty_amount`` is a decision-attributable WAIT, conflict,
     expiry, or terminal penalty and is deliberately kept out of economic PnL.
-    ``raw_tail_residual_amount`` is permitted only for the final decision in a
-    physical batch, so uncontrolled interval economics are counted exactly once.
+    ``successor_parcel_id`` audits which parcel owns the successor.  In
+    particular, a nonterminal WAIT transition must point back to the same
+    parcel rather than inheriting the physical batch order.
     """
 
     item: DDQNDecisionItem
@@ -117,7 +118,8 @@ class DDQNItemTransition:
     done: bool
     raw_item_economic_amount: float = 0.0
     raw_action_penalty_amount: float = 0.0
-    raw_tail_residual_amount: float = 0.0
+    successor_parcel_id: str | None = None
+    bootstrap_steps: int = 0
 
     def __post_init__(self) -> None:
         if type(self.item) is not DDQNDecisionItem:
@@ -126,15 +128,23 @@ class DDQNItemTransition:
             "reward_amount",
             "raw_item_economic_amount",
             "raw_action_penalty_amount",
-            "raw_tail_residual_amount",
         ):
             if not isfinite(float(getattr(self, name))):
                 raise ValueError(f"{name} must be finite")
         if not isinstance(self.done, bool):
             raise ValueError("done must be bool")
+        if (
+            type(self.bootstrap_steps) is not int
+            or self.bootstrap_steps < 0
+        ):
+            raise ValueError("bootstrap_steps must be a non-negative int")
         if self.done:
             if self.next_state is not None:
                 raise ValueError("terminal item transition must not have next_state")
+            if self.successor_parcel_id is not None:
+                raise ValueError(
+                    "terminal item transition must not have successor_parcel_id"
+                )
         else:
             if type(self.next_state) is not EncodedDecisionState:
                 raise ValueError(
@@ -146,6 +156,17 @@ class DDQNItemTransition:
                 raise ValueError(
                     "nonterminal item transition requires a legal next action"
                 )
+            if not isinstance(self.successor_parcel_id, str) or not self.successor_parcel_id:
+                raise ValueError(
+                    "nonterminal item transition requires successor_parcel_id"
+                )
+            if (
+                self.item.action is ParcelAction.WAIT
+                and self.successor_parcel_id != self.item.parcel_id
+            ):
+                raise ValueError(
+                    "WAIT successor must belong to the same parcel"
+                )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -153,8 +174,8 @@ class DDQNReplayBatch:
     """One physical synchronized platform replay envelope.
 
     The envelope is the replay sampling and loss-weighting unit.  Every
-    contained transition retains its own reward and successor, in the original
-    parcel decision order.
+    contained transition retains its own reward and successor; the physical
+    parcel order is audit metadata, not a universal successor relation.
     """
 
     platform_id: str
@@ -208,19 +229,6 @@ class DDQNReplayBatch:
             raise ValueError(
                 "empty_frame_count must leave one decision frame"
             )
-        for index, transition in enumerate(transitions):
-            is_tail = index == len(transitions) - 1
-            if not is_tail:
-                if transition.done:
-                    raise ValueError("only the tail transition may be terminal")
-                if transition.raw_tail_residual_amount != 0.0:
-                    raise ValueError(
-                        "only the tail transition may carry residual economics"
-                    )
-                if transition.next_state != transitions[index + 1].item.state:
-                    raise ValueError(
-                        "non-tail successor must be the next ordered item state"
-                    )
         object.__setattr__(self, "transitions", transitions)
 
     @property
@@ -241,7 +249,6 @@ class DDQNReplayBatch:
 
         return fsum(
             transition.raw_item_economic_amount
-            + transition.raw_tail_residual_amount
             for transition in self.transitions
         )
 
@@ -763,8 +770,11 @@ class PrivateDDQNAgent:
         "_active_decision_batch",
         "_environment_steps",
         "_exploration_rng",
+        "_local_reference_ema",
+        "_local_reference_count",
         "_optimization_steps",
         "_replay",
+        "_wait_prior_diagnostics",
         "online_network",
         "optimizer",
         "platform_id",
@@ -810,6 +820,10 @@ class PrivateDDQNAgent:
         self._exploration_rng = np.random.default_rng(exploration_seed)
         self._environment_steps = 0
         self._active_decision_batch: tuple[bool, float] | None = None
+        self._local_reference_ema: float | None = None
+        self._local_reference_count = 0
+        self._wait_prior_diagnostics: dict[str, float | int] = {}
+        self.reset_wait_prior_diagnostics()
         self._optimization_steps = 0
         self._active_federated_round_id = 0
         self._active_federated_model_version = 0
@@ -885,6 +899,107 @@ class PrivateDDQNAgent:
         """Nonempty behavior-batch count used by the main epsilon clock."""
 
         return self._environment_steps
+
+    @property
+    def wait_optimistic_prior_weight(self) -> float:
+        """Return the independent prior weight at the current batch clock."""
+
+        if not self._config.wait_optimistic_prior_enabled:
+            return 0.0
+        fraction = min(
+            1.0,
+            self._environment_steps
+            / self._config.wait_optimistic_prior_decay_batches,
+        )
+        return self._config.wait_optimistic_prior_start_weight + fraction * (
+            self._config.wait_optimistic_prior_end_weight
+            - self._config.wait_optimistic_prior_start_weight
+        )
+
+    @property
+    def local_value_reference(self) -> float:
+        """Return the rolling LOCAL direct value in normalized Q units."""
+
+        if self._local_reference_ema is not None:
+            return self._local_reference_ema
+        return (
+            self._config.wait_optimistic_prior_cold_start_amount
+            / self._config.reward_normalization_scale
+        )
+
+    @property
+    def wait_prior_diagnostics(self) -> Mapping[str, float | int]:
+        """Return bounded behavior-prior diagnostics for the current episode."""
+
+        diagnostics = dict(self._wait_prior_diagnostics)
+        applied = int(diagnostics["wait_prior_applied_count"])
+        diagnostics["mean_raw_q_wait"] = (
+            float(diagnostics["raw_q_wait_sum"]) / applied
+            if applied
+            else 0.0
+        )
+        diagnostics["mean_behavior_q_wait"] = (
+            float(diagnostics["behavior_q_wait_sum"]) / applied
+            if applied
+            else 0.0
+        )
+        diagnostics["mean_wait_prior_anchor"] = (
+            float(diagnostics["wait_prior_anchor_sum"]) / applied
+            if applied
+            else 0.0
+        )
+        diagnostics["mean_wait_prior_weight"] = (
+            float(diagnostics["wait_prior_weight_sum"]) / applied
+            if applied
+            else 0.0
+        )
+        for key in (
+            "raw_q_wait_sum",
+            "behavior_q_wait_sum",
+            "wait_prior_anchor_sum",
+            "wait_prior_weight_sum",
+        ):
+            diagnostics.pop(key, None)
+        local_count = int(diagnostics["wait_to_local_count"])
+        release_count = int(diagnostics["wait_to_release_count"])
+        selected_count = int(diagnostics["wait_selected_count"])
+        diagnostics["wait_to_local_rate"] = (
+            local_count / selected_count if selected_count else 0.0
+        )
+        diagnostics["wait_to_release_rate"] = (
+            release_count / selected_count if selected_count else 0.0
+        )
+        diagnostics["mean_wait_count_before_local"] = (
+            float(diagnostics["wait_count_before_local_sum"]) / local_count
+            if local_count
+            else 0.0
+        )
+        diagnostics["mean_wait_count_before_release"] = (
+            float(diagnostics["wait_count_before_release_sum"])
+            / release_count
+            if release_count
+            else 0.0
+        )
+        diagnostics.pop("wait_count_before_local_sum", None)
+        diagnostics.pop("wait_count_before_release_sum", None)
+        return diagnostics
+
+    def reset_wait_prior_diagnostics(self) -> None:
+        self._wait_prior_diagnostics = {
+            "raw_q_wait_sum": 0.0,
+            "behavior_q_wait_sum": 0.0,
+            "wait_prior_anchor_sum": 0.0,
+            "wait_prior_weight_sum": 0.0,
+            "wait_prior_applied_count": 0,
+            "wait_prior_action_flip_count": 0,
+            "wait_local_feasible_count": 0,
+            "wait_local_infeasible_count": 0,
+            "wait_selected_count": 0,
+            "wait_to_local_count": 0,
+            "wait_to_release_count": 0,
+            "wait_count_before_local_sum": 0.0,
+            "wait_count_before_release_sum": 0.0,
+        }
 
     def begin_decision_batch(self, *, explore: bool) -> None:
         """Freeze epsilon for one nonempty physical platform decision batch."""
@@ -962,16 +1077,27 @@ class PrivateDDQNAgent:
                         _feature_tensor(own_release_history, device=self._device),
                         _feature_tensor(federated_embedding, device=self._device),
                     )[0]
-                    mask_tensor = torch.tensor(
-                        mask, dtype=torch.bool, device=self._device
+                    behavior_q_values = self._behavior_q_values(
+                        q_values,
+                        state=EncodedDecisionState(
+                            platform_id=self.platform_id,
+                            local_observation=local_observation,
+                            own_release_history=own_release_history,
+                            federated_embedding=federated_embedding,
+                            action_mask=mask,
+                            environment_time_s=0,
+                            decision_frame_id="selection",
+                            behavior_federated_round_id=0,
+                            behavior_federated_model_version=0,
+                        ),
+                        explore=explore,
                     )
-                    action = ParcelAction(
-                        int(
-                            q_values.masked_fill(~mask_tensor, -torch.inf)
-                            .argmax()
-                            .item()
-                        )
+                    action = self._masked_argmax(
+                        behavior_q_values,
+                        mask,
                     )
+            if explore and action is ParcelAction.WAIT:
+                self._wait_prior_diagnostics["wait_selected_count"] += 1
             self._advance_decision_clock(explore=explore)
             completed = True
             return action
@@ -1078,18 +1204,21 @@ class PrivateDDQNAgent:
                         device=self._device,
                     ),
                 )
-                mask_tensor = torch.tensor(
-                    tuple(masks[index] for index in greedy_indices),
-                    dtype=torch.bool,
-                    device=self._device,
-                )
-                action_indices = (
-                    q_values.masked_fill(~mask_tensor, -torch.inf)
-                    .argmax(dim=1)
-                    .detach()
-                    .cpu()
-                    .tolist()
-                )
+                action_indices = []
+                for row, index in enumerate(greedy_indices):
+                    behavior_q_values = self._behavior_q_values(
+                        q_values[row],
+                        state=copied[index],
+                        explore=explore,
+                    )
+                    action_indices.append(
+                        int(
+                            self._masked_argmax(
+                                behavior_q_values,
+                                masks[index],
+                            )
+                        )
+                    )
             for index, action_index in zip(
                 greedy_indices,
                 action_indices,
@@ -1104,12 +1233,111 @@ class PrivateDDQNAgent:
             for action in selected
             if action is not None
         )
+        if explore:
+            self._wait_prior_diagnostics["wait_selected_count"] += sum(
+                action is ParcelAction.WAIT for action in result
+            )
         return result
+
+    def _masked_argmax(
+        self,
+        q_values: torch.Tensor,
+        action_mask: tuple[bool, bool, bool],
+    ) -> ParcelAction:
+        mask_tensor = torch.tensor(
+            action_mask,
+            dtype=torch.bool,
+            device=q_values.device,
+        )
+        return ParcelAction(
+            int(q_values.masked_fill(~mask_tensor, -torch.inf).argmax().item())
+        )
+
+    def _behavior_q_values(
+        self,
+        q_values: torch.Tensor,
+        *,
+        state: EncodedDecisionState,
+        explore: bool,
+    ) -> torch.Tensor:
+        """Apply only the temporary behavior prior, never changing network Q."""
+
+        weight = self.wait_optimistic_prior_weight
+        if (
+            not explore
+            or weight <= 0.0
+            or not state.action_mask[int(ParcelAction.WAIT)]
+        ):
+            return q_values
+        raw_wait = float(q_values[int(ParcelAction.WAIT)].detach().item())
+        local_feasible = state.action_mask[int(ParcelAction.LOCAL)]
+        self._wait_prior_diagnostics[
+            "wait_local_feasible_count" if local_feasible
+            else "wait_local_infeasible_count"
+        ] += 1
+        local_reference = self._local_reference_for_state(state)
+        anchor = local_reference - (
+            self._config.wait_optimistic_prior_cost_amount
+            / self._config.reward_normalization_scale
+        )
+        behavior_wait = raw_wait + weight * max(0.0, anchor - raw_wait)
+        adjusted = q_values.clone()
+        adjusted[int(ParcelAction.WAIT)] = behavior_wait
+        mask = state.action_mask
+        raw_action = self._masked_argmax(q_values, mask)
+        behavior_action = self._masked_argmax(adjusted, mask)
+        diagnostics = self._wait_prior_diagnostics
+        diagnostics["raw_q_wait_sum"] += raw_wait
+        diagnostics["behavior_q_wait_sum"] += behavior_wait
+        diagnostics["wait_prior_anchor_sum"] += anchor
+        diagnostics["wait_prior_weight_sum"] += weight
+        diagnostics["wait_prior_applied_count"] += 1
+        if raw_action is not behavior_action:
+            diagnostics["wait_prior_action_flip_count"] += 1
+        return adjusted
+
+    def _local_reference_for_state(
+        self,
+        state: EncodedDecisionState,
+    ) -> float:
+        if (
+            state.action_mask[int(ParcelAction.LOCAL)]
+            and len(state.local_observation) > 5
+        ):
+            return max(
+                0.0,
+                state.local_observation[5]
+                * self._config.fare_normalization_scale
+                / self._config.reward_normalization_scale,
+            )
+        return self.local_value_reference
+
+    def record_wait_outcome(
+        self,
+        *,
+        action: ParcelAction,
+        wait_count: int,
+    ) -> None:
+        if action not in {ParcelAction.LOCAL, ParcelAction.RELEASE}:
+            return
+        if type(wait_count) is not int or wait_count <= 0:
+            raise ValueError("wait_count must be a positive int")
+        if action is ParcelAction.LOCAL:
+            self._wait_prior_diagnostics["wait_to_local_count"] += 1
+            self._wait_prior_diagnostics[
+                "wait_count_before_local_sum"
+            ] += wait_count
+        else:
+            self._wait_prior_diagnostics["wait_to_release_count"] += 1
+            self._wait_prior_diagnostics[
+                "wait_count_before_release_sum"
+            ] += wait_count
 
     def remember_batch(self, batch: DDQNReplayBatch) -> None:
         """Admit one completed physical decision batch."""
 
         self.validate_replay_batch(batch)
+        self._update_local_reference(batch)
         self._replay.append(batch)
 
     def remember_batches(
@@ -1122,7 +1350,27 @@ class PrivateDDQNAgent:
         for batch in copied:
             self.validate_replay_batch(batch)
         for batch in copied:
+            self._update_local_reference(batch)
             self._replay.append(batch)
+
+    def _update_local_reference(self, batch: DDQNReplayBatch) -> None:
+        alpha = self._config.wait_optimistic_prior_local_reference_ema_alpha
+        for transition in batch.transitions:
+            if transition.item.action is not ParcelAction.LOCAL:
+                continue
+            value = max(
+                0.0,
+                transition.raw_item_economic_amount
+                / self._config.reward_normalization_scale,
+            )
+            if self._local_reference_ema is None:
+                self._local_reference_ema = value
+            else:
+                self._local_reference_ema = (
+                    alpha * value
+                    + (1.0 - alpha) * self._local_reference_ema
+                )
+            self._local_reference_count += 1
 
     def validate_replay_batch(self, batch: DDQNReplayBatch) -> None:
         """Validate one replay batch without changing learner state."""
@@ -1278,13 +1526,9 @@ class PrivateDDQNAgent:
             )
             bootstrap_steps = torch.tensor(
                 [
-                    (
-                        batch.physical_span_steps
-                        if index == len(batch.transitions) - 1
-                        else 0
-                    )
+                    transition.bootstrap_steps
                     for batch in batches
-                    for index, _transition in enumerate(batch.transitions)
+                    for transition in batch.transitions
                 ],
                 dtype=torch.long,
                 device=self._device,
@@ -1367,6 +1611,8 @@ class PrivateDDQNAgent:
             "active_federated_model_version": (
                 self._active_federated_model_version
             ),
+            "local_reference_ema": self._local_reference_ema,
+            "local_reference_count": self._local_reference_count,
         }
 
     def save_checkpoint(self, path: Path) -> None:
@@ -1419,6 +1665,12 @@ class PrivateDDQNAgent:
         self._active_federated_model_version = int(
             state["active_federated_model_version"]
         )
+        self._local_reference_ema = (
+            None
+            if state["local_reference_ema"] is None
+            else float(state["local_reference_ema"])
+        )
+        self._local_reference_count = int(state["local_reference_count"])
 
     def validate_checkpoint_state(
         self,
@@ -1437,6 +1689,19 @@ class PrivateDDQNAgent:
             or state.get("config") != asdict(self._config)
         ):
             raise ValueError("DDQN checkpoint identity or config differs")
+        local_reference = state.get("local_reference_ema")
+        if local_reference is not None and (
+            not isinstance(local_reference, (float, int))
+            or not isfinite(float(local_reference))
+            or float(local_reference) < 0.0
+        ):
+            raise ValueError("DDQN checkpoint local reference is invalid")
+        local_reference_count = state.get("local_reference_count")
+        if (
+            type(local_reference_count) is not int
+            or local_reference_count < 0
+        ):
+            raise ValueError("DDQN checkpoint local reference count is invalid")
 
     def _validate_feature_dimensions(
         self,

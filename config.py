@@ -21,8 +21,8 @@ import arguments
 from artifact_schema import MECHANISM_LINEAGE
 
 PROJECT_ROOT = arguments.PROJECT_ROOT
-CONFIG_SCHEMA_VERSION = 26
-CHECKPOINT_CONFIG_SCHEMA_VERSION = 8
+CONFIG_SCHEMA_VERSION = 27
+CHECKPOINT_CONFIG_SCHEMA_VERSION = 9
 CONFIG_RESOLUTION_SCHEMA_VERSION = 1
 
 
@@ -879,6 +879,31 @@ class DDQNConfig:
         arguments.EPSILON_SCHEDULE_UNIT
     )
     epsilon_decay_batches: int = arguments.EPSILON_DECAY_BATCHES
+    wait_optimistic_prior_enabled: bool = (
+        arguments.WAIT_OPTIMISTIC_PRIOR_ENABLED
+    )
+    wait_optimistic_prior_start_weight: float = (
+        arguments.WAIT_OPTIMISTIC_PRIOR_START_WEIGHT
+    )
+    wait_optimistic_prior_end_weight: float = (
+        arguments.WAIT_OPTIMISTIC_PRIOR_END_WEIGHT
+    )
+    wait_optimistic_prior_decay_batches: int = (
+        arguments.WAIT_OPTIMISTIC_PRIOR_DECAY_BATCHES
+    )
+    wait_optimistic_prior_cost_amount: float = (
+        arguments.WAIT_OPTIMISTIC_PRIOR_COST_AMOUNT
+    )
+    wait_optimistic_prior_cold_start_amount: float = (
+        arguments.WAIT_OPTIMISTIC_PRIOR_COLD_START_AMOUNT
+    )
+    wait_optimistic_prior_local_reference_ema_alpha: float = (
+        arguments.WAIT_OPTIMISTIC_PRIOR_LOCAL_REFERENCE_EMA_ALPHA
+    )
+    reward_normalization_scale: float = (
+        arguments.REWARD_NORMALIZATION_SCALE
+    )
+    fare_normalization_scale: float = arguments.FARE_NORMALIZATION_SCALE
     # Compatibility-only constructor alias.  Current snapshots/checkpoints
     # retain the explicit unit and batch count; legacy checkpoint schemas are
     # deliberately rejected.
@@ -929,6 +954,53 @@ class DDQNConfig:
             _require_positive(
                 "ddqn.epsilon_decay_steps", self.epsilon_decay_steps
             )
+        if not isinstance(self.wait_optimistic_prior_enabled, bool):
+            raise ValueError(
+                "ddqn.wait_optimistic_prior_enabled must be bool"
+            )
+        _require_probability(
+            "ddqn.wait_optimistic_prior_start_weight",
+            self.wait_optimistic_prior_start_weight,
+        )
+        _require_probability(
+            "ddqn.wait_optimistic_prior_end_weight",
+            self.wait_optimistic_prior_end_weight,
+        )
+        if (
+            self.wait_optimistic_prior_end_weight
+            > self.wait_optimistic_prior_start_weight
+        ):
+            raise ValueError(
+                "DDQN wait optimistic prior end weight cannot exceed start"
+            )
+        _require_positive(
+            "ddqn.wait_optimistic_prior_decay_batches",
+            self.wait_optimistic_prior_decay_batches,
+        )
+        _require_nonnegative(
+            "ddqn.wait_optimistic_prior_cost_amount",
+            self.wait_optimistic_prior_cost_amount,
+        )
+        _require_nonnegative(
+            "ddqn.wait_optimistic_prior_cold_start_amount",
+            self.wait_optimistic_prior_cold_start_amount,
+        )
+        _require_probability(
+            "ddqn.wait_optimistic_prior_local_reference_ema_alpha",
+            self.wait_optimistic_prior_local_reference_ema_alpha,
+        )
+        if self.wait_optimistic_prior_local_reference_ema_alpha == 0.0:
+            raise ValueError(
+                "DDQN local reference EMA alpha must be positive"
+            )
+        _require_positive(
+            "ddqn.reward_normalization_scale",
+            self.reward_normalization_scale,
+        )
+        _require_positive(
+            "ddqn.fare_normalization_scale",
+            self.fare_normalization_scale,
+        )
         if self.batch_size > self.replay_capacity:
             raise ValueError("DDQN batch size exceeds replay capacity")
         if self.warmup_transitions > self.replay_capacity:
@@ -1288,6 +1360,20 @@ class ExperimentConfig:
             self.progress,
         ):
             section.validate()
+        if (
+            self.ddqn.reward_normalization_scale
+            != self.reward.normalization_scale
+        ):
+            raise ValueError(
+                "DDQN and reward normalization scales must match"
+            )
+        if (
+            self.ddqn.fare_normalization_scale
+            != self.parcel.fare_normalization_scale
+        ):
+            raise ValueError(
+                "DDQN and parcel fare normalization scales must match"
+            )
         if (
             self.economics.origin_min_margin_ratio
             > self.auction.offer_base_ratio
