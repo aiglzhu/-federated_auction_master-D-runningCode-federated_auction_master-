@@ -108,13 +108,17 @@ _Avoid_: Public route value, cross bid input
 可由某个原平台包裹动作直接、唯一证明来源的经济利润；LOCAL 净收益归对应 LOCAL，origin cross 净收益归触发交易的 RELEASE。
 _Avoid_: Shared batch reward, decision outcome score
 
-**Tail Residual（批尾剩余收益）**:
-在物理批次屏障处实现、但没有对应原平台包裹动作来源的经济利润；未学习 BID 时的 serving cross 收益属于该项，并在批尾恰好一次进入平台回报。
-_Avoid_: Averaged item reward, dropped platform profit
+**Non-action Platform Profit（非动作平台利润）**:
+平台真实经济利润中没有唯一对应某个原平台包裹动作的部分，例如服务其他平台包裹或 drop-off operational utility；它进入平台 PnL 和 reconciliation，但不进入任何 own-parcel replay transition。
+_Avoid_: Tail residual credit, dropped platform profit
 
-**Sequential Item Successor（顺序逐项后继）**:
-当前包裹动作应用于私有顺序状态后出现的下一个真实包裹决策状态；只有 episode 不再存在平台决策状态时才是 terminal。
-_Avoid_: Shared batch successor, parcel lifecycle terminal
+**Item-owned Successor（逐项归属后继）**:
+每条 DDQN item transition 自己持有的下一决策状态及 successor identity；WAIT 的非终止后继必须是同一 parcel 的下一次真实决策状态，不能由物理批次顺序推断。
+_Avoid_: Shared batch successor, ordered WAIT successor
+
+**WAIT Optimistic Prior（WAIT 乐观先验）**:
+仅在训练期、WAIT 合法且先验权重大于零时用于行为选择的临时 optimistic anchor；不改变环境 reward、replay reward、Double-DQN target、网络输出或 evaluation policy，并按 nonempty batch clock 衰减到零。
+_Avoid_: Synthetic WAIT reward, evaluation bonus
 
 **Resource-Contention Component（资源竞争分量）**:
 当前平台的精确可行 parcel--EV 二分图中包含待决策包裹的连通分量；七维 DDQN 状态中的平均紧迫度、资源压力和私有本地边际净收益随 batch 内顺序动作更新。

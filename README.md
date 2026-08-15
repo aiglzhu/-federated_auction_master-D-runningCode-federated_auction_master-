@@ -239,12 +239,12 @@ conda run -n flta python run_experiment.py `
 DDQN 的学习奖励与平台经济利润分开记账。对顺序 item `j`：
 
 ```text
-r_j = (economic_j + action_penalty_j + tail_residual_j) / 20
+r_j = (economic_j + action_penalty_j) / 20
 ```
 
 - `economic_j`：LOCAL 的本地净收益，或回填到原 RELEASE 的 origin CROSS 净收益；
 - `action_penalty_j`：WAIT 每次 `-0.5`，本地冲突 `-1`，过期/终局未服务 `-10`；
-- `tail_residual_j`：只允许出现在 physical batch 的最后一个 item，承载服务其他平台、drop-off 等无法直接归因到 origin 动作的经济增量；
+- 服务其他平台、drop-off 等无法直接归因到 origin 动作的经济增量属于 non-action platform profit，进入平台 PnL reconciliation，不进入任何 item reward；
 - action penalty 进入 DDQN reward，但不计入平台 economic profit。
 
 Double-DQN target 定义为：
