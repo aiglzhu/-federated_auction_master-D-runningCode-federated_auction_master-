@@ -12,8 +12,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 # 路径与产物
 DATASET_ROOT = PROJECT_ROOT / "dataset/Didichuxing/Chengdu/parcel_v2"  # 成都派生包裹目录。
 GRAPH_PATH = (
+    PROJECT_ROOT / "dataset/Didichuxing/Chengdu/roadnetwork/map_ChengDu"
+)  # 成都正式 OSM 地图文件。
+LEGACY_GRAPHML_PATH = (
     PROJECT_ROOT / "dataset/Didichuxing/Chengdu/roadnetwork/chengdu.graphml"
-)  # 路网 GraphML 文件。
+)  # 历史 GraphML，成都主 adapter 不得读取。
 REGION_NODES_PATH = (
     PROJECT_ROOT
     / "dataset/Didichuxing/Chengdu/roadnetwork/regions/region_nodes.data"
@@ -33,11 +36,14 @@ SOURCE_EDGE_LENGTH_ATTRIBUTE = "length"  # 路网边长度字段名。
 SOURCE_NODE_X_ATTRIBUTE = "x"  # 路网节点横坐标字段名。
 SOURCE_NODE_Y_ATTRIBUTE = "y"  # 路网节点纵坐标字段名。
 SHORTEST_PATH_SOURCE_CACHE_SIZE = 512  # 最短路源点缓存上限。
-REGION_COUNT = 50  # 全局区域数量。
-REGION_GENERATION_METHOD = "precomputed"  # 区域生成方式。
+STATION_GRID_PARTS = 11  # 旧项目 Station 网格分界点数；产生 (parts-1)^2 个格子。
+STATION_BOUNDS_INSET_RATIO = 0.415  # 订单范围两端各收缩比例；保留中心约 17% 服务域。
+STATION_GRID_REFERENCE_SOURCE_FILE = "order_20161101"  # 固定用于生成网格的 train 参考源。
+REGION_COUNT = (STATION_GRID_PARTS - 1) ** 2  # 全局区域数量，由旧网格推导。
+REGION_GENERATION_METHOD = "legacy_station_grid"  # 区域生成方式。
 REGION_BOUNDS = None  # 可选区域边界；预计算区域时保持为空。
-STATION_COUNT = 50  # 全局站点数量。
-STATION_GENERATION_METHOD = "precomputed_region_centers"  # 站点生成方式。
+STATION_COUNT = (STATION_GRID_PARTS - 1) ** 2  # 全局站点数量，由旧网格推导。
+STATION_GENERATION_METHOD = "legacy_grid_midpoint"  # 站点生成方式。
 
 # 数据集与需求采样
 DATASET_NAME = "chengdu"  # 数据集名称。
@@ -128,8 +134,9 @@ OFFER_QUALITY_WEIGHT_RATIO = 0.20  # 静态服务质量对 offer 的全局权重
 STATIC_SERVICE_QUALITY = 0.50  # 主模式全平台共享的静态服务质量。
 AUCTION_TIE_POLICY = "seeded_rotation"  # 同价候选的可复现轮转规则。
 TRAVEL_COST_PER_KM = 0.05  # 每千米行驶成本（调低以保证承接净收益非负）。
-WAIT_DELAY_PENALTY_AMOUNT = -0.5  # WAIT 动作的延迟惩罚。
+WAIT_DELAY_PENALTY_AMOUNT = -0.5  # WAIT 的 batch 级策略延迟惩罚。
 LOCAL_CONFLICT_PENALTY_AMOUNT = -1.0  # 本地冲突惩罚。
+RELEASE_OPPORTUNITY_PENALTY_AMOUNT = -2.0  # 批次级 RELEASE 机会成本 shaping。
 EXPIRY_PENALTY_AMOUNT = -10.0  # 包裹过期惩罚。
 TERMINAL_UNSERVED_PENALTY_AMOUNT = -10.0  # 终局未服务惩罚。
 DROPOFF_OPERATIONAL_UTILITY_AMOUNT = 0.0  # 送件操作效用。
@@ -150,7 +157,7 @@ HISTORICAL_COMPONENT_SENSITIVITY = 1.0  # 历史质量分量敏感度。
 PAPER_REPRODUCTION_MODE = False  # 是否启用旧版论文的隐私复现实验模式。
 LSH_HASH_COUNT = 8  # 位置 LSH 哈希次数。
 LSH_BUCKET_WIDTH = 0.02  # 位置 LSH 桶宽。
-LOCATION_LANDMARK_COUNT = 50  # 位置嵌入地标数。
+LOCATION_LANDMARK_COUNT = REGION_COUNT  # 位置嵌入地标数，必须与全局 Region 数一致。
 LOCATION_OBFUSCATION_TIME_THRESHOLD_S = 120  # 位置模糊化时间阈值（秒）。
 DP_RNG_PROVIDER_NAME = "runtime-private"  # 运行时 DP 随机源名称。
 LOCAL_FEATURE_DIM = 6  # 私有 DDQN 本地特征：时间、收益、紧迫度、局部平均紧迫度、资源压力、最佳 LOCAL 边际净收益。

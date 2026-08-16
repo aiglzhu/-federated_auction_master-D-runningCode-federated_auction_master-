@@ -21,8 +21,8 @@ import arguments
 from artifact_schema import MECHANISM_LINEAGE
 
 PROJECT_ROOT = arguments.PROJECT_ROOT
-CONFIG_SCHEMA_VERSION = 27
-CHECKPOINT_CONFIG_SCHEMA_VERSION = 9
+CONFIG_SCHEMA_VERSION = 28
+CHECKPOINT_CONFIG_SCHEMA_VERSION = 10
 CONFIG_RESOLUTION_SCHEMA_VERSION = 1
 
 
@@ -159,14 +159,9 @@ class PathConfig:
             raise FileNotFoundError(f"dataset_root is not a directory: {self.dataset_root}")
         if not self.graph_path.is_file():
             raise FileNotFoundError(f"graph_path is not a file: {self.graph_path}")
-        if not self.region_nodes_path.is_file():
-            raise FileNotFoundError(
-                f"region_nodes_path is not a file: {self.region_nodes_path}"
-            )
-        if not self.station_centers_path.is_file():
-            raise FileNotFoundError(
-                f"station_centers_path is not a file: {self.station_centers_path}"
-            )
+        # 成都主路径按旧项目语义从订单范围生成 Region/Station；历史
+        # precomputed CSV 只保留给测试和旧 profile。它们不再是启动前置条件，
+        # 需要它们的加载器会自行校验文件存在性。
         self.validate_outputs()
 
     def validate_outputs(self) -> None:
@@ -211,14 +206,16 @@ class RegionConfig:
     """Global Region partition shared by every platform."""
 
     region_count: int = arguments.REGION_COUNT
-    generation_method: Literal["precomputed", "graph_partition", "grid"] = (
+    generation_method: Literal[
+        "precomputed", "graph_partition", "grid", "legacy_station_grid"
+    ] = (
         arguments.REGION_GENERATION_METHOD
     )
     bounds: tuple[float, float, float, float] | None = arguments.REGION_BOUNDS
 
     def validate(self) -> None:
         _require_positive("regions.region_count", self.region_count)
-        if self.generation_method != "precomputed":
+        if self.generation_method not in {"precomputed", "legacy_station_grid"}:
             raise ValueError(
                 "alternative Region generation methods are not implemented"
             )
@@ -238,13 +235,42 @@ class StationConfig:
         "precomputed_region_centers",
         "region_centroid",
         "demand_medoid",
+        "legacy_grid_midpoint",
     ] = arguments.STATION_GENERATION_METHOD
+    station_grid_parts: int = arguments.STATION_GRID_PARTS
+    station_bounds_inset_ratio: float = arguments.STATION_BOUNDS_INSET_RATIO
+    reference_source_file: str = arguments.STATION_GRID_REFERENCE_SOURCE_FILE
 
     def validate(self) -> None:
         _require_positive("stations.station_count", self.station_count)
-        if self.generation_method != "precomputed_region_centers":
+        if self.generation_method not in {
+            "precomputed_region_centers",
+            "legacy_grid_midpoint",
+        }:
             raise ValueError(
                 "alternative Station generation methods are not implemented"
+            )
+        if (
+            not isinstance(self.station_grid_parts, int)
+            or self.station_grid_parts < 2
+        ):
+            raise ValueError("stations.station_grid_parts must be at least 2")
+        _require_probability(
+            "stations.station_bounds_inset_ratio",
+            self.station_bounds_inset_ratio,
+        )
+        if self.station_bounds_inset_ratio >= 0.5:
+            raise ValueError(
+                "stations.station_bounds_inset_ratio must be below 0.5"
+            )
+        if (
+            not isinstance(self.reference_source_file, str)
+            or not self.reference_source_file
+            or "/" in self.reference_source_file
+            or "\\" in self.reference_source_file
+        ):
+            raise ValueError(
+                "stations.reference_source_file must be a safe basename"
             )
 
 
@@ -703,11 +729,14 @@ class SimulationConfig:
 
 @dataclass(frozen=True, slots=True)
 class RewardConfig:
-    """Decision-attributable reward and operational ledger parameters."""
+    """Batch-level DDQN shaping plus operational ledger parameters."""
 
     travel_cost_per_km: float = arguments.TRAVEL_COST_PER_KM
     wait_delay_penalty_amount: float = arguments.WAIT_DELAY_PENALTY_AMOUNT
     local_conflict_penalty_amount: float = arguments.LOCAL_CONFLICT_PENALTY_AMOUNT
+    release_opportunity_penalty_amount: float = (
+        arguments.RELEASE_OPPORTUNITY_PENALTY_AMOUNT
+    )
     expiry_penalty_amount: float = arguments.EXPIRY_PENALTY_AMOUNT
     terminal_unserved_penalty_amount: float = arguments.TERMINAL_UNSERVED_PENALTY_AMOUNT
     dropoff_operational_utility_amount: float = (
@@ -720,6 +749,10 @@ class RewardConfig:
         for name, value in (
             ("wait_delay_penalty_amount", self.wait_delay_penalty_amount),
             ("local_conflict_penalty_amount", self.local_conflict_penalty_amount),
+            (
+                "release_opportunity_penalty_amount",
+                self.release_opportunity_penalty_amount,
+            ),
             ("expiry_penalty_amount", self.expiry_penalty_amount),
             (
                 "terminal_unserved_penalty_amount",
@@ -1399,6 +1432,31 @@ class ExperimentConfig:
             self.paths.validate_outputs()
         if self.dataset.active_regions_per_platform > self.regions.region_count:
             raise ValueError("active regions per platform exceeds Region count")
+        if (
+            self.dataset.adapter == "chengdu"
+            and self.regions.generation_method == "legacy_station_grid"
+        ):
+            expected_grid_count = (
+                self.stations.station_grid_parts - 1
+            ) ** 2
+            if self.regions.region_count != expected_grid_count:
+                raise ValueError(
+                    "legacy station-grid Region count must equal "
+                    "(station_grid_parts - 1) ** 2"
+                )
+            if self.stations.station_count != expected_grid_count:
+                raise ValueError(
+                    "legacy station-grid Station count must equal "
+                    "(station_grid_parts - 1) ** 2"
+                )
+            if (
+                self.stations.generation_method
+                != "legacy_grid_midpoint"
+            ):
+                raise ValueError(
+                    "legacy station-grid Regions require "
+                    "legacy_grid_midpoint Stations"
+                )
         if (
             self.privacy.location_landmark_count
             != self.regions.region_count
