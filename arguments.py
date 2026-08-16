@@ -22,7 +22,12 @@ TENSORBOARD_LOG_DIR = OUTPUT_ROOT / "tensorboard"  # TensorBoard 日志目录。
 
 # 路网、区域与站点
 SHORTEST_PATH_SOURCE_CACHE_SIZE = 512  # 最短路源点缓存上限。
-STATION_GRID_PARTS = 11  # 旧项目 Station 网格分界点数；产生 (parts-1)^2 个格子。
+# 旧项目 Station 网格分界点数；产生 (parts-1)^2 个格子。Region 是纯空间容器：
+# 任务按坐标归属 Region，EV 初始放置按平台自身任务分布加权，之后全城工作。
+# 真实数据统计（6000 记录/平台，0.415 inset）：parts=9 时每 Region 中位 pickup
+# 25-32；parts=11 时 18-24；parts=13 时 16-17。默认保持 parts=11（10x10），
+# 兼顾空间分辨率与每 Region 任务密度；EV 规模显著增大时可考虑 parts=13。
+STATION_GRID_PARTS = 11
 STATION_BOUNDS_INSET_RATIO = 0.415  # 订单范围两端各收缩比例；保留中心约 17% 服务域。
 STATION_GRID_REFERENCE_SOURCE_FILE = "order_20161101"  # 固定用于生成网格的 train 参考源。
 REGION_COUNT = (STATION_GRID_PARTS - 1) ** 2  # 全局区域数量，由旧网格推导。
@@ -73,8 +78,6 @@ COORDINATE_TRANSFORM = "gcj02_to_wgs84"  # 订单到路网的坐标转换。
 MAX_MAP_MATCH_DISTANCE_M = 1_000.0  # 地图匹配最大距离（米）。
 PICKUP_COUNT_PER_PLATFORM = 400  # 每个平台抽取的取件订单数。
 DROPOFF_COUNT_PER_PLATFORM = 100  # 每个平台抽取的送件订单数。
-ACTIVE_REGIONS_PER_PLATFORM = 10  # 每个平台活跃区域数。
-SPARSE_SAMPLING_CONCENTRATION = 0.7  # 稀疏需求采样集中度。
 # 每平台/切分进入地图匹配的稳定候选池上限。必须足以支撑
 # 400 pickup / 100 dropoff 配额在 10 个活跃 legacy-grid 格子内的供给：
 # 100 格网格只覆盖订单 bbox 中心约 17%，2000 条记录时最优 10 格仅约
@@ -97,8 +100,8 @@ EV_SPEED_KM_PER_S = 0.02  # 车辆行驶速度（千米/秒）。
 VEHICLE_CAPACITY = 50  # 单车容量单位上限。
 SERVICE_RADIUS_KM = 10.0  # 车辆服务半径（千米）。
 DROPOFF_LOAD_TARGET = 50  # 每次站点事务的送件装载容量单位上限。
-EV_INITIAL_DISTRIBUTION = "uniform_station"  # 车辆初始分布策略。
-EV_STATION_WEIGHTS: tuple[float, ...] = ()  # 加权初始分布的站点权重。
+# 车辆初始空间配置由各平台自身在各 Region 的任务数量分布决定
+# （Region 是全局空间容器）；车辆随后可在全城工作。
 EV_PLATFORM_OVERRIDES = ()  # 平台级完整车队覆盖。
 
 # 路线、贪心与仿真

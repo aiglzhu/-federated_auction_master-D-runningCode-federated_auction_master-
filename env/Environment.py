@@ -3328,8 +3328,15 @@ def _generate_initial_vehicles(
     *,
     config: ExperimentConfig,
     station_index: StationIndex,
+    region_task_counts_by_platform: Mapping[str, Mapping[str, int]],
     fleet_seeds_by_platform: Mapping[str, int] | None = None,
 ) -> Mapping[str, tuple[VehicleSnapshot, ...]]:
+    """Place each platform's EVs by its own per-Region task distribution.
+
+    Regions are pure spatial containers: the counts only decide the initial
+    placement; vehicles work city-wide afterwards.
+    """
+
     stations = station_index.stations
     fleet_seeds = (
         _fleet_seeds_for_split(
@@ -3341,28 +3348,30 @@ def _generate_initial_vehicles(
     )
     if frozenset(fleet_seeds) != frozenset(config.platform_ids):
         raise ValueError("fleet seeds do not match configured platforms")
+    if frozenset(region_task_counts_by_platform) != frozenset(
+        config.platform_ids
+    ):
+        raise ValueError("region task counts do not match configured platforms")
     generated: dict[str, tuple[VehicleSnapshot, ...]] = {}
     for platform_id in config.platform_ids:
         fleet = config.ev.for_platform(platform_id)
         rng = np.random.default_rng(
             fleet_seeds[platform_id]
         )
-        station_probabilities: np.ndarray | None = None
-        if fleet.initial_distribution == "weighted_hotspot":
-            if len(fleet.station_weights) != len(stations):
-                raise ValueError(
-                    "EV station weight count must match loaded stations"
-                )
-            weights = np.asarray(
-                fleet.station_weights,
-                dtype=np.float64,
+        task_counts = region_task_counts_by_platform[platform_id]
+        weights = np.asarray(
+            [
+                float(task_counts.get(station.region_id, 0))
+                for station in stations
+            ],
+            dtype=np.float64,
+        )
+        if weights.sum() <= 0:
+            raise ValueError(
+                f"platform {platform_id} has no Region tasks for EV placement"
             )
-            station_probabilities = weights / weights.sum()
-        station_ordinals = rng.integers(
-            0,
-            len(stations),
-            size=fleet.vehicles_per_platform,
-        ) if station_probabilities is None else rng.choice(
+        station_probabilities = weights / weights.sum()
+        station_ordinals = rng.choice(
             len(stations),
             size=fleet.vehicles_per_platform,
             p=station_probabilities,

@@ -292,7 +292,6 @@ def test_config_validates_grid_counts_against_parts() -> None:
 
     valid = replace(
         base,
-        dataset=replace(base.dataset, active_regions_per_platform=2),
         stations=replace(
             base.stations,
             station_count=4,

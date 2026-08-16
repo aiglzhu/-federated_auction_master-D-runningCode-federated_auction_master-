@@ -21,8 +21,8 @@ import arguments
 from artifact_schema import MECHANISM_LINEAGE
 
 PROJECT_ROOT = arguments.PROJECT_ROOT
-CONFIG_SCHEMA_VERSION = 29
-CHECKPOINT_CONFIG_SCHEMA_VERSION = 11
+CONFIG_SCHEMA_VERSION = 30
+CHECKPOINT_CONFIG_SCHEMA_VERSION = 12
 CONFIG_RESOLUTION_SCHEMA_VERSION = 1
 
 
@@ -294,8 +294,6 @@ class DatasetConfig:
     max_map_match_distance_m: float = arguments.MAX_MAP_MATCH_DISTANCE_M
     pickup_count_per_platform: int = arguments.PICKUP_COUNT_PER_PLATFORM
     dropoff_count_per_platform: int = arguments.DROPOFF_COUNT_PER_PLATFORM
-    active_regions_per_platform: int = arguments.ACTIVE_REGIONS_PER_PLATFORM
-    sparse_sampling_concentration: float = arguments.SPARSE_SAMPLING_CONCENTRATION
     max_source_records: int = arguments.MAX_SOURCE_RECORDS
     arrival_window_start_s: int = arguments.ARRIVAL_WINDOW_START_S
     arrival_window_end_s: int = arguments.ARRIVAL_WINDOW_END_S
@@ -414,13 +412,6 @@ class DatasetConfig:
         _require_nonnegative(
             "dataset.dropoff_count_per_platform", self.dropoff_count_per_platform
         )
-        _require_positive(
-            "dataset.active_regions_per_platform", self.active_regions_per_platform
-        )
-        _require_positive(
-            "dataset.sparse_sampling_concentration",
-            self.sparse_sampling_concentration,
-        )
         _require_positive("dataset.max_source_records", self.max_source_records)
         _require_nonnegative(
             "dataset.arrival_window_start_s",
@@ -531,8 +522,6 @@ def _validate_fleet_values(
     vehicle_capacity: int,
     service_radius_km: float,
     dropoff_load_target: int,
-    initial_distribution: str,
-    station_weights: tuple[float, ...],
 ) -> None:
     _require_positive(
         f"{prefix}.vehicles_per_platform",
@@ -550,27 +539,6 @@ def _validate_fleet_values(
     )
     if dropoff_load_target > vehicle_capacity:
         raise ValueError("dropoff load target exceeds vehicle capacity")
-    if initial_distribution not in {
-        "uniform_station",
-        "weighted_hotspot",
-    }:
-        raise ValueError("unsupported EV initial distribution")
-    if initial_distribution == "uniform_station":
-        if station_weights:
-            raise ValueError(
-                "uniform EV distribution cannot define station weights"
-            )
-    elif (
-        not station_weights
-        or any(
-            not isfinite(float(weight)) or weight < 0
-            for weight in station_weights
-        )
-        or sum(station_weights) <= 0
-    ):
-        raise ValueError(
-            "weighted EV distribution requires non-negative weights"
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -583,11 +551,6 @@ class PlatformEVConfig:
     vehicle_capacity: int
     service_radius_km: float
     dropoff_load_target: int
-    initial_distribution: Literal[
-        "uniform_station",
-        "weighted_hotspot",
-    ] = arguments.EV_INITIAL_DISTRIBUTION
-    station_weights: tuple[float, ...] = arguments.EV_STATION_WEIGHTS
 
     def validate(self) -> None:
         if not self.platform_id:
@@ -599,8 +562,6 @@ class PlatformEVConfig:
             vehicle_capacity=self.vehicle_capacity,
             service_radius_km=self.service_radius_km,
             dropoff_load_target=self.dropoff_load_target,
-            initial_distribution=self.initial_distribution,
-            station_weights=self.station_weights,
         )
 
 
@@ -613,11 +574,6 @@ class EVConfig:
     vehicle_capacity: int = arguments.VEHICLE_CAPACITY
     service_radius_km: float = arguments.SERVICE_RADIUS_KM
     dropoff_load_target: int = arguments.DROPOFF_LOAD_TARGET
-    initial_distribution: Literal[
-        "uniform_station",
-        "weighted_hotspot",
-    ] = arguments.EV_INITIAL_DISTRIBUTION
-    station_weights: tuple[float, ...] = arguments.EV_STATION_WEIGHTS
     platform_overrides: tuple[PlatformEVConfig, ...] = (
         arguments.EV_PLATFORM_OVERRIDES
     )
@@ -630,8 +586,6 @@ class EVConfig:
             vehicle_capacity=self.vehicle_capacity,
             service_radius_km=self.service_radius_km,
             dropoff_load_target=self.dropoff_load_target,
-            initial_distribution=self.initial_distribution,
-            station_weights=self.station_weights,
         )
         platform_ids: set[str] = set()
         for override in self.platform_overrides:
@@ -655,8 +609,6 @@ class EVConfig:
             vehicle_capacity=self.vehicle_capacity,
             service_radius_km=self.service_radius_km,
             dropoff_load_target=self.dropoff_load_target,
-            initial_distribution=self.initial_distribution,
-            station_weights=self.station_weights,
         )
 
 
@@ -1411,8 +1363,6 @@ class ExperimentConfig:
             self.paths.validate()
         else:
             self.paths.validate_outputs()
-        if self.dataset.active_regions_per_platform > self.regions.region_count:
-            raise ValueError("active regions per platform exceeds Region count")
         if (
             self.dataset.adapter == "chengdu"
             and self.regions.generation_method == "legacy_station_grid"
@@ -1934,7 +1884,6 @@ def smoke_experiment_config(
             max_source_records=2_000,
             pickup_count_per_platform=12,
             dropoff_count_per_platform=3,
-            active_regions_per_platform=5,
             arrival_window_start_s=7 * 60 * 60,
             arrival_window_end_s=7 * 60 * 60 + 5 * 60,
         ),
@@ -1957,8 +1906,6 @@ def smoke_experiment_config(
                     vehicle_capacity=50,
                     service_radius_km=base.ev.service_radius_km,
                     dropoff_load_target=50,
-                    initial_distribution=base.ev.initial_distribution,
-                    station_weights=base.ev.station_weights,
                 ),
                 PlatformEVConfig(
                     platform_id="P4",
@@ -1967,8 +1914,6 @@ def smoke_experiment_config(
                     vehicle_capacity=50,
                     service_radius_km=base.ev.service_radius_km,
                     dropoff_load_target=50,
-                    initial_distribution=base.ev.initial_distribution,
-                    station_weights=base.ev.station_weights,
                 ),
             ),
         ),
@@ -2063,7 +2008,6 @@ def synthetic_experiment_config(
             max_source_records=100,
             pickup_count_per_platform=2,
             dropoff_count_per_platform=2,
-            active_regions_per_platform=1,
             arrival_window_start_s=0,
             arrival_window_end_s=60,
         ),
@@ -2137,17 +2081,16 @@ def _ev_config_from_snapshot(
     value: Mapping[str, Any],
 ) -> EVConfig:
     payload = dict(value)
-    payload["station_weights"] = tuple(
-        payload.get("station_weights", ())
-    )
+    # Pre-refactor snapshots may still carry the removed distribution fields.
+    payload.pop("station_weights", None)
+    payload.pop("initial_distribution", None)
     overrides = []
     for item in payload.get("platform_overrides", ()):
         override = dict(
             _require_mapping(item, "ev.platform_overrides item")
         )
-        override["station_weights"] = tuple(
-            override.get("station_weights", ())
-        )
+        override.pop("station_weights", None)
+        override.pop("initial_distribution", None)
         overrides.append(PlatformEVConfig(**override))
     payload["platform_overrides"] = tuple(overrides)
     return EVConfig(**payload)
@@ -2253,16 +2196,6 @@ def _validate_external_snapshot(
                 override_schema,
                 path=f"ev.platform_overrides.{index}",
             )
-        return
-    if path == "ev.station_weights" or path.endswith(
-        ".station_weights"
-    ):
-        if type(value) is not list:
-            raise ValueError(
-                f"{field_path} must have array type"
-            )
-        for item in value:
-            _validate_json_number(item, field_path)
         return
     if isinstance(expected, Enum):
         if type(value) is not str:

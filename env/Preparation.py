@@ -316,6 +316,13 @@ def _prepare_pools(
             vehicles = _generate_initial_vehicles(
                 config=config,
                 station_index=station_index,
+                region_task_counts_by_platform={
+                    platform_id: dict(
+                        dataset.region_task_counts
+                    )
+                    for platform_id, dataset
+                    in partition.datasets.items()
+                },
                 fleet_seeds_by_platform=fleet_seeds,
             )
         prepared[split] = PreparedEnvironment(
@@ -380,11 +387,8 @@ def _synthetic_pool(
 ) -> CanonicalOrderPool:
     sources = config.dataset.source_files_for_platform(platform_id, split)
     required = (
-        (
-            config.dataset.pickup_count_per_platform
-            + config.dataset.dropoff_count_per_platform
-        )
-        * max(2, config.dataset.active_regions_per_platform)
+        config.dataset.pickup_count_per_platform
+        + config.dataset.dropoff_count_per_platform
     )
     per_kind = max(required, config.regions.region_count * 4)
     orders: list[CanonicalOrder] = []

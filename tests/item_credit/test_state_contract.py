@@ -139,8 +139,8 @@ def test_local_margin_stays_out_of_authorized_federated_features() -> None:
 def test_reward_discount_migrates_checkpoint_schema_and_rejects_old_state() -> None:
     assert MECHANISM_LINEAGE == "update-0816-platform-return-grid"
     assert DDQN_CHECKPOINT_SCHEMA_VERSION == 11
-    assert CHECKPOINT_CONFIG_SCHEMA_VERSION == 11
-    assert CONFIG_SCHEMA_VERSION == 29
+    assert CHECKPOINT_CONFIG_SCHEMA_VERSION == 12
+    assert CONFIG_SCHEMA_VERSION == 30
     agent = PrivateDDQNAgent(
         platform_id="P1",
         config=DDQNConfig(),

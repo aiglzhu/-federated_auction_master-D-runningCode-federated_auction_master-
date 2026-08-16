@@ -23,7 +23,7 @@ def test_default_config_uses_parameterized_chengdu_v2_day() -> None:
     assert config.simulation.end_time_s == 9 * 60 * 60 + 900
     assert not hasattr(config.parcel, "pickup_fare_amount")
     assert not hasattr(config.parcel, "capacity_units_per_parcel")
-    assert DATA_SPLIT_MANIFEST_SCHEMA_VERSION == 2
+    assert DATA_SPLIT_MANIFEST_SCHEMA_VERSION == 3
 
     with pytest.raises(ValueError, match="adapter and schema are incompatible"):
         replace(

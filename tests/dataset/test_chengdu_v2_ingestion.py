@@ -12,7 +12,6 @@ from env.Domain import GeoPoint, ParcelType
 from env.utils.TaskUtils import (
     ManifestEntry,
     PartitionManifest,
-    PlatformRegionSelection,
     materialize_parcels,
     read_canonical_orders,
 )
@@ -100,12 +99,6 @@ def test_manifest_round_trip_materializes_per_parcel_economics(
         dataset_name="chengdu",
         master_seed=7,
         platform_ids=("P1",),
-        region_selections=(
-            PlatformRegionSelection(
-                platform_id="P1",
-                active_region_ids=("R1",),
-            ),
-        ),
         entries=(entry,),
     )
     path = tmp_path / "manifest.jsonl"

@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from hashlib import blake2b, sha256
 import heapq
@@ -213,25 +212,6 @@ class ManifestEntry:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class PlatformRegionSelection:
-    platform_id: str
-    active_region_ids: tuple[str, ...]
-
-    def __post_init__(self) -> None:
-        if not self.platform_id:
-            raise ValueError("platform_id must be non-empty")
-        if len(set(self.active_region_ids)) != len(self.active_region_ids):
-            raise ValueError("active Region IDs must be unique")
-        object.__setattr__(
-            self,
-            "active_region_ids",
-            tuple(sorted(self.active_region_ids, key=_identifier_key)),
-        )
-        if not self.active_region_ids:
-            raise ValueError("active_region_ids must be non-empty")
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
 class PlatformSourceSelection:
     """Source files assigned to one platform for this prepared split."""
 
@@ -260,7 +240,6 @@ class PartitionManifest:
     dataset_name: str
     master_seed: int
     platform_ids: tuple[str, ...]
-    region_selections: tuple[PlatformRegionSelection, ...]
     entries: tuple[ManifestEntry, ...]
     source_selections: tuple[PlatformSourceSelection, ...] = ()
     schema_version: int = _MANIFEST_SCHEMA_VERSION
@@ -286,14 +265,6 @@ class PartitionManifest:
         if len(platform_ids) != len(self.platform_ids):
             raise ValueError("manifest platform IDs must be unique")
         object.__setattr__(self, "platform_ids", platform_ids)
-        selections = tuple(
-            sorted(self.region_selections, key=lambda item: _identifier_key(
-                item.platform_id
-            ))
-        )
-        if tuple(item.platform_id for item in selections) != platform_ids:
-            raise ValueError("manifest Region selections must cover platforms")
-        object.__setattr__(self, "region_selections", selections)
         source_selections = tuple(
             sorted(
                 self.source_selections,
@@ -329,16 +300,6 @@ class PartitionManifest:
         source_ids = tuple(entry.canonical_order_id for entry in entries)
         if len(set(source_ids)) != len(source_ids):
             raise ValueError("manifest reuses a canonical order")
-        active_regions_by_platform = {
-            selection.platform_id: frozenset(selection.active_region_ids)
-            for selection in selections
-        }
-        if any(
-            entry.region_id
-            not in active_regions_by_platform[entry.origin_platform_id]
-            for entry in entries
-        ):
-            raise ValueError("manifest entry lies outside platform active Regions")
         source_ids_by_platform = {
             selection.platform_id: frozenset(selection.source_ids)
             for selection in source_selections
@@ -355,12 +316,6 @@ class PartitionManifest:
     def fingerprint(self) -> str:
         return sha256(self.to_jsonl().encode("utf-8")).hexdigest()
 
-    def active_regions_for(self, platform_id: str) -> frozenset[str]:
-        for selection in self.region_selections:
-            if selection.platform_id == platform_id:
-                return frozenset(selection.active_region_ids)
-        raise KeyError(f"unknown platform: {platform_id}")
-
     def to_jsonl(self) -> str:
         header = {
             "record_type": "header",
@@ -369,13 +324,6 @@ class PartitionManifest:
             "dataset_name": self.dataset_name,
             "master_seed": self.master_seed,
             "platform_ids": list(self.platform_ids),
-            "region_selections": [
-                {
-                    "platform_id": selection.platform_id,
-                    "active_region_ids": list(selection.active_region_ids),
-                }
-                for selection in self.region_selections
-            ],
             "source_selections": [
                 {
                     "platform_id": selection.platform_id,
@@ -488,13 +436,6 @@ class PartitionManifest:
             dataset_name=header["dataset_name"],
             master_seed=int(header["master_seed"]),
             platform_ids=tuple(header["platform_ids"]),
-            region_selections=tuple(
-                PlatformRegionSelection(
-                    platform_id=item["platform_id"],
-                    active_region_ids=tuple(item["active_region_ids"]),
-                )
-                for item in header["region_selections"]
-            ),
             source_selections=tuple(
                 PlatformSourceSelection(
                     platform_id=item["platform_id"],
@@ -511,7 +452,9 @@ class PlatformTaskDataset:
     platform_id: str
     pickup_parcels: tuple[Parcel, ...]
     dropoff_parcels: tuple[Parcel, ...]
-    active_region_ids: frozenset[str]
+    # This platform's task count per global Region; derived from the parcels
+    # so the Region stays a pure spatial container.
+    region_task_counts: Mapping[str, int] = field(init=False)
 
     def __post_init__(self) -> None:
         if not self.platform_id:
@@ -527,11 +470,6 @@ class PlatformTaskDataset:
                     )
                 ),
             )
-        object.__setattr__(
-            self,
-            "active_region_ids",
-            frozenset(self.active_region_ids),
-        )
         if any(
             parcel.origin_platform_id != self.platform_id
             or parcel.parcel_type is not ParcelType.PICKUP
@@ -544,11 +482,16 @@ class PlatformTaskDataset:
             for parcel in self.dropoff_parcels
         ):
             raise ValueError("drop-off dataset mixes type or platform ownership")
-        if any(
-            parcel.region_id not in self.active_region_ids
-            for parcel in (*self.pickup_parcels, *self.dropoff_parcels)
-        ):
-            raise ValueError("parcel lies outside platform active Regions")
+        counts: dict[str, int] = {}
+        for parcel in (*self.pickup_parcels, *self.dropoff_parcels):
+            counts[parcel.region_id] = counts.get(parcel.region_id, 0) + 1
+        object.__setattr__(
+            self,
+            "region_task_counts",
+            MappingProxyType(
+                {region_id: counts[region_id] for region_id in sorted(counts)}
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1148,7 +1091,6 @@ class TaskPartitioner:
                     for parcel in parcels_by_platform[platform_id]
                     if parcel.parcel_type is ParcelType.DROPOFF
                 ),
-                active_region_ids=manifest.active_regions_for(platform_id),
             )
             for platform_id in manifest.platform_ids
         }
@@ -1198,19 +1140,12 @@ def build_partition_manifest(
         for parcel_type in ParcelType
     }
 
-    active_regions_by_platform, selected_by_bucket = _assign_globally(
+    selected_by_bucket = _assign_globally(
         platform_ids=ordered_platform_ids,
         candidates_by_type=candidates_by_type,
         dataset_config=dataset_config,
         master_seed=master_seed,
     )
-    selections = [
-        PlatformRegionSelection(
-            platform_id=platform_id,
-            active_region_ids=active_regions_by_platform[platform_id],
-        )
-        for platform_id in ordered_platform_ids
-    ]
     entries: list[ManifestEntry] = []
     for platform_id in ordered_platform_ids:
         for parcel_type in (ParcelType.PICKUP, ParcelType.DROPOFF):
@@ -1236,7 +1171,6 @@ def build_partition_manifest(
         dataset_name=dataset_config.name,
         master_seed=master_seed,
         platform_ids=ordered_platform_ids,
-        region_selections=tuple(selections),
         entries=tuple(entries),
     )
 
@@ -1285,7 +1219,6 @@ def build_platform_source_partition_manifest(
                 )
             source_owner[source_id] = selection.platform_id
 
-    selections: list[PlatformRegionSelection] = []
     entries: list[ManifestEntry] = []
     canonical_order_ids: set[str] = set()
     for platform_id in ordered_platform_ids:
@@ -1326,17 +1259,11 @@ def build_platform_source_partition_manifest(
             )
             for parcel_type in ParcelType
         }
-        active_regions_by_platform, selected_by_bucket = _assign_globally(
+        selected_by_bucket = _assign_globally(
             platform_ids=(platform_id,),
             candidates_by_type=candidates_by_type,
             dataset_config=dataset_config,
             master_seed=master_seed,
-        )
-        selections.append(
-            PlatformRegionSelection(
-                platform_id=platform_id,
-                active_region_ids=active_regions_by_platform[platform_id],
-            )
         )
         for parcel_type in (ParcelType.PICKUP, ParcelType.DROPOFF):
             for candidate in selected_by_bucket[(platform_id, parcel_type)]:
@@ -1360,7 +1287,6 @@ def build_platform_source_partition_manifest(
         dataset_name=dataset_config.name,
         master_seed=master_seed,
         platform_ids=ordered_platform_ids,
-        region_selections=tuple(selections),
         source_selections=source_selections,
         entries=tuple(entries),
     )
@@ -1546,214 +1472,30 @@ def _assign_globally(
     candidates_by_type: Mapping[ParcelType, tuple[_LocatedCandidate, ...]],
     dataset_config: DatasetConfig,
     master_seed: int,
-) -> tuple[
-    Mapping[str, tuple[str, ...]],
-    Mapping[tuple[str, ParcelType], tuple[_LocatedCandidate, ...]],
-]:
-    """Choose sparse supports, then solve one capacitated global matching."""
-    support_options = {
-        platform_id: _active_region_options(
-            platform_id=platform_id,
-            candidates_by_type=candidates_by_type,
-            dataset_config=dataset_config,
-            master_seed=master_seed,
-        )
-        for platform_id in platform_ids
-    }
-    combinations: list[tuple[tuple[str, tuple[str, ...]], ...]] = []
-    for attempt in range(64):
-        combination = tuple(
-            (
-                platform_id,
-                support_options[platform_id][
-                    0
-                    if attempt == 0
-                    else _stable_u64(
-                        master_seed,
-                        f"support-combination-{attempt}",
-                        platform_id,
-                    )
-                    % len(support_options[platform_id])
-                ],
-            )
-            for platform_id in platform_ids
-        )
-        if combination not in combinations:
-            combinations.append(combination)
-    fallback = tuple(
-        (platform_id, support_options[platform_id][-1])
-        for platform_id in platform_ids
-    )
-    if fallback not in combinations:
-        combinations.append(fallback)
+) -> Mapping[tuple[str, ParcelType], tuple[_LocatedCandidate, ...]]:
+    """Solve one capacitated global matching over the whole grid.
 
-    for combination in combinations:
-        active_regions_by_platform = dict(combination)
-        selected = _capacitated_global_match(
-            platform_ids=platform_ids,
-            active_regions_by_platform=active_regions_by_platform,
-            candidates_by_type=candidates_by_type,
-            dataset_config=dataset_config,
-            master_seed=master_seed,
-        )
-        if selected is not None:
-            return (
-                MappingProxyType(active_regions_by_platform),
-                MappingProxyType(selected),
-            )
-    raise ValueError(
-        "insufficient globally unique supply for all platform/type quotas"
-    )
+    Regions are pure spatial containers here: every platform draws its
+    quota from its full candidate pool, and cross-platform uniqueness is
+    enforced by the matching.  No Region can decide which orders exist.
+    """
 
-
-def _active_region_options(
-    *,
-    platform_id: str,
-    candidates_by_type: Mapping[ParcelType, tuple[_LocatedCandidate, ...]],
-    dataset_config: DatasetConfig,
-    master_seed: int,
-) -> tuple[tuple[str, ...], ...]:
-    all_region_ids = tuple(
-        sorted(
-            {
-                candidate.region_id
-                for typed_candidates in candidates_by_type.values()
-                for candidate in typed_candidates
-            },
-            key=_identifier_key,
-        )
+    selected = _capacitated_global_match(
+        platform_ids=platform_ids,
+        candidates_by_type=candidates_by_type,
+        dataset_config=dataset_config,
+        master_seed=master_seed,
     )
-    active_count = dataset_config.active_regions_per_platform
-    if len(all_region_ids) < active_count:
+    if selected is None:
         raise ValueError(
-            f"{platform_id} has only {len(all_region_ids)} eligible Regions, "
-            f"fewer than required {active_count}"
+            "insufficient globally unique supply for all platform/type quotas"
         )
-    combined_supply = Counter(
-        candidate.region_id
-        for typed_candidates in candidates_by_type.values()
-        for candidate in typed_candidates
-    )
-    rng = np.random.default_rng(
-        _stable_u64(
-            master_seed,
-            SeedDomain.DATASET_ACTIVE_REGIONS.value,
-            platform_id,
-        )
-    )
-    supports: list[tuple[str, ...]] = []
-    for _ in range(max(32, len(all_region_ids) * 2)):
-        random_mass = rng.gamma(
-            shape=dataset_config.sparse_sampling_concentration,
-            scale=1.0,
-            size=len(all_region_ids),
-        )
-        scored_regions = sorted(
-            zip(all_region_ids, random_mass, strict=True),
-            key=lambda item: (
-                -float(item[1]) * combined_supply[item[0]],
-                _identifier_key(item[0]),
-            ),
-        )
-        support = tuple(
-            sorted(
-                (item[0] for item in scored_regions[:active_count]),
-                key=_identifier_key,
-            )
-        )
-        if (
-            support not in supports
-            and _support_has_local_supply(
-                support=support,
-                candidates_by_type=candidates_by_type,
-                dataset_config=dataset_config,
-            )
-        ):
-            supports.append(support)
-    fallback = tuple(
-        sorted(
-            sorted(
-                all_region_ids,
-                key=lambda region_id: (
-                    -combined_supply[region_id],
-                    _identifier_key(region_id),
-                ),
-            )[:active_count],
-            key=_identifier_key,
-        )
-    )
-    if (
-        fallback not in supports
-        and _support_has_local_supply(
-            support=fallback,
-            candidates_by_type=candidates_by_type,
-            dataset_config=dataset_config,
-        )
-    ):
-        supports.append(fallback)
-    if not supports:
-        pickup_total = len(candidates_by_type[ParcelType.PICKUP])
-        dropoff_total = len(candidates_by_type[ParcelType.DROPOFF])
-        best = sorted(
-            all_region_ids,
-            key=lambda region_id: (
-                -combined_supply[region_id],
-                _identifier_key(region_id),
-            ),
-        )[:active_count]
-        best_set = frozenset(best)
-        best_pickup = sum(
-            1
-            for candidate in candidates_by_type[ParcelType.PICKUP]
-            if candidate.region_id in best_set
-        )
-        best_dropoff = sum(
-            1
-            for candidate in candidates_by_type[ParcelType.DROPOFF]
-            if candidate.region_id in best_set
-        )
-        raise ValueError(
-            f"no active-Region support can satisfy {platform_id} quotas: "
-            f"{len(all_region_ids)} eligible Regions, "
-            f"{pickup_total} pickup / {dropoff_total} dropoff candidates; "
-            f"best {active_count} Regions hold only "
-            f"{best_pickup} pickups / {best_dropoff} dropoffs "
-            f"(quota {dataset_config.pickup_count_per_platform} / "
-            f"{dataset_config.dropoff_count_per_platform})"
-        )
-    return tuple(supports)
-
-
-def _support_has_local_supply(
-    *,
-    support: tuple[str, ...],
-    candidates_by_type: Mapping[ParcelType, tuple[_LocatedCandidate, ...]],
-    dataset_config: DatasetConfig,
-) -> bool:
-    support_set = frozenset(support)
-    pickup_ids = {
-        candidate.order.canonical_order_id
-        for candidate in candidates_by_type[ParcelType.PICKUP]
-        if candidate.region_id in support_set
-    }
-    dropoff_ids = {
-        candidate.order.canonical_order_id
-        for candidate in candidates_by_type[ParcelType.DROPOFF]
-        if candidate.region_id in support_set
-    }
-    pickup_count = dataset_config.pickup_count_per_platform
-    dropoff_count = dataset_config.dropoff_count_per_platform
-    return (
-        len(pickup_ids) >= pickup_count
-        and len(dropoff_ids) >= dropoff_count
-        and len(pickup_ids | dropoff_ids) >= pickup_count + dropoff_count
-    )
+    return MappingProxyType(selected)
 
 
 def _capacitated_global_match(
     *,
     platform_ids: tuple[str, ...],
-    active_regions_by_platform: Mapping[str, tuple[str, ...]],
     candidates_by_type: Mapping[ParcelType, tuple[_LocatedCandidate, ...]],
     dataset_config: DatasetConfig,
     master_seed: int,
@@ -1784,7 +1526,6 @@ def _capacitated_global_match(
     }
     adjacency: dict[tuple[str, ParcelType], tuple[str, ...]] = {}
     for platform_id, parcel_type in buckets:
-        support = frozenset(active_regions_by_platform[platform_id])
         domain = (
             SeedDomain.DATASET_PICKUP.value
             if parcel_type is ParcelType.PICKUP
@@ -1793,13 +1534,7 @@ def _capacitated_global_match(
         preference_seed = _stable_u64(master_seed, domain, platform_id)
         adjacency[(platform_id, parcel_type)] = tuple(
             sorted(
-                (
-                    source_id
-                    for source_id, candidate in candidates_by_id[
-                        parcel_type
-                    ].items()
-                    if candidate.region_id in support
-                ),
+                candidates_by_id[parcel_type],
                 key=lambda source_id: (
                     _stable_u64(preference_seed, parcel_type.value, source_id),
                     source_id,
