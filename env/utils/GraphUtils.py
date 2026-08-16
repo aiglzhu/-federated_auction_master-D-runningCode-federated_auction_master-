@@ -18,7 +18,10 @@ import networkx as nx
 import numpy as np
 
 from env.Domain import GeoPoint, Station
-from env.utils.RoadNetwork import RoadNetwork  # noqa: F401  (compat re-export)
+from env.utils.RoadNetwork import (  # noqa: F401  (compat re-exports)
+    RoadNetwork,
+    ShortestPathCacheInfo,
+)
 from utility import haversine_distance
 
 
