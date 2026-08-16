@@ -25,7 +25,6 @@ import torch
 from artifact_schema import (
     DATA_SPLIT_MANIFEST_SCHEMA_VERSION,
     MECHANISM_LINEAGE,
-    PROFIT_REPORT_SCHEMA_VERSION,
     TRAINER_MANIFEST_SCHEMA_VERSION,
     behavior_versions,
     legacy_checkpoint_rejection_message,
@@ -83,11 +82,11 @@ from training.utils.MetricPlotUtils import (
 from utility import (
     add_platform_profit_breakdowns,
     economic_profit_delta,
-    economic_profit_from_breakdown,
     normalize_decision_reward,
     normalize_elapsed_delay,
     platform_profit_breakdown,
     platform_profit_total,
+    profit_report_payload,
     release_policy_change,
 )
 
@@ -95,13 +94,6 @@ from utility import (
 _RELEASE_HISTORY_SCHEMA_VERSION = 1
 _RELEASE_HISTORY_BASE_FEATURE_COUNT = 8
 _TRAINER_CHECKPOINT_SCHEMA_VERSION = 8
-_DEPRECATED_PROFIT_ALIASES = MappingProxyType(
-    {
-        "platform_profit_totals": "economic_profit_totals",
-        "platform_profit_breakdowns": "economic_profit_components",
-        "platform_reward_totals": "decision_outcome_score_totals",
-    }
-)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -978,38 +970,6 @@ def _zero_profit_breakdowns(
     }
 
 
-def _profit_report_payload(
-    *,
-    platform_profit_totals: Mapping[str, float],
-    platform_profit_breakdowns: Mapping[
-        str,
-        PlatformProfitBreakdown,
-    ],
-    decision_outcome_score_totals: Mapping[str, float],
-) -> dict[str, Any]:
-    return {
-        "profit_report_schema_version": PROFIT_REPORT_SCHEMA_VERSION,
-        "economic_profit_totals": dict(platform_profit_totals),
-        "economic_profit_components": {
-            platform_id: economic_profit_from_breakdown(breakdown).to_dict()
-            for platform_id, breakdown
-            in platform_profit_breakdowns.items()
-        },
-        "decision_outcome_score_totals": dict(decision_outcome_score_totals),
-        # Compatibility aliases remain readable for one schema generation;
-        # canonical consumers must use the three fields above.
-        "platform_profit_totals": dict(platform_profit_totals),
-        "platform_profit_breakdowns": {
-            platform_id: breakdown.to_dict()
-            for platform_id, breakdown
-            in platform_profit_breakdowns.items()
-        },
-        "decision_outcome_score_totals": dict(decision_outcome_score_totals),
-        "platform_reward_totals": dict(decision_outcome_score_totals),
-        "deprecated_aliases": dict(_DEPRECATED_PROFIT_ALIASES),
-    }
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class EpisodeTrainingResult:
     """Summary of one complete environment episode."""
@@ -1287,7 +1247,7 @@ class EpisodeTrainingResult:
         return self.decision_outcome_score_totals
 
     def profit_report_dict(self) -> dict[str, Any]:
-        payload = _profit_report_payload(
+        payload = profit_report_payload(
             platform_profit_totals=self.platform_profit_totals,
             platform_profit_breakdowns=(
                 self.platform_profit_breakdowns
@@ -1522,7 +1482,7 @@ class TrainingRunResult:
         return self.decision_outcome_score_totals
 
     def profit_report_dict(self) -> dict[str, Any]:
-        return _profit_report_payload(
+        return profit_report_payload(
             platform_profit_totals=self.platform_profit_totals,
             platform_profit_breakdowns=(
                 self.platform_profit_breakdowns
@@ -2402,7 +2362,7 @@ class MultiPlatformTrainer:
                     )
                     for platform_id in self._platform_ids
                 }
-                run_profit_report = _profit_report_payload(
+                run_profit_report = profit_report_payload(
                     platform_profit_totals=run_profit_totals,
                     platform_profit_breakdowns=run_profit_breakdowns,
                     decision_outcome_score_totals=run_decision_outcome_score_totals,

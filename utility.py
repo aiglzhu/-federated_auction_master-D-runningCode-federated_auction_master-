@@ -8,12 +8,15 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from math import exp, fsum, isfinite
-from typing import TYPE_CHECKING
+from math import asin, cos, exp, fsum, isfinite, radians, sin, sqrt
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Mapping
 
+from artifact_schema import PROFIT_REPORT_SCHEMA_VERSION
 from env.Domain import (
     CrossEconomicTerms,
     DecisionOutcomeCode,
+    GeoPoint,
     PlatformLedgerDelta,
     PlatformProfitBreakdown,
     QualityOfferInput,
@@ -21,6 +24,40 @@ from env.Domain import (
 
 if TYPE_CHECKING:
     from torch import Tensor
+
+
+PROFIT_REPORT_DEPRECATED_ALIASES = MappingProxyType(
+    {
+        "platform_profit_totals": "economic_profit_totals",
+        "platform_profit_breakdowns": "economic_profit_components",
+        "platform_reward_totals": "decision_outcome_score_totals",
+    }
+)
+
+
+def haversine_distance(
+    left: GeoPoint,
+    right: GeoPoint,
+    earth_radius_m: float,
+) -> float:
+    """Great-circle distance between two points on a sphere of given radius."""
+
+    _require_positive("earth_radius_m", earth_radius_m)
+    latitude_delta = radians(right.latitude_deg - left.latitude_deg)
+    longitude_delta = radians(right.longitude_deg - left.longitude_deg)
+    left_latitude = radians(left.latitude_deg)
+    right_latitude = radians(right.latitude_deg)
+    haversine = (
+        sin(latitude_delta / 2.0) ** 2
+        + cos(left_latitude)
+        * cos(right_latitude)
+        * sin(longitude_delta / 2.0) ** 2
+    )
+    return (
+        2.0
+        * earth_radius_m
+        * asin(sqrt(min(1.0, max(0.0, haversine))))
+    )
 
 
 def travel_cost(extra_distance_km: float, cost_per_km: float) -> float:
@@ -404,6 +441,40 @@ def platform_profit_total(
     """Deprecated name for the authoritative realized economic total."""
 
     return economic_profit_from_breakdown(breakdown).total
+
+
+def profit_report_payload(
+    *,
+    platform_profit_totals: Mapping[str, float],
+    platform_profit_breakdowns: Mapping[
+        str,
+        PlatformProfitBreakdown,
+    ],
+    decision_outcome_score_totals: Mapping[str, float],
+) -> dict[str, Any]:
+    """Canonical JSON-safe profit report used by trainer and experiment run."""
+
+    return {
+        "profit_report_schema_version": PROFIT_REPORT_SCHEMA_VERSION,
+        "economic_profit_totals": dict(platform_profit_totals),
+        "economic_profit_components": {
+            platform_id: economic_profit_from_breakdown(breakdown).to_dict()
+            for platform_id, breakdown
+            in platform_profit_breakdowns.items()
+        },
+        "decision_outcome_score_totals": dict(decision_outcome_score_totals),
+        # Compatibility aliases remain readable for one schema generation;
+        # canonical consumers must use the three fields above.
+        "platform_profit_totals": dict(platform_profit_totals),
+        "platform_profit_breakdowns": {
+            platform_id: breakdown.to_dict()
+            for platform_id, breakdown
+            in platform_profit_breakdowns.items()
+        },
+        "decision_outcome_score_totals": dict(decision_outcome_score_totals),
+        "platform_reward_totals": dict(decision_outcome_score_totals),
+        "deprecated_aliases": dict(PROFIT_REPORT_DEPRECATED_ALIASES),
+    }
 
 
 def add_platform_profit_breakdowns(

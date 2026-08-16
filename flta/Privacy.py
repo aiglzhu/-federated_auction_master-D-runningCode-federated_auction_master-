@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from hashlib import md5
 import hmac
-from math import asin, cos, fsum, isfinite, radians, sin, sqrt
+from math import fsum, isfinite
 import secrets
 from types import MappingProxyType
 from typing import Iterable, Mapping, Protocol, Sequence
@@ -47,6 +47,7 @@ from env.Domain import (
 )
 from env.utils.GraphUtils import RegionIndex, StationIndex
 from utility import (
+    haversine_distance,
     laplace_scale,
     potential_service_quality,
     quality_discounted_bid,
@@ -1831,25 +1832,11 @@ def _great_circle_distance_km(
     left: GeoPoint,
     right: GeoPoint,
 ) -> float:
-    latitude_delta = radians(
-        right.latitude_deg - left.latitude_deg
-    )
-    longitude_delta = radians(
-        right.longitude_deg - left.longitude_deg
-    )
-    left_latitude = radians(left.latitude_deg)
-    right_latitude = radians(right.latitude_deg)
-    haversine = (
-        sin(latitude_delta / 2.0) ** 2
-        + cos(left_latitude)
-        * cos(right_latitude)
-        * sin(longitude_delta / 2.0) ** 2
-    )
-    return (
-        2.0
-        * _EARTH_RADIUS_KM
-        * asin(sqrt(min(1.0, max(0.0, haversine))))
-    )
+    return haversine_distance(
+        left,
+        right,
+        _EARTH_RADIUS_KM * 1_000.0,
+    ) / 1_000.0
 
 
 def _is_cross_capable(vehicle: VehicleSnapshot) -> bool:

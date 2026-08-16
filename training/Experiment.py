@@ -81,9 +81,11 @@ from training.utils.ProgressUtils import (
 )
 from training.utils.MetricPlotUtils import TrainingMetricArtifactManager
 from utility import (
+    PROFIT_REPORT_DEPRECATED_ALIASES,
     add_platform_profit_breakdowns,
     economic_profit_from_breakdown,
     platform_profit_total,
+    profit_report_payload,
 )
 
 
@@ -323,40 +325,6 @@ def _zero_profit_breakdowns(
     }
 
 
-def _profit_report_dict(
-    *,
-    platform_profit_totals: Mapping[str, float],
-    platform_profit_breakdowns: Mapping[
-        str,
-        PlatformProfitBreakdown,
-    ],
-    decision_outcome_score_totals: Mapping[str, float],
-) -> dict[str, Any]:
-    return {
-        "profit_report_schema_version": PROFIT_REPORT_SCHEMA_VERSION,
-        "economic_profit_totals": dict(platform_profit_totals),
-        "economic_profit_components": {
-            platform_id: economic_profit_from_breakdown(breakdown).to_dict()
-            for platform_id, breakdown
-            in platform_profit_breakdowns.items()
-        },
-        "decision_outcome_score_totals": dict(decision_outcome_score_totals),
-        "platform_profit_totals": dict(platform_profit_totals),
-        "platform_profit_breakdowns": {
-            platform_id: breakdown.to_dict()
-            for platform_id, breakdown
-            in platform_profit_breakdowns.items()
-        },
-        "decision_outcome_score_totals": dict(decision_outcome_score_totals),
-        "platform_reward_totals": dict(decision_outcome_score_totals),
-        "deprecated_aliases": {
-            "platform_profit_totals": "economic_profit_totals",
-            "platform_profit_breakdowns": "economic_profit_components",
-            "platform_reward_totals": "decision_outcome_score_totals",
-        },
-    }
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ExperimentRunSummary:
     """JSON-safe bounded summary returned by the command-line entry."""
@@ -540,11 +508,7 @@ class ExperimentRunSummary:
             "platform_reward_totals": dict(
                 self.decision_outcome_score_totals
             ),
-            "deprecated_aliases": {
-                "platform_profit_totals": "economic_profit_totals",
-                "platform_profit_breakdowns": "economic_profit_components",
-                "platform_reward_totals": "decision_outcome_score_totals",
-            },
+            "deprecated_aliases": dict(PROFIT_REPORT_DEPRECATED_ALIASES),
             "process_audit": dict(self.process_audit),
             "cooperation_metrics": dict(
                 self.cooperation_metrics
@@ -1590,7 +1554,7 @@ def _execute_greedy(
                     "episode_completed",
                     episode=episode_index + 1,
                     global_steps=steps,
-                    **_profit_report_dict(
+                    **profit_report_payload(
                         platform_profit_totals=(
                             episode_profit_totals
                         ),
