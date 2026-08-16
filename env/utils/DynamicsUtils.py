@@ -554,7 +554,7 @@ class VehicleDynamics:
                 raise ValueError(
                     "full route without a drop-off cannot retain pickup stops"
                 )
-            station = self._station_index.nearest_reachable_station(
+            station = self._station_index.nearest_station(
                 vehicle.snapshot.current_road_node_id
             )
             if station is None:

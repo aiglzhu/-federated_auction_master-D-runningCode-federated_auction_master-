@@ -1551,9 +1551,16 @@ class PaperCrossBidder:
         )
         regional_counts: dict[str, int] = {}
         for vehicle in candidates:
-            region_id = self._region_index.region_id_for_node(
+            region_id = self._region_index.region_id_for_point(vehicle.current_location)
+            if region_id is None:
+                region_id = self._region_index.region_id_for_node_or_none(
                 vehicle.current_road_node_id
             )
+            if region_id is None:
+                # Transit-only node outside the service grid cannot contribute
+                # to a Region's available-EV count, but the EV is still a
+                # private feasibility candidate elsewhere.
+                continue
             regional_counts[region_id] = (
                 regional_counts.get(region_id, 0) + 1
             )
