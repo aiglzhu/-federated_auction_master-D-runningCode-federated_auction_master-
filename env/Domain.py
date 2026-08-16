@@ -1961,12 +1961,6 @@ class JointStepResult:
         )
 
 
-class ParcelDecisionPolicy(Protocol):
-    platform_id: str
-
-    def decide(self, context: PolicyDecisionContext) -> PlatformActionBatch: ...
-
-
 class RoutePlanningService(Protocol):
     platform_id: str
 

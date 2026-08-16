@@ -138,7 +138,6 @@ HISTORICAL_QUALITY_WEIGHT = 0.5  # 历史服务质量权重。
 EPSILON_A = 1.0  # 出价差分隐私预算。
 POTENTIAL_COMPONENT_SENSITIVITY = 1.0  # 潜在质量分量敏感度。
 HISTORICAL_COMPONENT_SENSITIVITY = 1.0  # 历史质量分量敏感度。
-PAPER_REPRODUCTION_MODE = False  # 是否启用旧版论文的隐私复现实验模式。
 LSH_HASH_COUNT = 8  # 位置 LSH 哈希次数。
 LSH_BUCKET_WIDTH = 0.02  # 位置 LSH 桶宽。
 LOCATION_LANDMARK_COUNT = REGION_COUNT  # 位置嵌入地标数，必须与全局 Region 数一致。

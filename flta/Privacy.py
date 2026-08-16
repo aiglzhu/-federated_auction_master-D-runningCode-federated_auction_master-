@@ -1285,10 +1285,6 @@ class LaplaceBidMechanism:
         ):
             if not isfinite(float(value)):
                 raise ValueError(f"{name} must be finite")
-            if self._config.paper_reproduction_mode and not 0 <= value <= 1:
-                raise ValueError(
-                    f"{name} must be in [0, 1] in paper mode"
-                )
         potential_scale = laplace_scale(
             self._config.potential_component_sensitivity,
             self._config.epsilon_a,

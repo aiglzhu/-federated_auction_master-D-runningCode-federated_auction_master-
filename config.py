@@ -840,7 +840,6 @@ class PrivacyConfig:
     epsilon_a: float = arguments.EPSILON_A
     potential_component_sensitivity: float = arguments.POTENTIAL_COMPONENT_SENSITIVITY
     historical_component_sensitivity: float = arguments.HISTORICAL_COMPONENT_SENSITIVITY
-    paper_reproduction_mode: bool = arguments.PAPER_REPRODUCTION_MODE
     lsh_hash_count: int = arguments.LSH_HASH_COUNT
     lsh_bucket_width: float = arguments.LSH_BUCKET_WIDTH
     # Algorithm 1 requires one public landmark for every global Region.
@@ -860,11 +859,6 @@ class PrivacyConfig:
             "privacy.historical_component_sensitivity",
             self.historical_component_sensitivity,
         )
-        if self.paper_reproduction_mode and (
-            self.potential_component_sensitivity != 1.0
-            or self.historical_component_sensitivity != 1.0
-        ):
-            raise ValueError("paper mode fixes both DP sensitivities at 1")
         _require_positive("privacy.lsh_hash_count", self.lsh_hash_count)
         _require_positive("privacy.lsh_bucket_width", self.lsh_bucket_width)
         _require_positive(
