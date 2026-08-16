@@ -1511,7 +1511,16 @@ def _locate_candidates(
         ):
             if road_node_id is None:
                 continue
-            region_id = region_index.region_id_for_node(road_node_id)
+            region_id = region_index.region_id_for_point(location)
+            if region_id is None:
+                if region_index.has_point_bounds:
+                    continue
+                try:
+                    region_id = region_index.region_id_for_node(road_node_id)
+                except KeyError:
+                    # 旧项目语义：订单点必须先落入 legacy Station grid 服务域，
+                    # 否则不进入候选任务池；不是运行时删点，而是 supply 过滤。
+                    continue
             candidates.append(
                 _LocatedCandidate(
                     order=order,

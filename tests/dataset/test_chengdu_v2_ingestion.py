@@ -55,7 +55,9 @@ def test_v2_reader_decodes_tag_fare_capacity_and_keeps_start_time(
             return tuple(f"n{index}" for index, _ in enumerate(points))
 
     class Regions:
-        def region_id_for_node(self, node_id):
+        has_point_bounds = True
+
+        def region_id_for_point(self, location):
             return "R1"
 
     class Stations:
