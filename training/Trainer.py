@@ -4054,16 +4054,13 @@ class MultiPlatformTrainer:
             ):
                 raise RuntimeError(
                     "economic ledger contains an unclassified item credit: "
-                    f"platform={platform_id} "
-                    f"economic_total={economic_total!r} "
-                    f"batch_raw_economic={batch_raw_economic!r} "
-                    f"serving={economic_delta.serving_cross_utility!r} "
-                    f"dropoff={economic_delta.dropoff_operational_utility!r} "
-                    f"local={economic_delta.local_net_utility!r} "
-                    f"origin_cross={economic_delta.origin_cross_utility!r} "
-                    f"attributions={tuple((a.action.name, a.parcel_id, a.raw_item_economic_reward_amount) for a in platform_result.item_economic_attributions)!r} "
-                    f"outcomes={tuple((o.action.name, o.parcel_id, o.outcome_code.name, o.reward_amount) for o in platform_result.decision_outcomes)!r} "
-                    f"adjustments={tuple((a.parcel_id, a.outcome_code.name, a.reward_adjustment_amount) for a in platform_result.boundary_adjustments)!r}"
+                    f"platform={platform_id}, "
+                    f"economic_total={economic_total:.6f}, "
+                    f"attributed={batch_raw_economic:.6f}, "
+                    f"serving={economic_delta.serving_cross_utility:.6f}, "
+                    f"dropoff={economic_delta.dropoff_operational_utility:.6f}, "
+                    f"local={economic_delta.local_net_utility:.6f}, "
+                    f"origin_cross={economic_delta.origin_cross_utility:.6f}"
                 )
             self._episode_non_action_platform_profit[platform_id] = fsum(
                 (
