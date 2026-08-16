@@ -5,6 +5,7 @@ simulation clock.
 """
 
 from __future__ import annotations
+from dataclasses import asdict, replace
 
 from collections.abc import Mapping
 from contextlib import nullcontext
@@ -30,14 +31,15 @@ from env.utils.GraphUtils import (
     RegionIndex,
     RoadNetwork,
     StationIndex,
-    load_precomputed_regions_and_stations,
-    load_road_graph,
+    build_legacy_station_grid,
+    load_legacy_chengdu_road_graph,
 )
 from env.utils.TaskUtils import (
     CanonicalOrder,
     CanonicalOrderPool,
     TaskPartitioner,
     load_platform_order_splits,
+    read_canonical_orders,
 )
 
 
@@ -55,7 +57,7 @@ class EnvironmentPreparationAdapter(Protocol):
 
 class ChengduPreparationAdapter:
     name = "chengdu"
-    version = "chengdu-v2"
+    version = "chengdu-v3"
 
     def prepare(
         self,
@@ -64,29 +66,46 @@ class ChengduPreparationAdapter:
         stage_reporter: object | None,
     ) -> PreparedEnvironmentSplits:
         with _stage(stage_reporter, "graph_load"):
-            graph = load_road_graph(
-                config.paths.graph_path,
-                config.graph,
-            )
+            loaded = load_legacy_chengdu_road_graph(config.paths.graph_path)
+            graph = loaded.graph
+            graph_audit = asdict(loaded.audit)
             road_network = RoadNetwork(
                 graph,
                 source_cache_size=(
                     config.graph.shortest_path_source_cache_size
                 ),
             )
-        with _stage(stage_reporter, "region_build"):
-            region_index, station_index = (
-                load_precomputed_regions_and_stations(
-                    region_nodes_path=(
-                        config.paths.region_nodes_path
-                    ),
-                    station_centers_path=(
-                        config.paths.station_centers_path
-                    ),
+        with _stage(stage_reporter, "region_build", graph_audit=graph_audit):
+            reference_orders = read_canonical_orders(
+                (
+                    config.paths.dataset_root
+                    / config.stations.reference_source_file,
+                ),
+                replace(
+                    config.dataset,
+                    arrival_window_start_s=0,
+                    arrival_window_end_s=24 * 60 * 60,
+                ),
+            )
+            reference_points = tuple(
+                point
+                for order in reference_orders
+                for point in (order.pickup_location, order.dropoff_location)
+            )
+            region_index, station_index, grid_audit = (
+                build_legacy_station_grid(
                     road_network=road_network,
+                    reference_points=reference_points,
+                    parts=config.stations.station_grid_parts,
+                    inset_ratio=(
+                        config.stations.station_bounds_inset_ratio
+                    ),
+                    max_station_map_distance_m=(
+                        config.dataset.max_map_match_distance_m
+                    ),
                 )
             )
-        with _stage(stage_reporter, "station_build"):
+        with _stage(stage_reporter, "station_build", grid_audit=asdict(grid_audit)):
             _validate_index_sizes(
                 config,
                 region_index,
