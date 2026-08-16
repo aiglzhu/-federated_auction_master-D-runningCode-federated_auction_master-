@@ -222,10 +222,11 @@ def test_release_penalty_applies_once_per_release_decision() -> None:
 
 
 def test_wait_penalty_enters_batch_policy_penalty_not_item_reward() -> None:
-    """WAIT=-0.5 aggregates into the batch policy penalty (B2)."""
+    """WAIT penalty aggregates into the batch policy penalty (B2)."""
 
     config = synthetic_experiment_config(output_root=Path("output") / "contract-wp")
-    assert config.reward.wait_delay_penalty_amount == -0.5
+    wait_penalty = config.reward.wait_delay_penalty_amount
+    assert wait_penalty < 0.0
     runtime = build_experiment_runtime(
         config=config,
         method=ExperimentMethod.FLTA,

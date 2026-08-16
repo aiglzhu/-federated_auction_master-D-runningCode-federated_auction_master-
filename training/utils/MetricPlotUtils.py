@@ -437,10 +437,13 @@ class TrainingMetricArtifactManager:
         with path.open(encoding="utf-8", newline="") as source:
             reader = csv.DictReader(source)
             expected_fields = {"episode", "platform_id", *_METRIC_COLUMNS}
-            if reader.fieldnames is None or not expected_fields.issubset(
-                reader.fieldnames
-            ):
-                raise ValueError("existing training metrics CSV has an invalid schema")
+            if reader.fieldnames is None:
+                raise ValueError("existing training metrics CSV has no header")
+            if not expected_fields.issubset(reader.fieldnames):
+                # The CSV was written by an older metric schema whose rows
+                # cannot populate the current columns; the history restarts
+                # and the next flush rewrites the file in the new schema.
+                return []
             per_episode: dict[int, dict[str, PlatformMetricValues]] = {}
             for row in reader:
                 platform_id = row["platform_id"]
