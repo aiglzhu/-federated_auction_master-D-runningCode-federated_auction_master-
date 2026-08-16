@@ -15,7 +15,16 @@ from pathlib import Path
 import pytest
 
 from config import synthetic_experiment_config
-from env.Domain import ParcelAction
+from env.Domain import (
+    DecisionFrameRef,
+    ItemEconomicAttribution,
+    JointStepResult,
+    ParcelAction,
+    PlatformActionBatch,
+    PlatformLedgerDelta,
+    PlatformObservation,
+    PlatformStepResult,
+)
 from flta.DDQN import DDQNDecisionItem, EncodedDecisionState
 from training.Experiment import ExperimentMethod, build_experiment_runtime
 from training.Trainer import _PendingDDQNBatch
@@ -247,6 +256,132 @@ def test_wait_penalty_enters_batch_policy_penalty_not_item_reward() -> None:
             wait_decision_count
             * config.reward.wait_delay_penalty_amount
         )
+    finally:
+        runtime.close()
+
+
+def test_empty_frame_release_settlement_accumulates_into_open_tail(
+    tmp_path: Path,
+) -> None:
+    """Delayed RELEASE economics must survive decision-less frames (B1.4)."""
+
+    config = synthetic_experiment_config(output_root=tmp_path / "run")
+    runtime = build_experiment_runtime(
+        config=config,
+        method=ExperimentMethod.FLTA,
+    )
+    try:
+        trainer = runtime.trainer
+        assert trainer is not None
+        trainer.start_episode(
+            seed=config.master_seed,
+            explore=True,
+            learning=True,
+        )
+        platform_id = config.platform_ids[0]
+        cohorts = trainer._pending_ddqn_batches[platform_id]
+        released = _item(
+            "released-parcel",
+            "frame-1",
+            ParcelAction.RELEASE,
+            0.1,
+        )
+        open_batch = _PendingDDQNBatch(
+            platform_id=platform_id,
+            decision_frame_id="frame-1",
+            behavior_federated_round_id=0,
+            behavior_federated_model_version=0,
+            items=(released,),
+            raw_item_economic_amounts=[0.0],
+            raw_item_action_penalty_amounts=[0.0],
+            physical_span_steps=1,
+            empty_frame_count=0,
+        )
+        cohorts.open_tail = open_batch
+
+        frame = DecisionFrameRef(
+            environment_id="env-1",
+            episode_id="episode-1",
+            decision_frame_id="frame-2",
+            current_time_s=200,
+        )
+        empty_batches = {
+            platform: PlatformActionBatch(
+                frame=frame,
+                platform_id=platform,
+                decisions=(),
+            )
+            for platform in config.platform_ids
+        }
+        attribution = ItemEconomicAttribution(
+            assignment_id="assignment-1",
+            parcel_id="released-parcel",
+            origin_platform_id=platform_id,
+            action=ParcelAction.RELEASE,
+            raw_item_economic_reward_amount=9.5,
+            committed_time_s=200,
+        )
+        platform_results = {
+            platform: PlatformStepResult(
+                platform_id=platform,
+                next_observation=PlatformObservation(
+                    frame=frame,
+                    platform_id=platform,
+                    waiting_pickups=(),
+                    vehicles=(),
+                    station_queues=(),
+                ),
+                decision_outcomes=(),
+                boundary_adjustments=(),
+                origin_assignment_receipts=(),
+                serving_assignment_receipts=(),
+                ledger_delta=PlatformLedgerDelta(
+                    platform_id=platform,
+                    origin_cross_utility_amount=(
+                        9.5 if platform == platform_id else 0.0
+                    ),
+                ),
+                done=False,
+                item_economic_attributions=(
+                    (attribution,)
+                    if platform == platform_id
+                    else ()
+                ),
+            )
+            for platform in config.platform_ids
+        }
+        joint = JointStepResult(
+            frame=frame,
+            platform_results=platform_results,
+            done=False,
+        )
+
+        trainer._advance_ddqn_batches_v2(
+            action_batches=empty_batches,
+            current_states={
+                platform: {} for platform in config.platform_ids
+            },
+            joint_result=joint,
+            completed={
+                platform: () for platform in config.platform_ids
+            },
+        )
+
+        # The settlement economics ride the still-open tail across the empty
+        # frame, and the reconciliation stays closed.
+        assert cohorts.open_tail is open_batch
+        assert open_batch.raw_item_economic_amounts[-1] == pytest.approx(9.5)
+        assert open_batch.physical_span_steps == 2
+        assert open_batch.empty_frame_count == 1
+        assert trainer._episode_non_action_platform_profit[
+            platform_id
+        ] == pytest.approx(0.0)
+
+        # The fabricated tail resolves into the real episode afterwards.
+        cohorts.open_tail = None
+        while not runtime.environment.done:
+            trainer.step()
+        trainer.finish_episode()
     finally:
         runtime.close()
 
