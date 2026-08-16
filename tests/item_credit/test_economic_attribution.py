@@ -83,6 +83,16 @@ def test_synthetic_episode_reconciles_direct_credit_and_non_action_profit(
             assert own_direct == pytest.approx(
                 result.finalized_own_action_credit_totals[platform_id]
             )
+            # Serving-side cooperation profit (p - cost) is ledger-only: it
+            # belongs to platform economic profit, never to any action's
+            # learner reward.  The non-action book must be exactly the
+            # serving plus dropoff operational components.
+            assert result.non_action_platform_profit_totals[
+                platform_id
+            ] == pytest.approx(
+                breakdown.serving_cross_utility_amount
+                + breakdown.dropoff_operational_utility_amount
+            )
             assert fsum(
                 (
                     own_direct,
