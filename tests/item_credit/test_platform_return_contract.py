@@ -186,7 +186,7 @@ def test_release_penalty_applies_once_per_release_decision() -> None:
     """batch_release_penalty = release_count * configured amount (B3)."""
 
     config = synthetic_experiment_config(output_root=Path("output") / "contract-rp")
-    assert config.reward.release_opportunity_penalty_amount == -2.0
+    assert config.reward.release_opportunity_penalty_amount == -4.0
     runtime = build_experiment_runtime(
         config=config,
         method=ExperimentMethod.FLTA,

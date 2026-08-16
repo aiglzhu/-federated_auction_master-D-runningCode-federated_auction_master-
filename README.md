@@ -278,8 +278,9 @@ y_j = r_j + (1 - done_j) * gamma^delta_steps_j * Q_target(s'_j, argmax Q_online)
 | validation panel seeds | `(0, 1, 2)` |
 | FL round / local epochs | 10 episodes / 1 |
 | DDQN gamma | 0.95（仅跨物理仿真步；同帧 item 不折扣） |
-| WAIT 延迟惩罚 | 每次 WAIT `-0.5`，直接归给对应 item |
-| epsilon | `1.0 → 0.05`，35,000 nonempty batches |
+| WAIT 延迟惩罚 | 每次 WAIT `-0.5`，按批次汇入 platform policy penalty |
+| RELEASE 机会惩罚 | 每次 RELEASE `-4.0`，批次级 shaping，不计入 economic profit |
+| epsilon / WAIT prior | `1.0 → 0.05`，两者共享 35,000 nonempty batches 同步衰减 |
 | device / master seed | `cuda` / `20260717` |
 | 默认输出根 | `output/chengdu_1h_4platform_10ev_500p_v2` |
 

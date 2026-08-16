@@ -889,6 +889,8 @@ class PrivateDDQNAgent:
 
     @property
     def epsilon(self) -> float:
+        # ``_environment_steps`` counts completed nonempty behavior batches
+        # (not physical environment steps); evaluation never advances it.
         fraction = min(
             1.0,
             self._environment_steps
@@ -911,7 +913,12 @@ class PrivateDDQNAgent:
 
     @property
     def wait_optimistic_prior_weight(self) -> float:
-        """Return the independent prior weight at the current batch clock."""
+        """Return the independent prior weight at the current batch clock.
+
+        The clock is the same nonempty-batch counter that drives epsilon;
+        the default decay horizons are synchronized so the prior exits with
+        exploration.
+        """
 
         if not self._config.wait_optimistic_prior_enabled:
             return 0.0
