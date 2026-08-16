@@ -179,22 +179,11 @@ class PathConfig:
 
 @dataclass(frozen=True, slots=True)
 class GraphConfig:
-    """Road-network schema and bounded cache settings."""
+    """Road-network bounded cache settings."""
 
-    source_edge_length_attribute: str = arguments.SOURCE_EDGE_LENGTH_ATTRIBUTE
-    source_node_x_attribute: str = arguments.SOURCE_NODE_X_ATTRIBUTE
-    source_node_y_attribute: str = arguments.SOURCE_NODE_Y_ATTRIBUTE
     shortest_path_source_cache_size: int = arguments.SHORTEST_PATH_SOURCE_CACHE_SIZE
 
     def validate(self) -> None:
-        if not all(
-            (
-                self.source_edge_length_attribute,
-                self.source_node_x_attribute,
-                self.source_node_y_attribute,
-            )
-        ):
-            raise ValueError("graph attribute names must be non-empty")
         _require_positive(
             "graph.shortest_path_source_cache_size",
             self.shortest_path_source_cache_size,

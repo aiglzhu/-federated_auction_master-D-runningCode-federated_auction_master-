@@ -78,12 +78,6 @@ def cross_serving_utility(terms: CrossEconomicTerms) -> float:
     return terms.payment_amount - terms.travel_cost_amount
 
 
-def cross_combined_utility(terms: CrossEconomicTerms) -> float:
-    """Bilateral net welfare = fare minus the winner's travel cost."""
-
-    return terms.fare_amount - terms.travel_cost_amount
-
-
 def potential_service_quality(
     available_evs_in_region: int,
     total_available_evs: int,
@@ -425,14 +419,6 @@ def add_platform_profit_breakdowns(
             for name in left_values
         }
     )
-
-
-def platform_ledger_total(ledger_delta: PlatformLedgerDelta) -> float:
-    return platform_profit_total(
-        platform_profit_breakdown(ledger_delta)
-    )
-
-
 
 
 def _require_finite(name: str, value: float) -> None:

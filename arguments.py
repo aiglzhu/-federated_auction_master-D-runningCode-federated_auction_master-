@@ -14,17 +14,14 @@ DATASET_ROOT = PROJECT_ROOT / "dataset/Didichuxing/Chengdu/parcel_v2"  # 成都�
 GRAPH_PATH = (
     PROJECT_ROOT / "dataset/Didichuxing/Chengdu/roadnetwork/map_ChengDu"
 )  # 成都正式 OSM 地图文件。
-LEGACY_GRAPHML_PATH = (
-    PROJECT_ROOT / "dataset/Didichuxing/Chengdu/roadnetwork/chengdu.graphml"
-)  # 历史 GraphML，成都主 adapter 不得读取。
 REGION_NODES_PATH = (
     PROJECT_ROOT
     / "dataset/Didichuxing/Chengdu/roadnetwork/regions/region_nodes.data"
-)  # 预计算区域节点文件。
+)  # 预计算区域节点文件（历史资产，主 adapter 不读取）。
 STATION_CENTERS_PATH = (
     PROJECT_ROOT
     / "dataset/Didichuxing/Chengdu/roadnetwork/regions/region_centers.data"
-)  # 预计算站点中心文件。
+)  # 预计算站点中心文件（历史资产，主 adapter 不读取）。
 OUTPUT_ROOT = PROJECT_ROOT / "output/chengdu_1h_4platform_10ev_500p_v2"  # 实验输出根目录。
 CHECKPOINT_DIR = OUTPUT_ROOT / "checkpoints"  # 检查点目录。
 MANIFEST_DIR = OUTPUT_ROOT / "manifests"  # 配置与结果清单目录。
@@ -32,9 +29,6 @@ TRAINING_LOG_PATH = OUTPUT_ROOT / "logs/training.jsonl"  # 训练 JSONL 日志�
 TENSORBOARD_LOG_DIR = OUTPUT_ROOT / "tensorboard"  # TensorBoard 日志目录。
 
 # 路网、区域与站点
-SOURCE_EDGE_LENGTH_ATTRIBUTE = "length"  # 路网边长度字段名。
-SOURCE_NODE_X_ATTRIBUTE = "x"  # 路网节点横坐标字段名。
-SOURCE_NODE_Y_ATTRIBUTE = "y"  # 路网节点纵坐标字段名。
 SHORTEST_PATH_SOURCE_CACHE_SIZE = 512  # 最短路源点缓存上限。
 STATION_GRID_PARTS = 11  # 旧项目 Station 网格分界点数；产生 (parts-1)^2 个格子。
 STATION_BOUNDS_INSET_RATIO = 0.415  # 订单范围两端各收缩比例；保留中心约 17% 服务域。
@@ -147,8 +141,6 @@ SHARING_RATE = 0.3  # 反向 Vickrey 报价中的收入分成比例 mu。
 BASIC_PAYMENT_AMOUNT = 2.5  # 反向 Vickrey 报价的基础支付 f_b（调高以保证承接净收益非负）。
 POTENTIAL_QUALITY_WEIGHT = 0.5  # 潜在服务质量权重。
 HISTORICAL_QUALITY_WEIGHT = 0.5  # 历史服务质量权重。
-SERVING_QUALITY_WINDOW_SIZE = 100  # 历史服务质量统计窗口。
-SERVING_QUALITY_COLD_START = 0.5  # 历史质量冷启动值。
 
 # 隐私、DDQN 与联邦学习
 EPSILON_A = 1.0  # 出价差分隐私预算。

@@ -4,15 +4,13 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Iterable, Sequence
-import csv
 from dataclasses import dataclass
-from math import asin, cos, inf, isclose, isfinite, radians, sin, sqrt
+from math import asin, cos, inf, isfinite, radians, sin, sqrt
 from pathlib import Path
 import xml.sax
 import xml.sax.handler
 from threading import Event, Lock
 from types import MappingProxyType
-from typing import Mapping
 
 import networkx as nx
 import numpy as np
@@ -20,59 +18,12 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 
-from config import GraphConfig
 from env.Domain import GeoPoint, Station
 
 
 RoadGraph = nx.MultiDiGraph | nx.DiGraph | nx.Graph | nx.MultiGraph
 _METERS_PER_LATITUDE_DEGREE = 111_195.0
 
-
-def load_road_graph(path: Path, config: GraphConfig) -> RoadGraph:
-    """Load GraphML and normalize coordinates and directed edge lengths."""
-    if not path.is_file():
-        raise FileNotFoundError(f"road graph does not exist: {path}")
-    graph = nx.read_graphml(path)
-    if not graph.is_directed():
-        raise ValueError("road graph must preserve directed road semantics")
-
-    for node_id, attributes in graph.nodes(data=True):
-        if not isinstance(node_id, str) or not node_id:
-            raise ValueError("road node IDs must be non-empty strings")
-        try:
-            longitude = float(attributes[config.source_node_x_attribute])
-            latitude = float(attributes[config.source_node_y_attribute])
-        except (KeyError, TypeError, ValueError) as error:
-            raise ValueError(f"invalid coordinates for road node {node_id}") from error
-        if not isfinite(longitude) or not isfinite(latitude):
-            raise ValueError(f"non-finite coordinates for road node {node_id}")
-        attributes["x"] = longitude
-        attributes["y"] = latitude
-
-    edge_iterator = (
-        graph.edges(keys=True, data=True)
-        if graph.is_multigraph()
-        else graph.edges(data=True)
-    )
-    for edge in edge_iterator:
-        source, target, attributes = (
-            (edge[0], edge[1], edge[3])
-            if graph.is_multigraph()
-            else (edge[0], edge[1], edge[2])
-        )
-        try:
-            length_m = float(attributes[config.source_edge_length_attribute])
-        except (KeyError, TypeError, ValueError) as error:
-            raise ValueError(
-                f"invalid edge length for {source!r} -> {target!r}"
-            ) from error
-        if not isfinite(length_m) or length_m <= 0:
-            raise ValueError(
-                f"edge length must be finite and positive: "
-                f"{source!r} -> {target!r}"
-            )
-        attributes["length_m"] = length_m
-    return graph
 
 _EXCLUDED_LEGACY_HIGHWAY_VALUES = frozenset(
     {
@@ -539,13 +490,6 @@ class RoadNetwork:
                 max_size=self._source_cache_size,
             )
 
-    def clear_cache(self) -> None:
-        """Clear all source trees and reset cache statistics."""
-        with self._cache_lock:
-            self._source_cache.clear()
-            self._cache_hits = 0
-            self._cache_misses = 0
-
     def location(self, node_id: str) -> GeoPoint:
         """Return the normalized graph coordinate for a road node."""
         position = self._node_position(node_id)
@@ -553,32 +497,6 @@ class RoadNetwork:
         return GeoPoint(
             longitude_deg=float(longitude),
             latitude_deg=float(latitude),
-        )
-
-    def edge_length_m(
-        self,
-        source_node_id: str,
-        target_node_id: str,
-    ) -> float:
-        """Return the shortest direct parallel arc, or infinity if absent."""
-        source_position = self._node_position(source_node_id)
-        target_position = self._node_position(target_node_id)
-        row_start = self._directed_csr.indptr[source_position]
-        row_end = self._directed_csr.indptr[source_position + 1]
-        columns = self._directed_csr.indices[row_start:row_end]
-        offset = int(np.searchsorted(columns, target_position))
-        if offset == len(columns) or columns[offset] != target_position:
-            return inf
-        return float(self._directed_csr.data[row_start + offset])
-
-    def distances_from(self, source_node_id: str) -> Mapping[str, float]:
-        tree = self._source_tree(source_node_id)
-        return MappingProxyType(
-            {
-                node_id: float(tree.distances_m[position])
-                for position, node_id in enumerate(self._node_ids)
-                if np.isfinite(tree.distances_m[position])
-            }
         )
 
     def shortest_distance_m(
@@ -624,16 +542,6 @@ class RoadNetwork:
             raise ValueError("speed_km_per_s must be finite and positive")
         distance_m = self.shortest_distance_m(source_node_id, target_node_id)
         return distance_m / (speed_km_per_s * 1_000.0)
-
-    def nearest_node_id(self, point: GeoPoint) -> str:
-        _, index = self._coordinate_tree.query(
-            (
-                point.longitude_deg * self._longitude_scale,
-                point.latitude_deg,
-            ),
-            k=1,
-        )
-        return self._node_ids[int(index)]
 
     def nearest_node_ids(
         self,
@@ -931,20 +839,11 @@ class RegionIndex:
                 return region_id
         return None
 
-    def region_bounds(self, region_id: str) -> tuple[float, float, float, float]:
-        try:
-            return self._bounds_by_region_id[region_id]
-        except KeyError as error:
-            raise KeyError(f"Region has no bounds: {region_id}") from error
-
     def region(self, region_id: str) -> Region:
         try:
             return self._regions_by_id[region_id]
         except KeyError as error:
             raise KeyError(f"unknown Region: {region_id}") from error
-
-    def nodes_for_region(self, region_id: str) -> frozenset[str]:
-        return self.region(region_id).node_ids
 
 
 class StationIndex:
@@ -1034,119 +933,6 @@ class StationIndex:
         if station is None:
             raise ValueError("operational road node cannot reach any Station")
         return station
-
-
-def load_precomputed_regions_and_stations(
-    *,
-    region_nodes_path: Path,
-    station_centers_path: Path,
-    road_network: RoadNetwork,
-) -> tuple[RegionIndex, StationIndex]:
-    """Build deterministic global Region/Station indexes from checked CSV assets."""
-    nodes_by_region: dict[str, set[str]] = {}
-    seen_nodes: set[str] = set()
-    with region_nodes_path.open("r", encoding="utf-8", newline="") as stream:
-        reader = csv.DictReader(stream)
-        _require_csv_fields(reader, region_nodes_path)
-        for row in reader:
-            region_id = _canonical_region_id(row["region_id"])
-            node_id = row["node_id"]
-            if node_id not in road_network.node_id_set:
-                raise ValueError(f"Region file references unknown node: {node_id}")
-            if node_id in seen_nodes:
-                raise ValueError(f"duplicate road node in Region file: {node_id}")
-            _validate_csv_coordinate(
-                row=row,
-                node_id=node_id,
-                road_network=road_network,
-            )
-            nodes_by_region.setdefault(region_id, set()).add(node_id)
-            seen_nodes.add(node_id)
-    region_index = RegionIndex(
-        regions=(
-            Region(region_id=region_id, node_ids=frozenset(node_ids))
-            for region_id, node_ids in nodes_by_region.items()
-        ),
-        graph_node_ids=road_network.node_ids,
-    )
-
-    stations: list[Station] = []
-    seen_station_regions: set[str] = set()
-    with station_centers_path.open("r", encoding="utf-8", newline="") as stream:
-        reader = csv.DictReader(stream)
-        _require_csv_fields(reader, station_centers_path)
-        for row in reader:
-            region_id = _canonical_region_id(row["region_id"])
-            if region_id in seen_station_regions:
-                raise ValueError(f"duplicate Station Region: {region_id}")
-            node_id = row["node_id"]
-            _validate_csv_coordinate(
-                row=row,
-                node_id=node_id,
-                road_network=road_network,
-            )
-            if region_index.region_id_for_node(node_id) != region_id:
-                raise ValueError(
-                    f"Station node {node_id} is outside declared Region {region_id}"
-                )
-            station_suffix = region_id[1:]
-            stations.append(
-                Station(
-                    station_id=f"S{station_suffix}",
-                    region_id=region_id,
-                    road_node_id=node_id,
-                    location=road_network.location(node_id),
-                )
-            )
-            seen_station_regions.add(region_id)
-    expected_region_ids = {region.region_id for region in region_index.regions}
-    if seen_station_regions != expected_region_ids:
-        raise ValueError("precomputed Station definitions do not cover all Regions")
-    return region_index, StationIndex(
-        stations=stations,
-        road_network=road_network,
-    )
-
-
-def _require_csv_fields(reader: csv.DictReader, path: Path) -> None:
-    required = {"region_id", "node_id", "lng", "lat"}
-    if reader.fieldnames is None or not required.issubset(reader.fieldnames):
-        raise ValueError(f"invalid Region/Station CSV schema: {path}")
-
-
-def _canonical_region_id(raw_region_id: str) -> str:
-    value = raw_region_id.strip()
-    if not value:
-        raise ValueError("Region ID cannot be empty")
-    return value if value.startswith("R") else f"R{value}"
-
-
-def _validate_csv_coordinate(
-    *,
-    row: Mapping[str, str],
-    node_id: str,
-    road_network: RoadNetwork,
-) -> None:
-    declared = GeoPoint(
-        longitude_deg=float(row["lng"]),
-        latitude_deg=float(row["lat"]),
-    )
-    actual = road_network.location(node_id)
-    if not (
-        isclose(
-            declared.longitude_deg,
-            actual.longitude_deg,
-            rel_tol=0.0,
-            abs_tol=1e-9,
-        )
-        and isclose(
-            declared.latitude_deg,
-            actual.latitude_deg,
-            rel_tol=0.0,
-            abs_tol=1e-9,
-        )
-    ):
-        raise ValueError(f"coordinate mismatch for road node {node_id}")
 
 
 def _identifier_key(identifier: str) -> tuple[str, int, str]:
@@ -1342,14 +1128,3 @@ def build_legacy_station_grid(
         mapped_station_max_distance_m=float(max(mapped_distances_m)),
     )
     return region_index, station_index, audit
-
-
-def _point_inside_region(
-    point: GeoPoint,
-    bounds: tuple[float, float, float, float],
-) -> bool:
-    min_lng, min_lat, max_lng, max_lat = bounds
-    return (
-        min_lng <= point.longitude_deg < max_lng
-        and min_lat <= point.latitude_deg < max_lat
-    )
