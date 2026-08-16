@@ -70,7 +70,7 @@ def test_replay_batch_keeps_item_owned_successors_without_tail_residual() -> Non
         frame="frame-1",
         value=0.4,
     )
-    with pytest.raises(ValueError, match="WAIT successor"):
+    ordered_wait = (
         DDQNItemTransition(
             item=invalid_wait,
             reward_amount=0.0,
@@ -78,6 +78,8 @@ def test_replay_batch_keeps_item_owned_successors_without_tail_residual() -> Non
             done=False,
             successor_parcel_id="other-parcel",
         )
+    )
+    assert ordered_wait.successor_parcel_id == "other-parcel"
 
     with pytest.raises(ValueError, match="ordered return"):
         DDQNReplayBatch(
@@ -125,7 +127,7 @@ def test_terminal_batch_ends_only_at_tail() -> None:
     assert batch.next_state is None
 
 
-def test_trainer_finalizes_direct_and_tail_economics_once() -> None:
+def test_trainer_places_batch_economics_on_the_tail_item() -> None:
     first = _item(
         parcel_id="parcel-1",
         frame="frame-1",
@@ -140,18 +142,20 @@ def test_trainer_finalizes_direct_and_tail_economics_once() -> None:
     )
     future = _state(frame="frame-2", value=0.3)
 
+    # The whole platform batch economics (LOCAL + RELEASE origin credit) sit
+    # on the tail item; earlier items carry zero immediate reward and inherit
+    # the same batch return through the undiscounted ordered chain.
     batch = _PendingDDQNBatch(
         platform_id="P1",
         decision_frame_id="frame-1",
         behavior_federated_round_id=0,
         behavior_federated_model_version=0,
         items=(first, second),
-        raw_item_economic_amounts=[2.0, None],
-        raw_item_action_penalty_amounts=[0.0, 0.0],
+        raw_item_economic_amounts=[0.0, 3.0],
+        raw_item_action_penalty_amounts=[0.0, -2.0],
         physical_span_steps=1,
         empty_frame_count=0,
     )
-    batch.resolve_item(parcel_id="parcel-2", amount=-1.0)
     batch.resolve_tail(
         next_state=future,
         next_parcel_id="future-parcel",
@@ -161,19 +165,25 @@ def test_trainer_finalizes_direct_and_tail_economics_once() -> None:
         normalization_scale=10.0,
     )
 
-    assert tuple(item.reward_amount for item in replay.transitions) == (0.2, -0.1)
+    assert tuple(item.reward_amount for item in replay.transitions) == (
+        0.0,
+        0.1,
+    )
     assert tuple(
         item.raw_item_economic_amount for item in replay.transitions
-    ) == (2.0, -1.0)
-    assert replay.raw_economic_total == 1.0
-    assert replay.reward_amount == pytest.approx(0.1)
+    ) == (0.0, 3.0)
+    assert replay.raw_economic_total == 3.0
+    assert replay.raw_action_penalty_total == -2.0
+    assert replay.raw_learning_reward_total == 1.0
     assert replay.transitions[0].next_state == second.state
     assert replay.transitions[1].next_state == future
     assert replay.transitions[0].successor_parcel_id == "parcel-2"
+    assert replay.transitions[0].bootstrap_steps == 0
     assert replay.transitions[1].successor_parcel_id == "future-parcel"
+    assert replay.transitions[1].bootstrap_steps == 1
 
 
-def test_wait_penalty_is_item_attributable_and_not_economic_profit() -> None:
+def test_wait_penalty_sits_on_batch_tail_and_not_economic_profit() -> None:
     waited = _item(parcel_id="parcel-wait", frame="frame-1", value=0.1)
     batch = _PendingDDQNBatch(
         platform_id="P1",
@@ -186,15 +196,17 @@ def test_wait_penalty_is_item_attributable_and_not_economic_profit() -> None:
         physical_span_steps=1,
         empty_frame_count=0,
     )
-    batch.resolve_wait_successor(
-        parcel_id="parcel-wait",
+    batch.resolve_tail(
         next_state=_state(frame="frame-2", value=0.2),
+        next_parcel_id="parcel-wait",
         done=False,
     )
 
     replay = batch.finalize(normalization_scale=20.0)
 
     transition = replay.transitions[0]
+    # WAIT=-0.5 is a batch-level policy penalty: it rides the platform tail
+    # transition and never enters the economic profit ledger.
     assert transition.reward_amount == pytest.approx(-0.025)
     assert transition.raw_item_economic_amount == 0.0
     assert transition.raw_action_penalty_amount == -0.5
@@ -202,6 +214,7 @@ def test_wait_penalty_is_item_attributable_and_not_economic_profit() -> None:
     assert replay.raw_action_penalty_total == -0.5
     assert replay.raw_learning_reward_total == -0.5
     assert transition.successor_parcel_id == "parcel-wait"
+    assert transition.bootstrap_steps == 1
 
 
 def test_physical_discount_ignores_item_order_and_uses_elapsed_steps() -> None:

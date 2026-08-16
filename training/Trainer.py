@@ -44,6 +44,7 @@ from env.Domain import (
     OriginAssignmentReceipt,
     OwnReleaseHistorySnapshot,
     ParcelAction,
+    ParcelDecision,
     PlatformActionBatch,
     PlatformProfitBreakdown,
     PlatformObservation,
@@ -93,7 +94,7 @@ from utility import (
 
 _RELEASE_HISTORY_SCHEMA_VERSION = 1
 _RELEASE_HISTORY_BASE_FEATURE_COUNT = 8
-_TRAINER_CHECKPOINT_SCHEMA_VERSION = 7
+_TRAINER_CHECKPOINT_SCHEMA_VERSION = 8
 _DEPRECATED_PROFIT_ALIASES = MappingProxyType(
     {
         "platform_profit_totals": "economic_profit_totals",
@@ -169,8 +170,6 @@ class _PendingDDQNBatch:
         self.successor_bootstrap_steps = [0] * len(self.items)
         self.successor_resolved = [False] * len(self.items)
         for index in range(len(self.items) - 1):
-            if self.items[index].action is ParcelAction.WAIT:
-                continue
             self.successor_states[index] = self.items[index + 1].state
             self.successor_parcel_ids[index] = self.items[index + 1].parcel_id
             self.successor_resolved[index] = True
@@ -192,32 +191,6 @@ class _PendingDDQNBatch:
                 return
         raise KeyError("economic attribution parcel is not in cohort")
 
-    def resolve_wait_successor(
-        self,
-        *,
-        parcel_id: str,
-        next_state: EncodedDecisionState | None,
-        done: bool,
-    ) -> None:
-        try:
-            index = next(
-                index
-                for index, item in enumerate(self.items)
-                if item.parcel_id == parcel_id
-                and item.action is ParcelAction.WAIT
-            )
-        except StopIteration as error:
-            raise KeyError("WAIT parcel is not in cohort") from error
-        if self.successor_resolved[index]:
-            raise ValueError("WAIT successor was already resolved")
-        if done != (next_state is None):
-            raise ValueError("terminal WAIT successor must omit state")
-        self.successor_states[index] = next_state
-        self.successor_parcel_ids[index] = None if done else parcel_id
-        self.successor_dones[index] = done
-        self.successor_bootstrap_steps[index] = 0 if done else 1
-        self.successor_resolved[index] = True
-
     def resolve_tail(
         self,
         *,
@@ -226,8 +199,6 @@ class _PendingDDQNBatch:
         done: bool,
     ) -> None:
         index = len(self.items) - 1
-        if self.items[index].action is ParcelAction.WAIT:
-            raise ValueError("WAIT tail must resolve through same-parcel successor")
         if self.successor_resolved[index]:
             raise ValueError("cohort tail successor was already resolved")
         if done != (next_state is None) or done != (next_parcel_id is None):
@@ -292,20 +263,16 @@ class _PendingDDQNBatch:
 
 @dataclass(slots=True)
 class _PendingDDQNCohorts:
-    """Per-platform delayed-credit queue with explicit WAIT continuations."""
+    """Per-platform delayed-credit queue under the platform ordered return.
+
+    Every action in one physical batch shares one successor chain; only the
+    open tail is delayed.  ``wait_streak_by_parcel_id`` is telemetry-only and
+    never participates in transition topology.
+    """
 
     cohorts: list[_PendingDDQNBatch] = field(default_factory=list)
     open_tail: _PendingDDQNBatch | None = None
-    pending_wait_by_parcel_id: dict[str, _PendingDDQNBatch] = field(
-        default_factory=dict
-    )
     wait_streak_by_parcel_id: dict[str, int] = field(default_factory=dict)
-    release_items_by_parcel_id: dict[str, _PendingDDQNBatch] = field(
-        default_factory=dict
-    )
-    attributed_release_assignment_ids_by_parcel: dict[str, str] = field(
-        default_factory=dict
-    )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1066,6 +1033,12 @@ class EpisodeTrainingResult:
     federation_result: FederationRoundResult | None
     non_action_platform_profit_totals: Mapping[str, float]
     finalized_own_action_credit_totals: Mapping[str, float]
+    finalized_wait_policy_penalty_totals: Mapping[str, float] = field(
+        default_factory=dict
+    )
+    finalized_release_policy_penalty_totals: Mapping[str, float] = field(
+        default_factory=dict
+    )
     finalized_normalized_replay_reward_totals: Mapping[str, float]
     economic_reconciliation_errors: Mapping[str, float]
     action_counts_by_platform: Mapping[str, Mapping[str, int]]
@@ -1183,10 +1156,20 @@ class EpisodeTrainingResult:
             )
         ):
             raise ValueError("episode DDQN update stats are invalid")
+        wait_penalties = _freeze_finite_totals(
+            "finalized_wait_policy_penalty_totals",
+            self.finalized_wait_policy_penalty_totals,
+        )
+        release_penalties = _freeze_finite_totals(
+            "finalized_release_policy_penalty_totals",
+            self.finalized_release_policy_penalty_totals,
+        )
         if not (
             profits.keys()
             == non_action.keys()
             == finalized_own_action.keys()
+            == wait_penalties.keys()
+            == release_penalties.keys()
             == finalized_normalized.keys()
             == reconciliation_errors.keys()
         ):
@@ -1679,6 +1662,8 @@ class MultiPlatformTrainer:
         "_episode_finalized_empty_frame_counts",
         "_episode_ddqn_update_stats",
         "_episode_finalized_raw_action_penalty_totals",
+        "_episode_release_policy_penalty_totals",
+        "_episode_wait_policy_penalty_totals",
         "_episode_finalized_normalized_replay_reward_totals",
         "_episode_finalized_own_action_credit_totals",
         "_episode_monitoring_metrics",
@@ -1873,6 +1858,12 @@ class MultiPlatformTrainer:
             platform_id: 0.0 for platform_id in platform_ids
         }
         self._episode_finalized_raw_action_penalty_totals = {
+            platform_id: 0.0 for platform_id in platform_ids
+        }
+        self._episode_wait_policy_penalty_totals = {
+            platform_id: 0.0 for platform_id in platform_ids
+        }
+        self._episode_release_policy_penalty_totals = {
             platform_id: 0.0 for platform_id in platform_ids
         }
         self._episode_finalized_normalized_replay_reward_totals = {
@@ -2575,6 +2566,14 @@ class MultiPlatformTrainer:
             platform_id: 0.0
             for platform_id in self._platform_ids
         }
+        self._episode_wait_policy_penalty_totals = {
+            platform_id: 0.0
+            for platform_id in self._platform_ids
+        }
+        self._episode_release_policy_penalty_totals = {
+            platform_id: 0.0
+            for platform_id in self._platform_ids
+        }
         self._episode_finalized_normalized_replay_reward_totals = {
             platform_id: 0.0
             for platform_id in self._platform_ids
@@ -2734,7 +2733,7 @@ class MultiPlatformTrainer:
             },
             self._platform_ids,
         )
-        replay_batches = self._advance_ddqn_batches(
+        replay_batches = self._advance_ddqn_batches_v2(
             action_batches=action_batches,
             current_states=current_states,
             joint_result=joint_result,
@@ -2932,12 +2931,6 @@ class MultiPlatformTrainer:
             or any(
                 pending_ddqn[platform_id].cohorts
                 or pending_ddqn[platform_id].open_tail is not None
-                or pending_ddqn[platform_id].pending_wait_by_parcel_id
-                or pending_ddqn[platform_id].wait_streak_by_parcel_id
-                or pending_ddqn[platform_id].release_items_by_parcel_id
-                or pending_ddqn[
-                    platform_id
-                ].attributed_release_assignment_ids_by_parcel
                 for platform_id in self._platform_ids
             )
         ):
@@ -3044,6 +3037,12 @@ class MultiPlatformTrainer:
             ),
             finalized_own_action_credit_totals=(
                 self._episode_finalized_own_action_credit_totals
+            ),
+            finalized_wait_policy_penalty_totals=(
+                self._episode_wait_policy_penalty_totals
+            ),
+            finalized_release_policy_penalty_totals=(
+                self._episode_release_policy_penalty_totals
             ),
             finalized_normalized_replay_reward_totals=(
                 self._episode_finalized_normalized_replay_reward_totals
@@ -3807,7 +3806,7 @@ class MultiPlatformTrainer:
         ],
         action_batches: Mapping[str, PlatformActionBatch],
     ) -> Mapping[str, tuple[DDQNReplayBatch, ...]]:
-        """Resolve WAIT and physical-tail successors from real behavior states.
+        """Resolve the previous physical-tail successor from real behavior state.
 
         The current decision batch is the only authoritative successor-state
         source.  Re-encoding the complete frame here would rebuild the
@@ -3820,39 +3819,6 @@ class MultiPlatformTrainer:
         for platform_id in self._platform_ids:
             decisions = action_batches[platform_id].decisions
             cohorts = pending[platform_id]
-            next_actions = {
-                decision.parcel_id: decision.action
-                for decision in decisions
-            }
-            for parcel_id, wait_batch in tuple(
-                cohorts.pending_wait_by_parcel_id.items()
-            ):
-                next_state = current_states[platform_id].get(parcel_id)
-                next_action = next_actions.get(parcel_id)
-                wait_count = cohorts.wait_streak_by_parcel_id.get(
-                    parcel_id,
-                    1,
-                )
-                if next_action in {ParcelAction.LOCAL, ParcelAction.RELEASE}:
-                    record_wait_outcome = getattr(
-                        self._agents[platform_id],
-                        "record_wait_outcome",
-                        None,
-                    )
-                    if callable(record_wait_outcome):
-                        record_wait_outcome(
-                            action=next_action,
-                            wait_count=wait_count,
-                        )
-                    del cohorts.wait_streak_by_parcel_id[parcel_id]
-                elif next_state is None:
-                    cohorts.wait_streak_by_parcel_id.pop(parcel_id, None)
-                wait_batch.resolve_wait_successor(
-                    parcel_id=parcel_id,
-                    next_state=next_state,
-                    done=next_state is None,
-                )
-                del cohorts.pending_wait_by_parcel_id[parcel_id]
             open_tail = cohorts.open_tail
             if open_tail is not None and decisions:
                 first_parcel_id = decisions[0].parcel_id
@@ -3874,7 +3840,7 @@ class MultiPlatformTrainer:
             )
         return MappingProxyType(completed)
 
-    def _advance_ddqn_batches(
+    def _advance_ddqn_batches_v2(
         self,
         *,
         action_batches: Mapping[str, PlatformActionBatch],
@@ -3885,7 +3851,17 @@ class MultiPlatformTrainer:
         joint_result: JointStepResult,
         completed: Mapping[str, tuple[DDQNReplayBatch, ...]],
     ) -> Mapping[str, tuple[DDQNReplayBatch, ...]]:
-        """Resolve own-action credit and book non-action platform profit."""
+        """Apply the unified platform-level ordered return contract.
+
+        Every action in one physical decision batch shares the same successor
+        topology: items ``0..N-2`` bootstrap to the next item with
+        ``bootstrap_steps=0``, and the tail bootstraps to the first state of
+        the next nonempty platform batch with the real physical span.  The
+        batch's own-action economics and decision shaping penalties are placed
+        only on the tail transition, so WAIT can inherit the future LOCAL value
+        through the ordered chain while RELEASE only captures its explicit
+        fallback economics plus batch penalty.
+        """
 
         pending = self._require_pending_ddqn_batches()
         output: dict[str, tuple[DDQNReplayBatch, ...]] = {}
@@ -3898,6 +3874,9 @@ class MultiPlatformTrainer:
             )
             economic_total = economic_delta.total
             cohorts = pending[platform_id]
+
+            batch_raw_economic = 0.0
+            batch_policy_penalty = 0.0
             if decisions:
                 if cohorts.open_tail is not None:
                     raise AssertionError(
@@ -3928,22 +3907,34 @@ class MultiPlatformTrainer:
                     if adjustment.parcel_id
                     in {decision.parcel_id for decision in decisions}
                 }
-                raw_item_action_penalty_amounts: list[float] = []
                 penalty_outcomes = {
                     DecisionOutcomeCode.WAIT_CONTINUES,
                     DecisionOutcomeCode.LOCAL_RESOURCE_CONFLICT,
                     DecisionOutcomeCode.RELEASE_EXPIRED,
                     DecisionOutcomeCode.TERMINAL_UNSERVED,
                 }
+                release_count = 0
+                batch_wait_penalty = 0.0
                 for decision in decisions:
                     outcome = outcomes_by_parcel[decision.parcel_id]
                     if outcome.action is not decision.action:
                         raise RuntimeError(
                             "decision outcome action contradicts DDQN item"
                         )
-                    penalty_amount = 0.0
                     if outcome.outcome_code in penalty_outcomes:
-                        penalty_amount = outcome.reward_amount
+                        batch_policy_penalty = fsum(
+                            (
+                                batch_policy_penalty,
+                                outcome.reward_amount,
+                            )
+                        )
+                        if outcome.outcome_code is DecisionOutcomeCode.WAIT_CONTINUES:
+                            batch_wait_penalty = fsum(
+                                (
+                                    batch_wait_penalty,
+                                    outcome.reward_amount,
+                                )
+                            )
                     elif not isclose(
                         outcome.reward_amount,
                         0.0,
@@ -3957,13 +3948,62 @@ class MultiPlatformTrainer:
                         decision.parcel_id
                     )
                     if adjustment is not None:
-                        penalty_amount = fsum(
+                        batch_policy_penalty = fsum(
                             (
-                                penalty_amount,
+                                batch_policy_penalty,
                                 adjustment.reward_adjustment_amount,
                             )
                         )
-                    raw_item_action_penalty_amounts.append(penalty_amount)
+                    if decision.action is ParcelAction.RELEASE:
+                        release_count += 1
+                    _record_wait_streak_outcome(
+                        agent=self._agents[platform_id],
+                        cohorts=cohorts,
+                        decision=decision,
+                    )
+                batch_release_penalty = 0.0
+                if release_count:
+                    batch_release_penalty = (
+                        release_count
+                        * self._config.reward
+                        .release_opportunity_penalty_amount
+                    )
+                    batch_policy_penalty = fsum(
+                        (
+                            batch_policy_penalty,
+                            batch_release_penalty,
+                        )
+                    )
+                self._episode_wait_policy_penalty_totals[platform_id] = fsum(
+                    (
+                        self._episode_wait_policy_penalty_totals[platform_id],
+                        batch_wait_penalty,
+                    )
+                )
+                self._episode_release_policy_penalty_totals[platform_id] = fsum(
+                    (
+                        self._episode_release_policy_penalty_totals[
+                            platform_id
+                        ],
+                        batch_release_penalty,
+                    )
+                )
+
+                for attribution in platform_result.item_economic_attributions:
+                    batch_raw_economic = fsum(
+                        (
+                            batch_raw_economic,
+                            attribution.raw_item_economic_reward_amount,
+                        )
+                    )
+
+                tail_index = len(items) - 1
+                raw_item_economic_amounts = [0.0] * len(items)
+                raw_item_action_penalty_amounts = [0.0] * len(items)
+                raw_item_economic_amounts[tail_index] = batch_raw_economic
+                raw_item_action_penalty_amounts[tail_index] = (
+                    batch_policy_penalty
+                )
                 first_state = items[0].state
                 current = _PendingDDQNBatch(
                     platform_id=platform_id,
@@ -3977,15 +4017,7 @@ class MultiPlatformTrainer:
                         first_state.behavior_federated_model_version
                     ),
                     items=items,
-                    raw_item_economic_amounts=[
-                        None
-                        if item.action in {
-                            ParcelAction.LOCAL,
-                            ParcelAction.RELEASE,
-                        }
-                        else 0.0
-                        for item in items
-                    ],
+                    raw_item_economic_amounts=raw_item_economic_amounts,
                     raw_item_action_penalty_amounts=(
                         raw_item_action_penalty_amounts
                     ),
@@ -3993,118 +4025,20 @@ class MultiPlatformTrainer:
                     empty_frame_count=0,
                 )
                 cohorts.cohorts.append(current)
-                for item in items:
-                    if item.action is ParcelAction.RELEASE:
-                        if (
-                            item.parcel_id in cohorts.release_items_by_parcel_id
-                            or item.parcel_id
-                            in cohorts.attributed_release_assignment_ids_by_parcel
-                        ):
-                            raise ValueError("RELEASE item credit is already pending")
-                        cohorts.release_items_by_parcel_id[item.parcel_id] = current
-                    elif item.action is ParcelAction.WAIT:
-                        if item.parcel_id in cohorts.pending_wait_by_parcel_id:
-                            raise ValueError("WAIT item successor is already pending")
-                        cohorts.pending_wait_by_parcel_id[item.parcel_id] = current
-                        cohorts.wait_streak_by_parcel_id[item.parcel_id] = (
-                            cohorts.wait_streak_by_parcel_id.get(
-                                item.parcel_id,
-                                0,
-                            )
-                            + 1
-                        )
                 tail = current
             else:
                 tail = cohorts.open_tail
-
-            attributed_total = 0.0
-            for attribution in platform_result.item_economic_attributions:
-                attributed_total = fsum(
-                    (
-                        attributed_total,
-                        attribution.raw_item_economic_reward_amount,
-                    )
-                )
-                if attribution.action is ParcelAction.LOCAL:
-                    if not decisions:
-                        raise RuntimeError("LOCAL attribution lacks current cohort")
-                    current.resolve_item(
-                        parcel_id=attribution.parcel_id,
-                        amount=attribution.raw_item_economic_reward_amount,
-                    )
-                elif attribution.action is ParcelAction.RELEASE:
-                    try:
-                        release_batch = cohorts.release_items_by_parcel_id[
-                            attribution.parcel_id
-                        ]
-                    except KeyError as error:
+                if batch_raw_economic:
+                    if tail is None:
                         raise RuntimeError(
-                            "RELEASE attribution lacks pending item"
-                        ) from error
-                    release_batch.resolve_item(
-                        parcel_id=attribution.parcel_id,
-                        amount=attribution.raw_item_economic_reward_amount,
-                    )
-                    del cohorts.release_items_by_parcel_id[attribution.parcel_id]
-                    if (
-                        attribution.parcel_id
-                        in cohorts.attributed_release_assignment_ids_by_parcel
-                    ):
-                        raise RuntimeError(
-                            "RELEASE attribution was emitted more than once"
+                            "delayed own-action economics lack a reward sink"
                         )
-                    cohorts.attributed_release_assignment_ids_by_parcel[
-                        attribution.parcel_id
-                    ] = attribution.assignment_id
-                else:
-                    raise AssertionError("settlement emitted unsupported item action")
-
-            if decisions:
-                for item, amount in zip(
-                    current.items,
-                    current.raw_item_economic_amounts,
-                    strict=True,
-                ):
-                    if item.action is ParcelAction.LOCAL and amount is None:
-                        current.resolve_item(parcel_id=item.parcel_id, amount=0.0)
-
-            for resolution in platform_result.release_resolutions:
-                release_batch = cohorts.release_items_by_parcel_id.get(
-                    resolution.parcel_id
-                )
-                if release_batch is None:
-                    attributed_assignment_id = (
-                        cohorts.attributed_release_assignment_ids_by_parcel.get(
-                            resolution.parcel_id
+                    tail.raw_item_economic_amounts[-1] = fsum(
+                        (
+                            tail.raw_item_economic_amounts[-1],
+                            batch_raw_economic,
                         )
                     )
-                    if attributed_assignment_id is None:
-                        raise RuntimeError(
-                            "RELEASE resolution lacks pending economic credit"
-                        )
-                    if (
-                        resolution.assignment_id is not None
-                        and resolution.assignment_id != attributed_assignment_id
-                    ):
-                        raise RuntimeError(
-                            "RELEASE resolution assignment contradicts attribution"
-                        )
-                    del cohorts.attributed_release_assignment_ids_by_parcel[
-                        resolution.parcel_id
-                    ]
-                    continue
-                if (
-                    resolution.outcome_code
-                    is DecisionOutcomeCode.CROSS_SERVICE_COMPLETED
-                ):
-                    raise RuntimeError(
-                        "completed RELEASE lacks direct economic attribution"
-                    )
-                release_batch.resolve_item(
-                    parcel_id=resolution.parcel_id,
-                    amount=0.0,
-                )
-                del cohorts.release_items_by_parcel_id[resolution.parcel_id]
 
             expected_non_action_profit = fsum(
                 (
@@ -4112,7 +4046,7 @@ class MultiPlatformTrainer:
                     economic_delta.dropoff_operational_utility,
                 )
             )
-            residual = economic_total - attributed_total
+            residual = economic_total - batch_raw_economic
             if not isclose(
                 residual,
                 expected_non_action_profit,
@@ -4131,41 +4065,16 @@ class MultiPlatformTrainer:
             if tail is not None and not decisions:
                 tail.advance_empty_frame()
             if joint_result.done:
-                for parcel_id, wait_batch in tuple(
-                    cohorts.pending_wait_by_parcel_id.items()
-                ):
-                    wait_batch.resolve_wait_successor(
-                        parcel_id=parcel_id,
-                        next_state=None,
-                        done=True,
-                    )
-                    del cohorts.pending_wait_by_parcel_id[parcel_id]
-                    cohorts.wait_streak_by_parcel_id.pop(parcel_id, None)
-                if (
-                    tail is not None
-                    and tail.items[-1].action is not ParcelAction.WAIT
-                ):
+                if tail is not None:
                     tail.resolve_tail(
                         next_state=None,
                         next_parcel_id=None,
                         done=True,
                     )
                     cohorts.open_tail = None
-                for parcel_id, release_batch in tuple(
-                    cohorts.release_items_by_parcel_id.items()
-                ):
-                    release_batch.resolve_item(parcel_id=parcel_id, amount=0.0)
-                    del cohorts.release_items_by_parcel_id[parcel_id]
-                if cohorts.attributed_release_assignment_ids_by_parcel:
-                    raise RuntimeError(
-                        "terminal episode retained attributed RELEASE lifecycle"
-                    )
             elif decisions:
-                cohorts.open_tail = (
-                    current
-                    if current.items[-1].action is not ParcelAction.WAIT
-                    else None
-                )
+                cohorts.open_tail = current
+
             built.extend(
                 self._finalize_ready_ddqn_cohorts(
                     platform_id=platform_id,
@@ -4183,10 +4092,7 @@ class MultiPlatformTrainer:
                         self._episode_finalized_own_action_credit_totals[
                             platform_id
                         ],
-                        *(
-                            batch.raw_economic_total
-                            for batch in built
-                        ),
+                        *(batch.raw_economic_total for batch in built),
                     )
                 )
             )
@@ -4196,10 +4102,7 @@ class MultiPlatformTrainer:
                         self._episode_finalized_raw_action_penalty_totals[
                             platform_id
                         ],
-                        *(
-                            batch.raw_action_penalty_total
-                            for batch in built
-                        ),
+                        *(batch.raw_action_penalty_total for batch in built),
                     )
                 )
             )
@@ -4217,6 +4120,8 @@ class MultiPlatformTrainer:
                 batch.empty_frame_count for batch in built
             )
         return MappingProxyType(output)
+
+
 
     def _finalize_ready_ddqn_cohorts(
         self,
@@ -4476,6 +4381,34 @@ def _nested_values_equal(left: object, right: object) -> bool:
             )
         )
     return bool(left == right)
+
+
+def _record_wait_streak_outcome(
+    *,
+    agent: PrivateDDQNAgent,
+    cohorts: _PendingDDQNCohorts,
+    decision: ParcelDecision,
+) -> None:
+    """Feed WAIT-to-LOCAL/RELEASE streak telemetry without touching topology.
+
+    ``wait_streak_by_parcel_id`` is a telemetry-only counter under the
+    platform ordered return: it never selects successors or rewards.
+    """
+
+    streaks = cohorts.wait_streak_by_parcel_id
+    parcel_id = decision.parcel_id
+    previous_wait_count = streaks.get(parcel_id, 0)
+    if decision.action is ParcelAction.WAIT:
+        streaks[parcel_id] = previous_wait_count + 1
+        return
+    if previous_wait_count:
+        streaks.pop(parcel_id, None)
+        record_wait_outcome = getattr(agent, "record_wait_outcome", None)
+        if callable(record_wait_outcome):
+            record_wait_outcome(
+                action=decision.action,
+                wait_count=previous_wait_count,
+            )
 
 
 def _tensors_equal(left: torch.Tensor, right: torch.Tensor) -> bool:

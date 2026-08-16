@@ -161,13 +161,6 @@ class DDQNItemTransition:
                 raise ValueError(
                     "nonterminal item transition requires successor_parcel_id"
                 )
-            if (
-                self.item.action is ParcelAction.WAIT
-                and self.successor_parcel_id != self.item.parcel_id
-            ):
-                raise ValueError(
-                    "WAIT successor must belong to the same parcel"
-                )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -223,7 +216,6 @@ class DDQNReplayBatch:
         for index, transition in enumerate(transitions[:-1]):
             if (
                 transition.done
-                or transition.item.action is ParcelAction.WAIT
                 or transition.next_state is None
                 or transition.next_state.decision_frame_id
                 != self.decision_frame_id
@@ -232,7 +224,7 @@ class DDQNReplayBatch:
             expected_successor = transitions[index + 1].item.parcel_id
             if transition.successor_parcel_id != expected_successor:
                 raise ValueError(
-                    "same-frame non-WAIT successor must follow ordered return"
+                    "same-frame successor must follow ordered return"
                 )
         if (
             type(self.physical_span_steps) is not int

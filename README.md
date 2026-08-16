@@ -43,6 +43,10 @@ dataset/Didichuxing/Chengdu/dataset/
 dataset/Didichuxing/Chengdu/roadnetwork/chengdu.graphml
 dataset/Didichuxing/Chengdu/roadnetwork/regions/region_nodes.data
 dataset/Didichuxing/Chengdu/roadnetwork/regions/region_centers.data
+
+> 0816 后成都主 adapter 改为读取 `roadnetwork/map_ChengDu`，构建无向最大连通图；
+> 固定参考订单 `order_20161101` 生成 100 个 legacy-grid Region 和 100 个 Station。
+> 上面两行预计算 CSV 仅保留给历史测试，不再作为主路径前置条件。
 ```
 
 生成带 `tag/fare/capacity` 的确定性 v2 数据。相同 seed 与原始文件会逐字节复现：
@@ -236,7 +240,10 @@ conda run -n flta python run_experiment.py `
 
 ## 7. 当前关键默认值
 
-DDQN 的学习奖励与平台经济利润分开记账。对顺序 item `j`：
+DDQN 使用 platform-level ordered return：同一平台批次内所有 item 顺序 bootstrap，
+批次经济与策略惩罚只落在批尾 transition，WAIT 通过后续 LOCAL 价值获得 credit；
+RELEASE 额外承担批次级机会惩罚，只作为临近 deadline 或本地不可行时的备选。
+学习奖励与平台经济利润分开记账。对顺序 item `j`：
 
 ```text
 r_j = (economic_j + action_penalty_j) / 20
@@ -258,7 +265,7 @@ y_j = r_j + (1 - done_j) * gamma^delta_steps_j * Q_target(s'_j, argmax Q_online)
 | 项目 | 默认值 |
 |---|---:|
 | dataset / schema | `chengdu` / `didi_chengdu_parcel_v2` |
-| 平台数 | 4 |
+| 平台数 / Region / Station | 4 / 100 / 100 |
 | 每平台 pickup / drop-off | 400 / 100 |
 | 总包裹数 | 2000 |
 | 每平台 EV / 单车容量 | 10 / 50容量单位 |

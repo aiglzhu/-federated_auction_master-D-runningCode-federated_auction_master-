@@ -113,11 +113,11 @@ _Avoid_: Shared batch reward, decision outcome score
 _Avoid_: Tail residual credit, dropped platform profit
 
 **Item-owned Successor（逐项归属后继）**:
-每条 DDQN item transition 自己持有的下一决策状态及 successor identity；WAIT 的非终止后继必须是同一 parcel 的下一次真实决策状态，不能由物理批次顺序推断。
+每条 DDQN item transition 自己持有的下一决策状态及 successor identity；同批次前序 item 指向下一 item，批尾指向下一非空平台批次首状态。
 _Avoid_: Shared batch successor, ordered WAIT successor
 
 **Ordered Platform Return（平台有序回传）**:
- 同一物理决策批次内，LOCAL/RELEASE 的非终止 successor 必须指向 transition 序列中的下一项；跨批次尾项必须显式指向下一非空批次的首个真实行为状态。WAIT 使用 Item-owned Successor 的 same-parcel continuation 规则。
+ 同一物理决策批次内，LOCAL/WAIT/RELEASE 的非终止 successor 必须指向 transition 序列中的下一项；跨批次尾项必须显式指向下一非空批次的首个真实行为状态。LOCAL/WAIT/RELEASE 使用同一 Ordered Platform Return。
 _Avoid_: Implicit batch-neighbor bootstrap, synthetic bootstrap state
 
 **Training Performance Profile（训练性能剖面）**:

@@ -1,4 +1,4 @@
-"""Regression coverage for same-parcel WAIT transitions and behavior prior."""
+"""Regression coverage for WAIT under the platform ordered return."""
 
 from __future__ import annotations
 
@@ -18,21 +18,21 @@ from training.Experiment import ExperimentMethod, build_experiment_runtime
 from training.Trainer import _PendingDDQNBatch
 
 
-def test_repeated_waits_form_a_same_parcel_chain() -> None:
+def test_repeated_waits_chain_through_ordered_tails() -> None:
     first = _item("parcel-a", "frame-1", ParcelAction.WAIT, 0.1)
     second = _item("parcel-a", "frame-2", ParcelAction.WAIT, 0.2)
     third = _state("frame-3", 0.3)
 
     first_batch = _pending(first)
-    first_batch.resolve_wait_successor(
-        parcel_id="parcel-a",
+    first_batch.resolve_tail(
         next_state=second.state,
+        next_parcel_id="parcel-a",
         done=False,
     )
     second_batch = _pending(second)
-    second_batch.resolve_wait_successor(
-        parcel_id="parcel-a",
+    second_batch.resolve_tail(
         next_state=third,
+        next_parcel_id="parcel-a",
         done=False,
     )
 
@@ -42,6 +42,8 @@ def test_repeated_waits_form_a_same_parcel_chain() -> None:
     second_transition = second_batch.finalize(
         normalization_scale=10.0
     ).transitions[0]
+    # WAIT owns no same-parcel special successor: every batch tail points at
+    # the next nonempty platform batch, and the physical span is discounted.
     assert first_transition.successor_parcel_id == "parcel-a"
     assert second_transition.successor_parcel_id == "parcel-a"
     assert first_transition.next_state == second.state
@@ -50,7 +52,7 @@ def test_repeated_waits_form_a_same_parcel_chain() -> None:
     assert second_transition.bootstrap_steps == 1
 
 
-def test_real_training_replay_uses_same_parcel_wait_successors(
+def test_real_training_replay_uses_ordered_return_successors(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -75,9 +77,18 @@ def test_real_training_replay_uses_same_parcel_wait_successors(
             and not transition.done
         )
         assert waits
+        # WAIT has no parcel-ID special case: every nonterminal transition
+        # carries an ordered successor, and same-frame hops are undiscounted.
         assert all(
-            transition.successor_parcel_id == transition.item.parcel_id
+            transition.successor_parcel_id is not None
             for transition in waits
+        )
+        assert all(
+            transition.bootstrap_steps == 0
+            for transition in waits
+            if transition.next_state is not None
+            and transition.next_state.decision_frame_id
+            == transition.item.state.decision_frame_id
         )
         profile = trainer.performance_profile
         counts = profile["counts"]
