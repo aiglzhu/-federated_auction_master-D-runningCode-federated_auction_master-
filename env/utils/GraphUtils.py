@@ -1,4 +1,4 @@
-"""Directed road-network, Region, and global Station utilities."""
+"""Road-network, Region, and global Station utilities with undirected Chengdu support."""
 
 from __future__ import annotations
 
@@ -6,8 +6,10 @@ from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 import csv
 from dataclasses import dataclass
-from math import cos, inf, isclose, isfinite, radians
+from math import asin, cos, inf, isclose, isfinite, radians, sin, sqrt
 from pathlib import Path
+import xml.sax
+import xml.sax.handler
 from threading import Event, Lock
 from types import MappingProxyType
 from typing import Mapping
@@ -22,7 +24,7 @@ from config import GraphConfig
 from env.Domain import GeoPoint, Station
 
 
-RoadGraph = nx.MultiDiGraph | nx.DiGraph
+RoadGraph = nx.MultiDiGraph | nx.DiGraph | nx.Graph | nx.MultiGraph
 _METERS_PER_LATITUDE_DEGREE = 111_195.0
 
 
@@ -72,6 +74,298 @@ def load_road_graph(path: Path, config: GraphConfig) -> RoadGraph:
         attributes["length_m"] = length_m
     return graph
 
+_EXCLUDED_LEGACY_HIGHWAY_VALUES = frozenset(
+    {
+        "footway",
+        "bridleway",
+        "bridelway",
+        "steps",
+        "path",
+        "cycleway",
+        "proposed",
+        "construction",
+        "pedestrian",
+        "bus_stop",
+        "crossing",
+        "elevator",
+    }
+)
+_EARTH_RADIUS_M = 6_371_008.8
+
+
+@dataclass(frozen=True, slots=True)
+class ChengduRoadGraphAudit:
+    """Public audit for the legacy map parser and largest-component step."""
+
+    source_node_count: int
+    source_way_count: int
+    accepted_way_count: int
+    built_edge_count: int
+    component_count: int
+    selected_component_node_count: int
+    selected_component_edge_count: int
+
+    def __post_init__(self) -> None:
+        for name in (
+            "source_node_count",
+            "source_way_count",
+            "accepted_way_count",
+            "built_edge_count",
+            "component_count",
+            "selected_component_node_count",
+            "selected_component_edge_count",
+        ):
+            value = getattr(self, name)
+            if not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be non-negative")
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedChengduRoadGraph:
+    """The one operational Chengdu graph and its parser audit."""
+
+    graph: nx.Graph
+    audit: ChengduRoadGraphAudit
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.graph, nx.Graph):
+            raise TypeError("operational Chengdu graph must be an undirected Graph")
+
+
+class _LegacyChengduMapHandler(xml.sax.ContentHandler):
+    """Parse OSM nodes and accepted highway ways without global legacy state."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.nodes: dict[str, dict[str, float]] = {}
+        self.node_counter: dict[str, int] = {}
+        self.ways: list[tuple[str, tuple[str, ...]]] = []
+        self.total_way_count = 0
+        self._current_way_id: str | None = None
+        self._current_way_refs: list[str] = []
+        self._current_way_highway: list[str] = []
+        self._in_way = False
+        self._in_nd = False
+        self._in_tag = False
+
+    def startElement(self, name: str, attrs: xml.sax.xmlreader.AttributesImpl) -> None:
+        if name == "node":
+            node_id = attrs["id"]
+            longitude = float(attrs["lon"])
+            latitude = float(attrs["lat"])
+            if not isfinite(longitude) or not isfinite(latitude):
+                raise ValueError(f"legacy map node has non-finite coordinates: {node_id}")
+            self.nodes[node_id] = {"x": longitude, "y": latitude}
+            self.node_counter[node_id] = 0
+        elif name == "way":
+            self.total_way_count += 1
+            self._current_way_id = attrs["id"]
+            self._current_way_refs = []
+            self._current_way_highway = []
+            self._in_way = True
+        elif self._in_way and name == "nd":
+            ref = attrs["ref"]
+            self._current_way_refs.append(ref)
+            self.node_counter[ref] = self.node_counter.get(ref, 0) + 1
+            self._in_nd = True
+        elif self._in_way and name == "tag":
+            self._in_tag = True
+            if attrs.get("k") == "highway":
+                self._current_way_highway.append(attrs.get("v", ""))
+
+    def endElement(self, name: str) -> None:
+        if name == "way":
+            accepted = any(
+                value not in _EXCLUDED_LEGACY_HIGHWAY_VALUES
+                for value in self._current_way_highway
+            )
+            if (
+                accepted
+                and self._current_way_id is not None
+                and len(self._current_way_refs) >= 2
+            ):
+                self.ways.append(
+                    (
+                        self._current_way_id,
+                        tuple(self._current_way_refs),
+                    )
+                )
+            self._in_way = False
+            self._current_way_id = None
+            self._current_way_refs = []
+            self._current_way_highway = []
+        elif name == "nd":
+            self._in_nd = False
+        elif name == "tag":
+            self._in_tag = False
+
+
+def _positive_edge_length_m(length_m: float) -> float:
+    """Collapse numerical zero segments into the smallest meaningful length."""
+    return float(length_m) if length_m > 0.0 else 1e-6
+
+
+def _haversine_distance_m(
+    left: GeoPoint,
+    right: GeoPoint,
+) -> float:
+    latitude_delta = radians(right.latitude_deg - left.latitude_deg)
+    longitude_delta = radians(right.longitude_deg - left.longitude_deg)
+    left_latitude = radians(left.latitude_deg)
+    right_latitude = radians(right.latitude_deg)
+    haversine = (
+        sin(latitude_delta / 2.0) ** 2
+        + cos(left_latitude)
+        * cos(right_latitude)
+        * sin(longitude_delta / 2.0) ** 2
+    )
+    return (
+        2.0
+        * _EARTH_RADIUS_M
+        * asin(sqrt(min(1.0, max(0.0, haversine))))
+    )
+
+
+def _add_undirected_edge(
+    graph: nx.Graph,
+    source: str,
+    target: str,
+    length_m: float,
+) -> None:
+    if source == target:
+        return
+    length_m = _positive_edge_length_m(length_m)
+    if graph.has_edge(source, target):
+        previous = float(graph[source][target]["length_m"])
+        graph[source][target]["length_m"] = min(previous, length_m)
+    else:
+        graph.add_edge(source, target, length_m=length_m)
+
+
+def load_legacy_chengdu_road_graph(
+    path: Path,
+) -> LoadedChengduRoadGraph:
+    """Build the undirected largest-component Chengdu operational graph.
+
+    This is a structured migration of ``dataset/GraphUtils.py`` semantics:
+    accepted highway ways are split at repeated/crossing nodes, every segment
+    becomes a bidirectional road, and only the largest connected component is
+    retained.  The legacy module's global ``s/g`` state and missing
+    ``DistanceUtils`` dependency are intentionally not imported.
+    """
+
+    source_path = Path(path)
+    if not source_path.is_file():
+        raise FileNotFoundError(f"legacy map does not exist: {source_path}")
+    handler = _LegacyChengduMapHandler()
+    parser = xml.sax.make_parser()
+    parser.setFeature(xml.sax.handler.feature_namespaces, 0)
+    parser.setContentHandler(handler)
+    parser.parse(str(source_path))
+
+    graph = nx.Graph()
+    for node_id, attributes in sorted(handler.nodes.items()):
+        graph.add_node(
+            node_id,
+            x=float(attributes["x"]),
+            y=float(attributes["y"]),
+        )
+    edge_count = 0
+    for way_id, refs in handler.ways:
+        if len(refs) < 2:
+            continue
+        segment_start = refs[0]
+        pointer = refs[0]
+        tentative_length_m = 0.0
+        for index in range(1, len(refs) - 1):
+            intern = refs[index]
+            tentative_length_m += _haversine_distance_m(
+                GeoPoint(
+                    longitude_deg=handler.nodes[pointer]["x"],
+                    latitude_deg=handler.nodes[pointer]["y"],
+                ),
+                GeoPoint(
+                    longitude_deg=handler.nodes[intern]["x"],
+                    latitude_deg=handler.nodes[intern]["y"],
+                ),
+            )
+            if handler.node_counter.get(intern, 0) > 1:
+                _add_undirected_edge(
+                    graph,
+                    segment_start,
+                    intern,
+                    tentative_length_m,
+                )
+                edge_count += 1
+                tentative_length_m = 0.0
+                segment_start = intern
+                pointer = intern
+            else:
+                pointer = intern
+        tentative_length_m += _haversine_distance_m(
+            GeoPoint(
+                longitude_deg=handler.nodes[pointer]["x"],
+                latitude_deg=handler.nodes[pointer]["y"],
+            ),
+            GeoPoint(
+                longitude_deg=handler.nodes[refs[-1]]["x"],
+                latitude_deg=handler.nodes[refs[-1]]["y"],
+            ),
+        )
+        _add_undirected_edge(graph, segment_start, refs[-1], tentative_length_m)
+        edge_count += 1
+
+    component_count = 0
+    selected_nodes: list[str] = []
+    for component in nx.connected_components(graph):
+        component_nodes = sorted(component, key=lambda item: str(item))
+        component_count += 1
+        if (
+            not selected_nodes
+            or len(component_nodes) > len(selected_nodes)
+            or (
+                len(component_nodes) == len(selected_nodes)
+                and component_nodes[0] < selected_nodes[0]
+            )
+        ):
+            selected_nodes = component_nodes
+    if component_count == 0:
+        raise ValueError("legacy map parsing produced no connected road graph")
+    selected_node_set = frozenset(selected_nodes)
+    selected_edges = [
+        (source, target, data)
+        for source, target, data in graph.edges(data=True)
+        if source in selected_node_set and target in selected_node_set
+    ]
+    operational = nx.Graph()
+    for node_id in selected_nodes:
+        operational.add_node(node_id, **graph.nodes[node_id])
+    for source, target, data in selected_edges:
+        _add_undirected_edge(
+            operational,
+            source,
+            target,
+            float(data["length_m"]),
+        )
+    if operational.number_of_edges() == 0:
+        raise ValueError("legacy map parsing produced no connected road graph")
+    if not nx.is_connected(operational):
+        raise ValueError(
+            "legacy Chengdu operational graph is not connected"
+        )
+    audit = ChengduRoadGraphAudit(
+        source_node_count=len(handler.nodes),
+        source_way_count=handler.total_way_count,
+        accepted_way_count=len(handler.ways),
+        built_edge_count=edge_count,
+        component_count=component_count,
+        selected_component_node_count=operational.number_of_nodes(),
+        selected_component_edge_count=operational.number_of_edges(),
+    )
+    return LoadedChengduRoadGraph(graph=operational, audit=audit)
+
+
+
 
 @dataclass(frozen=True, slots=True)
 class ShortestPathCacheInfo:
@@ -98,7 +392,7 @@ class _InFlightSourceTree:
 
 
 class RoadNetwork:
-    """Exact directed routing with bounded source-tree LRU caching."""
+    """Bounded source-tree routing for directed fixtures or undirected Chengdu."""
 
     __slots__ = (
         "_cache_hits",
@@ -107,6 +401,7 @@ class RoadNetwork:
         "_coordinates",
         "_coordinate_tree",
         "_directed_csr",
+        "_graph_is_directed",
         "_inflight_source_trees",
         "_longitude_scale",
         "_node_id_set",
@@ -118,11 +413,13 @@ class RoadNetwork:
     )
 
     def __init__(self, graph: RoadGraph, source_cache_size: int) -> None:
-        if not graph.is_directed():
-            raise ValueError("RoadNetwork requires a directed graph")
+        # Directed fixtures and the undirected Chengdu operational graph are
+        # both supported; routing simply follows the graph's own semantics.
+        graph_is_directed = graph.is_directed()
         if source_cache_size <= 0:
             raise ValueError("source_cache_size must be positive")
         node_ids = tuple(sorted(graph.nodes))
+        self._graph_is_directed = graph_is_directed
         if not node_ids:
             raise ValueError("RoadNetwork requires at least one road node")
         if any(not isinstance(node_id, str) or not node_id for node_id in node_ids):
@@ -167,6 +464,15 @@ class RoadNetwork:
                 shortest_direct_edges.get(edge_key, inf),
                 float(length_m),
             )
+        if not graph_is_directed:
+            for (source_position, target_position), length_m in tuple(
+                shortest_direct_edges.items()
+            ):
+                reverse_key = (target_position, source_position)
+                shortest_direct_edges[reverse_key] = min(
+                    shortest_direct_edges.get(reverse_key, inf),
+                    length_m,
+                )
 
         ordered_edges = tuple(sorted(shortest_direct_edges.items()))
         rows = np.fromiter(
@@ -202,7 +508,9 @@ class RoadNetwork:
         spatial_coordinates[:, 0] *= longitude_scale
         self._coordinate_tree = cKDTree(spatial_coordinates)
         self._directed_csr = directed_csr
-        self._reverse_csr = directed_csr.transpose().tocsr()
+        self._reverse_csr = (
+            directed_csr.transpose().tocsr() if graph_is_directed else None
+        )
         self._source_cache_size = source_cache_size
         self._source_cache: OrderedDict[int, _SourceShortestTree] = OrderedDict()
         self._cache_lock = Lock()
@@ -217,6 +525,10 @@ class RoadNetwork:
     @property
     def node_id_set(self) -> frozenset[str]:
         return self._node_id_set
+
+    @property
+    def graph_is_directed(self) -> bool:
+        return self._graph_is_directed
 
     def cache_info(self) -> ShortestPathCacheInfo:
         with self._cache_lock:
@@ -389,8 +701,12 @@ class RoadNetwork:
         )
         distances_to_targets = np.atleast_2d(
             dijkstra(
-                self._reverse_csr,
-                directed=True,
+                (
+                    self._directed_csr
+                    if self._reverse_csr is None
+                    else self._reverse_csr
+                ),
+                directed=self._graph_is_directed,
                 indices=target_positions,
                 return_predecessors=False,
             )
@@ -457,7 +773,7 @@ class RoadNetwork:
         try:
             distances, predecessors = dijkstra(
                 self._directed_csr,
-                directed=True,
+                directed=self._graph_is_directed,
                 indices=source_position,
                 return_predecessors=True,
             )
@@ -500,6 +816,7 @@ class RoadNetwork:
 class Region:
     region_id: str
     node_ids: frozenset[str]
+    bounds: tuple[float, float, float, float] | None = None
 
     def __post_init__(self) -> None:
         if not self.region_id:
@@ -507,21 +824,41 @@ class Region:
         if not isinstance(self.node_ids, frozenset):
             object.__setattr__(self, "node_ids", frozenset(self.node_ids))
         if not self.node_ids:
-            raise ValueError("Region must contain at least one road node")
-        if any(not isinstance(node_id, str) or not node_id for node_id in self.node_ids):
+            if self.bounds is None:
+                raise ValueError("Region must contain at least one road node")
+        elif any(not isinstance(node_id, str) or not node_id for node_id in self.node_ids):
             raise ValueError("Region road node IDs must be non-empty strings")
+        if self.bounds is not None:
+            bounds = tuple(float(value) for value in self.bounds)
+            if (
+                len(bounds) != 4
+                or any(not isfinite(value) for value in bounds)
+                or bounds[0] >= bounds[2]
+                or bounds[1] >= bounds[3]
+            ):
+                raise ValueError(
+                    "Region bounds must be (min_lng, min_lat, max_lng, max_lat)"
+                )
+            object.__setattr__(self, "bounds", bounds)
 
 
 class RegionIndex:
     """Immutable O(1) road-node to Region lookup."""
 
-    __slots__ = ("_node_to_region_id", "_regions", "_regions_by_id")
+    __slots__ = (
+        "_bounds_by_region_id",
+        "_node_to_region_id",
+        "_regions",
+        "_regions_by_id",
+        "_require_full_coverage",
+    )
 
     def __init__(
         self,
         *,
         regions: Iterable[Region],
         graph_node_ids: Iterable[str],
+        require_full_coverage: bool = True,
     ) -> None:
         ordered_regions = tuple(
             sorted(regions, key=lambda item: _identifier_key(item.region_id))
@@ -538,10 +875,19 @@ class RegionIndex:
                 if node_id in node_to_region_id:
                     raise ValueError(f"road node appears in multiple Regions: {node_id}")
                 node_to_region_id[node_id] = region.region_id
+        self._require_full_coverage = bool(require_full_coverage)
+        bounds_by_region_id = {
+            region.region_id: region.bounds
+            for region in ordered_regions
+            if region.bounds is not None
+        }
 
         expected_nodes = frozenset(graph_node_ids)
         actual_nodes = frozenset(node_to_region_id)
-        if expected_nodes != actual_nodes:
+        if not actual_nodes.issubset(expected_nodes):
+            extra = len(actual_nodes - expected_nodes)
+            raise ValueError(f"Region references unknown road nodes: {extra}")
+        if self._require_full_coverage and expected_nodes != actual_nodes:
             missing = len(expected_nodes - actual_nodes)
             extra = len(actual_nodes - expected_nodes)
             raise ValueError(
@@ -550,6 +896,7 @@ class RegionIndex:
         self._regions = ordered_regions
         self._regions_by_id = MappingProxyType(regions_by_id)
         self._node_to_region_id = MappingProxyType(node_to_region_id)
+        self._bounds_by_region_id = MappingProxyType(bounds_by_region_id)
 
     @property
     def regions(self) -> tuple[Region, ...]:
@@ -560,6 +907,35 @@ class RegionIndex:
             return self._node_to_region_id[node_id]
         except KeyError as error:
             raise KeyError(f"road node has no Region: {node_id}") from error
+
+    @property
+    def has_point_bounds(self) -> bool:
+        return bool(self._bounds_by_region_id)
+
+    def region_id_for_node_or_none(self, node_id: str) -> str | None:
+        return self._node_to_region_id.get(node_id)
+
+    def region_id_for_point(self, point: GeoPoint) -> str | None:
+        """Return the half-open legacy-grid Region containing a point."""
+        if (
+            not isfinite(point.longitude_deg)
+            or not isfinite(point.latitude_deg)
+        ):
+            raise ValueError("point coordinates must be finite")
+        for region_id, bounds in self._bounds_by_region_id.items():
+            min_lng, min_lat, max_lng, max_lat = bounds
+            if (
+                min_lng <= point.longitude_deg < max_lng
+                and min_lat <= point.latitude_deg < max_lat
+            ):
+                return region_id
+        return None
+
+    def region_bounds(self, region_id: str) -> tuple[float, float, float, float]:
+        try:
+            return self._bounds_by_region_id[region_id]
+        except KeyError as error:
+            raise KeyError(f"Region has no bounds: {region_id}") from error
 
     def region(self, region_id: str) -> Region:
         try:
@@ -645,6 +1021,19 @@ class StationIndex:
             if station_ordinal < 0
             else self._stations[station_ordinal]
         )
+
+    def nearest_station(self, source_node_id: str) -> Station:
+        """Return the nearest Station on the operational graph.
+
+        Directed legacy fixtures may still report unreachable as ``None``
+        through ``nearest_reachable_station``; the Chengdu undirected path must
+        always resolve to a concrete Station.
+        """
+
+        station = self.nearest_reachable_station(source_node_id)
+        if station is None:
+            raise ValueError("operational road node cannot reach any Station")
+        return station
 
 
 def load_precomputed_regions_and_stations(
@@ -767,4 +1156,200 @@ def _identifier_key(identifier: str) -> tuple[str, int, str]:
         prefix,
         int(suffix) if suffix else -1,
         identifier,
+    )
+
+@dataclass(frozen=True, slots=True)
+class LegacyStationGridAudit:
+    """Public audit for one deterministic legacy order-bbox Station grid."""
+
+    reference_point_count: int
+    source_bounds: tuple[float, float, float, float]
+    service_bounds: tuple[float, float, float, float]
+    grid_parts: int
+    region_count: int
+    station_count: int
+    mapped_station_max_distance_m: float
+
+    def __post_init__(self) -> None:
+        for name in ("reference_point_count", "grid_parts", "region_count", "station_count"):
+            if not isinstance(getattr(self, name), int) or getattr(self, name) < 0:
+                raise ValueError(f"{name} must be non-negative")
+        for name in (
+            "source_bounds",
+            "service_bounds",
+        ):
+            values = tuple(getattr(self, name))
+            if len(values) != 4 or any(not isfinite(value) for value in values):
+                raise ValueError(f"{name} must contain four finite values")
+        if (
+            not isfinite(self.mapped_station_max_distance_m)
+            or self.mapped_station_max_distance_m < 0
+        ):
+            raise ValueError("mapped_station_max_distance_m must be finite")
+
+
+def build_legacy_station_grid(
+    *,
+    road_network: RoadNetwork,
+    reference_points: Sequence[GeoPoint],
+    parts: int,
+    inset_ratio: float,
+    max_station_map_distance_m: float,
+) -> tuple[RegionIndex, StationIndex, LegacyStationGridAudit]:
+    """Build the old-project 10x10 order-bbox Region/Station grid.
+
+    The grid is derived once from fixed reference orders.  Station centers are
+    mapped to the operational undirected graph with ``nearest_node_ids_within``;
+    an out-of-range center is an asset-contract failure, never a runtime
+    fallback.
+    """
+
+    if road_network.graph_is_directed:
+        raise ValueError("legacy Station grid requires an undirected graph")
+    if not isinstance(parts, int) or parts < 2:
+        raise ValueError("parts must be at least 2")
+    if not isfinite(inset_ratio) or not 0 <= inset_ratio < 0.5:
+        raise ValueError("inset_ratio must be in [0, 0.5)")
+    if not isfinite(max_station_map_distance_m) or max_station_map_distance_m <= 0:
+        raise ValueError("max_station_map_distance_m must be positive")
+    points = tuple(reference_points)
+    if not points:
+        raise ValueError("reference_points must be non-empty")
+
+    longitudes = [point.longitude_deg for point in points]
+    latitudes = [point.latitude_deg for point in points]
+    source_bounds = (
+        float(min(longitudes)),
+        float(min(latitudes)),
+        float(max(longitudes)),
+        float(max(latitudes)),
+    )
+    longitude_span = source_bounds[2] - source_bounds[0]
+    latitude_span = source_bounds[3] - source_bounds[1]
+    if longitude_span <= 0 or latitude_span <= 0:
+        raise ValueError("reference points must span longitude and latitude")
+    service_bounds = (
+        source_bounds[0] + longitude_span * inset_ratio,
+        source_bounds[1] + latitude_span * inset_ratio,
+        source_bounds[2] - longitude_span * inset_ratio,
+        source_bounds[3] - latitude_span * inset_ratio,
+    )
+    if service_bounds[0] >= service_bounds[2] or service_bounds[1] >= service_bounds[3]:
+        raise ValueError("inset_ratio leaves an empty Station service grid")
+
+    longitude_edges = np.linspace(
+        service_bounds[0],
+        service_bounds[2],
+        num=parts,
+        dtype=np.float64,
+    )
+    latitude_edges = np.linspace(
+        service_bounds[1],
+        service_bounds[3],
+        num=parts,
+        dtype=np.float64,
+    )
+    node_ids = road_network.node_ids
+    node_positions = np.asarray(
+        [road_network._node_position(node_id) for node_id in node_ids],
+        dtype=np.int64,
+    )
+    node_coordinates = road_network._coordinates[node_positions]
+    node_longitude_indices = (
+        np.searchsorted(longitude_edges, node_coordinates[:, 0], side="right")
+        - 1
+    )
+    node_latitude_indices = (
+        np.searchsorted(latitude_edges, node_coordinates[:, 1], side="right")
+        - 1
+    )
+    node_grid_ordinals = np.where(
+        (
+            (node_longitude_indices >= 0)
+            & (node_longitude_indices < parts - 1)
+            & (node_latitude_indices >= 0)
+            & (node_latitude_indices < parts - 1)
+        ),
+        node_longitude_indices * (parts - 1) + node_latitude_indices + 1,
+        -1,
+    )
+    nodes_by_ordinal: dict[int, list[str]] = {}
+    for node_id, ordinal in zip(node_ids, node_grid_ordinals, strict=True):
+        ordinal_int = int(ordinal)
+        if ordinal_int > 0:
+            nodes_by_ordinal.setdefault(ordinal_int, []).append(node_id)
+
+    cell_count = parts - 1
+    regions: list[Region] = []
+    stations: list[Station] = []
+    mapped_distances_m: list[float] = []
+    for longitude_index in range(cell_count):
+        for latitude_index in range(cell_count):
+            ordinal = longitude_index * cell_count + latitude_index + 1
+            region_id = f"R{ordinal}"
+            min_lng = float(longitude_edges[longitude_index])
+            max_lng = float(longitude_edges[longitude_index + 1])
+            min_lat = float(latitude_edges[latitude_index])
+            max_lat = float(latitude_edges[latitude_index + 1])
+            bounds = (min_lng, min_lat, max_lng, max_lat)
+            center = GeoPoint(
+                longitude_deg=(min_lng + max_lng) / 2.0,
+                latitude_deg=(min_lat + max_lat) / 2.0,
+            )
+            mapped_node = road_network.nearest_node_ids_within(
+                (center,),
+                max_distance_m=max_station_map_distance_m,
+            )[0]
+            if mapped_node is None:
+                raise ValueError(
+                    "Station grid center cannot be map-matched within "
+                    f"{max_station_map_distance_m}m: {region_id}"
+                )
+            station = Station(
+                station_id=f"S{ordinal}",
+                region_id=region_id,
+                road_node_id=mapped_node,
+                location=road_network.location(mapped_node),
+            )
+            # Legacy semantics: a grid cell may contain no road nodes (order
+            # bbox corners can reach beyond the road graph).  Task Region
+            # membership is decided by coordinates, and the Station still
+            # map-matches to the nearest operational node above.
+            nodes = frozenset(nodes_by_ordinal.get(ordinal, ()))
+            regions.append(
+                Region(region_id=region_id, node_ids=nodes, bounds=bounds)
+            )
+            stations.append(station)
+            mapped_distances_m.append(
+                _haversine_distance_m(center, station.location)
+            )
+    region_index = RegionIndex(
+        regions=regions,
+        graph_node_ids=road_network.node_ids,
+        require_full_coverage=False,
+    )
+    station_index = StationIndex(
+        stations=stations,
+        road_network=road_network,
+    )
+    audit = LegacyStationGridAudit(
+        reference_point_count=len(points),
+        source_bounds=source_bounds,
+        service_bounds=service_bounds,
+        grid_parts=parts,
+        region_count=len(regions),
+        station_count=len(stations),
+        mapped_station_max_distance_m=float(max(mapped_distances_m)),
+    )
+    return region_index, station_index, audit
+
+
+def _point_inside_region(
+    point: GeoPoint,
+    bounds: tuple[float, float, float, float],
+) -> bool:
+    min_lng, min_lat, max_lng, max_lat = bounds
+    return (
+        min_lng <= point.longitude_deg < max_lng
+        and min_lat <= point.latitude_deg < max_lat
     )
