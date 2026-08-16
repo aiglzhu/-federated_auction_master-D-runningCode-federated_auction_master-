@@ -14,14 +14,6 @@ DATASET_ROOT = PROJECT_ROOT / "dataset/Didichuxing/Chengdu/parcel_v2"  # 成都�
 GRAPH_PATH = (
     PROJECT_ROOT / "dataset/Didichuxing/Chengdu/roadnetwork/map_ChengDu"
 )  # 成都正式 OSM 地图文件。
-REGION_NODES_PATH = (
-    PROJECT_ROOT
-    / "dataset/Didichuxing/Chengdu/roadnetwork/regions/region_nodes.data"
-)  # 预计算区域节点文件（历史资产，主 adapter 不读取）。
-STATION_CENTERS_PATH = (
-    PROJECT_ROOT
-    / "dataset/Didichuxing/Chengdu/roadnetwork/regions/region_centers.data"
-)  # 预计算站点中心文件（历史资产，主 adapter 不读取）。
 OUTPUT_ROOT = PROJECT_ROOT / "output/chengdu_1h_4platform_10ev_500p_v2"  # 实验输出根目录。
 CHECKPOINT_DIR = OUTPUT_ROOT / "checkpoints"  # 检查点目录。
 MANIFEST_DIR = OUTPUT_ROOT / "manifests"  # 配置与结果清单目录。

@@ -21,8 +21,8 @@ import arguments
 from artifact_schema import MECHANISM_LINEAGE
 
 PROJECT_ROOT = arguments.PROJECT_ROOT
-CONFIG_SCHEMA_VERSION = 28
-CHECKPOINT_CONFIG_SCHEMA_VERSION = 10
+CONFIG_SCHEMA_VERSION = 29
+CHECKPOINT_CONFIG_SCHEMA_VERSION = 11
 CONFIG_RESOLUTION_SCHEMA_VERSION = 1
 
 
@@ -146,8 +146,6 @@ class PathConfig:
 
     dataset_root: Path = arguments.DATASET_ROOT
     graph_path: Path = arguments.GRAPH_PATH
-    region_nodes_path: Path = arguments.REGION_NODES_PATH
-    station_centers_path: Path = arguments.STATION_CENTERS_PATH
     output_root: Path = arguments.OUTPUT_ROOT
     checkpoint_dir: Path = arguments.CHECKPOINT_DIR
     manifest_dir: Path = arguments.MANIFEST_DIR
@@ -1671,8 +1669,6 @@ class ExperimentConfig:
         for key in (
             "dataset_root",
             "graph_path",
-            "region_nodes_path",
-            "station_centers_path",
             "output_root",
             "checkpoint_dir",
             "manifest_dir",
@@ -1680,6 +1676,10 @@ class ExperimentConfig:
             "tensorboard_log_dir",
         ):
             paths[key] = Path(paths[key])
+        # Pre-grid snapshots may still carry the historical precomputed
+        # asset paths; the fields no longer exist in PathConfig.
+        paths.pop("region_nodes_path", None)
+        paths.pop("station_centers_path", None)
 
         regions = dict(_require_mapping(payload.pop("regions"), "regions"))
         if regions.get("bounds") is not None:
