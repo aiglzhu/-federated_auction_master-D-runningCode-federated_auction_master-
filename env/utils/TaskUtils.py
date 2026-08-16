@@ -1692,8 +1692,34 @@ def _active_region_options(
     ):
         supports.append(fallback)
     if not supports:
+        pickup_total = len(candidates_by_type[ParcelType.PICKUP])
+        dropoff_total = len(candidates_by_type[ParcelType.DROPOFF])
+        best = sorted(
+            all_region_ids,
+            key=lambda region_id: (
+                -combined_supply[region_id],
+                _identifier_key(region_id),
+            ),
+        )[:active_count]
+        best_set = frozenset(best)
+        best_pickup = sum(
+            1
+            for candidate in candidates_by_type[ParcelType.PICKUP]
+            if candidate.region_id in best_set
+        )
+        best_dropoff = sum(
+            1
+            for candidate in candidates_by_type[ParcelType.DROPOFF]
+            if candidate.region_id in best_set
+        )
         raise ValueError(
-            f"no active-Region support can satisfy {platform_id} quotas"
+            f"no active-Region support can satisfy {platform_id} quotas: "
+            f"{len(all_region_ids)} eligible Regions, "
+            f"{pickup_total} pickup / {dropoff_total} dropoff candidates; "
+            f"best {active_count} Regions hold only "
+            f"{best_pickup} pickups / {best_dropoff} dropoffs "
+            f"(quota {dataset_config.pickup_count_per_platform} / "
+            f"{dataset_config.dropoff_count_per_platform})"
         )
     return tuple(supports)
 

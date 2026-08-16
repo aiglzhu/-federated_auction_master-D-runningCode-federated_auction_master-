@@ -75,7 +75,11 @@ PICKUP_COUNT_PER_PLATFORM = 400  # 每个平台抽取的取件订单数。
 DROPOFF_COUNT_PER_PLATFORM = 100  # 每个平台抽取的送件订单数。
 ACTIVE_REGIONS_PER_PLATFORM = 10  # 每个平台活跃区域数。
 SPARSE_SAMPLING_CONCENTRATION = 0.7  # 稀疏需求采样集中度。
-MAX_SOURCE_RECORDS = 2_000  # 每平台/切分进入地图匹配的稳定候选池上限。
+# 每平台/切分进入地图匹配的稳定候选池上限。必须足以支撑
+# 400 pickup / 100 dropoff 配额在 10 个活跃 legacy-grid 格子内的供给：
+# 100 格网格只覆盖订单 bbox 中心约 17%，2000 条记录时最优 10 格仅约
+# 250 个 pickup 候选（配额 400），因此将池上限提高到 6000。
+MAX_SOURCE_RECORDS = 6_000
 ARRIVAL_WINDOW_START_S = 8 * 60 * 60  # 统一到达窗口起始秒数。
 ARRIVAL_WINDOW_END_S = 9 * 60 * 60  # 统一到达窗口结束秒数（半开区间）。
 DATASET_TIMEZONE = "Asia/Shanghai"  # 订单时间戳时区。
