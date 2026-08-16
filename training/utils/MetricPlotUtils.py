@@ -6,7 +6,7 @@ from __future__ import annotations
 import csv
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from math import isfinite, sqrt
+from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -24,6 +24,8 @@ _METRIC_COLUMNS = (
     "platform_profit",
     "decision_count",
     "release_count",
+    "local_count",
+    "wait_count",
     "release_action_rate",
     "local_utility_amount",
     "origin_cross_utility_amount",
@@ -46,6 +48,8 @@ class PlatformMetricValues:
     platform_profit: float
     decision_count: int
     release_count: int
+    local_count: int
+    wait_count: int
     local_utility_amount: float
     origin_cross_utility_amount: float
     serving_cross_utility_amount: float
@@ -65,12 +69,12 @@ class PlatformMetricValues:
                 raise TypeError(f"{name} must be a finite number")
             if not isfinite(float(value)):
                 raise ValueError(f"{name} must be finite")
-        for name in ("decision_count", "release_count"):
+        for name in ("decision_count", "release_count", "local_count", "wait_count"):
             value = getattr(self, name)
             if type(value) is not int or value < 0:
                 raise ValueError(f"{name} must be a non-negative integer")
-        if self.release_count > self.decision_count:
-            raise ValueError("release_count cannot exceed decision_count")
+        if self.release_count + self.local_count + self.wait_count > self.decision_count:
+            raise ValueError("action counts cannot exceed decision_count")
 
     @classmethod
     def zero(cls) -> PlatformMetricValues:
@@ -81,6 +85,8 @@ class PlatformMetricValues:
             platform_profit=0.0,
             decision_count=0,
             release_count=0,
+            local_count=0,
+            wait_count=0,
             local_utility_amount=0.0,
             origin_cross_utility_amount=0.0,
             serving_cross_utility_amount=0.0,
@@ -95,6 +101,8 @@ class PlatformMetricValues:
             platform_profit=self.platform_profit + other.platform_profit,
             decision_count=self.decision_count + other.decision_count,
             release_count=self.release_count + other.release_count,
+            local_count=self.local_count + other.local_count,
+            wait_count=self.wait_count + other.wait_count,
             local_utility_amount=(
                 self.local_utility_amount + other.local_utility_amount
             ),
@@ -135,6 +143,18 @@ class MetricReport:
         return self.values.release_count / self.values.decision_count
 
     @property
+    def local_action_rate(self) -> float:
+        if self.values.decision_count == 0:
+            return 0.0
+        return self.values.local_count / self.values.decision_count
+
+    @property
+    def wait_action_rate(self) -> float:
+        if self.values.decision_count == 0:
+            return 0.0
+        return self.values.wait_count / self.values.decision_count
+
+    @property
     def origin_cross_revenue_share(self) -> float:
         return _safe_ratio(
             self.origin_cross_revenue_numerator,
@@ -155,6 +175,8 @@ class MetricReport:
             "platform_profit": float(values.platform_profit),
             "decision_count": values.decision_count,
             "release_count": values.release_count,
+            "local_count": values.local_count,
+            "wait_count": values.wait_count,
             "release_action_rate": self.release_action_rate,
             "local_utility_amount": float(values.local_utility_amount),
             "origin_cross_utility_amount": float(
@@ -216,6 +238,12 @@ def build_metric_reports(
         ),
         release_count=sum(
             report.values.release_count for report in reports.values()
+        ),
+        local_count=sum(
+            report.values.local_count for report in reports.values()
+        ),
+        wait_count=sum(
+            report.values.wait_count for report in reports.values()
         ),
         local_utility_amount=sum(
             report.values.local_utility_amount for report in reports.values()
@@ -313,7 +341,7 @@ class TrainingMetricArtifactManager:
         self._training_samples.sort(key=lambda item: item[0])
 
     def flush_training(self, *, smoothing_window: int) -> None:
-        """Atomically write the training CSV and the five episode plots."""
+        """Atomically write the training CSV and the three episode plots."""
 
         _require_positive_int("smoothing_window", smoothing_window)
         self._ensure_output_dir()
@@ -329,20 +357,15 @@ class TrainingMetricArtifactManager:
             prefix="train",
             smoothing_window=smoothing_window,
             series=(
-                ("decision_outcome_score", "Action reward", False),
-                ("platform_profit", "Platform profit", False),
-                ("release_action_rate", "Release action rate", False),
-                (
-                    "origin_cross_revenue_share",
-                    "Origin cross revenue share",
-                    False,
-                ),
-                (
-                    "cross_economy_revenue_share",
-                    "Cross economy revenue share",
-                    False,
-                ),
+                ("decision_outcome_score", "Action reward"),
+                ("platform_profit", "Platform profit"),
             ),
+        )
+        self._write_action_mix_plot(
+            samples=self._training_samples,
+            index_name="episode",
+            prefix="train",
+            smoothing_window=smoothing_window,
         )
 
     def record_evaluation_episode(
@@ -385,22 +408,21 @@ class TrainingMetricArtifactManager:
             prefix=stem,
             smoothing_window=smoothing_window,
             series=(
-                ("decision_outcome_score", "Action reward per step", False),
-                ("platform_profit", "Platform profit per step", False),
-                ("decision_outcome_score", "Cumulative action reward", True),
-                ("platform_profit", "Cumulative platform profit", True),
-                ("release_action_rate", "Release action rate", False),
-                (
-                    "origin_cross_revenue_share",
-                    "Origin cross revenue share",
-                    False,
-                ),
-                (
-                    "cross_economy_revenue_share",
-                    "Cross economy revenue share",
-                    False,
-                ),
+                ("decision_outcome_score", "Action reward per step"),
+                ("platform_profit", "Platform profit per step"),
             ),
+        )
+        self._write_action_mix_plot(
+            samples=samples,
+            index_name="step",
+            prefix=stem,
+            smoothing_window=smoothing_window,
+        )
+        self._write_revenue_share_plot(
+            samples=samples,
+            index_name="step",
+            prefix=stem,
+            smoothing_window=smoothing_window,
         )
 
     def _ensure_output_dir(self) -> None:
@@ -430,6 +452,8 @@ class TrainingMetricArtifactManager:
                     platform_profit=float(row["platform_profit"]),
                     decision_count=int(row["decision_count"]),
                     release_count=int(row["release_count"]),
+                    local_count=int(row["local_count"]),
+                    wait_count=int(row["wait_count"]),
                     local_utility_amount=float(row["local_utility_amount"]),
                     origin_cross_utility_amount=float(
                         row["origin_cross_utility_amount"]
@@ -500,12 +524,11 @@ class TrainingMetricArtifactManager:
         index_name: str,
         prefix: str,
         smoothing_window: int,
-        series: Sequence[tuple[str, str, bool]],
+        series: Sequence[tuple[str, str]],
     ) -> None:
-        for metric_name, title, cumulative in series:
-            suffix = "_cumulative" if cumulative else ""
+        for metric_name, title in series:
             output_path = self._output_dir / (
-                f"{prefix}_{metric_name}{suffix}_by_{index_name}.png"
+                f"{prefix}_{metric_name}_by_{index_name}.png"
             )
             self._write_plot(
                 output_path=output_path,
@@ -514,8 +537,92 @@ class TrainingMetricArtifactManager:
                 title=title,
                 index_name=index_name,
                 smoothing_window=smoothing_window,
-                cumulative=cumulative,
             )
+
+    def _write_action_mix_plot(
+        self,
+        *,
+        samples: Sequence[tuple[int, Mapping[str, MetricReport]]],
+        index_name: str,
+        prefix: str,
+        smoothing_window: int,
+    ) -> None:
+        """One figure with LOCAL / WAIT / RELEASE rate subplots."""
+
+        output_path = self._output_dir / f"{prefix}_action_mix_by_{index_name}.png"
+        figure, axes = plt.subplots(3, 1, figsize=(9, 10), sharex=True)
+        x_values = [sample_index for sample_index, _ in samples]
+        for axis, (metric_name, title) in zip(
+            axes,
+            (
+                ("local_action_rate", "LOCAL action rate"),
+                ("wait_action_rate", "WAIT action rate"),
+                ("release_action_rate", "RELEASE action rate"),
+            ),
+            strict=True,
+        ):
+            for platform_id in (*self._platform_ids, ALL_PLATFORM_ID):
+                values = [
+                    float(getattr(reports[platform_id], metric_name))
+                    for _, reports in samples
+                ]
+                mean_values = _rolling_mean(values, smoothing_window)
+                axis.plot(
+                    x_values,
+                    mean_values,
+                    linewidth=2.6 if platform_id == ALL_PLATFORM_ID else 2.0,
+                    label=platform_id,
+                )
+            axis.set_title(title)
+            axis.set_ylabel(metric_name)
+            axis.grid(alpha=0.25)
+            axis.legend(ncol=2, fontsize="small")
+        axes[-1].set_xlabel(index_name)
+        figure.tight_layout()
+        self._save_figure(figure, output_path)
+
+    def _write_revenue_share_plot(
+        self,
+        *,
+        samples: Sequence[tuple[int, Mapping[str, MetricReport]]],
+        index_name: str,
+        prefix: str,
+        smoothing_window: int,
+    ) -> None:
+        """One figure with the two revenue-share subplots."""
+
+        output_path = (
+            self._output_dir / f"{prefix}_revenue_share_by_{index_name}.png"
+        )
+        figure, axes = plt.subplots(2, 1, figsize=(9, 8), sharex=True)
+        x_values = [sample_index for sample_index, _ in samples]
+        for axis, (metric_name, title) in zip(
+            axes,
+            (
+                ("origin_cross_revenue_share", "Origin cross revenue share"),
+                ("cross_economy_revenue_share", "Cross economy revenue share"),
+            ),
+            strict=True,
+        ):
+            for platform_id in (*self._platform_ids, ALL_PLATFORM_ID):
+                values = [
+                    float(getattr(reports[platform_id], metric_name))
+                    for _, reports in samples
+                ]
+                mean_values = _rolling_mean(values, smoothing_window)
+                axis.plot(
+                    x_values,
+                    mean_values,
+                    linewidth=2.6 if platform_id == ALL_PLATFORM_ID else 2.0,
+                    label=platform_id,
+                )
+            axis.set_title(title)
+            axis.set_ylabel(metric_name)
+            axis.grid(alpha=0.25)
+            axis.legend(ncol=2, fontsize="small")
+        axes[-1].set_xlabel(index_name)
+        figure.tight_layout()
+        self._save_figure(figure, output_path)
 
     def _write_plot(
         self,
@@ -526,7 +633,6 @@ class TrainingMetricArtifactManager:
         title: str,
         index_name: str,
         smoothing_window: int,
-        cumulative: bool,
     ) -> None:
         figure, axis = plt.subplots(figsize=(9, 5))
         x_values = [sample_index for sample_index, _ in samples]
@@ -539,12 +645,7 @@ class TrainingMetricArtifactManager:
                 )
                 for _, reports in samples
             ]
-            if cumulative:
-                values = _cumulative(values)
-            mean_values, std_values = _rolling_mean_std(
-                values,
-                smoothing_window,
-            )
+            mean_values = _rolling_mean(values, smoothing_window)
             is_all = platform_id == ALL_PLATFORM_ID
             axis.plot(
                 x_values,
@@ -559,18 +660,16 @@ class TrainingMetricArtifactManager:
                 linewidth=2.6 if is_all else 2.0,
                 label=platform_id,
             )
-            axis.fill_between(
-                x_values,
-                [mean - std for mean, std in zip(mean_values, std_values)],
-                [mean + std for mean, std in zip(mean_values, std_values)],
-                alpha=0.10,
-            )
         axis.set_title(title)
         axis.set_xlabel(index_name)
         axis.set_ylabel(metric_name)
         axis.grid(alpha=0.25)
         axis.legend(ncol=2, fontsize="small")
         figure.tight_layout()
+        self._save_figure(figure, output_path)
+
+    @staticmethod
+    def _save_figure(figure: object, output_path: Path) -> None:
         with NamedTemporaryFile(
             mode="wb",
             dir=output_path.parent,
@@ -607,28 +706,16 @@ def _report_for_values(values: PlatformMetricValues) -> MetricReport:
     )
 
 
-def _rolling_mean_std(
+def _rolling_mean(
     values: Sequence[float],
     window: int,
-) -> tuple[list[float], list[float]]:
+) -> list[float]:
     means: list[float] = []
-    stds: list[float] = []
     for position in range(len(values)):
         start = max(0, position - window + 1)
         subset = values[start : position + 1]
-        mean = sum(subset) / len(subset)
-        means.append(mean)
-        stds.append(sqrt(sum((value - mean) ** 2 for value in subset) / len(subset)))
-    return means, stds
-
-
-def _cumulative(values: Sequence[float]) -> list[float]:
-    total = 0.0
-    result: list[float] = []
-    for value in values:
-        total += value
-        result.append(total)
-    return result
+        means.append(sum(subset) / len(subset))
+    return means
 
 
 def _safe_ratio(numerator: float, denominator: float) -> float:

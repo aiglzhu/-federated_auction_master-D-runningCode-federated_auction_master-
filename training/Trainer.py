@@ -2780,6 +2780,14 @@ class MultiPlatformTrainer:
                     decision.action is ParcelAction.RELEASE
                     for decision in decisions
                 ),
+                local_count=sum(
+                    decision.action is ParcelAction.LOCAL
+                    for decision in decisions
+                ),
+                wait_count=sum(
+                    decision.action is ParcelAction.WAIT
+                    for decision in decisions
+                ),
                 local_utility_amount=(
                     step_breakdown.local_utility_amount
                 ),

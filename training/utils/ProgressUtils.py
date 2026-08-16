@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 import json
-from math import fsum, isclose, isfinite
+from math import isclose, isfinite
 from pathlib import Path
 import sys
 from time import monotonic
@@ -588,11 +588,6 @@ class TensorBoardMetricLogger:
                 raise ValueError(
                     "TensorBoard platform profit differs from breakdown"
                 )
-        writer.add_scalar(
-            f"{prefix}/economic_profit/total",
-            fsum(profits.values()),
-            step,
-        )
         for platform_id, profit in profits.items():
             writer.add_scalar(
                 f"{prefix}/economic_profit/{platform_id}",
@@ -607,11 +602,6 @@ class TensorBoardMetricLogger:
                     value,
                     step,
                 )
-        writer.add_scalar(
-            f"{prefix}/decision_outcome_score/total",
-            fsum(rewards.values()),
-            step,
-        )
         for platform_id, reward in rewards.items():
             writer.add_scalar(
                 f"{prefix}/decision_outcome_score/{platform_id}",
@@ -736,13 +726,12 @@ class TensorBoardMetricLogger:
             for metric_name in (
                 "decision_count",
                 "release_count",
-                "release_action_rate",
+                "local_count",
+                "wait_count",
                 "origin_cross_revenue_numerator",
                 "origin_cross_revenue_denominator",
-                "origin_cross_revenue_share",
                 "cross_economy_revenue_numerator",
                 "cross_economy_revenue_denominator",
-                "cross_economy_revenue_share",
             ):
                 writer.add_scalar(
                     f"{prefix}/{metric_name}/{platform_id}",
