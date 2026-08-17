@@ -183,6 +183,61 @@ def test_local_and_cross_commits_emit_authoritative_rl_loss_events(
     assert road.cache_info() == before
 
 
+def test_serving_isolation_changes_profit_but_not_rl_reward() -> None:
+    """§29 J: serving cross utility enters PnL, never the origin RL reward."""
+
+    road, frame, world = _world()
+    engine = SettlementEngine(
+        road_network=road,
+        reward_config=RewardConfig(travel_cost_per_km=1.0),
+        auction_config=AuctionConfig(),
+    )
+    terms = CrossEconomicTerms(
+        fare_amount=10.0,
+        payment_amount=3.0,
+        travel_cost_amount=1.0,
+        winner_bid_amount=2.0,
+        contract_version="reverse-vickrey-v1",
+    )
+    cross = engine.commit_cross_assignment(
+        world=world,
+        parcel_id="pickup-cross",
+        serving_platform_id="P2",
+        vehicle_id="P2-EV1",
+        insertion=_option("pickup-cross", "P2-EV1"),
+        parcel_token="cross-token",
+        terms=terms,
+    )
+
+    # Economic profit changes on both sides of the cooperation...
+    ledger_by_platform = {
+        entry.platform_id: entry for entry in cross.ledger.entries
+    }
+    assert ledger_by_platform["P1"].origin_cross_utility_amount == pytest.approx(
+        cross_origin_utility(terms)
+    )
+    assert ledger_by_platform["P2"].serving_cross_utility_amount == pytest.approx(
+        cross_serving_utility(terms)
+    )
+
+    # ...but the RL opportunity loss is exactly -payment: the serving-side
+    # p-c income never leaks into the origin reward channel.
+    assert len(cross.rl_loss_events) == 1
+    event = cross.rl_loss_events[0]
+    assert event.origin_platform_id == "P1"
+    assert event.event_type is RLLossEventType.CROSS_PAYMENT
+    assert event.raw_amount == pytest.approx(-terms.payment_amount)
+    assert sum(item.raw_amount for item in cross.rl_loss_events) == pytest.approx(
+        -terms.payment_amount
+    )
+    assert (
+        sum(item.raw_amount for item in cross.rl_loss_events)
+        != pytest.approx(
+            cross_origin_utility(terms) + cross_serving_utility(terms)
+        )
+    )
+
+
 def test_local_conflict_emits_no_rl_loss_event(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

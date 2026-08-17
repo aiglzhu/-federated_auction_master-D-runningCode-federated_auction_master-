@@ -1605,7 +1605,7 @@ class OriginRLLossEvent:
             parcel_id=self.parcel_id,
             origin_platform_id=self.origin_platform_id,
         )
-        if not isinstance(self.event_type, RLLossEventType):
+        if type(self.event_type) is not RLLossEventType:
             raise TypeError("RL loss event type must be RLLossEventType")
         _require_finite("raw_amount", self.raw_amount)
         if self.raw_amount > 0:

@@ -85,10 +85,12 @@ from utility import (
     economic_profit_delta,
     normalize_decision_reward,
     normalize_elapsed_delay,
+    opportunity_loss_total,
     platform_profit_breakdown,
     platform_profit_total,
     profit_report_payload,
     release_policy_change,
+    rl_loss_magnitude_total,
 )
 
 
@@ -218,12 +220,10 @@ class _PendingDDQNBatch:
 
     @property
     def raw_opportunity_loss_total(self) -> float:
-        return -fsum(
-            (
-                self.raw_local_cost_total,
-                self.raw_cross_payment_total,
-                self.raw_lost_fare_total,
-            )
+        return opportunity_loss_total(
+            local_cost_total=self.raw_local_cost_total,
+            cross_payment_total=self.raw_cross_payment_total,
+            lost_fare_total=self.raw_lost_fare_total,
         )
 
     def finalize(
@@ -889,6 +889,51 @@ def _freeze_finite_totals(
     return MappingProxyType(totals)
 
 
+def _mean_or_none(values: Any) -> float | None:
+    """Mean of a finite numeric sequence, or None when empty."""
+
+    materialized = tuple(values)
+    if not materialized:
+        return None
+    return float(fsum(materialized) / len(materialized))
+
+
+def _batch_reward_telemetry(
+    entries: list[tuple[float, float]],
+) -> dict[str, Any]:
+    """Raw/normalized episode batch-reward distribution statistics."""
+
+    def _stats(
+        values: tuple[float, ...],
+    ) -> dict[str, float | None]:
+        if not values:
+            return {"mean": None, "std": None, "min": None, "max": None}
+        mean = fsum(values) / len(values)
+        variance = fsum((value - mean) ** 2 for value in values) / len(values)
+        return {
+            "mean": float(mean),
+            "std": float(variance ** 0.5),
+            "min": float(min(values)),
+            "max": float(max(values)),
+        }
+
+    if not entries:
+        return {
+            "raw_total": None,
+            "normalized_total": None,
+            "raw": _stats(()),
+            "normalized": _stats(()),
+        }
+    raw_values = tuple(entry[0] for entry in entries)
+    normalized_values = tuple(entry[1] for entry in entries)
+    return {
+        "raw_total": float(fsum(raw_values)),
+        "normalized_total": float(fsum(normalized_values)),
+        "raw": _stats(raw_values),
+        "normalized": _stats(normalized_values),
+    }
+
+
 def _shared_agent_metric(
     agents: Mapping[str, PrivateDDQNAgent],
     name: str,
@@ -980,6 +1025,15 @@ class EpisodeTrainingResult:
     platform_reconciliation_errors: Mapping[str, float]
     action_counts_by_platform: Mapping[str, Mapping[str, int]]
     finalized_empty_frame_counts: Mapping[str, int]
+    expiry_counts_by_platform: Mapping[str, int]
+    q_means_by_platform: Mapping[
+        str,
+        tuple[float | None, float | None, float | None],
+    ]
+    batch_reward_entries_by_platform: Mapping[
+        str,
+        tuple[tuple[float, float], ...],
+    ]
     ddqn_update_stats_by_platform: Mapping[str, DDQNUpdateStats | None]
     evaluation_step_metrics: tuple[
         Mapping[str, PlatformMetricValues], ...
@@ -1121,12 +1175,10 @@ class EpisodeTrainingResult:
                 raise ValueError(
                     "episode own-action credit differs from origin economics"
                 )
-            raw_loss_total = -fsum(
-                (
-                    local_costs[platform_id],
-                    cross_payments[platform_id],
-                    lost_fares[platform_id],
-                )
+            raw_loss_total = opportunity_loss_total(
+                local_cost_total=local_costs[platform_id],
+                cross_payment_total=cross_payments[platform_id],
+                lost_fare_total=lost_fares[platform_id],
             )
             origin_error = origin_economic - fsum(
                 (fare_endowment[platform_id], raw_loss_total)
@@ -1196,6 +1248,51 @@ class EpisodeTrainingResult:
             or any(value < 0 for value in empty_frame_counts.values())
         ):
             raise ValueError("episode empty-frame counts are invalid")
+        expiry_counts = {
+            platform_id: int(value)
+            for platform_id, value in self.expiry_counts_by_platform.items()
+        }
+        if (
+            expiry_counts.keys() != profits.keys()
+            or any(value < 0 for value in expiry_counts.values())
+        ):
+            raise ValueError("episode expiry counts are invalid")
+        q_means = {
+            platform_id: tuple(
+                None if value is None else float(value)
+                for value in values
+            )
+            for platform_id, values in self.q_means_by_platform.items()
+        }
+        if (
+            q_means.keys() != profits.keys()
+            or any(
+                len(values) != 3
+                or any(
+                    value is not None and not isfinite(value)
+                    for value in values
+                )
+                for values in q_means.values()
+            )
+        ):
+            raise ValueError("episode Q means are invalid")
+        batch_reward_entries = {
+            platform_id: tuple(
+                (float(raw), float(normalized))
+                for raw, normalized in values
+            )
+            for platform_id, values
+            in self.batch_reward_entries_by_platform.items()
+        }
+        if (
+            batch_reward_entries.keys() != profits.keys()
+            or any(
+                not isfinite(raw) or not isfinite(normalized)
+                for values in batch_reward_entries.values()
+                for raw, normalized in values
+            )
+        ):
+            raise ValueError("episode batch reward entries are invalid")
         update_stats = dict(self.ddqn_update_stats_by_platform)
         if (
             update_stats.keys() != profits.keys()
@@ -1291,6 +1388,21 @@ class EpisodeTrainingResult:
         )
         object.__setattr__(
             self,
+            "expiry_counts_by_platform",
+            MappingProxyType(expiry_counts),
+        )
+        object.__setattr__(
+            self,
+            "q_means_by_platform",
+            MappingProxyType(q_means),
+        )
+        object.__setattr__(
+            self,
+            "batch_reward_entries_by_platform",
+            MappingProxyType(batch_reward_entries),
+        )
+        object.__setattr__(
+            self,
             "ddqn_update_stats_by_platform",
             MappingProxyType(dict(sorted(update_stats.items()))),
         )
@@ -1368,7 +1480,7 @@ class EpisodeTrainingResult:
         ):
             raise ValueError("episode telemetry must cover every platform")
         action_mix: dict[str, dict[str, int | float]] = {}
-        learner: dict[str, dict[str, int | float | bool | None]] = {}
+        learner: dict[str, dict[str, Any]] = {}
         for platform_id in sorted(self.platform_profit_totals):
             metrics = self.monitoring_metrics_by_platform[platform_id]
             action_counts = self.action_counts_by_platform[platform_id]
@@ -1383,6 +1495,8 @@ class EpisodeTrainingResult:
             if not isinstance(wait_prior_diagnostics, Mapping):
                 wait_prior_diagnostics = {}
             update = self.ddqn_update_stats_by_platform[platform_id]
+            expiry_count = self.expiry_counts_by_platform[platform_id]
+            q_means = self.q_means_by_platform[platform_id]
             action_mix[platform_id] = {
                 "local_count": action_counts[ParcelAction.LOCAL.name],
                 "wait_count": action_counts[ParcelAction.WAIT.name],
@@ -1392,6 +1506,12 @@ class EpisodeTrainingResult:
                     0.0
                     if decision_count == 0
                     else release_count / decision_count
+                ),
+                "expiry_count": expiry_count,
+                "expiry_rate": (
+                    0.0
+                    if decision_count == 0
+                    else expiry_count / decision_count
                 ),
             }
             replay = getattr(agent, "replay", None)
@@ -1425,6 +1545,16 @@ class EpisodeTrainingResult:
                     False if update is None else update.target_synced
                 ),
                 "wait_streak": dict(wait_prior_diagnostics),
+                "q_local_mean": q_means[0],
+                "q_wait_mean": q_means[1],
+                "q_release_mean": q_means[2],
+                "batch_reward": _batch_reward_telemetry(
+                    list(
+                        self.batch_reward_entries_by_platform[
+                            platform_id
+                        ]
+                    )
+                ),
             }
         return {
             "action_mix": action_mix,
@@ -1736,6 +1866,9 @@ class MultiPlatformTrainer:
         "_episode_ddqn_update_stats",
         "_episode_finalized_own_action_credit_totals",
         "_episode_decided_parcel_ids",
+        "_episode_batch_rewards",
+        "_episode_expiry_counts",
+        "_episode_q_means",
         "_episode_monitoring_metrics",
         "_episode_non_action_platform_profit",
         "_episode_profit_breakdowns",
@@ -1945,6 +2078,15 @@ class MultiPlatformTrainer:
         }
         self._episode_decided_parcel_ids = {
             platform_id: set() for platform_id in platform_ids
+        }
+        self._episode_batch_rewards = {
+            platform_id: [] for platform_id in platform_ids
+        }
+        self._episode_expiry_counts = {
+            platform_id: 0 for platform_id in platform_ids
+        }
+        self._episode_q_means = {
+            platform_id: [] for platform_id in platform_ids
         }
         self._episode_monitoring_metrics = {
             platform_id: PlatformMetricValues.zero()
@@ -2317,34 +2459,61 @@ class MultiPlatformTrainer:
                                 economic_profit = fsum(
                                     result.platform_profit_totals.values()
                                 )
+                                origin_economic_profit = fsum(
+                                    fsum(
+                                        (
+                                            breakdown.local_utility_amount,
+                                            breakdown.origin_cross_utility_amount,
+                                        )
+                                    )
+                                    for breakdown
+                                    in result.platform_profit_breakdowns.values()
+                                )
                                 evaluation_rows.append(
                                     {
                                         "seed_index": seed_index,
                                         "seed": evaluation_seed,
                                         "economic_profit": economic_profit,
+                                        "origin_economic_profit": (
+                                            origin_economic_profit
+                                        ),
                                     }
                                 )
                                 last_evaluation = result
                             evaluation_episodes_run += len(evaluation_rows)
-                            values = tuple(
-                                float(row["economic_profit"])
-                                for row in evaluation_rows
-                            )
-                            mean = fsum(values) / len(values)
-                            std = (
-                                0.0
-                                if len(values) == 1
-                                else (
-                                    fsum((value - mean) ** 2 for value in values)
-                                    / len(values)
+
+                            def _panel_stats(key: str) -> tuple[float, float]:
+                                values = tuple(
+                                    float(row[key])
+                                    for row in evaluation_rows
                                 )
-                                ** 0.5
-                            )
+                                mean = fsum(values) / len(values)
+                                std = (
+                                    0.0
+                                    if len(values) == 1
+                                    else (
+                                        fsum(
+                                            (value - mean) ** 2
+                                            for value in values
+                                        )
+                                        / len(values)
+                                    )
+                                    ** 0.5
+                                )
+                                return mean, std
+
+                            mean, std = _panel_stats("economic_profit")
+                            (
+                                origin_mean,
+                                origin_std,
+                            ) = _panel_stats("origin_economic_profit")
                             last_evaluation_panel = {
                                 "panel_id": self._config.training.evaluation_panel_id,
                                 "rows": evaluation_rows,
                                 "economic_profit_mean": mean,
                                 "economic_profit_std": std,
+                                "origin_economic_profit_mean": origin_mean,
+                                "origin_economic_profit_std": origin_std,
                             }
                             if (
                                 self._completed_training_episodes
@@ -2362,6 +2531,9 @@ class MultiPlatformTrainer:
                                             f"{self._completed_training_episodes:06d}.pt"
                                         ),
                                         "economic_profit_mean": mean,
+                                        "origin_economic_profit_mean": (
+                                            origin_mean
+                                        ),
                                     }
                                 )
                             event_log.emit(
@@ -2557,7 +2729,9 @@ class MultiPlatformTrainer:
                     best = min(
                         selection_candidates,
                         key=lambda candidate: (
-                            -float(candidate["economic_profit_mean"]),
+                            -float(
+                                candidate["origin_economic_profit_mean"]
+                            ),
                             int(candidate["checkpoint_episode"]),
                         ),
                     )
@@ -2565,8 +2739,10 @@ class MultiPlatformTrainer:
                         "master_seed": self._config.master_seed,
                         "config_hash": self._config.snapshot_fingerprint(),
                         "panel_id": self._config.training.evaluation_panel_id,
-                        "selection_metric": "economic_profit_mean",
-                        "selection_value": best["economic_profit_mean"],
+                        "selection_metric": "origin_economic_profit_mean",
+                        "selection_value": best[
+                            "origin_economic_profit_mean"
+                        ],
                         "tie_rule": "earliest_checkpoint_episode",
                         "best_checkpoint_path": best["checkpoint_path"],
                         "candidates": selection_candidates,
@@ -2721,6 +2897,15 @@ class MultiPlatformTrainer:
         }
         self._episode_decided_parcel_ids = {
             platform_id: set() for platform_id in self._platform_ids
+        }
+        self._episode_batch_rewards = {
+            platform_id: [] for platform_id in self._platform_ids
+        }
+        self._episode_expiry_counts = {
+            platform_id: 0 for platform_id in self._platform_ids
+        }
+        self._episode_q_means = {
+            platform_id: [] for platform_id in self._platform_ids
         }
         self._episode_monitoring_metrics = {
             platform_id: PlatformMetricValues.zero()
@@ -2953,22 +3138,17 @@ class MultiPlatformTrainer:
             decisions = action_batches[platform_id].decisions
             step_metrics = PlatformMetricValues(
                 rl_opportunity_loss=step_rl_opportunity_loss,
-                rl_local_cost=fsum(
-                    -event.raw_amount
-                    for event in events
-                    if event.event_type
-                    is RLLossEventType.LOCAL_EXECUTION_COST
+                rl_local_cost=rl_loss_magnitude_total(
+                    events,
+                    RLLossEventType.LOCAL_EXECUTION_COST,
                 ),
-                rl_cross_payment=fsum(
-                    -event.raw_amount
-                    for event in events
-                    if event.event_type is RLLossEventType.CROSS_PAYMENT
+                rl_cross_payment=rl_loss_magnitude_total(
+                    events,
+                    RLLossEventType.CROSS_PAYMENT,
                 ),
-                rl_lost_fare=fsum(
-                    -event.raw_amount
-                    for event in events
-                    if event.event_type
-                    is RLLossEventType.UNSERVED_FARE_LOSS
+                rl_lost_fare=rl_loss_magnitude_total(
+                    events,
+                    RLLossEventType.UNSERVED_FARE_LOSS,
                 ),
                 platform_profit=platform_profit_total(step_breakdown),
                 decision_count=len(decisions),
@@ -3006,6 +3186,27 @@ class MultiPlatformTrainer:
                 self._episode_action_counts[platform_id][
                     decision.action.name
                 ] += 1
+            self._episode_expiry_counts[platform_id] += sum(
+                outcome.outcome_code
+                in {
+                    DecisionOutcomeCode.EXPIRED,
+                    DecisionOutcomeCode.TERMINAL_UNSERVED,
+                }
+                for outcome in platform_result.decision_outcomes
+            ) + sum(
+                resolution.outcome_code
+                is DecisionOutcomeCode.RELEASE_EXPIRED
+                for resolution in platform_result.release_resolutions
+            )
+            probe = getattr(
+                self._agents[platform_id],
+                "probe_q_means",
+                None,
+            )
+            if callable(probe):
+                means = probe(tuple(current_states[platform_id].values()))
+                if means is not None:
+                    self._episode_q_means[platform_id].append(means)
             self._episode_profit_breakdowns[platform_id] = (
                 add_platform_profit_breakdowns(
                     self._episode_profit_breakdowns[platform_id],
@@ -3137,12 +3338,16 @@ class MultiPlatformTrainer:
         platform_reconciliation_errors: dict[str, float] = {}
         for platform_id in self._platform_ids:
             breakdown = self._episode_profit_breakdowns[platform_id]
-            raw_loss_total = -fsum(
-                (
-                    self._episode_rl_local_cost_totals[platform_id],
-                    self._episode_rl_cross_payment_totals[platform_id],
-                    self._episode_rl_lost_fare_totals[platform_id],
-                )
+            raw_loss_total = opportunity_loss_total(
+                local_cost_total=(
+                    self._episode_rl_local_cost_totals[platform_id]
+                ),
+                cross_payment_total=(
+                    self._episode_rl_cross_payment_totals[platform_id]
+                ),
+                lost_fare_total=(
+                    self._episode_rl_lost_fare_totals[platform_id]
+                ),
             )
             origin_reconciliation_errors[platform_id] = fsum(
                 (
@@ -3221,6 +3426,36 @@ class MultiPlatformTrainer:
             finalized_empty_frame_counts=(
                 self._episode_finalized_empty_frame_counts
             ),
+            expiry_counts_by_platform=self._episode_expiry_counts,
+            q_means_by_platform={
+                platform_id: (
+                    _mean_or_none(
+                        (
+                            means[0]
+                            for means in self._episode_q_means[platform_id]
+                        )
+                    ),
+                    _mean_or_none(
+                        (
+                            means[1]
+                            for means in self._episode_q_means[platform_id]
+                        )
+                    ),
+                    _mean_or_none(
+                        (
+                            means[2]
+                            for means in self._episode_q_means[platform_id]
+                        )
+                    ),
+                )
+                for platform_id in self._platform_ids
+            },
+            batch_reward_entries_by_platform={
+                platform_id: tuple(
+                    self._episode_batch_rewards[platform_id]
+                )
+                for platform_id in self._platform_ids
+            },
             ddqn_update_stats_by_platform=(
                 self._episode_ddqn_update_stats
             ),
@@ -4198,6 +4433,12 @@ class MultiPlatformTrainer:
                         self._episode_finalized_replay_batch_totals[
                             platform_id
                         ],
+                        batch.reward_amount,
+                    )
+                )
+                self._episode_batch_rewards[platform_id].append(
+                    (
+                        batch.raw_opportunity_loss_total,
                         batch.reward_amount,
                     )
                 )

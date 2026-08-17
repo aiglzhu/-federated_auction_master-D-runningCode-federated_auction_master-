@@ -407,6 +407,12 @@ class TrainingMetricArtifactManager:
             prefix="train",
             smoothing_window=smoothing_window,
         )
+        self._write_profit_composition_plot(
+            samples=self._training_samples,
+            index_name="episode",
+            prefix="train",
+            smoothing_window=smoothing_window,
+        )
 
     def record_evaluation_episode(
         self,
@@ -456,6 +462,12 @@ class TrainingMetricArtifactManager:
             ),
         )
         self._write_action_mix_plot(
+            samples=samples,
+            index_name="step",
+            prefix=stem,
+            smoothing_window=smoothing_window,
+        )
+        self._write_profit_composition_plot(
             samples=samples,
             index_name="step",
             prefix=stem,
@@ -613,6 +625,70 @@ class TrainingMetricArtifactManager:
             for platform_id in (*self._platform_ids, ALL_PLATFORM_ID):
                 values = [
                     float(getattr(reports[platform_id], metric_name))
+                    for _, reports in samples
+                ]
+                mean_values = _rolling_mean(values, smoothing_window)
+                axis.plot(
+                    x_values,
+                    mean_values,
+                    linewidth=2.6 if platform_id == ALL_PLATFORM_ID else 2.0,
+                    label=platform_id,
+                )
+            axis.set_title(title)
+            axis.set_ylabel(metric_name)
+            axis.grid(alpha=0.25)
+            axis.legend(ncol=2, fontsize="small")
+        axes[-1].set_xlabel(index_name)
+        figure.tight_layout()
+        self._save_figure(figure, output_path)
+
+    def _write_profit_composition_plot(
+        self,
+        *,
+        samples: Sequence[tuple[int, Mapping[str, MetricReport]]],
+        index_name: str,
+        prefix: str,
+        smoothing_window: int,
+    ) -> None:
+        """One figure with the four economic profit component subplots.
+
+        The four panels keep the authoritative PnL decomposition visible:
+        local net utility (f-c), origin cross utility (f-p), serving cross
+        utility (p-c^S), and drop-off operational utility.
+        """
+
+        output_path = (
+            self._output_dir / f"{prefix}_profit_composition_by_{index_name}.png"
+        )
+        figure, axes = plt.subplots(4, 1, figsize=(9, 12), sharex=True)
+        x_values = [sample_index for sample_index, _ in samples]
+        for axis, (metric_name, title) in zip(
+            axes,
+            (
+                (
+                    "local_utility_amount",
+                    "Local net utility (f - c)",
+                ),
+                (
+                    "origin_cross_utility_amount",
+                    "Origin cross utility (f - p)",
+                ),
+                (
+                    "serving_cross_utility_amount",
+                    "Serving cross utility (p - c^S)",
+                ),
+                (
+                    "dropoff_operational_utility_amount",
+                    "Drop-off operational utility",
+                ),
+            ),
+            strict=True,
+        ):
+            for platform_id in (*self._platform_ids, ALL_PLATFORM_ID):
+                values = [
+                    float(
+                        getattr(reports[platform_id].values, metric_name)
+                    )
                     for _, reports in samples
                 ]
                 mean_values = _rolling_mean(values, smoothing_window)

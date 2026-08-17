@@ -139,6 +139,74 @@ def test_pending_batch_accumulates_mixed_events() -> None:
     assert replay.reward_amount == pytest.approx(-23.0 / 20.0)
 
 
+def test_delayed_cross_payment_lands_in_pending_interval() -> None:
+    """§29 H: an empty frame's delayed payment lands in batch t's interval."""
+
+    item = _item("parcel-release", "frame-t", ParcelAction.RELEASE, 0.1)
+    batch = _pending("frame-t", (item,))
+    batch.advance_empty_frame()
+    batch.add_loss_events(
+        (
+            _event(
+                "parcel-release",
+                RLLossEventType.CROSS_PAYMENT,
+                -5.0,
+                assignment_id="assignment-1",
+            ),
+        )
+    )
+    next_state = _state("frame-t+2", 0.2)
+    replay = batch.finalize(
+        normalization_scale=20.0,
+        next_state=next_state,
+        done=False,
+    )
+
+    assert replay.raw_cross_payment_total == pytest.approx(5.0)
+    assert replay.reward_amount == pytest.approx(-0.25)
+    assert replay.next_state == next_state
+    assert replay.done is False
+    assert replay.physical_span_steps == 2
+    assert replay.empty_frame_count == 1
+
+
+def test_episode_telemetry_reports_q_means_and_batch_reward_stats(
+    tmp_path: Path,
+) -> None:
+    """§33: per-episode Q means, batch-reward stats, and expiry telemetry."""
+
+    config = synthetic_experiment_config(output_root=tmp_path / "run")
+    runtime = build_experiment_runtime(
+        config=config,
+        method=ExperimentMethod.FLTA,
+    )
+    try:
+        trainer = runtime.trainer
+        assert trainer is not None
+        result = trainer.run_episode(
+            seed=config.master_seed,
+            explore=True,
+            learning=True,
+        )
+        telemetry = result.telemetry_dict(agents=runtime.ddqn_agents)
+        for platform_id in config.platform_ids:
+            learner = telemetry["ddqn"][platform_id]
+            for name in ("q_local_mean", "q_wait_mean", "q_release_mean"):
+                assert isinstance(learner[name], float)
+            stats = learner["batch_reward"]
+            assert stats["raw"]["mean"] is None or stats["raw"]["mean"] <= 0.0
+            assert stats["normalized_total"] == pytest.approx(
+                result.rl_opportunity_loss_totals[platform_id],
+                abs=1e-9,
+            )
+            mix = telemetry["action_mix"][platform_id]
+            assert isinstance(mix["expiry_count"], int)
+            assert mix["expiry_count"] >= 0
+            assert 0.0 <= mix["expiry_rate"] <= 1.0
+    finally:
+        runtime.close()
+
+
 def _pending(
     frame: str,
     items: tuple[DDQNDecisionItem, ...],

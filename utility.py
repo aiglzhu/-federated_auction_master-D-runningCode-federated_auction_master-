@@ -17,9 +17,11 @@ from env.Domain import (
     CrossEconomicTerms,
     DecisionOutcomeCode,
     GeoPoint,
+    OriginRLLossEvent,
     PlatformLedgerDelta,
     PlatformProfitBreakdown,
     QualityOfferInput,
+    RLLossEventType,
 )
 
 if TYPE_CHECKING:
@@ -135,26 +137,50 @@ def unserved_fare_loss(fare: float) -> float:
     return -float(fare)
 
 
+def opportunity_loss_total(
+    local_cost_total: float,
+    cross_payment_total: float,
+    lost_fare_total: float,
+) -> float:
+    """Signed raw opportunity loss from the three raw magnitude totals.
+
+    Single canonical identity for the batch-shared contract:
+    ``-(local + cross payment + lost fare)``; WAIT contributes nothing and
+    serving/drop-off income never enters.
+    """
+
+    for name in ("local_cost_total", "cross_payment_total", "lost_fare_total"):
+        _require_nonnegative(name, locals()[name])
+    return -fsum((local_cost_total, cross_payment_total, lost_fare_total))
+
+
 def batch_opportunity_loss(
     local_costs: Sequence[float],
     payments: Sequence[float],
     lost_fares: Sequence[float],
 ) -> float:
-    """One physical batch's shared opportunity-loss reward.
+    """One physical batch's shared opportunity-loss reward."""
 
-    WAIT contributes nothing; serving-side and drop-off income never enter.
-    """
+    return opportunity_loss_total(
+        local_cost_total=fsum(float(value) for value in local_costs),
+        cross_payment_total=fsum(float(value) for value in payments),
+        lost_fare_total=fsum(float(value) for value in lost_fares),
+    )
 
-    local_total = fsum(
-        local_opportunity_loss(float(value)) for value in local_costs
+
+def rl_loss_magnitude_total(
+    events: Sequence[OriginRLLossEvent],
+    event_type: RLLossEventType,
+) -> float:
+    """Raw positive magnitude of one event type inside a settlement step."""
+
+    if type(event_type) is not RLLossEventType:
+        raise TypeError("event_type must be an RLLossEventType")
+    return fsum(
+        -event.raw_amount
+        for event in events
+        if event.event_type is event_type
     )
-    payment_total = fsum(
-        cross_opportunity_loss(float(value)) for value in payments
-    )
-    fare_total = fsum(
-        unserved_fare_loss(float(value)) for value in lost_fares
-    )
-    return fsum((local_total, payment_total, fare_total))
 
 
 def potential_service_quality(

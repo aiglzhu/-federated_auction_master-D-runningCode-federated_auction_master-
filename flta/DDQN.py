@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass
-from math import fsum, isfinite
+from math import isfinite
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -19,7 +19,7 @@ from artifact_schema import DDQN_CHECKPOINT_SCHEMA_VERSION
 from config import DDQNConfig, ExperimentConfig, SeedDomain
 from env.Domain import ParcelAction
 from performance import PerformanceProfiler
-from utility import double_dqn_target
+from utility import double_dqn_target, opportunity_loss_total
 
 
 _ACTION_COUNT = len(ParcelAction)
@@ -190,12 +190,10 @@ class DDQNReplayBatch:
     def raw_opportunity_loss_total(self) -> float:
         """Signed raw batch opportunity loss; the reward is its scaled form."""
 
-        return -fsum(
-            (
-                self.raw_local_cost_total,
-                self.raw_cross_payment_total,
-                self.raw_lost_fare_total,
-            )
+        return opportunity_loss_total(
+            local_cost_total=self.raw_local_cost_total,
+            cross_payment_total=self.raw_cross_payment_total,
+            lost_fare_total=self.raw_lost_fare_total,
         )
 
 
@@ -832,6 +830,38 @@ class PrivateDDQNAgent:
         )
         return ParcelAction(
             int(q_values.masked_fill(~mask_tensor, -torch.inf).argmax().item())
+        )
+
+    def probe_q_means(
+        self,
+        states: tuple[EncodedDecisionState, ...],
+    ) -> tuple[float, float, float] | None:
+        """Diagnostic per-action mean Q over states without touching RNG.
+
+        One batched no-grad forward for training curves; never selects
+        actions, so legality masks are deliberately ignored.
+        """
+
+        if not states:
+            return None
+        with torch.no_grad():
+            q_values = self.online_network(
+                _batch_tensor(
+                    (state.local_observation for state in states),
+                    device=self._device,
+                ),
+                _batch_tensor(
+                    (state.own_release_history for state in states),
+                    device=self._device,
+                ),
+                _batch_tensor(
+                    (state.federated_embedding for state in states),
+                    device=self._device,
+                ),
+            )
+        return tuple(
+            float(q_values[:, action].mean().item())
+            for action in range(_ACTION_COUNT)
         )
 
     def record_wait_outcome(
