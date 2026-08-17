@@ -84,9 +84,9 @@ _Avoid_: Repriced settlement, dynamic payment
 在匹配（assignment）成功时恰好一次结算的净货币收益；LOCAL=`f_τ−ϑ·Δd`、origin=`f_τ−p`、serving=`p−ϑ·Δd`。WAIT、expiry、terminal-unserved、冲突为 0。
 _Avoid_: Action reward, diagnostic score
 
-**Decision Outcome Score（决策结果诊断分）**:
-描述 WAIT、冲突、边界或其他非货币决策结果的诊断量，不是经济利润或 Q-value。
-_Avoid_: Profit, reward target
+**Origin Economic Profit（原平台经济利润）**:
+原平台可唯一归因到自身包裹决策的经济利润：LOCAL 净收益 `f−c` 与 origin cross 净收益 `f−p`；是 RL 学习目标的等价对齐指标（= Σfare + 机会损失回报）。
+_Avoid_: Full platform PnL, action reward
 
 **Potential Service Quality（潜在服务质量 ξ_P）**:
 由包裹所在区域的可用 EV 与总可用 EV 的比例构造的区域级质量；用于报价折扣，不暴露精确位置。
@@ -104,29 +104,25 @@ _Avoid_: Global observation, bidding policy
 当前平台在批次内顺序状态下，以最佳精确可行插入承接包裹所得到的净收益；它只属于原平台私有策略状态，不得进入公开描述符、报价、拍卖或联邦特征。
 _Avoid_: Public route value, cross bid input
 
-**Item Economic Reward（逐项经济收益）**:
-可由某个原平台包裹动作直接、唯一证明来源的经济利润；LOCAL 净收益归对应 LOCAL，origin cross 净收益归触发交易的 RELEASE。
-_Avoid_: Shared batch reward, decision outcome score
+**RL Opportunity Loss（RL 机会损失）**:
+origin-side 决策的 learning credit：LOCAL committed=`−c`（冻结执行成本）、WAIT=`0`、RELEASE 成交=`−p`（冻结 payment）、过期/终局未服务=`−f`（包裹自身 fare）；serving/drop-off 收入永不进入。
+_Avoid_: Absolute net profit, shaping penalty
 
 **Non-action Platform Profit（非动作平台利润）**:
-平台真实经济利润中没有唯一对应某个原平台包裹动作的部分，例如服务其他平台包裹或 drop-off operational utility；它进入平台 PnL 和 reconciliation，但不进入任何 own-parcel replay transition。
+平台真实经济利润中没有唯一对应某个原平台包裹动作的部分，例如服务其他平台包裹或 drop-off operational utility；它进入平台 PnL 和 reconciliation，但不进入任何 origin DDQN reward。
 _Avoid_: Tail residual credit, dropped platform profit
 
-**Item-owned Successor（逐项归属后继）**:
-每条 DDQN item transition 自己持有的下一决策状态及 successor identity；同批次前序 item 指向下一 item，批尾指向下一非空平台批次首状态。
-_Avoid_: Shared batch successor, ordered WAIT successor
+**Batch-Shared Successor（批次共享后继）**:
+一个 physical decision batch 内所有 parcel action 共用的下一状态：当前平台下一个非空决策批次的首个真实 encoded state；episode 结束为 terminal（None）。
+_Avoid_: Per-item successor, ordered chain bootstrap
 
-**Ordered Platform Return（平台有序回传）**:
- 同一物理决策批次内，LOCAL/WAIT/RELEASE 的非终止 successor 必须指向 transition 序列中的下一项；跨批次尾项必须显式指向下一非空批次的首个真实行为状态。LOCAL/WAIT/RELEASE 使用同一 Ordered Platform Return。
-_Avoid_: Implicit batch-neighbor bootstrap, synthetic bootstrap state
+**Batch-Shared Target（批次共享目标）**:
+每个 physical batch 只计算一次的 Double-DQN target `R + (1−done)·Q−(s′, argmax Q(s′))`（gamma=1），并复制给 batch 内全部 parcel action；batch 内 loss 先求 mean，sampled batches 再等权 mean。
+_Avoid_: Per-parcel target, item-order discount, bootstrap steps
 
 **Training Performance Profile（训练性能剖面）**:
  仅在显式开启 profiling 时收集的低开销计数与聚合耗时，包括决策批次、状态编码、路线规划、action selection、Q argmax、CPU 转换、replay 完成和 trainer step；默认关闭且不得改变训练语义。
 _Avoid_: Per-sample logging, wall-clock-driven learning behavior
-
-**WAIT Optimistic Prior（WAIT 乐观先验）**:
-仅在训练期、WAIT 合法且先验权重大于零时用于行为选择的临时 optimistic anchor；不改变环境 reward、replay reward、Double-DQN target、网络输出或 evaluation policy，并按 nonempty batch clock 衰减到零。
-_Avoid_: Synthetic WAIT reward, evaluation bonus
 
 **Resource-Contention Component（资源竞争分量）**:
 当前平台的精确可行 parcel--EV 二分图中包含待决策包裹的连通分量；七维 DDQN 状态中的平均紧迫度、资源压力和私有本地边际净收益随 batch 内顺序动作更新。

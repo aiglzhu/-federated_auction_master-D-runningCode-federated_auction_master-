@@ -1,6 +1,8 @@
-"""Settlement-to-item-credit contract without route-planning side effects."""
+"""Settlement-to-RL-loss attribution without route-planning side effects."""
 
 from __future__ import annotations
+
+from dataclasses import fields, replace
 
 import networkx as nx
 import pytest
@@ -9,6 +11,8 @@ from config import AuctionConfig, RewardConfig
 from env.Domain import (
     CrossEconomicTerms,
     DecisionFrameRef,
+    DecisionOutcome,
+    DecisionOutcomeCode,
     ItemEconomicAttribution,
     LocalAssignmentProposal,
     Parcel,
@@ -17,6 +21,9 @@ from env.Domain import (
     ParcelLifecycleEvent,
     ParcelStatus,
     ParcelType,
+    PlatformStepResult,
+    ReleaseResolution,
+    RLLossEventType,
     RouteInsertionOption,
     RouteStop,
     StopType,
@@ -26,13 +33,18 @@ from env.Domain import (
 from env.utils.GraphUtils import RoadNetwork
 from env.utils.RouteUtils import InsertionPlanner
 from env.utils.SettlementUtils import SettlementEngine, SettlementWorldState
-from utility import cross_origin_utility, cross_serving_utility, local_net_utility
+from utility import (
+    cross_origin_utility,
+    cross_serving_utility,
+    local_net_utility,
+    travel_cost,
+)
 
 
-def test_settlement_emits_item_attribution_from_frozen_terms_without_routing(
+def test_local_and_cross_commits_emit_authoritative_rl_loss_events(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """LOCAL/RELEASE credits and the ledger use one frozen economic source."""
+    """LOCAL emits -frozen cost; CROSS emits -frozen payment; ledger unchanged."""
 
     road, frame, world = _world()
     engine = SettlementEngine(
@@ -93,6 +105,8 @@ def test_settlement_emits_item_attribution_from_frozen_terms_without_routing(
 
     local_assignment = local.assignments[0]
     cross_assignment = cross.assignments[0]
+
+    # The economic ledger keeps the original settlement contract.
     assert local.ledger.entries[0].local_utility_amount == pytest.approx(
         local_net_utility(10.0, 1.0, 1.0)
     )
@@ -118,6 +132,24 @@ def test_settlement_emits_item_attribution_from_frozen_terms_without_routing(
         7.0,
     )
 
+    # §29 E: a LOCAL commit emits exactly one frozen-cost loss event.
+    assert len(local.rl_loss_events) == 1
+    local_event = local.rl_loss_events[0]
+    assert local_event.parcel_id == "pickup-local"
+    assert local_event.origin_platform_id == "P1"
+    assert local_event.event_type is RLLossEventType.LOCAL_EXECUTION_COST
+    assert local_event.raw_amount == pytest.approx(-travel_cost(1.0, 1.0))
+    assert local_event.assignment_id is None
+
+    # §29 F: a CROSS commit emits exactly one frozen-payment loss event.
+    assert len(cross.rl_loss_events) == 1
+    cross_event = cross.rl_loss_events[0]
+    assert cross_event.parcel_id == "pickup-cross"
+    assert cross_event.origin_platform_id == "P1"
+    assert cross_event.event_type is RLLossEventType.CROSS_PAYMENT
+    assert cross_event.raw_amount == pytest.approx(-terms.payment_amount)
+    assert cross_event.assignment_id == cross_assignment.assignment_id
+
     completion = engine.resolve_assignment_completions(
         world=cross.world,
         lifecycle_events=(
@@ -138,8 +170,10 @@ def test_settlement_emits_item_attribution_from_frozen_terms_without_routing(
         ),
     )
 
+    # Serving / drop-off completion produces no RL loss events.
     assert completion.ledger.entries == ()
     assert completion.item_economic_attributions == ()
+    assert completion.rl_loss_events == ()
     assert completion.origin_assignment_receipts[0].origin_utility_amount == 7.0
     assert completion.serving_assignment_receipts[0].winner_utility_amount == 2.0
     assert all(
@@ -147,6 +181,64 @@ def test_settlement_emits_item_attribution_from_frozen_terms_without_routing(
         for assignment in completion.world.assignments_by_id.values()
     )
     assert road.cache_info() == before
+
+
+def test_local_conflict_emits_no_rl_loss_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """§29 E: a LOCAL resource conflict keeps immediate opportunity loss 0."""
+
+    road, frame, world = _world()
+    engine = SettlementEngine(
+        road_network=road,
+        reward_config=RewardConfig(travel_cost_per_km=1.0),
+        auction_config=AuctionConfig(),
+    )
+    monkeypatch.setattr(
+        InsertionPlanner,
+        "enumerate_feasible",
+        lambda self, **kwargs: (),
+    )
+    stale_option = replace(_option("pickup-local", "P1-EV1"), planning_time_s=None)
+    result = engine.settle_local(
+        world=world,
+        proposals=(
+            LocalAssignmentProposal(
+                proposal_token="local-conflict",
+                frame=frame,
+                platform_id="P1",
+                parcel_id="pickup-local",
+                vehicle_id="P1-EV1",
+                insertion=stale_option,
+            ),
+        ),
+    )
+
+    assert result.assignments == ()
+    assert result.rl_loss_events == ()
+    assert result.item_economic_attributions == ()
+    assert result.ledger.entries == ()
+    assert result.decision_outcomes == (
+        DecisionOutcome(
+            parcel_id="pickup-local",
+            origin_platform_id="P1",
+            action=ParcelAction.LOCAL,
+            outcome_code=DecisionOutcomeCode.LOCAL_RESOURCE_CONFLICT,
+            done=False,
+        ),
+    )
+
+
+def test_step_and_outcome_contracts_have_no_removed_fields() -> None:
+    step_fields = {item.name for item in fields(PlatformStepResult)}
+    assert "rl_loss_events" in step_fields
+    assert "boundary_adjustments" not in step_fields
+
+    outcome_fields = {item.name for item in fields(DecisionOutcome)}
+    assert "reward_amount" not in outcome_fields
+
+    resolution_fields = {item.name for item in fields(ReleaseResolution)}
+    assert "reward_amount" not in resolution_fields
 
 
 def _attribution(

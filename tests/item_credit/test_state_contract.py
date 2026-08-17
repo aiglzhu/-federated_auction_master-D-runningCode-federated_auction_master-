@@ -136,11 +136,11 @@ def test_local_margin_stays_out_of_authorized_federated_features() -> None:
     assert len(local) == config.ddqn.local_feature_dim == 6
 
 
-def test_reward_discount_migrates_checkpoint_schema_and_rejects_old_state() -> None:
-    assert MECHANISM_LINEAGE == "update-0816-platform-return-grid"
-    assert DDQN_CHECKPOINT_SCHEMA_VERSION == 11
-    assert CHECKPOINT_CONFIG_SCHEMA_VERSION == 12
-    assert CONFIG_SCHEMA_VERSION == 30
+def test_opportunity_loss_lineage_and_checkpoint_schema_reject_old_state() -> None:
+    assert MECHANISM_LINEAGE == "update-0817-batch-shared-opportunity-loss"
+    assert DDQN_CHECKPOINT_SCHEMA_VERSION == 12
+    assert CHECKPOINT_CONFIG_SCHEMA_VERSION == 13
+    assert CONFIG_SCHEMA_VERSION == 31
     agent = PrivateDDQNAgent(
         platform_id="P1",
         config=DDQNConfig(),

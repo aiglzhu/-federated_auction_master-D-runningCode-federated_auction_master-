@@ -97,81 +97,24 @@ class DDQNDecisionItem:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class DDQNItemTransition:
-    """One parcel-level TD target inside a physical replay batch.
-
-    ``raw_item_economic_amount`` is the decision's direct economic attribution.
-    ``raw_action_penalty_amount`` is a decision-attributable WAIT, conflict,
-    expiry, or terminal penalty and is deliberately kept out of economic PnL.
-    ``successor_parcel_id`` audits which parcel owns the successor.  In
-    particular, a nonterminal WAIT transition must point back to the same
-    parcel rather than inheriting the physical batch order.
-    """
-
-    item: DDQNDecisionItem
-    reward_amount: float
-    next_state: EncodedDecisionState | None
-    done: bool
-    raw_item_economic_amount: float = 0.0
-    raw_action_penalty_amount: float = 0.0
-    successor_parcel_id: str | None = None
-    bootstrap_steps: int = 0
-
-    def __post_init__(self) -> None:
-        if type(self.item) is not DDQNDecisionItem:
-            raise TypeError("item transition requires a DDQNDecisionItem")
-        for name in (
-            "reward_amount",
-            "raw_item_economic_amount",
-            "raw_action_penalty_amount",
-        ):
-            if not isfinite(float(getattr(self, name))):
-                raise ValueError(f"{name} must be finite")
-        if not isinstance(self.done, bool):
-            raise ValueError("done must be bool")
-        if (
-            type(self.bootstrap_steps) is not int
-            or self.bootstrap_steps < 0
-        ):
-            raise ValueError("bootstrap_steps must be a non-negative int")
-        if self.done:
-            if self.next_state is not None:
-                raise ValueError("terminal item transition must not have next_state")
-            if self.successor_parcel_id is not None:
-                raise ValueError(
-                    "terminal item transition must not have successor_parcel_id"
-                )
-        else:
-            if type(self.next_state) is not EncodedDecisionState:
-                raise ValueError(
-                    "nonterminal item transition requires next_state"
-                )
-            if self.next_state.platform_id != self.item.state.platform_id:
-                raise ValueError("item transition next_state contradicts platform")
-            if not any(self.next_state.action_mask):
-                raise ValueError(
-                    "nonterminal item transition requires a legal next action"
-                )
-            if not isinstance(self.successor_parcel_id, str) or not self.successor_parcel_id:
-                raise ValueError(
-                    "nonterminal item transition requires successor_parcel_id"
-                )
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
 class DDQNReplayBatch:
-    """One physical synchronized platform replay envelope.
+    """One physical synchronized platform batch = one RL transition envelope.
 
-    The envelope is the replay sampling and loss-weighting unit.  Every
-    contained transition retains its own reward and successor; the physical
-    parcel order is audit metadata, not a universal successor relation.
+    Every parcel action in the batch learns the same batch-level opportunity
+    loss and the same successor state; parcel order is audit metadata only.
     """
 
     platform_id: str
     decision_frame_id: str
     behavior_federated_round_id: int
     behavior_federated_model_version: int
-    transitions: tuple[DDQNItemTransition, ...]
+    items: tuple[DDQNDecisionItem, ...]
+    reward_amount: float
+    next_state: EncodedDecisionState | None
+    done: bool
+    raw_local_cost_total: float = 0.0
+    raw_cross_payment_total: float = 0.0
+    raw_lost_fare_total: float = 0.0
     physical_span_steps: int = 1
     empty_frame_count: int = 0
 
@@ -186,12 +129,11 @@ class DDQNReplayBatch:
             "behavior_federated_model_version",
             self.behavior_federated_model_version,
         )
-        transitions = tuple(self.transitions)
-        if not transitions:
-            raise ValueError("replay batch must contain at least one transition")
-        if any(type(item) is not DDQNItemTransition for item in transitions):
-            raise TypeError("replay batch transitions must be DDQNItemTransition")
-        items = tuple(transition.item for transition in transitions)
+        items = tuple(self.items)
+        if not items:
+            raise ValueError("replay batch must contain at least one item")
+        if any(type(item) is not DDQNDecisionItem for item in items):
+            raise TypeError("replay batch items must be DDQNDecisionItem")
         parcel_ids = tuple(item.parcel_id for item in items)
         if len(set(parcel_ids)) != len(parcel_ids):
             raise ValueError("replay batch cannot repeat a parcel")
@@ -208,18 +150,29 @@ class DDQNReplayBatch:
                 raise ValueError(
                     "replay batch items must share platform, frame, and version"
                 )
-        for index, transition in enumerate(transitions[:-1]):
-            if (
-                transition.done
-                or transition.next_state is None
-                or transition.next_state.decision_frame_id
-                != self.decision_frame_id
-            ):
-                continue
-            expected_successor = transitions[index + 1].item.parcel_id
-            if transition.successor_parcel_id != expected_successor:
+        for name in (
+            "reward_amount",
+            "raw_local_cost_total",
+            "raw_cross_payment_total",
+            "raw_lost_fare_total",
+        ):
+            if not isfinite(float(getattr(self, name))):
+                raise ValueError(f"{name} must be finite")
+        if not isinstance(self.done, bool):
+            raise ValueError("done must be bool")
+        if self.done:
+            if self.next_state is not None:
+                raise ValueError("terminal replay batch must not have next_state")
+        else:
+            if type(self.next_state) is not EncodedDecisionState:
                 raise ValueError(
-                    "same-frame successor must follow ordered return"
+                    "nonterminal replay batch requires next_state"
+                )
+            if self.next_state.platform_id != self.platform_id:
+                raise ValueError("replay batch next_state contradicts platform")
+            if not any(self.next_state.action_mask):
+                raise ValueError(
+                    "nonterminal replay batch requires a legal next action"
                 )
         if (
             type(self.physical_span_steps) is not int
@@ -231,55 +184,19 @@ class DDQNReplayBatch:
             raise ValueError(
                 "empty_frame_count must leave one decision frame"
             )
-        object.__setattr__(self, "transitions", transitions)
+        object.__setattr__(self, "items", items)
 
     @property
-    def items(self) -> tuple[DDQNDecisionItem, ...]:
-        """Ordered items retained for audit and physical-batch accounting."""
+    def raw_opportunity_loss_total(self) -> float:
+        """Signed raw batch opportunity loss; the reward is its scaled form."""
 
-        return tuple(transition.item for transition in self.transitions)
-
-    @property
-    def reward_amount(self) -> float:
-        """Aggregate normalized reward for audit; learning stays item-level."""
-
-        return fsum(transition.reward_amount for transition in self.transitions)
-
-    @property
-    def raw_economic_total(self) -> float:
-        """Aggregate raw economics for interval-conservation audits."""
-
-        return fsum(
-            transition.raw_item_economic_amount
-            for transition in self.transitions
+        return -fsum(
+            (
+                self.raw_local_cost_total,
+                self.raw_cross_payment_total,
+                self.raw_lost_fare_total,
+            )
         )
-
-    @property
-    def raw_action_penalty_total(self) -> float:
-        """Decision-attributable penalties excluded from platform PnL."""
-
-        return fsum(
-            transition.raw_action_penalty_amount
-            for transition in self.transitions
-        )
-
-    @property
-    def raw_learning_reward_total(self) -> float:
-        """Unnormalized reward represented by this replay batch."""
-
-        return self.raw_economic_total + self.raw_action_penalty_total
-
-    @property
-    def next_state(self) -> EncodedDecisionState | None:
-        """Tail successor retained for audit; learning uses each successor."""
-
-        return self.transitions[-1].next_state
-
-    @property
-    def done(self) -> bool:
-        """Whether the tail, rather than an individual parcel, ends the episode."""
-
-        return self.transitions[-1].done
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -504,8 +421,6 @@ class PrivateDDQNAgent:
         "_active_decision_batch",
         "_environment_steps",
         "_exploration_rng",
-        "_local_reference_ema",
-        "_local_reference_count",
         "_optimization_steps",
         "_profiler",
         "_replay",
@@ -555,8 +470,6 @@ class PrivateDDQNAgent:
         self._exploration_rng = np.random.default_rng(exploration_seed)
         self._environment_steps = 0
         self._active_decision_batch: tuple[bool, float] | None = None
-        self._local_reference_ema: float | None = None
-        self._local_reference_count = 0
         self._wait_prior_diagnostics: dict[str, float | int] = {}
         self.reset_wait_prior_diagnostics()
         self._optimization_steps = 0
@@ -639,76 +552,10 @@ class PrivateDDQNAgent:
         return self._environment_steps
 
     @property
-    def wait_optimistic_prior_weight(self) -> float:
-        """Return the independent prior weight at the current batch clock.
-
-        The clock is the same nonempty-batch counter that drives epsilon;
-        the default decay horizons are synchronized so the prior exits with
-        exploration.
-        """
-
-        if not self._config.wait_optimistic_prior_enabled:
-            return 0.0
-        fraction = min(
-            1.0,
-            self._environment_steps
-            / self._config.wait_optimistic_prior_decay_batches,
-        )
-        return self._config.wait_optimistic_prior_start_weight + fraction * (
-            self._config.wait_optimistic_prior_end_weight
-            - self._config.wait_optimistic_prior_start_weight
-        )
-
-    @property
-    def local_value_reference(self) -> float:
-        """Return the rolling LOCAL direct value in normalized Q units."""
-
-        if self._local_reference_ema is not None:
-            return self._local_reference_ema
-        # The synthetic anchor is only a cold-start aid.  Once replay has
-        # reached the configured warm-up boundary without observing a LOCAL
-        # attribution, stop inventing a persistent value reference and let
-        # the learned WAIT value stand on its own.
-        if len(self._replay) >= max(1, self._config.warmup_transitions):
-            return 0.0
-        return (
-            self._config.wait_optimistic_prior_cold_start_amount
-            / self._config.reward_normalization_scale
-        )
-
-    @property
     def wait_prior_diagnostics(self) -> Mapping[str, float | int]:
-        """Return bounded behavior-prior diagnostics for the current episode."""
+        """Pure WAIT telemetry: selection and WAIT->LOCAL/RELEASE streaks."""
 
         diagnostics = dict(self._wait_prior_diagnostics)
-        applied = int(diagnostics["wait_prior_applied_count"])
-        diagnostics["mean_raw_q_wait"] = (
-            float(diagnostics["raw_q_wait_sum"]) / applied
-            if applied
-            else 0.0
-        )
-        diagnostics["mean_behavior_q_wait"] = (
-            float(diagnostics["behavior_q_wait_sum"]) / applied
-            if applied
-            else 0.0
-        )
-        diagnostics["mean_wait_prior_anchor"] = (
-            float(diagnostics["wait_prior_anchor_sum"]) / applied
-            if applied
-            else 0.0
-        )
-        diagnostics["mean_wait_prior_weight"] = (
-            float(diagnostics["wait_prior_weight_sum"]) / applied
-            if applied
-            else 0.0
-        )
-        for key in (
-            "raw_q_wait_sum",
-            "behavior_q_wait_sum",
-            "wait_prior_anchor_sum",
-            "wait_prior_weight_sum",
-        ):
-            diagnostics.pop(key, None)
         local_count = int(diagnostics["wait_to_local_count"])
         release_count = int(diagnostics["wait_to_release_count"])
         selected_count = int(diagnostics["wait_selected_count"])
@@ -735,14 +582,6 @@ class PrivateDDQNAgent:
 
     def reset_wait_prior_diagnostics(self) -> None:
         self._wait_prior_diagnostics = {
-            "raw_q_wait_sum": 0.0,
-            "behavior_q_wait_sum": 0.0,
-            "wait_prior_anchor_sum": 0.0,
-            "wait_prior_weight_sum": 0.0,
-            "wait_prior_applied_count": 0,
-            "wait_prior_action_flip_count": 0,
-            "wait_local_feasible_count": 0,
-            "wait_local_infeasible_count": 0,
             "wait_selected_count": 0,
             "wait_to_local_count": 0,
             "wait_to_release_count": 0,
@@ -836,25 +675,7 @@ class PrivateDDQNAgent:
                         _feature_tensor(own_release_history, device=self._device),
                         _feature_tensor(federated_embedding, device=self._device),
                     )[0]
-                    behavior_q_values = self._behavior_q_values(
-                        q_values,
-                        state=EncodedDecisionState(
-                            platform_id=self.platform_id,
-                            local_observation=local_observation,
-                            own_release_history=own_release_history,
-                            federated_embedding=federated_embedding,
-                            action_mask=mask,
-                            environment_time_s=0,
-                            decision_frame_id="selection",
-                            behavior_federated_round_id=0,
-                            behavior_federated_model_version=0,
-                        ),
-                        explore=explore,
-                    )
-                    action = self._masked_argmax(
-                        behavior_q_values,
-                        mask,
-                    )
+                    action = self._masked_argmax(q_values, mask)
             if explore and action is ParcelAction.WAIT:
                 self._wait_prior_diagnostics["wait_selected_count"] += 1
             self._advance_decision_clock(explore=explore)
@@ -898,7 +719,6 @@ class PrivateDDQNAgent:
         masks: list[tuple[bool, bool, bool]] = []
         selected: list[ParcelAction | None] = [None] * len(copied)
         greedy_indices: list[int] = []
-        prior_weights: list[float] = [0.0] * len(copied)
         for index, state in enumerate(copied):
             if (
                 type(state) is not EncodedDecisionState
@@ -937,11 +757,6 @@ class PrivateDDQNAgent:
                 selected[index] = ParcelAction(action_index)
             else:
                 greedy_indices.append(index)
-                prior_weights[index] = (
-                    self.wait_optimistic_prior_weight
-                    if explore
-                    else 0.0
-                )
             self._advance_decision_clock(explore=explore)
 
         if greedy_indices:
@@ -974,81 +789,8 @@ class PrivateDDQNAgent:
                     dtype=torch.bool,
                     device=q_values.device,
                 )
-                behavior_q_values = q_values
-                wait_index = int(ParcelAction.WAIT)
-                local_index = int(ParcelAction.LOCAL)
-                wait_legal = mask_tensor[:, wait_index]
-                weights = torch.as_tensor(
-                    tuple(prior_weights[index] for index in greedy_indices),
-                    dtype=q_values.dtype,
-                    device=q_values.device,
-                )
-                prior_rows = wait_legal & (weights > 0.0)
-                if bool(prior_rows.any()):
-                    local_references = torch.as_tensor(
-                        tuple(
-                            self._local_reference_for_state(copied[index])
-                            for index in greedy_indices
-                        ),
-                        dtype=q_values.dtype,
-                        device=q_values.device,
-                    )
-                    raw_wait = q_values[:, wait_index]
-                    anchors = local_references - (
-                        self._config.wait_optimistic_prior_cost_amount
-                        / self._config.reward_normalization_scale
-                    )
-                    adjusted_wait = raw_wait + weights * torch.relu(
-                        anchors - raw_wait
-                    )
-                    behavior_q_values = q_values.clone()
-                    behavior_q_values[:, wait_index] = torch.where(
-                        prior_rows,
-                        adjusted_wait,
-                        raw_wait,
-                    )
-                    raw_masked = q_values.masked_fill(
-                        ~mask_tensor,
-                        -torch.inf,
-                    )
-                    behavior_masked = behavior_q_values.masked_fill(
-                        ~mask_tensor,
-                        -torch.inf,
-                    )
-                    raw_actions = raw_masked.argmax(dim=1)
-                    behavior_actions = behavior_masked.argmax(dim=1)
-                    prior_values = torch.stack(
-                        (
-                            raw_wait[prior_rows].sum(),
-                            adjusted_wait[prior_rows].sum(),
-                            anchors[prior_rows].sum(),
-                            weights[prior_rows].sum(),
-                            (prior_rows & mask_tensor[:, local_index]).sum(),
-                            (prior_rows & ~mask_tensor[:, local_index]).sum(),
-                            prior_rows.sum(),
-                            (raw_actions[prior_rows]
-                             != behavior_actions[prior_rows]).sum(),
-                        )
-                    ).detach().cpu().tolist()
-                    diagnostics = self._wait_prior_diagnostics
-                    diagnostics["raw_q_wait_sum"] += prior_values[0]
-                    diagnostics["behavior_q_wait_sum"] += prior_values[1]
-                    diagnostics["wait_prior_anchor_sum"] += prior_values[2]
-                    diagnostics["wait_prior_weight_sum"] += prior_values[3]
-                    diagnostics["wait_local_feasible_count"] += int(
-                        prior_values[4]
-                    )
-                    diagnostics["wait_local_infeasible_count"] += int(
-                        prior_values[5]
-                    )
-                    diagnostics["wait_prior_applied_count"] += int(
-                        prior_values[6]
-                    )
-                    diagnostics["wait_prior_action_flip_count"] += int(
-                        prior_values[7]
-                    )
                 action_indices = (
-                    behavior_q_values.masked_fill(
+                    q_values.masked_fill(
                         ~mask_tensor,
                         -torch.inf,
                     )
@@ -1092,66 +834,6 @@ class PrivateDDQNAgent:
             int(q_values.masked_fill(~mask_tensor, -torch.inf).argmax().item())
         )
 
-    def _behavior_q_values(
-        self,
-        q_values: torch.Tensor,
-        *,
-        state: EncodedDecisionState,
-        explore: bool,
-    ) -> torch.Tensor:
-        """Apply only the temporary behavior prior, never changing network Q."""
-
-        weight = self.wait_optimistic_prior_weight
-        if (
-            not explore
-            or weight <= 0.0
-            or not state.action_mask[int(ParcelAction.WAIT)]
-        ):
-            return q_values
-        self._profiler.count("cpu_conversions")
-        raw_wait = float(q_values[int(ParcelAction.WAIT)].detach().item())
-        local_feasible = state.action_mask[int(ParcelAction.LOCAL)]
-        self._wait_prior_diagnostics[
-            "wait_local_feasible_count" if local_feasible
-            else "wait_local_infeasible_count"
-        ] += 1
-        local_reference = self._local_reference_for_state(state)
-        anchor = local_reference - (
-            self._config.wait_optimistic_prior_cost_amount
-            / self._config.reward_normalization_scale
-        )
-        behavior_wait = raw_wait + weight * max(0.0, anchor - raw_wait)
-        adjusted = q_values.clone()
-        adjusted[int(ParcelAction.WAIT)] = behavior_wait
-        mask = state.action_mask
-        raw_action = self._masked_argmax(q_values, mask)
-        behavior_action = self._masked_argmax(adjusted, mask)
-        diagnostics = self._wait_prior_diagnostics
-        diagnostics["raw_q_wait_sum"] += raw_wait
-        diagnostics["behavior_q_wait_sum"] += behavior_wait
-        diagnostics["wait_prior_anchor_sum"] += anchor
-        diagnostics["wait_prior_weight_sum"] += weight
-        diagnostics["wait_prior_applied_count"] += 1
-        if raw_action is not behavior_action:
-            diagnostics["wait_prior_action_flip_count"] += 1
-        return adjusted
-
-    def _local_reference_for_state(
-        self,
-        state: EncodedDecisionState,
-    ) -> float:
-        if (
-            state.action_mask[int(ParcelAction.LOCAL)]
-            and len(state.local_observation) > 5
-        ):
-            return max(
-                0.0,
-                state.local_observation[5]
-                * self._config.fare_normalization_scale
-                / self._config.reward_normalization_scale,
-            )
-        return self.local_value_reference
-
     def record_wait_outcome(
         self,
         *,
@@ -1177,7 +859,6 @@ class PrivateDDQNAgent:
         """Admit one completed physical decision batch."""
 
         self.validate_replay_batch(batch)
-        self._update_local_reference(batch)
         self._replay.append(batch)
 
     def remember_batches(
@@ -1190,27 +871,7 @@ class PrivateDDQNAgent:
         for batch in copied:
             self.validate_replay_batch(batch)
         for batch in copied:
-            self._update_local_reference(batch)
             self._replay.append(batch)
-
-    def _update_local_reference(self, batch: DDQNReplayBatch) -> None:
-        alpha = self._config.wait_optimistic_prior_local_reference_ema_alpha
-        for transition in batch.transitions:
-            if transition.item.action is not ParcelAction.LOCAL:
-                continue
-            value = max(
-                0.0,
-                transition.raw_item_economic_amount
-                / self._config.reward_normalization_scale,
-            )
-            if self._local_reference_ema is None:
-                self._local_reference_ema = value
-            else:
-                self._local_reference_ema = (
-                    alpha * value
-                    + (1.0 - alpha) * self._local_reference_ema
-                )
-            self._local_reference_count += 1
 
     def validate_replay_batch(self, batch: DDQNReplayBatch) -> None:
         """Validate one replay batch without changing learner state."""
@@ -1226,23 +887,18 @@ class PrivateDDQNAgent:
             != self._active_federated_model_version
         ):
             raise ValueError("replay batch uses an inactive behavior version")
-        for transition in batch.transitions:
-            item = transition.item
+        for item in batch.items:
             self._validate_feature_dimensions(
                 local_observation=item.state.local_observation,
                 own_release_history=item.state.own_release_history,
                 federated_embedding=item.state.federated_embedding,
             )
-            if transition.next_state is not None:
-                self._validate_feature_dimensions(
-                    local_observation=transition.next_state.local_observation,
-                    own_release_history=(
-                        transition.next_state.own_release_history
-                    ),
-                    federated_embedding=(
-                        transition.next_state.federated_embedding
-                    ),
-                )
+        if batch.next_state is not None:
+            self._validate_feature_dimensions(
+                local_observation=batch.next_state.local_observation,
+                own_release_history=batch.next_state.own_release_history,
+                federated_embedding=batch.next_state.federated_embedding,
+            )
 
     def activate_federated_version(
         self,
@@ -1284,12 +940,9 @@ class PrivateDDQNAgent:
         if len(self._replay) < minimum_size:
             return None
         batches = self._replay.sample(self._config.batch_size)
-        transitions = tuple(
-            transition
-            for batch in batches
-            for transition in batch.transitions
+        items = tuple(
+            item for batch in batches for item in batch.items
         )
-        items = tuple(transition.item for transition in transitions)
         local = _batch_tensor(
             (item.state.local_observation for item in items),
             device=self._device,
@@ -1302,13 +955,28 @@ class PrivateDDQNAgent:
             (item.state.federated_embedding for item in items),
             device=self._device,
         )
-        # Terminal items do not own a successor. Their arbitrary feature
+        actions = torch.tensor(
+            [int(item.action) for item in items],
+            dtype=torch.long,
+            device=self._device,
+        )
+        rewards = torch.tensor(
+            [batch.reward_amount for batch in batches],
+            dtype=torch.float32,
+            device=self._device,
+        )
+        dones = torch.tensor(
+            [batch.done for batch in batches],
+            dtype=torch.bool,
+            device=self._device,
+        )
+        # Terminal batches do not own a successor. Their arbitrary feature
         # placeholder is masked out by ``done`` before the target is used.
         successor_states = tuple(
-            transition.next_state
-            if transition.next_state is not None
-            else transition.item.state
-            for transition in transitions
+            batch.next_state
+            if batch.next_state is not None
+            else batch.items[0].state
+            for batch in batches
         )
         next_local = _batch_tensor(
             (state.local_observation for state in successor_states),
@@ -1322,27 +990,12 @@ class PrivateDDQNAgent:
             (state.federated_embedding for state in successor_states),
             device=self._device,
         )
-        actions = torch.tensor(
-            [int(item.action) for item in items],
-            dtype=torch.long,
-            device=self._device,
-        )
-        rewards = torch.tensor(
-            [transition.reward_amount for transition in transitions],
-            dtype=torch.float32,
-            device=self._device,
-        )
-        dones = torch.tensor(
-            [transition.done for transition in transitions],
-            dtype=torch.bool,
-            device=self._device,
-        )
         next_masks = torch.tensor(
             [
                 (False, False, False)
-                if transition.next_state is None
-                else transition.next_state.action_mask
-                for transition in transitions
+                if batch.next_state is None
+                else batch.next_state.action_mask
+                for batch in batches
             ],
             dtype=torch.bool,
             device=self._device,
@@ -1364,24 +1017,21 @@ class PrivateDDQNAgent:
                 next_history,
                 next_embedding,
             )
-            bootstrap_steps = torch.tensor(
-                [
-                    transition.bootstrap_steps
-                    for batch in batches
-                    for transition in batch.transitions
-                ],
-                dtype=torch.long,
-                device=self._device,
-            )
-            item_targets = double_dqn_target(
+            batch_targets = double_dqn_target(
                 reward=rewards,
                 done=dones,
                 gamma=self._config.gamma,
-                bootstrap_steps=bootstrap_steps,
                 online_next_q=next_online_q,
                 target_next_q=next_target_q,
                 next_action_mask=next_masks,
             )
+        item_targets = batch_targets.repeat_interleave(
+            torch.tensor(
+                [len(batch.items) for batch in batches],
+                dtype=torch.long,
+                device=self._device,
+            )
+        )
         item_losses = functional.smooth_l1_loss(
             predicted,
             item_targets,
@@ -1412,14 +1062,7 @@ class PrivateDDQNAgent:
         return DDQNUpdateStats(
             optimization_step=self._optimization_steps,
             loss_amount=float(loss.detach().item()),
-            mean_target_amount=float(
-                torch.stack(
-                    tuple(
-                        item_targets[offset : offset + len(batch.items)].mean()
-                        for offset, batch in _batch_offsets(batches)
-                    )
-                ).mean().item()
-            ),
+            mean_target_amount=float(batch_targets.mean().item()),
             gradient_norm=float(gradient_norm),
             target_synced=target_synced,
         )
@@ -1451,8 +1094,6 @@ class PrivateDDQNAgent:
             "active_federated_model_version": (
                 self._active_federated_model_version
             ),
-            "local_reference_ema": self._local_reference_ema,
-            "local_reference_count": self._local_reference_count,
         }
 
     def save_checkpoint(self, path: Path) -> None:
@@ -1505,12 +1146,6 @@ class PrivateDDQNAgent:
         self._active_federated_model_version = int(
             state["active_federated_model_version"]
         )
-        self._local_reference_ema = (
-            None
-            if state["local_reference_ema"] is None
-            else float(state["local_reference_ema"])
-        )
-        self._local_reference_count = int(state["local_reference_count"])
 
     def validate_checkpoint_state(
         self,
@@ -1529,19 +1164,6 @@ class PrivateDDQNAgent:
             or state.get("config") != asdict(self._config)
         ):
             raise ValueError("DDQN checkpoint identity or config differs")
-        local_reference = state.get("local_reference_ema")
-        if local_reference is not None and (
-            not isinstance(local_reference, (float, int))
-            or not isfinite(float(local_reference))
-            or float(local_reference) < 0.0
-        ):
-            raise ValueError("DDQN checkpoint local reference is invalid")
-        local_reference_count = state.get("local_reference_count")
-        if (
-            type(local_reference_count) is not int
-            or local_reference_count < 0
-        ):
-            raise ValueError("DDQN checkpoint local reference count is invalid")
 
     def _validate_feature_dimensions(
         self,

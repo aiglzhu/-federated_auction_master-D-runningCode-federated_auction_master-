@@ -27,6 +27,7 @@ from env.Domain import (
     LocalAssignmentProposal,
     OpaqueAuctionAward,
     OriginAssignmentReceipt,
+    OriginRLLossEvent,
     Parcel,
     ParcelAction,
     ParcelLifecycle,
@@ -35,6 +36,7 @@ from env.Domain import (
     ParcelType,
     PickupPlanningRequest,
     PlatformLedgerDelta,
+    RLLossEventType,
     ReleaseResolution,
     RouteInsertionOption,
     RouteStop,
@@ -279,6 +281,9 @@ class SettlementResult:
     item_economic_attributions: tuple[ItemEconomicAttribution, ...] = field(
         default=(), repr=False
     )
+    rl_loss_events: tuple[OriginRLLossEvent, ...] = field(
+        default=(), repr=False
+    )
 
     def __post_init__(self) -> None:
         for name in (
@@ -291,6 +296,7 @@ class SettlementResult:
             "serving_assignment_receipts",
             "release_resolutions",
             "item_economic_attributions",
+            "rl_loss_events",
         ):
             object.__setattr__(self, name, tuple(getattr(self, name)))
         if self.ledger.frame != self.world.frame:
@@ -520,6 +526,7 @@ class SettlementEngine:
         decision_outcomes: list[DecisionOutcome] = []
         origin_receipts: list[OriginAssignmentReceipt] = []
         item_economic_attributions: list[ItemEconomicAttribution] = []
+        rl_loss_events: list[OriginRLLossEvent] = []
         ledger_by_platform: dict[str, PlatformLedgerDelta] = {}
 
         ordered_proposals = sorted(
@@ -564,13 +571,6 @@ class SettlementEngine:
                         ),
                     )
                 )
-                ledger_by_platform[parcel.origin_platform_id] = _add_ledger(
-                    ledger_by_platform.get(parcel.origin_platform_id),
-                    platform_id=parcel.origin_platform_id,
-                    conflict_penalty_amount=(
-                        self._reward_config.local_conflict_penalty_amount
-                    ),
-                )
                 decision_outcomes.append(
                     DecisionOutcome(
                         parcel_id=parcel.parcel_id,
@@ -578,9 +578,6 @@ class SettlementEngine:
                         action=ParcelAction.LOCAL,
                         outcome_code=(
                             DecisionOutcomeCode.LOCAL_RESOURCE_CONFLICT
-                        ),
-                        reward_amount=(
-                            self._reward_config.local_conflict_penalty_amount
                         ),
                         done=False,
                     )
@@ -663,13 +660,21 @@ class SettlementEngine:
                     committed_time_s=world.frame.current_time_s,
                 )
             )
+            rl_loss_events.append(
+                OriginRLLossEvent(
+                    parcel_id=parcel.parcel_id,
+                    origin_platform_id=parcel.origin_platform_id,
+                    event_type=RLLossEventType.LOCAL_EXECUTION_COST,
+                    raw_amount=-float(assignment.frozen_travel_cost_amount),
+                    resolved_time_s=world.frame.current_time_s,
+                )
+            )
             decision_outcomes.append(
                 DecisionOutcome(
                     parcel_id=parcel.parcel_id,
                     origin_platform_id=parcel.origin_platform_id,
                     action=ParcelAction.LOCAL,
                     outcome_code=DecisionOutcomeCode.LOCAL_COMMITTED,
-                    reward_amount=0.0,
                     done=True,
                 )
             )
@@ -691,6 +696,7 @@ class SettlementEngine:
             decision_outcomes=tuple(decision_outcomes),
             origin_assignment_receipts=tuple(origin_receipts),
             item_economic_attributions=tuple(item_economic_attributions),
+            rl_loss_events=tuple(rl_loss_events),
         )
 
     def commit_cross_assignment(
@@ -824,6 +830,16 @@ class SettlementEngine:
                     action=ParcelAction.RELEASE,
                     raw_item_economic_reward_amount=origin_utility_amount,
                     committed_time_s=world.frame.current_time_s,
+                ),
+            ),
+            rl_loss_events=(
+                OriginRLLossEvent(
+                    parcel_id=parcel.parcel_id,
+                    origin_platform_id=parcel.origin_platform_id,
+                    event_type=RLLossEventType.CROSS_PAYMENT,
+                    raw_amount=-float(terms.payment_amount),
+                    resolved_time_s=world.frame.current_time_s,
+                    assignment_id=assignment.assignment_id,
                 ),
             ),
         )
@@ -1085,7 +1101,6 @@ class SettlementEngine:
                         parcel_id=parcel.parcel_id,
                         origin_platform_id=parcel.origin_platform_id,
                         outcome_code=DecisionOutcomeCode.CROSS_SERVICE_COMPLETED,
-                        reward_amount=origin_utility_amount,
                         resolved_time_s=resolved_time_s,
                         assignment_id=assignment.assignment_id,
                     )
@@ -1500,7 +1515,6 @@ def _add_ledger(
     local_utility_amount: float = 0.0,
     origin_cross_utility_amount: float = 0.0,
     serving_cross_utility_amount: float = 0.0,
-    conflict_penalty_amount: float = 0.0,
 ) -> PlatformLedgerDelta:
     current = existing or PlatformLedgerDelta(platform_id=platform_id)
     return replace(
@@ -1515,9 +1529,6 @@ def _add_ledger(
         serving_cross_utility_amount=(
             current.serving_cross_utility_amount
             + serving_cross_utility_amount
-        ),
-        conflict_penalty_amount=(
-            current.conflict_penalty_amount + conflict_penalty_amount
         ),
     )
 

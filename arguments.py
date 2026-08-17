@@ -127,13 +127,11 @@ OFFER_QUALITY_WEIGHT_RATIO = 0.20  # 静态服务质量对 offer 的全局权重
 STATIC_SERVICE_QUALITY = 0.50  # 主模式全平台共享的静态服务质量。
 AUCTION_TIE_POLICY = "seeded_rotation"  # 同价候选的可复现轮转规则。
 TRAVEL_COST_PER_KM = 0.05  # 每千米行驶成本（调低以保证承接净收益非负）。
-WAIT_DELAY_PENALTY_AMOUNT = -0.5  # WAIT 的 batch 级策略延迟惩罚。
-LOCAL_CONFLICT_PENALTY_AMOUNT = -1.0  # 本地冲突惩罚。
-RELEASE_OPPORTUNITY_PENALTY_AMOUNT = -4.0  # 批次级 RELEASE 机会成本 shaping；消融网格 0/-2/-4/-6。
-EXPIRY_PENALTY_AMOUNT = -10.0  # 包裹过期惩罚。
-TERMINAL_UNSERVED_PENALTY_AMOUNT = -10.0  # 终局未服务惩罚。
-DROPOFF_OPERATIONAL_UTILITY_AMOUNT = 0.0  # 送件操作效用。
-REWARD_NORMALIZATION_SCALE = 20.0  # 价值学习的奖励归一化尺度。
+# RL 目标是机会损失最小化（update-0817）：LOCAL=-真实冻结成本、
+# WAIT=0、RELEASE 成交=-真实 payment、失效=-parcel 自身 fare。
+# 不再使用任何固定 shaping 惩罚；真实经济账本保持 f-c / f-p 口径不变。
+DROPOFF_OPERATIONAL_UTILITY_AMOUNT = 0.0  # 送件操作效用（仅经济账本，不进 RL reward）。
+REWARD_NORMALIZATION_SCALE = 20.0  # 机会损失奖励的归一化尺度。
 BASIC_FARE_AMOUNT = 2.0  # 拍卖基础运费。
 REVENUE_SHARING_RATIO = 0.7  # 中标平台的收入分成比例。
 SHARING_RATE = 0.3  # 反向 Vickrey 报价中的收入分成比例 mu。
@@ -155,7 +153,7 @@ RELEASE_HISTORY_DIM = 0  # RELEASE 历史仅用于审计和联邦标签，不输
 RELEASE_HISTORY_WINDOW_SIZE = 100  # RELEASE 历史窗口长度。
 FEDERATED_EMBEDDING_DIM = 1  # 联邦跨平台价值标量维度。
 DDQN_HIDDEN_DIMS = (64, 64)  # DDQN 隐藏层维度。
-DDQN_GAMMA = 0.95  # 每个物理仿真步的折扣；同一决策帧内的顺序 item 不额外折扣。
+DDQN_GAMMA = 1.0  # 机会损失契约强制 gamma=1：负成本不允许被延迟折扣套利。
 DDQN_LEARNING_RATE = 0.001  # DDQN 学习率。
 DDQN_BATCH_SIZE = 64  # 每次 DDQN 更新均匀采样的已完成物理批次数。
 REPLAY_CAPACITY = 100_000  # 每个平台保留的已完成物理批次数上限。
@@ -163,17 +161,8 @@ WARMUP_TRANSITIONS = 1_000  # 开始训练前至少积累的已完成物理批�
 EPSILON_START = 1.0  # epsilon-greedy 初始探索率。
 EPSILON_END = 0.05  # epsilon-greedy 最终探索率。
 EPSILON_SCHEDULE_UNIT = "nonempty_batch"  # 主模式按非空物理决策批次推进探索时钟。
-# 探索率与 WAIT 乐观先验共享同一非空批次时钟；默认衰减批次同步，
-# 保证先验退场与探索退场一致（两者可分别在 config 中独立覆盖）。
-EXPLORATION_DECAY_BATCHES = 35_000  # 共享衰减非空批次数（约 200 episode 到下限）。
+EXPLORATION_DECAY_BATCHES = 35_000  # 探索衰减非空批次数（约 200 episode 到下限）。
 EPSILON_DECAY_BATCHES = EXPLORATION_DECAY_BATCHES
-WAIT_OPTIMISTIC_PRIOR_ENABLED = True
-WAIT_OPTIMISTIC_PRIOR_START_WEIGHT = 1.0
-WAIT_OPTIMISTIC_PRIOR_END_WEIGHT = 0.0
-WAIT_OPTIMISTIC_PRIOR_DECAY_BATCHES = EXPLORATION_DECAY_BATCHES  # 与 epsilon 同步衰减。
-WAIT_OPTIMISTIC_PRIOR_COST_AMOUNT = 0.5
-WAIT_OPTIMISTIC_PRIOR_COLD_START_AMOUNT = 12.0  # cold-start 锚点上限，保持在原始收益单位。
-WAIT_OPTIMISTIC_PRIOR_LOCAL_REFERENCE_EMA_ALPHA = 0.1
 TARGET_SYNC_INTERVAL_STEPS = 500  # 目标网络同步间隔步数。
 GRADIENT_CLIP_NORM = 5.0  # 梯度裁剪范数上限。
 MAX_REPLAY_VERSION_AGE = 2  # 可训练回放的联邦版本最大滞后。

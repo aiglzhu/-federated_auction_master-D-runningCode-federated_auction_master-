@@ -1555,7 +1555,6 @@ class DecisionOutcome:
     origin_platform_id: str
     action: ParcelAction
     outcome_code: DecisionOutcomeCode
-    reward_amount: float
     done: bool
 
     def __post_init__(self) -> None:
@@ -1563,7 +1562,6 @@ class DecisionOutcome:
             parcel_id=self.parcel_id,
             origin_platform_id=self.origin_platform_id,
         )
-        _require_finite("reward_amount", self.reward_amount)
         _require_bool("done", self.done)
         terminal_codes = {
             DecisionOutcomeCode.LOCAL_COMMITTED,
@@ -1577,36 +1575,46 @@ class DecisionOutcome:
             raise ValueError("decision outcome done flag contradicts outcome code")
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class BoundaryTransitionAdjustment:
-    """Penalty applied to a previously pending decision transition."""
+class RLLossEventType(str, Enum):
+    """Authoritative origin-side opportunity-loss event sources."""
+
+    LOCAL_EXECUTION_COST = "local_execution_cost"
+    CROSS_PAYMENT = "cross_payment"
+    UNSERVED_FARE_LOSS = "unserved_fare_loss"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
+class OriginRLLossEvent:
+    """Private origin-side RL credit emitted by real settlement.
+
+    Exactly one terminal event exists per origin pickup: -frozen cost for
+    LOCAL, -frozen payment for a cross-matched RELEASE, or -own fare when
+    the parcel expires unserved.  Never enters public descriptors or FL
+    features; serving and drop-off income never produce events.
+    """
 
     parcel_id: str
     origin_platform_id: str
-    outcome_code: DecisionOutcomeCode
-    reward_adjustment_amount: float
-    done: bool
+    event_type: RLLossEventType
+    raw_amount: float
+    resolved_time_s: int
+    assignment_id: str | None = None
 
     def __post_init__(self) -> None:
         _require_ids(
             parcel_id=self.parcel_id,
             origin_platform_id=self.origin_platform_id,
         )
-        if self.outcome_code not in {
-            DecisionOutcomeCode.EXPIRED,
-            DecisionOutcomeCode.TERMINAL_UNSERVED,
-        }:
-            raise ValueError(
-                "boundary adjustment requires EXPIRED or TERMINAL_UNSERVED"
-            )
-        _require_finite(
-            "reward_adjustment_amount",
-            self.reward_adjustment_amount,
-        )
-        if self.reward_adjustment_amount > 0:
-            raise ValueError("reward_adjustment_amount must be non-positive")
-        if self.done is not True:
-            raise ValueError("boundary adjustment must set done=True")
+        if not isinstance(self.event_type, RLLossEventType):
+            raise TypeError("RL loss event type must be RLLossEventType")
+        _require_finite("raw_amount", self.raw_amount)
+        if self.raw_amount > 0:
+            raise ValueError("RL opportunity loss must be non-positive")
+        if self.event_type is RLLossEventType.CROSS_PAYMENT:
+            _require_id("assignment_id", self.assignment_id)
+        elif self.assignment_id is not None:
+            raise ValueError("non-payment RL loss cannot retain an assignment")
+        _require_nonnegative_int("resolved_time_s", self.resolved_time_s)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1616,7 +1624,6 @@ class ReleaseResolution:
     parcel_id: str
     origin_platform_id: str
     outcome_code: DecisionOutcomeCode
-    reward_amount: float
     resolved_time_s: int
     assignment_id: str | None = None
 
@@ -1630,7 +1637,6 @@ class ReleaseResolution:
             DecisionOutcomeCode.RELEASE_EXPIRED,
         }:
             raise ValueError("release resolution must be terminal")
-        _require_finite("reward_amount", self.reward_amount)
         _require_nonnegative_int("resolved_time_s", self.resolved_time_s)
         if self.outcome_code is DecisionOutcomeCode.CROSS_SERVICE_COMPLETED:
             _require_id("assignment_id", self.assignment_id)
@@ -1788,13 +1794,15 @@ class PlatformStepResult:
     platform_id: str
     next_observation: PlatformObservation
     decision_outcomes: tuple[DecisionOutcome, ...]
-    boundary_adjustments: tuple[BoundaryTransitionAdjustment, ...]
     origin_assignment_receipts: tuple[OriginAssignmentReceipt, ...]
     serving_assignment_receipts: tuple[ServingAssignmentReceipt, ...]
     ledger_delta: PlatformLedgerDelta
     done: bool
     release_resolutions: tuple[ReleaseResolution, ...] = ()
     item_economic_attributions: tuple[ItemEconomicAttribution, ...] = field(
+        default=(), repr=False
+    )
+    rl_loss_events: tuple[OriginRLLossEvent, ...] = field(
         default=(), repr=False
     )
 
@@ -1807,11 +1815,11 @@ class PlatformStepResult:
         _require_bool("done", self.done)
         for name in (
             "decision_outcomes",
-            "boundary_adjustments",
             "origin_assignment_receipts",
             "serving_assignment_receipts",
             "release_resolutions",
             "item_economic_attributions",
+            "rl_loss_events",
         ):
             _freeze_tuple_field(self, name)
         if any(
@@ -1827,10 +1835,10 @@ class PlatformStepResult:
         ):
             raise ValueError("decision outcome belongs to another platform")
         if any(
-            adjustment.origin_platform_id != self.platform_id
-            for adjustment in self.boundary_adjustments
+            event.origin_platform_id != self.platform_id
+            for event in self.rl_loss_events
         ):
-            raise ValueError("boundary adjustment belongs to another platform")
+            raise ValueError("RL loss event belongs to another platform")
         if any(
             resolution.origin_platform_id != self.platform_id
             for resolution in self.release_resolutions
@@ -1850,8 +1858,8 @@ class PlatformStepResult:
             "decision outcome", (item.parcel_id for item in self.decision_outcomes)
         )
         _require_unique(
-            "boundary adjustment",
-            (item.parcel_id for item in self.boundary_adjustments),
+            "RL loss event parcel",
+            (item.parcel_id for item in self.rl_loss_events),
         )
         _require_unique(
             "release resolution",

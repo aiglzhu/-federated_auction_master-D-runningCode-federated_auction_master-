@@ -20,7 +20,10 @@ DEFAULT_PLATFORM_IDS = ("P1", "P2", "P3", "P4")
 ALL_PLATFORM_ID = "ALL"
 
 _METRIC_COLUMNS = (
-    "decision_outcome_score",
+    "rl_opportunity_loss",
+    "rl_local_cost",
+    "rl_cross_payment",
+    "rl_lost_fare",
     "platform_profit",
     "decision_count",
     "release_count",
@@ -42,9 +45,20 @@ _METRIC_COLUMNS = (
 
 @dataclass(frozen=True, slots=True)
 class PlatformMetricValues:
-    """Raw metrics for one platform during one physical step or episode."""
+    """Raw metrics for one platform during one physical step or episode.
 
-    decision_outcome_score: float
+    The RL fields are opportunity-loss measures already computed by the
+    caller.  ``rl_opportunity_loss`` is the normalized step opportunity
+    loss, while ``rl_local_cost``, ``rl_cross_payment``, and
+    ``rl_lost_fare`` are raw positive magnitudes (the negated signed
+    ``OriginRLLossEvent.raw_amount`` totals) for the LOCAL execution cost,
+    cross payment, and unserved-fare event types respectively.
+    """
+
+    rl_opportunity_loss: float
+    rl_local_cost: float
+    rl_cross_payment: float
+    rl_lost_fare: float
     platform_profit: float
     decision_count: int
     release_count: int
@@ -57,7 +71,10 @@ class PlatformMetricValues:
 
     def __post_init__(self) -> None:
         for name in (
-            "decision_outcome_score",
+            "rl_opportunity_loss",
+            "rl_local_cost",
+            "rl_cross_payment",
+            "rl_lost_fare",
             "platform_profit",
             "local_utility_amount",
             "origin_cross_utility_amount",
@@ -81,7 +98,10 @@ class PlatformMetricValues:
         """Return the neutral, JSON-safe accumulator value."""
 
         return cls(
-            decision_outcome_score=0.0,
+            rl_opportunity_loss=0.0,
+            rl_local_cost=0.0,
+            rl_cross_payment=0.0,
+            rl_lost_fare=0.0,
             platform_profit=0.0,
             decision_count=0,
             release_count=0,
@@ -97,7 +117,12 @@ class PlatformMetricValues:
         if type(other) is not PlatformMetricValues:
             return NotImplemented
         return PlatformMetricValues(
-            decision_outcome_score=self.decision_outcome_score + other.decision_outcome_score,
+            rl_opportunity_loss=(
+                self.rl_opportunity_loss + other.rl_opportunity_loss
+            ),
+            rl_local_cost=self.rl_local_cost + other.rl_local_cost,
+            rl_cross_payment=self.rl_cross_payment + other.rl_cross_payment,
+            rl_lost_fare=self.rl_lost_fare + other.rl_lost_fare,
             platform_profit=self.platform_profit + other.platform_profit,
             decision_count=self.decision_count + other.decision_count,
             release_count=self.release_count + other.release_count,
@@ -171,7 +196,10 @@ class MetricReport:
     def as_csv_fields(self) -> dict[str, float | int]:
         values = self.values
         return {
-            "decision_outcome_score": float(values.decision_outcome_score),
+            "rl_opportunity_loss": float(values.rl_opportunity_loss),
+            "rl_local_cost": float(values.rl_local_cost),
+            "rl_cross_payment": float(values.rl_cross_payment),
+            "rl_lost_fare": float(values.rl_lost_fare),
             "platform_profit": float(values.platform_profit),
             "decision_count": values.decision_count,
             "release_count": values.release_count,
@@ -227,8 +255,17 @@ def build_metric_reports(
         reports[platform_id] = _report_for_values(values)
 
     all_values = PlatformMetricValues(
-        decision_outcome_score=sum(
-            report.values.decision_outcome_score for report in reports.values()
+        rl_opportunity_loss=sum(
+            report.values.rl_opportunity_loss for report in reports.values()
+        ),
+        rl_local_cost=sum(
+            report.values.rl_local_cost for report in reports.values()
+        ),
+        rl_cross_payment=sum(
+            report.values.rl_cross_payment for report in reports.values()
+        ),
+        rl_lost_fare=sum(
+            report.values.rl_lost_fare for report in reports.values()
         ),
         platform_profit=sum(
             report.values.platform_profit for report in reports.values()
@@ -357,7 +394,10 @@ class TrainingMetricArtifactManager:
             prefix="train",
             smoothing_window=smoothing_window,
             series=(
-                ("decision_outcome_score", "Action reward"),
+                ("rl_opportunity_loss", "RL opportunity loss (normalized)"),
+                ("rl_local_cost", "RL LOCAL execution cost (raw)"),
+                ("rl_cross_payment", "RL cross payment (raw)"),
+                ("rl_lost_fare", "RL lost fare (raw)"),
                 ("platform_profit", "Platform profit"),
             ),
         )
@@ -408,7 +448,10 @@ class TrainingMetricArtifactManager:
             prefix=stem,
             smoothing_window=smoothing_window,
             series=(
-                ("decision_outcome_score", "Action reward per step"),
+                ("rl_opportunity_loss", "RL opportunity loss (normalized)"),
+                ("rl_local_cost", "RL LOCAL execution cost (raw)"),
+                ("rl_cross_payment", "RL cross payment (raw)"),
+                ("rl_lost_fare", "RL lost fare (raw)"),
                 ("platform_profit", "Platform profit per step"),
             ),
         )
@@ -451,7 +494,10 @@ class TrainingMetricArtifactManager:
                     continue
                 episode = int(row["episode"])
                 values = PlatformMetricValues(
-                    decision_outcome_score=float(row["decision_outcome_score"]),
+                    rl_opportunity_loss=float(row["rl_opportunity_loss"]),
+                    rl_local_cost=float(row["rl_local_cost"]),
+                    rl_cross_payment=float(row["rl_cross_payment"]),
+                    rl_lost_fare=float(row["rl_lost_fare"]),
                     platform_profit=float(row["platform_profit"]),
                     decision_count=int(row["decision_count"]),
                     release_count=int(row["release_count"]),

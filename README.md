@@ -240,27 +240,35 @@ conda run -n flta python run_experiment.py `
 
 ## 7. 当前关键默认值
 
-DDQN 使用 platform-level ordered return：同一平台批次内所有 item 顺序 bootstrap，
-批次经济与策略惩罚只落在批尾 transition，WAIT 通过后续 LOCAL 价值获得 credit；
-RELEASE 额外承担批次级机会惩罚，只作为临近 deadline 或本地不可行时的备选。
-学习奖励与平台经济利润分开记账。对顺序 item `j`：
+DDQN 使用 **batch-shared opportunity-loss return**（update-0817）：一个 physical
+decision batch 就是一个 RL transition envelope——batch 内所有 parcel action 学习
+同一个 batch-level reward 与同一个 successor（下一个非空平台批次的首个真实状态；
+episode 结束为 terminal）。RL 目标是 origin-side 机会损失最小化，而非绝对净收益：
 
 ```text
-r_j = (economic_j + action_penalty_j) / 20
+LOCAL committed            r = -c      （c = 冻结的真实执行成本）
+WAIT                       r = 0
+RELEASE 成交               r = -p      （p = 冻结的反向 Vickrey payment）
+过期 / 终局未服务           r = -f      （f = 该包裹自身 fare）
+batch reward R = Σr / 20   （REWARD_NORMALIZATION_SCALE=20）
 ```
 
-- `economic_j`：LOCAL 的本地净收益，或回填到原 RELEASE 的 origin CROSS 净收益；
-- `action_penalty_j`：WAIT 每次 `-0.5`，本地冲突 `-1`，过期/终局未服务 `-10`；
-- 服务其他平台、drop-off 等无法直接归因到 origin 动作的经济增量属于 non-action platform profit，进入平台 PnL reconciliation，不进入任何 item reward；
-- action penalty 进入 DDQN reward，但不计入平台 economic profit。
+- 真实经济账本不变：LOCAL 净收益 `f-c`、RELEASE 净收益 `f-p`、serving 侧
+  `p-c^S` 与 drop-off 效用仍按 authoritative settlement 进入平台 economic profit；
+  serving/drop-off 收入**永不进入** origin DDQN reward。
+- 等价性：origin pickup 集合与 fare 由环境确定，因此最大化 origin 经济利润
+  ⇔ 最小化机会损失（`origin_profit = Σfare + G^RL`），episode 结束时逐平台
+  reconciliation 校验该等式。
+- `gamma=1.0`（契约强制）：所有 reward 都是非正成本，任何 gamma<1 都会产生
+  "晚付同样成本更划算"的延迟套利。
+- 不再有任何 shaping：无 WAIT 惩罚、无 RELEASE 机会惩罚、无 WAIT optimistic
+  prior；动作权衡由 reward 本身学习，exploration 保持普通 epsilon-greedy。
 
-Double-DQN target 定义为：
+Double-DQN target（整个 batch 只计算一次，然后复制给 batch 内所有 item）：
 
 ```text
-y_j = r_j + (1 - done_j) * gamma^delta_steps_j * Q_target(s'_j, argmax Q_online)
+Y = R + (1 - done) * Q_target(s', argmax Q_online(s', a))
 ```
-
-其中 `gamma=0.95`。同一决策帧中的非尾 item 使用 `delta_steps=0`，batch 尾部使用实际跨越的 20 秒仿真步数；因此折扣只表示物理时间，不依赖同一 batch 内 parcel 的排列位置。
 
 | 项目 | 默认值 |
 |---|---:|
@@ -277,10 +285,9 @@ y_j = r_j + (1 - done_j) * gamma^delta_steps_j * Q_target(s'_j, argmax Q_online)
 | validation / checkpoint | 每 50 episodes |
 | validation panel seeds | `(0, 1, 2)` |
 | FL round / local epochs | 10 episodes / 1 |
-| DDQN gamma | 0.95（仅跨物理仿真步；同帧 item 不折扣） |
-| WAIT 延迟惩罚 | 每次 WAIT `-0.5`，按批次汇入 platform policy penalty |
-| RELEASE 机会惩罚 | 每次 RELEASE `-4.0`，批次级 shaping，不计入 economic profit |
-| epsilon / WAIT prior | `1.0 → 0.05`，两者共享 35,000 nonempty batches 同步衰减 |
+| DDQN gamma | `1.0`（机会损失契约强制，无折扣套利） |
+| RL 目标 | origin 机会损失：LOCAL=-c / WAIT=0 / RELEASE=-p / 失效=-f |
+| epsilon | `1.0 → 0.05`，35,000 nonempty batches |
 | device / master seed | `cuda` / `20260717` |
 | 默认输出根 | `output/chengdu_1h_4platform_10ev_500p_v2` |
 

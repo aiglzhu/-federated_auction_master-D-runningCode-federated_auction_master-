@@ -438,7 +438,13 @@ class TensorBoardMetricLogger:
             str,
             PlatformProfitBreakdown,
         ],
-        decision_outcome_score_totals: Mapping[str, float],
+        rl_opportunity_loss_totals: Mapping[str, float],
+        rl_local_cost_totals: Mapping[str, float],
+        rl_cross_payment_totals: Mapping[str, float],
+        rl_lost_fare_totals: Mapping[str, float],
+        fare_endowment_totals: Mapping[str, float],
+        origin_reconciliation_errors: Mapping[str, float],
+        platform_reconciliation_errors: Mapping[str, float],
         federated_model_version: int,
         cooperation_metrics: Mapping[str, Any] | None = None,
         monitoring_metrics_by_platform: Mapping[
@@ -451,7 +457,13 @@ class TensorBoardMetricLogger:
             step=episode,
             platform_profit_totals=platform_profit_totals,
             platform_profit_breakdowns=platform_profit_breakdowns,
-            decision_outcome_score_totals=decision_outcome_score_totals,
+            rl_opportunity_loss_totals=rl_opportunity_loss_totals,
+            rl_local_cost_totals=rl_local_cost_totals,
+            rl_cross_payment_totals=rl_cross_payment_totals,
+            rl_lost_fare_totals=rl_lost_fare_totals,
+            fare_endowment_totals=fare_endowment_totals,
+            origin_reconciliation_errors=origin_reconciliation_errors,
+            platform_reconciliation_errors=platform_reconciliation_errors,
             cooperation_metrics=cooperation_metrics,
             monitoring_metrics_by_platform=(
                 monitoring_metrics_by_platform
@@ -486,7 +498,13 @@ class TensorBoardMetricLogger:
             str,
             PlatformProfitBreakdown,
         ],
-        decision_outcome_score_totals: Mapping[str, float],
+        rl_opportunity_loss_totals: Mapping[str, float],
+        rl_local_cost_totals: Mapping[str, float],
+        rl_cross_payment_totals: Mapping[str, float],
+        rl_lost_fare_totals: Mapping[str, float],
+        fare_endowment_totals: Mapping[str, float],
+        origin_reconciliation_errors: Mapping[str, float],
+        platform_reconciliation_errors: Mapping[str, float],
         cooperation_metrics: Mapping[str, Any] | None = None,
         monitoring_metrics_by_platform: Mapping[
             str, PlatformMetricValues
@@ -497,7 +515,13 @@ class TensorBoardMetricLogger:
             step=after_episode,
             platform_profit_totals=platform_profit_totals,
             platform_profit_breakdowns=platform_profit_breakdowns,
-            decision_outcome_score_totals=decision_outcome_score_totals,
+            rl_opportunity_loss_totals=rl_opportunity_loss_totals,
+            rl_local_cost_totals=rl_local_cost_totals,
+            rl_cross_payment_totals=rl_cross_payment_totals,
+            rl_lost_fare_totals=rl_lost_fare_totals,
+            fare_endowment_totals=fare_endowment_totals,
+            origin_reconciliation_errors=origin_reconciliation_errors,
+            platform_reconciliation_errors=platform_reconciliation_errors,
             cooperation_metrics=cooperation_metrics,
             monitoring_metrics_by_platform=(
                 monitoring_metrics_by_platform
@@ -546,7 +570,13 @@ class TensorBoardMetricLogger:
             str,
             PlatformProfitBreakdown,
         ],
-        decision_outcome_score_totals: Mapping[str, float],
+        rl_opportunity_loss_totals: Mapping[str, float],
+        rl_local_cost_totals: Mapping[str, float],
+        rl_cross_payment_totals: Mapping[str, float],
+        rl_lost_fare_totals: Mapping[str, float],
+        fare_endowment_totals: Mapping[str, float],
+        origin_reconciliation_errors: Mapping[str, float],
+        platform_reconciliation_errors: Mapping[str, float],
         cooperation_metrics: Mapping[str, Any] | None,
         monitoring_metrics_by_platform: Mapping[
             str, PlatformMetricValues
@@ -561,18 +591,34 @@ class TensorBoardMetricLogger:
             in sorted(platform_profit_totals.items())
         }
         breakdowns = dict(sorted(platform_profit_breakdowns.items()))
-        rewards = {
-            str(platform_id): float(value)
-            for platform_id, value
-            in sorted(decision_outcome_score_totals.items())
-        }
+        rl_metric_totals: list[tuple[str, dict[str, float]]] = [
+            (
+                family,
+                {
+                    str(platform_id): float(value)
+                    for platform_id, value in sorted(totals.items())
+                },
+            )
+            for family, totals in (
+                ("rl_opportunity_loss", rl_opportunity_loss_totals),
+                ("rl_local_cost", rl_local_cost_totals),
+                ("rl_cross_payment", rl_cross_payment_totals),
+                ("rl_lost_fare", rl_lost_fare_totals),
+                ("fare_endowment", fare_endowment_totals),
+                ("origin_reconciliation_error", origin_reconciliation_errors),
+                ("platform_reconciliation_error", platform_reconciliation_errors),
+            )
+        ]
         if not (
             profits.keys()
             == breakdowns.keys()
-            == rewards.keys()
+        ) or any(
+            totals.keys() != profits.keys()
+            for _, totals in rl_metric_totals
         ):
             raise ValueError(
-                "TensorBoard profit and reward participant sets differ"
+                "TensorBoard profit, RL loss, fare endowment, and "
+                "reconciliation participant sets differ"
             )
         for platform_id, breakdown in breakdowns.items():
             if type(breakdown) is not PlatformProfitBreakdown:
@@ -602,12 +648,13 @@ class TensorBoardMetricLogger:
                     value,
                     step,
                 )
-        for platform_id, reward in rewards.items():
-            writer.add_scalar(
-                f"{prefix}/decision_outcome_score/{platform_id}",
-                reward,
-                step,
-            )
+        for family, totals in rl_metric_totals:
+            for platform_id, value in totals.items():
+                writer.add_scalar(
+                    f"{prefix}/{family}/{platform_id}",
+                    value,
+                    step,
+                )
         if monitoring_metrics_by_platform is not None:
             self._log_monitoring_scalars(
                 writer=writer,
@@ -740,26 +787,23 @@ class TensorBoardMetricLogger:
                 )
             if cumulative_reports is not None:
                 cumulative = cumulative_reports[platform_id].values
-                writer.add_scalar(
-                    f"{prefix}/decision_outcome_score_increment/{platform_id}",
-                    report.values.decision_outcome_score,
-                    step,
-                )
-                writer.add_scalar(
-                    f"{prefix}/economic_profit_increment/{platform_id}",
-                    report.values.platform_profit,
-                    step,
-                )
-                writer.add_scalar(
-                    f"{prefix}/decision_outcome_score_cumulative/{platform_id}",
-                    cumulative.decision_outcome_score,
-                    step,
-                )
-                writer.add_scalar(
-                    f"{prefix}/economic_profit_cumulative/{platform_id}",
-                    cumulative.platform_profit,
-                    step,
-                )
+                for metric_name, family in (
+                    ("rl_opportunity_loss", "rl_opportunity_loss"),
+                    ("rl_local_cost", "rl_local_cost"),
+                    ("rl_cross_payment", "rl_cross_payment"),
+                    ("rl_lost_fare", "rl_lost_fare"),
+                    ("platform_profit", "economic_profit"),
+                ):
+                    writer.add_scalar(
+                        f"{prefix}/{family}_increment/{platform_id}",
+                        getattr(report.values, metric_name),
+                        step,
+                    )
+                    writer.add_scalar(
+                        f"{prefix}/{family}_cumulative/{platform_id}",
+                        getattr(cumulative, metric_name),
+                        step,
+                    )
 
     def __exit__(
         self,

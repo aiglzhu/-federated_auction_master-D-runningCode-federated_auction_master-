@@ -21,8 +21,8 @@ import arguments
 from artifact_schema import MECHANISM_LINEAGE
 
 PROJECT_ROOT = arguments.PROJECT_ROOT
-CONFIG_SCHEMA_VERSION = 30
-CHECKPOINT_CONFIG_SCHEMA_VERSION = 12
+CONFIG_SCHEMA_VERSION = 31
+CHECKPOINT_CONFIG_SCHEMA_VERSION = 13
 CONFIG_RESOLUTION_SCHEMA_VERSION = 1
 
 
@@ -668,16 +668,14 @@ class SimulationConfig:
 
 @dataclass(frozen=True, slots=True)
 class RewardConfig:
-    """Batch-level DDQN shaping plus operational ledger parameters."""
+    """Opportunity-loss RL contract plus operational ledger parameters.
+
+    RL credits are LOCAL=-frozen cost, WAIT=0, cross-matched RELEASE=
+    -frozen payment, unserved=-parcel fare.  Serving and drop-off income
+    stay economic-ledger only and never enter the RL reward.
+    """
 
     travel_cost_per_km: float = arguments.TRAVEL_COST_PER_KM
-    wait_delay_penalty_amount: float = arguments.WAIT_DELAY_PENALTY_AMOUNT
-    local_conflict_penalty_amount: float = arguments.LOCAL_CONFLICT_PENALTY_AMOUNT
-    release_opportunity_penalty_amount: float = (
-        arguments.RELEASE_OPPORTUNITY_PENALTY_AMOUNT
-    )
-    expiry_penalty_amount: float = arguments.EXPIRY_PENALTY_AMOUNT
-    terminal_unserved_penalty_amount: float = arguments.TERMINAL_UNSERVED_PENALTY_AMOUNT
     dropoff_operational_utility_amount: float = (
         arguments.DROPOFF_OPERATIONAL_UTILITY_AMOUNT
     )
@@ -685,21 +683,6 @@ class RewardConfig:
 
     def validate(self) -> None:
         _require_nonnegative("reward.travel_cost_per_km", self.travel_cost_per_km)
-        for name, value in (
-            ("wait_delay_penalty_amount", self.wait_delay_penalty_amount),
-            ("local_conflict_penalty_amount", self.local_conflict_penalty_amount),
-            (
-                "release_opportunity_penalty_amount",
-                self.release_opportunity_penalty_amount,
-            ),
-            ("expiry_penalty_amount", self.expiry_penalty_amount),
-            (
-                "terminal_unserved_penalty_amount",
-                self.terminal_unserved_penalty_amount,
-            ),
-        ):
-            if not isfinite(float(value)) or value > 0:
-                raise ValueError(f"reward.{name} must be non-positive")
         _require_positive("reward.normalization_scale", self.normalization_scale)
 
 
@@ -845,27 +828,6 @@ class DDQNConfig:
         arguments.EPSILON_SCHEDULE_UNIT
     )
     epsilon_decay_batches: int = arguments.EPSILON_DECAY_BATCHES
-    wait_optimistic_prior_enabled: bool = (
-        arguments.WAIT_OPTIMISTIC_PRIOR_ENABLED
-    )
-    wait_optimistic_prior_start_weight: float = (
-        arguments.WAIT_OPTIMISTIC_PRIOR_START_WEIGHT
-    )
-    wait_optimistic_prior_end_weight: float = (
-        arguments.WAIT_OPTIMISTIC_PRIOR_END_WEIGHT
-    )
-    wait_optimistic_prior_decay_batches: int = (
-        arguments.WAIT_OPTIMISTIC_PRIOR_DECAY_BATCHES
-    )
-    wait_optimistic_prior_cost_amount: float = (
-        arguments.WAIT_OPTIMISTIC_PRIOR_COST_AMOUNT
-    )
-    wait_optimistic_prior_cold_start_amount: float = (
-        arguments.WAIT_OPTIMISTIC_PRIOR_COLD_START_AMOUNT
-    )
-    wait_optimistic_prior_local_reference_ema_alpha: float = (
-        arguments.WAIT_OPTIMISTIC_PRIOR_LOCAL_REFERENCE_EMA_ALPHA
-    )
     reward_normalization_scale: float = (
         arguments.REWARD_NORMALIZATION_SCALE
     )
@@ -898,10 +860,12 @@ class DDQNConfig:
         )
         if not self.hidden_dims or any(size <= 0 for size in self.hidden_dims):
             raise ValueError("ddqn.hidden_dims must contain positive sizes")
-        _require_probability("ddqn.gamma", self.gamma)
-        if self.gamma >= 1.0:
+        if not isfinite(float(self.gamma)) or self.gamma > 1.0:
+            raise ValueError("ddqn.gamma must be finite and at most 1.0")
+        if self.gamma != 1.0:
             raise ValueError(
-                "ddqn.gamma must be less than 1.0 for physical-time discounting"
+                "opportunity-loss contract requires ddqn.gamma == 1.0: "
+                "negative costs must not be discounted by waiting"
             )
         _require_positive("ddqn.learning_rate", self.learning_rate)
         _require_nonnegative("ddqn.warmup_transitions", self.warmup_transitions)
@@ -919,45 +883,6 @@ class DDQNConfig:
         if self.epsilon_decay_steps is not None:
             _require_positive(
                 "ddqn.epsilon_decay_steps", self.epsilon_decay_steps
-            )
-        if not isinstance(self.wait_optimistic_prior_enabled, bool):
-            raise ValueError(
-                "ddqn.wait_optimistic_prior_enabled must be bool"
-            )
-        _require_probability(
-            "ddqn.wait_optimistic_prior_start_weight",
-            self.wait_optimistic_prior_start_weight,
-        )
-        _require_probability(
-            "ddqn.wait_optimistic_prior_end_weight",
-            self.wait_optimistic_prior_end_weight,
-        )
-        if (
-            self.wait_optimistic_prior_end_weight
-            > self.wait_optimistic_prior_start_weight
-        ):
-            raise ValueError(
-                "DDQN wait optimistic prior end weight cannot exceed start"
-            )
-        _require_positive(
-            "ddqn.wait_optimistic_prior_decay_batches",
-            self.wait_optimistic_prior_decay_batches,
-        )
-        _require_nonnegative(
-            "ddqn.wait_optimistic_prior_cost_amount",
-            self.wait_optimistic_prior_cost_amount,
-        )
-        _require_nonnegative(
-            "ddqn.wait_optimistic_prior_cold_start_amount",
-            self.wait_optimistic_prior_cold_start_amount,
-        )
-        _require_probability(
-            "ddqn.wait_optimistic_prior_local_reference_ema_alpha",
-            self.wait_optimistic_prior_local_reference_ema_alpha,
-        )
-        if self.wait_optimistic_prior_local_reference_ema_alpha == 0.0:
-            raise ValueError(
-                "DDQN local reference EMA alpha must be positive"
             )
         _require_positive(
             "ddqn.reward_normalization_scale",

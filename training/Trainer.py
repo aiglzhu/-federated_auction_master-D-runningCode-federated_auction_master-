@@ -41,6 +41,7 @@ from env.Domain import (
     DecisionOutcomeCode,
     JointStepResult,
     OriginAssignmentReceipt,
+    OriginRLLossEvent,
     OwnReleaseHistorySnapshot,
     ParcelAction,
     ParcelDecision,
@@ -48,11 +49,11 @@ from env.Domain import (
     PlatformProfitBreakdown,
     PlatformObservation,
     ReleaseResolution,
+    RLLossEventType,
 )
 from env.Environment import Environment, EnvironmentCheckpoint
 from flta.DDQN import (
     DDQNDecisionItem,
-    DDQNItemTransition,
     DDQNReplayBatch,
     DDQNUpdateStats,
     EncodedDecisionState,
@@ -93,7 +94,7 @@ from utility import (
 
 _RELEASE_HISTORY_SCHEMA_VERSION = 1
 _RELEASE_HISTORY_BASE_FEATURE_COUNT = 8
-_TRAINER_CHECKPOINT_SCHEMA_VERSION = 8
+_TRAINER_CHECKPOINT_SCHEMA_VERSION = 9
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -125,119 +126,113 @@ class ReleaseDecisionEvidence:
 
 @dataclass(slots=True, kw_only=True)
 class _PendingDDQNBatch:
-    """One physical cohort with item-owned successors and delayed credit."""
+    """One physical batch awaiting its shared successor and loss events.
+
+    Every parcel action in the batch learns the same batch-level opportunity
+    loss: the raw magnitudes of LOCAL execution costs, cross payments, and
+    lost fares committed inside the batch's semi-MDP interval.
+    """
 
     platform_id: str
     decision_frame_id: str
     behavior_federated_round_id: int
     behavior_federated_model_version: int
     items: tuple[DDQNDecisionItem, ...]
-    raw_item_economic_amounts: list[float | None]
-    raw_item_action_penalty_amounts: list[float]
-    physical_span_steps: int
-    empty_frame_count: int
-    successor_states: list[EncodedDecisionState | None] = field(
-        init=False
-    )
-    successor_parcel_ids: list[str | None] = field(init=False)
-    successor_dones: list[bool] = field(init=False)
-    successor_bootstrap_steps: list[int] = field(init=False)
-    successor_resolved: list[bool] = field(init=False)
+    physical_span_steps: int = 1
+    empty_frame_count: int = 0
+    raw_local_cost_total: float = field(init=False)
+    raw_cross_payment_total: float = field(init=False)
+    raw_lost_fare_total: float = field(init=False)
 
     def __post_init__(self) -> None:
-        if len(self.raw_item_economic_amounts) != len(self.items):
-            raise ValueError("pending item economics must match items")
-        if len(self.raw_item_action_penalty_amounts) != len(self.items):
-            raise ValueError("pending item penalties must match items")
-        if any(
-            not isfinite(amount)
-            for amount in self.raw_item_action_penalty_amounts
-        ):
-            raise ValueError("pending item penalties must be finite")
-        if not self.items:
-            raise ValueError("pending cohort must contain items")
-        self.successor_states = [None] * len(self.items)
-        self.successor_parcel_ids = [None] * len(self.items)
-        self.successor_dones = [False] * len(self.items)
-        self.successor_bootstrap_steps = [0] * len(self.items)
-        self.successor_resolved = [False] * len(self.items)
-        for index in range(len(self.items) - 1):
-            self.successor_states[index] = self.items[index + 1].state
-            self.successor_parcel_ids[index] = self.items[index + 1].parcel_id
-            self.successor_resolved[index] = True
+        _require_id("platform_id", self.platform_id)
+        _require_id("decision_frame_id", self.decision_frame_id)
+        _require_nonnegative_int(
+            "behavior_federated_round_id",
+            self.behavior_federated_round_id,
+        )
+        _require_nonnegative_int(
+            "behavior_federated_model_version",
+            self.behavior_federated_model_version,
+        )
+        items = tuple(self.items)
+        if not items:
+            raise ValueError("pending batch must contain items")
+        if any(type(item) is not DDQNDecisionItem for item in items):
+            raise TypeError("pending batch items must be DDQNDecisionItem")
+        object.__setattr__(self, "items", items)
+        _require_positive_int(
+            "physical_span_steps",
+            self.physical_span_steps,
+        )
+        _require_nonnegative_int(
+            "empty_frame_count",
+            self.empty_frame_count,
+        )
+        if self.empty_frame_count >= self.physical_span_steps:
+            raise ValueError(
+                "empty_frame_count must leave one decision frame"
+            )
+        self.raw_local_cost_total = 0.0
+        self.raw_cross_payment_total = 0.0
+        self.raw_lost_fare_total = 0.0
+
+    def add_loss_events(
+        self,
+        events: tuple[OriginRLLossEvent, ...],
+    ) -> None:
+        """Absorb settlement events; one event may arrive per origin pickup."""
+
+        for event in events:
+            if event.origin_platform_id != self.platform_id:
+                raise ValueError(
+                    "RL loss event belongs to another platform"
+                )
+            if not isfinite(event.raw_amount):
+                raise ValueError("RL loss event amount must be finite")
+            if event.raw_amount > 0:
+                raise ValueError(
+                    "RL loss event amount must be non-positive"
+                )
+            magnitude = -event.raw_amount
+            if event.event_type is RLLossEventType.LOCAL_EXECUTION_COST:
+                self.raw_local_cost_total = fsum(
+                    (self.raw_local_cost_total, magnitude)
+                )
+            elif event.event_type is RLLossEventType.CROSS_PAYMENT:
+                self.raw_cross_payment_total = fsum(
+                    (self.raw_cross_payment_total, magnitude)
+                )
+            elif event.event_type is RLLossEventType.UNSERVED_FARE_LOSS:
+                self.raw_lost_fare_total = fsum(
+                    (self.raw_lost_fare_total, magnitude)
+                )
+            else:
+                raise ValueError("unknown RL loss event type")
 
     def advance_empty_frame(self) -> None:
-        """Extend a non-WAIT tail across an empty physical frame."""
+        """Extend the interval across an empty physical frame."""
 
         self.physical_span_steps += 1
         self.empty_frame_count += 1
 
-    def resolve_item(self, *, parcel_id: str, amount: float) -> None:
-        if not isfinite(amount):
-            raise ValueError("item economic amount must be finite")
-        for index, item in enumerate(self.items):
-            if item.parcel_id == parcel_id:
-                if self.raw_item_economic_amounts[index] is not None:
-                    raise ValueError("item economic credit was already resolved")
-                self.raw_item_economic_amounts[index] = amount
-                return
-        raise KeyError("economic attribution parcel is not in cohort")
-
-    def resolve_tail(
-        self,
-        *,
-        next_state: EncodedDecisionState | None,
-        next_parcel_id: str | None,
-        done: bool,
-    ) -> None:
-        index = len(self.items) - 1
-        if self.successor_resolved[index]:
-            raise ValueError("cohort tail successor was already resolved")
-        if done != (next_state is None) or done != (next_parcel_id is None):
-            raise ValueError("terminal tail must omit successor metadata")
-        self.successor_states[index] = next_state
-        self.successor_parcel_ids[index] = next_parcel_id
-        self.successor_dones[index] = done
-        self.successor_bootstrap_steps[index] = (
-            0 if done else self.physical_span_steps
-        )
-        self.successor_resolved[index] = True
-
     @property
-    def ready(self) -> bool:
-        return (
-            all(self.successor_resolved)
-            and all(amount is not None for amount in self.raw_item_economic_amounts)
+    def raw_opportunity_loss_total(self) -> float:
+        return -fsum(
+            (
+                self.raw_local_cost_total,
+                self.raw_cross_payment_total,
+                self.raw_lost_fare_total,
+            )
         )
 
     def finalize(
         self,
         *,
         normalization_scale: float,
+        next_state: EncodedDecisionState | None,
+        done: bool,
     ) -> DDQNReplayBatch:
-        if not self.ready:
-            raise RuntimeError("cannot finalize unresolved DDQN cohort")
-        transitions = tuple(
-            DDQNItemTransition(
-                item=item,
-                reward_amount=normalize_decision_reward(
-                    float(self.raw_item_economic_amounts[index])
-                    + self.raw_item_action_penalty_amounts[index],
-                    normalization_scale,
-                ),
-                next_state=self.successor_states[index],
-                done=self.successor_dones[index],
-                raw_item_economic_amount=float(
-                    self.raw_item_economic_amounts[index]
-                ),
-                raw_action_penalty_amount=(
-                    self.raw_item_action_penalty_amounts[index]
-                ),
-                successor_parcel_id=self.successor_parcel_ids[index],
-                bootstrap_steps=self.successor_bootstrap_steps[index],
-            )
-            for index, item in enumerate(self.items)
-        )
         return DDQNReplayBatch(
             platform_id=self.platform_id,
             decision_frame_id=self.decision_frame_id,
@@ -247,24 +242,19 @@ class _PendingDDQNBatch:
             behavior_federated_model_version=(
                 self.behavior_federated_model_version
             ),
-            transitions=transitions,
+            items=self.items,
+            reward_amount=normalize_decision_reward(
+                self.raw_opportunity_loss_total,
+                normalization_scale,
+            ),
+            next_state=next_state,
+            done=done,
+            raw_local_cost_total=self.raw_local_cost_total,
+            raw_cross_payment_total=self.raw_cross_payment_total,
+            raw_lost_fare_total=self.raw_lost_fare_total,
             physical_span_steps=self.physical_span_steps,
             empty_frame_count=self.empty_frame_count,
         )
-
-
-@dataclass(slots=True)
-class _PendingDDQNCohorts:
-    """Per-platform delayed-credit queue under the platform ordered return.
-
-    Every action in one physical batch shares one successor chain; only the
-    open tail is delayed.  ``wait_streak_by_parcel_id`` is telemetry-only and
-    never participates in transition topology.
-    """
-
-    cohorts: list[_PendingDDQNBatch] = field(default_factory=list)
-    open_tail: _PendingDDQNBatch | None = None
-    wait_streak_by_parcel_id: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -577,15 +567,6 @@ class OwnReleaseHistoryLedger:
                     raise ValueError(
                         "completed RELEASE requires one cross receipt"
                     )
-                if not isclose(
-                    resolution.reward_amount,
-                    receipt.origin_utility_amount,
-                    rel_tol=1e-12,
-                    abs_tol=1e-12,
-                ):
-                    raise ValueError(
-                        "RELEASE reward and origin receipt differ"
-                    )
                 resolved_time_s = resolution.resolved_time_s
                 if receipt.committed_time_s != resolved_time_s:
                     raise ValueError("RELEASE receipt time differs from resolution")
@@ -596,15 +577,6 @@ class OwnReleaseHistoryLedger:
                 if receipt is not None:
                     raise ValueError(
                         "expired RELEASE cannot have an origin receipt"
-                    )
-                if not isclose(
-                    resolution.reward_amount,
-                    0.0,
-                    rel_tol=0.0,
-                    abs_tol=1e-12,
-                ):
-                    raise ValueError(
-                        "expired RELEASE must have zero reward"
                     )
                 resolved_time_s = resolution.resolved_time_s
                 origin_utility = 0.0
@@ -619,7 +591,7 @@ class OwnReleaseHistoryLedger:
                     "RELEASE resolution precedes parcel arrival"
                 )
             normalized_cross_return = normalize_decision_reward(
-                resolution.reward_amount,
+                origin_utility,
                 self._reward_normalization_scale,
             )
             appended.append(
@@ -972,7 +944,14 @@ def _zero_profit_breakdowns(
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class EpisodeTrainingResult:
-    """Summary of one complete environment episode."""
+    """Summary of one complete environment episode.
+
+    RL accounting follows the batch-shared opportunity-loss contract:
+    ``rl_opportunity_loss_totals`` is the normalized replay reward the DDQN
+    actually learned, the three raw component totals are its authoritative
+    magnitudes, and ``fare_endowment_totals`` is the environment-constant
+    ``F`` that makes opportunity loss equivalent to origin economic profit.
+    """
 
     episode_id: str
     learning: bool
@@ -983,7 +962,11 @@ class EpisodeTrainingResult:
         str,
         PlatformProfitBreakdown,
     ]
-    decision_outcome_score_totals: Mapping[str, float]
+    rl_opportunity_loss_totals: Mapping[str, float]
+    rl_local_cost_totals: Mapping[str, float]
+    rl_cross_payment_totals: Mapping[str, float]
+    rl_lost_fare_totals: Mapping[str, float]
+    fare_endowment_totals: Mapping[str, float]
     monitoring_metrics_by_platform: Mapping[
         str,
         PlatformMetricValues,
@@ -993,14 +976,8 @@ class EpisodeTrainingResult:
     federation_result: FederationRoundResult | None
     non_action_platform_profit_totals: Mapping[str, float]
     finalized_own_action_credit_totals: Mapping[str, float]
-    finalized_wait_policy_penalty_totals: Mapping[str, float] = field(
-        default_factory=dict
-    )
-    finalized_release_policy_penalty_totals: Mapping[str, float] = field(
-        default_factory=dict
-    )
-    finalized_normalized_replay_reward_totals: Mapping[str, float]
-    economic_reconciliation_errors: Mapping[str, float]
+    origin_reconciliation_errors: Mapping[str, float]
+    platform_reconciliation_errors: Mapping[str, float]
     action_counts_by_platform: Mapping[str, Mapping[str, int]]
     finalized_empty_frame_counts: Mapping[str, int]
     ddqn_update_stats_by_platform: Mapping[str, DDQNUpdateStats | None]
@@ -1038,17 +1015,55 @@ class EpisodeTrainingResult:
         breakdowns = _freeze_profit_breakdowns(
             self.platform_profit_breakdowns
         )
-        rewards = _freeze_finite_totals(
-            "decision_outcome_score_totals",
-            self.decision_outcome_score_totals,
+        rl_loss = _freeze_finite_totals(
+            "rl_opportunity_loss_totals",
+            self.rl_opportunity_loss_totals,
         )
+        local_costs = _freeze_finite_totals(
+            "rl_local_cost_totals",
+            self.rl_local_cost_totals,
+        )
+        cross_payments = _freeze_finite_totals(
+            "rl_cross_payment_totals",
+            self.rl_cross_payment_totals,
+        )
+        lost_fares = _freeze_finite_totals(
+            "rl_lost_fare_totals",
+            self.rl_lost_fare_totals,
+        )
+        fare_endowment = _freeze_finite_totals(
+            "fare_endowment_totals",
+            self.fare_endowment_totals,
+        )
+        origin_errors = _freeze_finite_totals(
+            "origin_reconciliation_errors",
+            self.origin_reconciliation_errors,
+        )
+        platform_errors = _freeze_finite_totals(
+            "platform_reconciliation_errors",
+            self.platform_reconciliation_errors,
+        )
+        for name, totals in (
+            ("rl_local_cost_totals", local_costs),
+            ("rl_cross_payment_totals", cross_payments),
+            ("rl_lost_fare_totals", lost_fares),
+            ("fare_endowment_totals", fare_endowment),
+        ):
+            if any(value < 0.0 for value in totals.values()):
+                raise ValueError(f"{name} must be non-negative")
         if not (
             profits.keys()
             == breakdowns.keys()
-            == rewards.keys()
+            == rl_loss.keys()
+            == local_costs.keys()
+            == cross_payments.keys()
+            == lost_fares.keys()
+            == fare_endowment.keys()
+            == origin_errors.keys()
+            == platform_errors.keys()
         ):
             raise ValueError(
-                "episode profit and reward participant sets differ"
+                "episode profit and RL accounting participant sets differ"
             )
         for platform_id, total in profits.items():
             if not isclose(
@@ -1068,14 +1083,88 @@ class EpisodeTrainingResult:
             "finalized_own_action_credit_totals",
             self.finalized_own_action_credit_totals,
         )
-        finalized_normalized = _freeze_finite_totals(
-            "finalized_normalized_replay_reward_totals",
-            self.finalized_normalized_replay_reward_totals,
-        )
-        reconciliation_errors = _freeze_finite_totals(
-            "economic_reconciliation_errors",
-            self.economic_reconciliation_errors,
-        )
+        if not (
+            profits.keys()
+            == non_action.keys()
+            == finalized_own_action.keys()
+        ):
+            raise ValueError("episode reconciliation participant sets differ")
+        for platform_id in profits:
+            breakdown = breakdowns[platform_id]
+            origin_economic = fsum(
+                (
+                    breakdown.local_utility_amount,
+                    breakdown.origin_cross_utility_amount,
+                )
+            )
+            expected_non_action = fsum(
+                (
+                    breakdown.serving_cross_utility_amount,
+                    breakdown.dropoff_operational_utility_amount,
+                )
+            )
+            if not isclose(
+                non_action[platform_id],
+                expected_non_action,
+                rel_tol=1e-12,
+                abs_tol=1e-9,
+            ):
+                raise ValueError(
+                    "episode non-action profit differs from breakdown"
+                )
+            if not isclose(
+                finalized_own_action[platform_id],
+                origin_economic,
+                rel_tol=1e-12,
+                abs_tol=1e-9,
+            ):
+                raise ValueError(
+                    "episode own-action credit differs from origin economics"
+                )
+            raw_loss_total = -fsum(
+                (
+                    local_costs[platform_id],
+                    cross_payments[platform_id],
+                    lost_fares[platform_id],
+                )
+            )
+            origin_error = origin_economic - fsum(
+                (fare_endowment[platform_id], raw_loss_total)
+            )
+            platform_error = profits[platform_id] - fsum(
+                (
+                    fare_endowment[platform_id],
+                    raw_loss_total,
+                    breakdown.serving_cross_utility_amount,
+                    breakdown.dropoff_operational_utility_amount,
+                )
+            )
+            for name, recorded, expected in (
+                (
+                    "origin",
+                    origin_errors[platform_id],
+                    origin_error,
+                ),
+                (
+                    "platform",
+                    platform_errors[platform_id],
+                    platform_error,
+                ),
+            ):
+                if not isclose(
+                    recorded,
+                    expected,
+                    rel_tol=1e-12,
+                    abs_tol=1e-9,
+                ) or not isclose(
+                    expected,
+                    0.0,
+                    rel_tol=1e-12,
+                    abs_tol=1e-9,
+                ):
+                    raise ValueError(
+                        f"episode {name} reconciliation failed"
+                    )
         action_counts = {
             platform_id: {
                 action.name: int(
@@ -1116,39 +1205,6 @@ class EpisodeTrainingResult:
             )
         ):
             raise ValueError("episode DDQN update stats are invalid")
-        wait_penalties = _freeze_finite_totals(
-            "finalized_wait_policy_penalty_totals",
-            self.finalized_wait_policy_penalty_totals,
-        )
-        release_penalties = _freeze_finite_totals(
-            "finalized_release_policy_penalty_totals",
-            self.finalized_release_policy_penalty_totals,
-        )
-        if not (
-            profits.keys()
-            == non_action.keys()
-            == finalized_own_action.keys()
-            == wait_penalties.keys()
-            == release_penalties.keys()
-            == finalized_normalized.keys()
-            == reconciliation_errors.keys()
-        ):
-            raise ValueError("episode reconciliation participant sets differ")
-        for platform_id, total in profits.items():
-            expected = fsum(
-                (
-                    non_action[platform_id],
-                    finalized_own_action[platform_id],
-                )
-            )
-            error = total - expected
-            if not isclose(
-                reconciliation_errors[platform_id],
-                error,
-                rel_tol=1e-12,
-                abs_tol=1e-9,
-            ) or not isclose(error, 0.0, rel_tol=1e-12, abs_tol=1e-9):
-                raise ValueError("episode economic reconciliation failed")
         monitoring = _freeze_monitoring_metrics(
             self.monitoring_metrics_by_platform,
             platform_ids=tuple(profits),
@@ -1180,8 +1236,38 @@ class EpisodeTrainingResult:
         )
         object.__setattr__(
             self,
-            "decision_outcome_score_totals",
-            rewards,
+            "rl_opportunity_loss_totals",
+            rl_loss,
+        )
+        object.__setattr__(
+            self,
+            "rl_local_cost_totals",
+            local_costs,
+        )
+        object.__setattr__(
+            self,
+            "rl_cross_payment_totals",
+            cross_payments,
+        )
+        object.__setattr__(
+            self,
+            "rl_lost_fare_totals",
+            lost_fares,
+        )
+        object.__setattr__(
+            self,
+            "fare_endowment_totals",
+            fare_endowment,
+        )
+        object.__setattr__(
+            self,
+            "origin_reconciliation_errors",
+            origin_errors,
+        )
+        object.__setattr__(
+            self,
+            "platform_reconciliation_errors",
+            platform_errors,
         )
         object.__setattr__(
             self,
@@ -1192,16 +1278,6 @@ class EpisodeTrainingResult:
             self,
             "finalized_own_action_credit_totals",
             finalized_own_action,
-        )
-        object.__setattr__(
-            self,
-            "finalized_normalized_replay_reward_totals",
-            finalized_normalized,
-        )
-        object.__setattr__(
-            self,
-            "economic_reconciliation_errors",
-            reconciliation_errors,
         )
         object.__setattr__(
             self,
@@ -1241,18 +1317,16 @@ class EpisodeTrainingResult:
             MappingProxyType(cooperation),
         )
 
-    @property
-    def platform_reward_totals(self) -> Mapping[str, float]:
-        """Deprecated alias for action-attributable rewards."""
-        return self.decision_outcome_score_totals
-
     def profit_report_dict(self) -> dict[str, Any]:
         payload = profit_report_payload(
             platform_profit_totals=self.platform_profit_totals,
             platform_profit_breakdowns=(
                 self.platform_profit_breakdowns
             ),
-            decision_outcome_score_totals=self.decision_outcome_score_totals,
+            rl_opportunity_loss_totals=(
+                self.rl_opportunity_loss_totals
+            ),
+            fare_endowment_totals=self.fare_endowment_totals,
         )
         payload["economic_reconciliation"] = {
             "non_action_platform_profit_totals": dict(
@@ -1261,10 +1335,17 @@ class EpisodeTrainingResult:
             "finalized_own_action_credit_totals": dict(
                 self.finalized_own_action_credit_totals
             ),
-            "finalized_normalized_replay_reward_totals": dict(
-                self.finalized_normalized_replay_reward_totals
+            "rl_local_cost_totals": dict(self.rl_local_cost_totals),
+            "rl_cross_payment_totals": dict(
+                self.rl_cross_payment_totals
             ),
-            "errors": dict(self.economic_reconciliation_errors),
+            "rl_lost_fare_totals": dict(self.rl_lost_fare_totals),
+            "origin_reconciliation_errors": dict(
+                self.origin_reconciliation_errors
+            ),
+            "platform_reconciliation_errors": dict(
+                self.platform_reconciliation_errors
+            ),
         }
         return payload
 
@@ -1343,7 +1424,7 @@ class EpisodeTrainingResult:
                 "target_synced": (
                     False if update is None else update.target_synced
                 ),
-                "wait_prior": dict(wait_prior_diagnostics),
+                "wait_streak": dict(wait_prior_diagnostics),
             }
         return {
             "action_mix": action_mix,
@@ -1377,8 +1458,22 @@ class EpisodeTrainingResult:
                 "empty_frame_counts": dict(
                     self.finalized_empty_frame_counts
                 ),
-                "reconciliation_errors": dict(
-                    self.economic_reconciliation_errors
+                "rl_opportunity_loss_totals": dict(
+                    self.rl_opportunity_loss_totals
+                ),
+                "rl_local_cost_totals": dict(self.rl_local_cost_totals),
+                "rl_cross_payment_totals": dict(
+                    self.rl_cross_payment_totals
+                ),
+                "rl_lost_fare_totals": dict(self.rl_lost_fare_totals),
+                "fare_endowment_totals": dict(
+                    self.fare_endowment_totals
+                ),
+                "origin_reconciliation_errors": dict(
+                    self.origin_reconciliation_errors
+                ),
+                "platform_reconciliation_errors": dict(
+                    self.platform_reconciliation_errors
                 ),
             },
         }
@@ -1396,7 +1491,8 @@ class TrainingRunResult:
         str,
         PlatformProfitBreakdown,
     ]
-    decision_outcome_score_totals: Mapping[str, float]
+    rl_opportunity_loss_totals: Mapping[str, float]
+    fare_endowment_totals: Mapping[str, float]
     last_training_episode: EpisodeTrainingResult | None
     last_evaluation_episode: EpisodeTrainingResult | None
     checkpoint_paths: tuple[Path, ...]
@@ -1436,17 +1532,26 @@ class TrainingRunResult:
         breakdowns = _freeze_profit_breakdowns(
             self.platform_profit_breakdowns
         )
-        rewards = _freeze_finite_totals(
-            "decision_outcome_score_totals",
-            self.decision_outcome_score_totals,
+        rl_loss = _freeze_finite_totals(
+            "rl_opportunity_loss_totals",
+            self.rl_opportunity_loss_totals,
         )
+        fare_endowment = _freeze_finite_totals(
+            "fare_endowment_totals",
+            self.fare_endowment_totals,
+        )
+        if any(value < 0.0 for value in fare_endowment.values()):
+            raise ValueError(
+                "fare_endowment_totals must be non-negative"
+            )
         if not (
             profits.keys()
             == breakdowns.keys()
-            == rewards.keys()
+            == rl_loss.keys()
+            == fare_endowment.keys()
         ):
             raise ValueError(
-                "run profit and reward participant sets differ"
+                "run profit and RL accounting participant sets differ"
             )
         for platform_id, total in profits.items():
             if not isclose(
@@ -1464,7 +1569,12 @@ class TrainingRunResult:
             "platform_profit_breakdowns",
             breakdowns,
         )
-        object.__setattr__(self, "decision_outcome_score_totals", rewards)
+        object.__setattr__(self, "rl_opportunity_loss_totals", rl_loss)
+        object.__setattr__(
+            self,
+            "fare_endowment_totals",
+            fare_endowment,
+        )
         object.__setattr__(
             self,
             "checkpoint_paths",
@@ -1476,18 +1586,16 @@ class TrainingRunResult:
             Path(self.manifest_path),
         )
 
-    @property
-    def platform_reward_totals(self) -> Mapping[str, float]:
-        """Deprecated alias for action-attributable rewards."""
-        return self.decision_outcome_score_totals
-
     def profit_report_dict(self) -> dict[str, Any]:
         return profit_report_payload(
             platform_profit_totals=self.platform_profit_totals,
             platform_profit_breakdowns=(
                 self.platform_profit_breakdowns
             ),
-            decision_outcome_score_totals=self.decision_outcome_score_totals,
+            rl_opportunity_loss_totals=(
+                self.rl_opportunity_loss_totals
+            ),
+            fare_endowment_totals=self.fare_endowment_totals,
         )
 
 
@@ -1617,20 +1725,23 @@ class MultiPlatformTrainer:
         "_cross_samples",
         "_data_splits_manifest",
         "_environment",
-        "_episode_decision_outcome_score_totals",
+        "_episode_rl_opportunity_loss_totals",
+        "_episode_rl_local_cost_totals",
+        "_episode_rl_cross_payment_totals",
+        "_episode_rl_lost_fare_totals",
+        "_episode_fare_endowment_totals",
+        "_episode_finalized_replay_batch_totals",
         "_episode_action_counts",
         "_episode_finalized_empty_frame_counts",
         "_episode_ddqn_update_stats",
-        "_episode_finalized_raw_action_penalty_totals",
-        "_episode_release_policy_penalty_totals",
-        "_episode_wait_policy_penalty_totals",
-        "_episode_finalized_normalized_replay_reward_totals",
         "_episode_finalized_own_action_credit_totals",
+        "_episode_decided_parcel_ids",
         "_episode_monitoring_metrics",
         "_episode_non_action_platform_profit",
         "_episode_profit_breakdowns",
         "_episode_start_clock_advances",
         "_episode_step_count",
+        "_episode_wait_streaks",
         "_evaluation_step_metrics",
         "_federated_clients",
         "_federated_server",
@@ -1797,11 +1908,26 @@ class MultiPlatformTrainer:
         ] | None = None
         self._pending_ddqn_batches: dict[
             str,
-            _PendingDDQNCohorts,
+            _PendingDDQNBatch | None,
         ] | None = None
         self._episode_step_count = 0
         self._episode_start_clock_advances = 0
-        self._episode_decision_outcome_score_totals = {
+        self._episode_rl_opportunity_loss_totals = {
+            platform_id: 0.0 for platform_id in platform_ids
+        }
+        self._episode_rl_local_cost_totals = {
+            platform_id: 0.0 for platform_id in platform_ids
+        }
+        self._episode_rl_cross_payment_totals = {
+            platform_id: 0.0 for platform_id in platform_ids
+        }
+        self._episode_rl_lost_fare_totals = {
+            platform_id: 0.0 for platform_id in platform_ids
+        }
+        self._episode_fare_endowment_totals = {
+            platform_id: 0.0 for platform_id in platform_ids
+        }
+        self._episode_finalized_replay_batch_totals = {
             platform_id: 0.0 for platform_id in platform_ids
         }
         self._episode_action_counts = {
@@ -1817,17 +1943,8 @@ class MultiPlatformTrainer:
         self._episode_finalized_own_action_credit_totals = {
             platform_id: 0.0 for platform_id in platform_ids
         }
-        self._episode_finalized_raw_action_penalty_totals = {
-            platform_id: 0.0 for platform_id in platform_ids
-        }
-        self._episode_wait_policy_penalty_totals = {
-            platform_id: 0.0 for platform_id in platform_ids
-        }
-        self._episode_release_policy_penalty_totals = {
-            platform_id: 0.0 for platform_id in platform_ids
-        }
-        self._episode_finalized_normalized_replay_reward_totals = {
-            platform_id: 0.0 for platform_id in platform_ids
+        self._episode_decided_parcel_ids = {
+            platform_id: set() for platform_id in platform_ids
         }
         self._episode_monitoring_metrics = {
             platform_id: PlatformMetricValues.zero()
@@ -1835,6 +1952,9 @@ class MultiPlatformTrainer:
         }
         self._episode_non_action_platform_profit = {
             platform_id: 0.0 for platform_id in platform_ids
+        }
+        self._episode_wait_streaks = {
+            platform_id: {} for platform_id in platform_ids
         }
         self._evaluation_step_metrics: list[
             Mapping[str, PlatformMetricValues]
@@ -1983,7 +2103,11 @@ class MultiPlatformTrainer:
         run_profit_breakdowns = _zero_profit_breakdowns(
             self._platform_ids
         )
-        run_decision_outcome_score_totals = {
+        run_rl_opportunity_loss_totals = {
+            platform_id: 0.0
+            for platform_id in self._platform_ids
+        }
+        run_fare_endowment_totals = {
             platform_id: 0.0
             for platform_id in self._platform_ids
         }
@@ -2047,17 +2171,25 @@ class MultiPlatformTrainer:
                                     ],
                                 )
                             )
-                            run_decision_outcome_score_totals[platform_id] = (
+                            run_rl_opportunity_loss_totals[platform_id] = (
                                 fsum(
                                     (
-                                        run_decision_outcome_score_totals[
+                                        run_rl_opportunity_loss_totals[
                                             platform_id
                                         ],
                                         last_training
-                                        .decision_outcome_score_totals[
+                                        .rl_opportunity_loss_totals[
                                             platform_id
                                         ],
                                     )
+                                )
+                            )
+                            run_fare_endowment_totals[platform_id] = fsum(
+                                (
+                                    run_fare_endowment_totals[platform_id],
+                                    last_training.fare_endowment_totals[
+                                        platform_id
+                                    ],
                                 )
                             )
                         event_log.emit(
@@ -2100,8 +2232,27 @@ class MultiPlatformTrainer:
                                 last_training
                                 .platform_profit_breakdowns
                             ),
-                            decision_outcome_score_totals=(
-                                last_training.decision_outcome_score_totals
+                            rl_opportunity_loss_totals=(
+                                last_training.rl_opportunity_loss_totals
+                            ),
+                            rl_local_cost_totals=(
+                                last_training.rl_local_cost_totals
+                            ),
+                            rl_cross_payment_totals=(
+                                last_training.rl_cross_payment_totals
+                            ),
+                            rl_lost_fare_totals=(
+                                last_training.rl_lost_fare_totals
+                            ),
+                            fare_endowment_totals=(
+                                last_training.fare_endowment_totals
+                            ),
+                            origin_reconciliation_errors=(
+                                last_training.origin_reconciliation_errors
+                            ),
+                            platform_reconciliation_errors=(
+                                last_training
+                                .platform_reconciliation_errors
                             ),
                             federated_model_version=(
                                 last_training
@@ -2259,8 +2410,30 @@ class MultiPlatformTrainer:
                                     last_evaluation
                                     .platform_profit_breakdowns
                                 ),
-                                decision_outcome_score_totals=(
-                                    last_evaluation.decision_outcome_score_totals
+                                rl_opportunity_loss_totals=(
+                                    last_evaluation
+                                    .rl_opportunity_loss_totals
+                                ),
+                                rl_local_cost_totals=(
+                                    last_evaluation.rl_local_cost_totals
+                                ),
+                                rl_cross_payment_totals=(
+                                    last_evaluation
+                                    .rl_cross_payment_totals
+                                ),
+                                rl_lost_fare_totals=(
+                                    last_evaluation.rl_lost_fare_totals
+                                ),
+                                fare_endowment_totals=(
+                                    last_evaluation.fare_endowment_totals
+                                ),
+                                origin_reconciliation_errors=(
+                                    last_evaluation
+                                    .origin_reconciliation_errors
+                                ),
+                                platform_reconciliation_errors=(
+                                    last_evaluation
+                                    .platform_reconciliation_errors
                                 ),
                                 cooperation_metrics=(
                                     last_evaluation.cooperation_metrics
@@ -2338,10 +2511,10 @@ class MultiPlatformTrainer:
                                     last_training
                                     .final_federated_model_version
                                 ),
-                                "decision_outcome_score": round(
+                                "rl_opportunity_loss": round(
                                     fsum(
                                         last_training
-                                        .decision_outcome_score_totals.values()
+                                        .rl_opportunity_loss_totals.values()
                                     ),
                                     4,
                                 ),
@@ -2365,7 +2538,10 @@ class MultiPlatformTrainer:
                 run_profit_report = profit_report_payload(
                     platform_profit_totals=run_profit_totals,
                     platform_profit_breakdowns=run_profit_breakdowns,
-                    decision_outcome_score_totals=run_decision_outcome_score_totals,
+                    rl_opportunity_loss_totals=(
+                        run_rl_opportunity_loss_totals
+                    ),
+                    fare_endowment_totals=run_fare_endowment_totals,
                 )
                 if last_training is not None:
                     run_profit_report[
@@ -2446,7 +2622,8 @@ class MultiPlatformTrainer:
             ),
             platform_profit_totals=run_profit_totals,
             platform_profit_breakdowns=run_profit_breakdowns,
-            decision_outcome_score_totals=run_decision_outcome_score_totals,
+            rl_opportunity_loss_totals=run_rl_opportunity_loss_totals,
+            fare_endowment_totals=run_fare_endowment_totals,
             last_training_episode=last_training,
             last_evaluation_episode=last_evaluation,
             checkpoint_paths=tuple(checkpoint_paths),
@@ -2497,14 +2674,34 @@ class MultiPlatformTrainer:
             platform_id: {} for platform_id in self._platform_ids
         }
         self._pending_ddqn_batches = {
-            platform_id: _PendingDDQNCohorts()
+            platform_id: None
             for platform_id in self._platform_ids
         }
         self._episode_step_count = 0
         self._episode_start_clock_advances = (
             self._environment.clock_advance_count
         )
-        self._episode_decision_outcome_score_totals = {
+        self._episode_rl_opportunity_loss_totals = {
+            platform_id: 0.0
+            for platform_id in self._platform_ids
+        }
+        self._episode_rl_local_cost_totals = {
+            platform_id: 0.0
+            for platform_id in self._platform_ids
+        }
+        self._episode_rl_cross_payment_totals = {
+            platform_id: 0.0
+            for platform_id in self._platform_ids
+        }
+        self._episode_rl_lost_fare_totals = {
+            platform_id: 0.0
+            for platform_id in self._platform_ids
+        }
+        self._episode_fare_endowment_totals = {
+            platform_id: 0.0
+            for platform_id in self._platform_ids
+        }
+        self._episode_finalized_replay_batch_totals = {
             platform_id: 0.0
             for platform_id in self._platform_ids
         }
@@ -2522,21 +2719,8 @@ class MultiPlatformTrainer:
             platform_id: 0.0
             for platform_id in self._platform_ids
         }
-        self._episode_finalized_raw_action_penalty_totals = {
-            platform_id: 0.0
-            for platform_id in self._platform_ids
-        }
-        self._episode_wait_policy_penalty_totals = {
-            platform_id: 0.0
-            for platform_id in self._platform_ids
-        }
-        self._episode_release_policy_penalty_totals = {
-            platform_id: 0.0
-            for platform_id in self._platform_ids
-        }
-        self._episode_finalized_normalized_replay_reward_totals = {
-            platform_id: 0.0
-            for platform_id in self._platform_ids
+        self._episode_decided_parcel_ids = {
+            platform_id: set() for platform_id in self._platform_ids
         }
         self._episode_monitoring_metrics = {
             platform_id: PlatformMetricValues.zero()
@@ -2545,6 +2729,9 @@ class MultiPlatformTrainer:
         self._episode_non_action_platform_profit = {
             platform_id: 0.0
             for platform_id in self._platform_ids
+        }
+        self._episode_wait_streaks = {
+            platform_id: {} for platform_id in self._platform_ids
         }
         self._evaluation_step_metrics = []
         self._episode_profit_breakdowns = _zero_profit_breakdowns(
@@ -2745,26 +2932,18 @@ class MultiPlatformTrainer:
         monitoring_metrics: dict[str, PlatformMetricValues] = {}
         for platform_id in self._platform_ids:
             platform_result = joint_result.platform_results[platform_id]
-            step_decision_outcome_score = fsum(
-                (
-                    *(
-                        outcome.reward_amount
-                        for outcome in platform_result.decision_outcomes
-                    ),
-                    *(
-                        adjustment.reward_adjustment_amount
-                        for adjustment in platform_result.boundary_adjustments
-                    ),
-                    *(
-                        resolution.reward_amount
-                        for resolution in platform_result.release_resolutions
-                    ),
-                )
+            events = platform_result.rl_loss_events
+            step_loss_raw = fsum(
+                event.raw_amount for event in events
             )
-            self._episode_decision_outcome_score_totals[platform_id] = fsum(
+            step_rl_opportunity_loss = normalize_decision_reward(
+                step_loss_raw,
+                self._config.reward.normalization_scale,
+            )
+            self._episode_rl_opportunity_loss_totals[platform_id] = fsum(
                 (
-                    self._episode_decision_outcome_score_totals[platform_id],
-                    step_decision_outcome_score,
+                    self._episode_rl_opportunity_loss_totals[platform_id],
+                    step_rl_opportunity_loss,
                 )
             )
             ledger_delta = joint_result.platform_results[
@@ -2773,7 +2952,24 @@ class MultiPlatformTrainer:
             step_breakdown = platform_profit_breakdown(ledger_delta)
             decisions = action_batches[platform_id].decisions
             step_metrics = PlatformMetricValues(
-                decision_outcome_score=step_decision_outcome_score,
+                rl_opportunity_loss=step_rl_opportunity_loss,
+                rl_local_cost=fsum(
+                    -event.raw_amount
+                    for event in events
+                    if event.event_type
+                    is RLLossEventType.LOCAL_EXECUTION_COST
+                ),
+                rl_cross_payment=fsum(
+                    -event.raw_amount
+                    for event in events
+                    if event.event_type is RLLossEventType.CROSS_PAYMENT
+                ),
+                rl_lost_fare=fsum(
+                    -event.raw_amount
+                    for event in events
+                    if event.event_type
+                    is RLLossEventType.UNSERVED_FARE_LOSS
+                ),
                 platform_profit=platform_profit_total(step_breakdown),
                 decision_count=len(decisions),
                 release_count=sum(
@@ -2897,8 +3093,7 @@ class MultiPlatformTrainer:
                 for platform_id in self._platform_ids
             )
             or any(
-                pending_ddqn[platform_id].cohorts
-                or pending_ddqn[platform_id].open_tail is not None
+                pending_ddqn[platform_id] is not None
                 for platform_id in self._platform_ids
             )
         ):
@@ -2927,42 +3122,48 @@ class MultiPlatformTrainer:
             )
             for platform_id in self._platform_ids
         }
-        reconciliation_errors = {
-            platform_id: platform_profit_totals[platform_id] - fsum(
-                (
-                    self._episode_non_action_platform_profit[
-                        platform_id
-                    ],
-                    self._episode_finalized_own_action_credit_totals[
-                        platform_id
-                    ],
-                )
-            )
-            for platform_id in self._platform_ids
-        }
         for platform_id in self._platform_ids:
             if not isclose(
-                fsum(
-                    (
-                        self._episode_finalized_own_action_credit_totals[
-                            platform_id
-                        ],
-                        self._episode_finalized_raw_action_penalty_totals[
-                            platform_id
-                        ],
-                    )
-                ),
-                self._config.reward.normalization_scale
-                * self._episode_finalized_normalized_replay_reward_totals[
-                    platform_id
-                ],
+                self._episode_finalized_replay_batch_totals[platform_id],
+                self._episode_rl_opportunity_loss_totals[platform_id],
                 rel_tol=1e-12,
                 abs_tol=1e-9,
             ):
                 raise RuntimeError(
-                    "normalized replay reward differs from economics plus "
-                    "decision penalties"
+                    "finalized replay reward differs from event-based "
+                    "opportunity loss"
                 )
+        origin_reconciliation_errors: dict[str, float] = {}
+        platform_reconciliation_errors: dict[str, float] = {}
+        for platform_id in self._platform_ids:
+            breakdown = self._episode_profit_breakdowns[platform_id]
+            raw_loss_total = -fsum(
+                (
+                    self._episode_rl_local_cost_totals[platform_id],
+                    self._episode_rl_cross_payment_totals[platform_id],
+                    self._episode_rl_lost_fare_totals[platform_id],
+                )
+            )
+            origin_reconciliation_errors[platform_id] = fsum(
+                (
+                    breakdown.local_utility_amount,
+                    breakdown.origin_cross_utility_amount,
+                )
+            ) - fsum(
+                (
+                    self._episode_fare_endowment_totals[platform_id],
+                    raw_loss_total,
+                )
+            )
+            platform_reconciliation_errors[platform_id] = fsum(
+                (
+                    platform_profit_totals[platform_id],
+                    -self._episode_fare_endowment_totals[platform_id],
+                    -raw_loss_total,
+                    -breakdown.serving_cross_utility_amount,
+                    -breakdown.dropoff_operational_utility_amount,
+                )
+            )
         result = EpisodeTrainingResult(
             episode_id=episode_id,
             learning=learning,
@@ -2975,9 +3176,15 @@ class MultiPlatformTrainer:
             platform_profit_breakdowns=(
                 self._episode_profit_breakdowns
             ),
-            decision_outcome_score_totals=(
-                self._episode_decision_outcome_score_totals
+            rl_opportunity_loss_totals=(
+                self._episode_rl_opportunity_loss_totals
             ),
+            rl_local_cost_totals=self._episode_rl_local_cost_totals,
+            rl_cross_payment_totals=(
+                self._episode_rl_cross_payment_totals
+            ),
+            rl_lost_fare_totals=self._episode_rl_lost_fare_totals,
+            fare_endowment_totals=self._episode_fare_endowment_totals,
             monitoring_metrics_by_platform=(
                 self._episode_monitoring_metrics
             ),
@@ -3006,16 +3213,10 @@ class MultiPlatformTrainer:
             finalized_own_action_credit_totals=(
                 self._episode_finalized_own_action_credit_totals
             ),
-            finalized_wait_policy_penalty_totals=(
-                self._episode_wait_policy_penalty_totals
+            origin_reconciliation_errors=origin_reconciliation_errors,
+            platform_reconciliation_errors=(
+                platform_reconciliation_errors
             ),
-            finalized_release_policy_penalty_totals=(
-                self._episode_release_policy_penalty_totals
-            ),
-            finalized_normalized_replay_reward_totals=(
-                self._episode_finalized_normalized_replay_reward_totals
-            ),
-            economic_reconciliation_errors=reconciliation_errors,
             action_counts_by_platform=self._episode_action_counts,
             finalized_empty_frame_counts=(
                 self._episode_finalized_empty_frame_counts
@@ -3774,21 +3975,20 @@ class MultiPlatformTrainer:
         ],
         action_batches: Mapping[str, PlatformActionBatch],
     ) -> Mapping[str, tuple[DDQNReplayBatch, ...]]:
-        """Resolve the previous physical-tail successor from real behavior state.
+        """Finalize the previous pending batch when its successor appears.
 
-        The current decision batch is the only authoritative successor-state
-        source.  Re-encoding the complete frame here would rebuild the
-        sequential route shadow a second time and could produce a state that
-        was never presented to the behavior policy.
+        The next nonempty platform batch's first encoded state is the only
+        authoritative successor-state source.  Re-encoding the complete frame
+        here would rebuild the sequential route shadow a second time and
+        could produce a state that was never presented to the behavior policy.
         """
 
         pending = self._require_pending_ddqn_batches()
         completed: dict[str, tuple[DDQNReplayBatch, ...]] = {}
         for platform_id in self._platform_ids:
             decisions = action_batches[platform_id].decisions
-            cohorts = pending[platform_id]
-            open_tail = cohorts.open_tail
-            if open_tail is not None and decisions:
+            previous = pending[platform_id]
+            if previous is not None and decisions:
                 first_parcel_id = decisions[0].parcel_id
                 try:
                     next_state = current_states[platform_id][first_parcel_id]
@@ -3796,16 +3996,18 @@ class MultiPlatformTrainer:
                     raise ValueError(
                         "next nonempty batch has no first behavior state"
                     ) from error
-                open_tail.resolve_tail(
-                    next_state=next_state,
-                    next_parcel_id=first_parcel_id,
-                    done=False,
+                completed[platform_id] = (
+                    previous.finalize(
+                        normalization_scale=(
+                            self._config.reward.normalization_scale
+                        ),
+                        next_state=next_state,
+                        done=False,
+                    ),
                 )
-                cohorts.open_tail = None
-            completed[platform_id] = self._finalize_ready_ddqn_cohorts(
-                platform_id=platform_id,
-                cohorts=cohorts,
-            )
+                pending[platform_id] = None
+            else:
+                completed[platform_id] = ()
         return MappingProxyType(completed)
 
     def _advance_ddqn_batches_v2(
@@ -3819,16 +4021,13 @@ class MultiPlatformTrainer:
         joint_result: JointStepResult,
         completed: Mapping[str, tuple[DDQNReplayBatch, ...]],
     ) -> Mapping[str, tuple[DDQNReplayBatch, ...]]:
-        """Apply the unified platform-level ordered return contract.
+        """Apply the batch-shared opportunity-loss contract.
 
-        Every action in one physical decision batch shares the same successor
-        topology: items ``0..N-2`` bootstrap to the next item with
-        ``bootstrap_steps=0``, and the tail bootstraps to the first state of
-        the next nonempty platform batch with the real physical span.  The
-        batch's own-action economics and decision shaping penalties are placed
-        only on the tail transition, so WAIT can inherit the future LOCAL value
-        through the ordered chain while RELEASE only captures its explicit
-        fallback economics plus batch penalty.
+        One nonempty physical decision batch creates one pending batch whose
+        shared reward accumulates the origin RL loss events committed inside
+        its semi-MDP interval.  The interval runs until the next nonempty
+        batch (whose first state becomes the shared successor) or the episode
+        terminal (``done=True``).  Empty physical frames extend the interval.
         """
 
         pending = self._require_pending_ddqn_batches()
@@ -3837,23 +4036,13 @@ class MultiPlatformTrainer:
             built = list(completed[platform_id])
             decisions = action_batches[platform_id].decisions
             platform_result = joint_result.platform_results[platform_id]
+            events = platform_result.rl_loss_events
             economic_delta = economic_profit_delta(
                 platform_result.ledger_delta
             )
-            economic_total = economic_delta.total
-            cohorts = pending[platform_id]
-
-            batch_raw_economic = 0.0
-            batch_policy_penalty = 0.0
-            for attribution in platform_result.item_economic_attributions:
-                batch_raw_economic = fsum(
-                    (
-                        batch_raw_economic,
-                        attribution.raw_item_economic_reward_amount,
-                    )
-                )
+            previous = pending[platform_id]
             if decisions:
-                if cohorts.open_tail is not None:
+                if previous is not None:
                     raise AssertionError(
                         "nonempty batch did not resolve its predecessor"
                     )
@@ -3876,101 +4065,17 @@ class MultiPlatformTrainer:
                     raise RuntimeError(
                         "every current DDQN item requires one decision outcome"
                     )
-                adjustments_by_parcel = {
-                    adjustment.parcel_id: adjustment
-                    for adjustment in platform_result.boundary_adjustments
-                    if adjustment.parcel_id
-                    in {decision.parcel_id for decision in decisions}
-                }
-                penalty_outcomes = {
-                    DecisionOutcomeCode.WAIT_CONTINUES,
-                    DecisionOutcomeCode.LOCAL_RESOURCE_CONFLICT,
-                    DecisionOutcomeCode.RELEASE_EXPIRED,
-                    DecisionOutcomeCode.TERMINAL_UNSERVED,
-                }
-                release_count = 0
-                batch_wait_penalty = 0.0
                 for decision in decisions:
                     outcome = outcomes_by_parcel[decision.parcel_id]
                     if outcome.action is not decision.action:
                         raise RuntimeError(
                             "decision outcome action contradicts DDQN item"
                         )
-                    if outcome.outcome_code in penalty_outcomes:
-                        batch_policy_penalty = fsum(
-                            (
-                                batch_policy_penalty,
-                                outcome.reward_amount,
-                            )
-                        )
-                        if outcome.outcome_code is DecisionOutcomeCode.WAIT_CONTINUES:
-                            batch_wait_penalty = fsum(
-                                (
-                                    batch_wait_penalty,
-                                    outcome.reward_amount,
-                                )
-                            )
-                    elif not isclose(
-                        outcome.reward_amount,
-                        0.0,
-                        rel_tol=0.0,
-                        abs_tol=1e-12,
-                    ):
-                        raise RuntimeError(
-                            "economic outcome reward must use typed item attribution"
-                        )
-                    adjustment = adjustments_by_parcel.get(
-                        decision.parcel_id
-                    )
-                    if adjustment is not None:
-                        batch_policy_penalty = fsum(
-                            (
-                                batch_policy_penalty,
-                                adjustment.reward_adjustment_amount,
-                            )
-                        )
-                    if decision.action is ParcelAction.RELEASE:
-                        release_count += 1
                     _record_wait_streak_outcome(
                         agent=self._agents[platform_id],
-                        cohorts=cohorts,
+                        streaks=self._episode_wait_streaks[platform_id],
                         decision=decision,
                     )
-                batch_release_penalty = 0.0
-                if release_count:
-                    batch_release_penalty = (
-                        release_count
-                        * self._config.reward
-                        .release_opportunity_penalty_amount
-                    )
-                    batch_policy_penalty = fsum(
-                        (
-                            batch_policy_penalty,
-                            batch_release_penalty,
-                        )
-                    )
-                self._episode_wait_policy_penalty_totals[platform_id] = fsum(
-                    (
-                        self._episode_wait_policy_penalty_totals[platform_id],
-                        batch_wait_penalty,
-                    )
-                )
-                self._episode_release_policy_penalty_totals[platform_id] = fsum(
-                    (
-                        self._episode_release_policy_penalty_totals[
-                            platform_id
-                        ],
-                        batch_release_penalty,
-                    )
-                )
-
-                tail_index = len(items) - 1
-                raw_item_economic_amounts = [0.0] * len(items)
-                raw_item_action_penalty_amounts = [0.0] * len(items)
-                raw_item_economic_amounts[tail_index] = batch_raw_economic
-                raw_item_action_penalty_amounts[tail_index] = (
-                    batch_policy_penalty
-                )
                 first_state = items[0].state
                 current = _PendingDDQNBatch(
                     platform_id=platform_id,
@@ -3984,28 +4089,38 @@ class MultiPlatformTrainer:
                         first_state.behavior_federated_model_version
                     ),
                     items=items,
-                    raw_item_economic_amounts=raw_item_economic_amounts,
-                    raw_item_action_penalty_amounts=(
-                        raw_item_action_penalty_amounts
-                    ),
-                    physical_span_steps=1,
-                    empty_frame_count=0,
                 )
-                cohorts.cohorts.append(current)
-                tail = current
+                pending[platform_id] = current
             else:
-                tail = cohorts.open_tail
-                if batch_raw_economic:
-                    if tail is None:
-                        raise RuntimeError(
-                            "delayed own-action economics lack a reward sink"
-                        )
-                    tail.raw_item_economic_amounts[-1] = fsum(
-                        (
-                            tail.raw_item_economic_amounts[-1],
-                            batch_raw_economic,
-                        )
+                current = previous
+
+            decided_ids = self._episode_decided_parcel_ids[platform_id]
+            if decisions:
+                decided_ids.update(
+                    decision.parcel_id for decision in decisions
+                )
+            if events:
+                if current is None:
+                    raise RuntimeError(
+                        "predecision_uncontrolled_loss: platform "
+                        f"{platform_id!r} emitted an origin RL loss event "
+                        "without an active pending decision batch"
                     )
+                predecision = tuple(
+                    sorted(
+                        event.parcel_id
+                        for event in events
+                        if event.parcel_id not in decided_ids
+                    )
+                )
+                if predecision:
+                    raise RuntimeError(
+                        "predecision_uncontrolled_loss: platform "
+                        f"{platform_id!r} emitted origin RL loss events for "
+                        "parcels that never entered a decision batch: "
+                        f"{predecision}"
+                    )
+                current.add_loss_events(events)
 
             expected_non_action_profit = fsum(
                 (
@@ -4013,22 +4128,25 @@ class MultiPlatformTrainer:
                     economic_delta.dropoff_operational_utility,
                 )
             )
-            residual = economic_total - batch_raw_economic
+            origin_economic = fsum(
+                (
+                    economic_delta.local_net_utility,
+                    economic_delta.origin_cross_utility,
+                )
+            )
+            attributed = fsum(
+                attribution.raw_item_economic_reward_amount
+                for attribution
+                in platform_result.item_economic_attributions
+            )
             if not isclose(
-                residual,
-                expected_non_action_profit,
+                origin_economic,
+                attributed,
                 rel_tol=1e-12,
                 abs_tol=1e-9,
             ):
                 raise RuntimeError(
-                    "economic ledger contains an unclassified item credit: "
-                    f"platform={platform_id}, "
-                    f"economic_total={economic_total:.6f}, "
-                    f"attributed={batch_raw_economic:.6f}, "
-                    f"serving={economic_delta.serving_cross_utility:.6f}, "
-                    f"dropoff={economic_delta.dropoff_operational_utility:.6f}, "
-                    f"local={economic_delta.local_net_utility:.6f}, "
-                    f"origin_cross={economic_delta.origin_cross_utility:.6f}"
+                    "economic attributions contradict origin economics"
                 )
             self._episode_non_action_platform_profit[platform_id] = fsum(
                 (
@@ -4036,88 +4154,75 @@ class MultiPlatformTrainer:
                     expected_non_action_profit,
                 )
             )
-            if tail is not None and not decisions:
-                tail.advance_empty_frame()
-            if joint_result.done:
-                if tail is not None:
-                    tail.resolve_tail(
-                        next_state=None,
-                        next_parcel_id=None,
-                        done=True,
-                    )
-                    cohorts.open_tail = None
-            elif decisions:
-                cohorts.open_tail = current
-
-            built.extend(
-                self._finalize_ready_ddqn_cohorts(
-                    platform_id=platform_id,
-                    cohorts=cohorts,
+            self._episode_finalized_own_action_credit_totals[
+                platform_id
+            ] = fsum(
+                (
+                    self._episode_finalized_own_action_credit_totals[
+                        platform_id
+                    ],
+                    origin_economic,
                 )
             )
+            self._episode_fare_endowment_totals[platform_id] = fsum(
+                (
+                    self._episode_fare_endowment_totals[platform_id],
+                    attributed,
+                    *(-event.raw_amount for event in events),
+                )
+            )
+            if current is not None and not decisions:
+                current.advance_empty_frame()
+            if joint_result.done:
+                if current is not None:
+                    built.append(
+                        current.finalize(
+                            normalization_scale=(
+                                self._config.reward.normalization_scale
+                            ),
+                            next_state=None,
+                            done=True,
+                        )
+                    )
+                    pending[platform_id] = None
             output[platform_id] = tuple(built)
             self._profiler.count(
                 "replay_batches_completed",
                 len(output[platform_id]),
             )
-            self._episode_finalized_own_action_credit_totals[platform_id] = (
-                fsum(
+            for batch in built:
+                self._episode_finalized_replay_batch_totals[
+                    platform_id
+                ] = fsum(
                     (
-                        self._episode_finalized_own_action_credit_totals[
+                        self._episode_finalized_replay_batch_totals[
                             platform_id
                         ],
-                        *(batch.raw_economic_total for batch in built),
+                        batch.reward_amount,
                     )
                 )
-            )
-            self._episode_finalized_raw_action_penalty_totals[platform_id] = (
-                fsum(
+                self._episode_rl_local_cost_totals[platform_id] = fsum(
                     (
-                        self._episode_finalized_raw_action_penalty_totals[
-                            platform_id
-                        ],
-                        *(batch.raw_action_penalty_total for batch in built),
+                        self._episode_rl_local_cost_totals[platform_id],
+                        batch.raw_local_cost_total,
                     )
                 )
-            )
-            self._episode_finalized_normalized_replay_reward_totals[
-                platform_id
-            ] = fsum(
-                (
-                    self._episode_finalized_normalized_replay_reward_totals[
-                        platform_id
-                    ],
-                    *(batch.reward_amount for batch in built),
+                self._episode_rl_cross_payment_totals[platform_id] = fsum(
+                    (
+                        self._episode_rl_cross_payment_totals[platform_id],
+                        batch.raw_cross_payment_total,
+                    )
                 )
-            )
-            self._episode_finalized_empty_frame_counts[platform_id] += sum(
-                batch.empty_frame_count for batch in built
-            )
+                self._episode_rl_lost_fare_totals[platform_id] = fsum(
+                    (
+                        self._episode_rl_lost_fare_totals[platform_id],
+                        batch.raw_lost_fare_total,
+                    )
+                )
+                self._episode_finalized_empty_frame_counts[
+                    platform_id
+                ] += batch.empty_frame_count
         return MappingProxyType(output)
-
-
-
-    def _finalize_ready_ddqn_cohorts(
-        self,
-        *,
-        platform_id: str,
-        cohorts: _PendingDDQNCohorts,
-    ) -> tuple[DDQNReplayBatch, ...]:
-        ready: list[DDQNReplayBatch] = []
-        retained: list[_PendingDDQNBatch] = []
-        for cohort in cohorts.cohorts:
-            if cohort.platform_id != platform_id:
-                raise AssertionError("pending DDQN cohort belongs to another platform")
-            if cohort.ready:
-                ready.append(
-                    cohort.finalize(
-                        normalization_scale=self._config.reward.normalization_scale
-                    )
-                )
-            else:
-                retained.append(cohort)
-        cohorts.cohorts = retained
-        return tuple(ready)
 
     def _preview_cross_samples(
         self,
@@ -4212,7 +4317,7 @@ class MultiPlatformTrainer:
 
     def _require_pending_ddqn_batches(
         self,
-    ) -> dict[str, _PendingDDQNCohorts]:
+    ) -> dict[str, _PendingDDQNBatch | None]:
         if self._pending_ddqn_batches is None:
             raise RuntimeError("trainer has no active DDQN batches")
         return self._pending_ddqn_batches
@@ -4360,16 +4465,15 @@ def _nested_values_equal(left: object, right: object) -> bool:
 def _record_wait_streak_outcome(
     *,
     agent: PrivateDDQNAgent,
-    cohorts: _PendingDDQNCohorts,
+    streaks: dict[str, int],
     decision: ParcelDecision,
 ) -> None:
     """Feed WAIT-to-LOCAL/RELEASE streak telemetry without touching topology.
 
-    ``wait_streak_by_parcel_id`` is a telemetry-only counter under the
-    platform ordered return: it never selects successors or rewards.
+    ``streaks`` is a telemetry-only counter: it never selects successors or
+    rewards.
     """
 
-    streaks = cohorts.wait_streak_by_parcel_id
     parcel_id = decision.parcel_id
     previous_wait_count = streaks.get(parcel_id, 0)
     if decision.action is ParcelAction.WAIT:

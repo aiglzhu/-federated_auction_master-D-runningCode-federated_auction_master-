@@ -30,7 +30,6 @@ from config import DatasetSplit, ExperimentConfig, SeedDomain
 from env.Domain import (
     Assignment,
     Auctioneer,
-    BoundaryTransitionAdjustment,
     CandidateIntentBundle,
     CrossBidder,
     DecisionFrameRef,
@@ -42,6 +41,7 @@ from env.Domain import (
     LocalMatcher,
     OpaqueAuctionLot,
     OriginAssignmentReceipt,
+    OriginRLLossEvent,
     OwnReleaseTruthView,
     Parcel,
     ParcelAction,
@@ -58,6 +58,7 @@ from env.Domain import (
     PlatformStepResult,
     PickupPlanningRequest,
     PublicParcelDescriptor,
+    RLLossEventType,
     ReleaseResolution,
     ReleaseSanitizer,
     RouteInsertionOption,
@@ -1453,10 +1454,7 @@ class Environment:
         outcomes_by_platform: dict[str, list[DecisionOutcome]] = {
             platform_id: [] for platform_id in self._platform_ids
         }
-        adjustments_by_platform: dict[
-            str,
-            list[BoundaryTransitionAdjustment],
-        ] = {
+        rl_loss_events_by_platform: dict[str, list[OriginRLLossEvent]] = {
             platform_id: [] for platform_id in self._platform_ids
         }
         origin_receipts_by_platform: dict[
@@ -1516,6 +1514,7 @@ class Environment:
         self._accumulate_settlement_result(
             result=local_result,
             outcomes_by_platform=outcomes_by_platform,
+            rl_loss_events_by_platform=rl_loss_events_by_platform,
             origin_receipts_by_platform=origin_receipts_by_platform,
             serving_receipts_by_platform=serving_receipts_by_platform,
             release_resolutions_by_platform=release_resolutions_by_platform,
@@ -1545,16 +1544,8 @@ class Environment:
                     outcome_code=(
                         DecisionOutcomeCode.LOCAL_RESOURCE_CONFLICT
                     ),
-                    reward_amount=(
-                        self._config.reward.local_conflict_penalty_amount
-                    ),
                     done=False,
                 )
-            )
-            ledger_book.add_amount(
-                parcel.origin_platform_id,
-                "conflict_penalty_amount",
-                self._config.reward.local_conflict_penalty_amount,
             )
 
         for decision in decision_by_parcel.values():
@@ -1570,9 +1561,6 @@ class Environment:
                         origin_platform_id=parcel.origin_platform_id,
                         action=ParcelAction.WAIT,
                         outcome_code=DecisionOutcomeCode.WAIT_CONTINUES,
-                        reward_amount=(
-                            self._config.reward.wait_delay_penalty_amount
-                        ),
                         done=False,
                     )
                 )
@@ -1605,7 +1593,6 @@ class Environment:
                     origin_platform_id=parcel.origin_platform_id,
                     action=ParcelAction.RELEASE,
                     outcome_code=DecisionOutcomeCode.RELEASE_PENDING,
-                    reward_amount=0.0,
                     done=False,
                 )
             )
@@ -1701,6 +1688,7 @@ class Environment:
             self._accumulate_settlement_result(
                 result=cross_result,
                 outcomes_by_platform=outcomes_by_platform,
+                rl_loss_events_by_platform=rl_loss_events_by_platform,
                 origin_receipts_by_platform=origin_receipts_by_platform,
                 serving_receipts_by_platform=serving_receipts_by_platform,
                 release_resolutions_by_platform=(
@@ -1747,6 +1735,7 @@ class Environment:
         self._accumulate_settlement_result(
             result=completion_result,
             outcomes_by_platform=outcomes_by_platform,
+            rl_loss_events_by_platform=rl_loss_events_by_platform,
             origin_receipts_by_platform=origin_receipts_by_platform,
             serving_receipts_by_platform=serving_receipts_by_platform,
             release_resolutions_by_platform=release_resolutions_by_platform,
@@ -1797,7 +1786,7 @@ class Environment:
             working_world,
             next_observations,
             boundary_events,
-            boundary_adjustments,
+            boundary_rl_loss_events,
             boundary_release_resolutions,
             boundary_ledger,
         ) = self._prepare_decision_frame(
@@ -1809,10 +1798,8 @@ class Environment:
             terminal=terminal,
         )
         all_lifecycle_events.extend(boundary_events)
-        for adjustment in boundary_adjustments:
-            adjustments_by_platform[
-                adjustment.origin_platform_id
-            ].append(adjustment)
+        for event in boundary_rl_loss_events:
+            rl_loss_events_by_platform[event.origin_platform_id].append(event)
         for resolution in boundary_release_resolutions:
             release_resolutions_by_platform[
                 resolution.origin_platform_id
@@ -1827,16 +1814,6 @@ class Environment:
                 decision_outcomes=tuple(
                     sorted(
                         outcomes_by_platform[platform_id],
-                        key=lambda item: _parcel_truth_priority(
-                            working_world.parcels_by_id[
-                                item.parcel_id
-                            ]
-                        ),
-                    )
-                ),
-                boundary_adjustments=tuple(
-                    sorted(
-                        adjustments_by_platform[platform_id],
                         key=lambda item: _parcel_truth_priority(
                             working_world.parcels_by_id[
                                 item.parcel_id
@@ -1870,6 +1847,15 @@ class Environment:
                         key=lambda item: (
                             item.committed_time_s,
                             item.assignment_id,
+                        ),
+                    )
+                ),
+                rl_loss_events=tuple(
+                    sorted(
+                        rl_loss_events_by_platform[platform_id],
+                        key=lambda item: (
+                            item.resolved_time_s,
+                            item.parcel_id,
                         ),
                     )
                 ),
@@ -2566,7 +2552,7 @@ class Environment:
         SettlementWorldState,
         Mapping[str, PlatformObservation],
         tuple[ParcelLifecycleEvent, ...],
-        tuple[BoundaryTransitionAdjustment, ...],
+        tuple[OriginRLLossEvent, ...],
         tuple[ReleaseResolution, ...],
         tuple[PlatformLedgerDelta, ...],
     ]:
@@ -2576,28 +2562,21 @@ class Environment:
             inventory=inventory,
             current_time_s=current_time_s,
         )
-        world, expiry_events, expiry_adjustments = (
+        world, expiry_events, expiry_losses = (
             self._expire_waiting_pickups(
                 world=world,
                 current_time_s=current_time_s,
             )
         )
-        world, cross_expiry_events, cross_expiry_resolutions = (
+        world, cross_expiry_events, cross_expiry_resolutions, cross_losses = (
             self._expire_cross_pool_pickups(
                 world=world,
                 current_time_s=current_time_s,
                 terminal=terminal,
             )
         )
-        adjustments = list(expiry_adjustments)
+        rl_loss_events = [*expiry_losses, *cross_losses]
         release_resolutions = list(cross_expiry_resolutions)
-        ledger = _LedgerBook(self._platform_ids)
-        for adjustment in expiry_adjustments:
-            ledger.add_amount(
-                adjustment.origin_platform_id,
-                "expiry_penalty_amount",
-                adjustment.reward_adjustment_amount,
-            )
         if terminal:
             for parcel in sorted(
                 (
@@ -2611,23 +2590,14 @@ class Environment:
                 ),
                 key=_parcel_truth_priority,
             ):
-                adjustment = BoundaryTransitionAdjustment(
-                    parcel_id=parcel.parcel_id,
-                    origin_platform_id=parcel.origin_platform_id,
-                    outcome_code=(
-                        DecisionOutcomeCode.TERMINAL_UNSERVED
-                    ),
-                    reward_adjustment_amount=(
-                        self._config.reward
-                        .terminal_unserved_penalty_amount
-                    ),
-                    done=True,
-                )
-                adjustments.append(adjustment)
-                ledger.add_amount(
-                    parcel.origin_platform_id,
-                    "terminal_unserved_penalty_amount",
-                    adjustment.reward_adjustment_amount,
+                rl_loss_events.append(
+                    OriginRLLossEvent(
+                        parcel_id=parcel.parcel_id,
+                        origin_platform_id=parcel.origin_platform_id,
+                        event_type=RLLossEventType.UNSERVED_FARE_LOSS,
+                        raw_amount=-float(parcel.fare_amount),
+                        resolved_time_s=current_time_s,
+                    )
                 )
             release_resolutions.extend(
                 self._terminal_cross_assignment_resolutions(
@@ -2661,17 +2631,9 @@ class Environment:
             world,
             observations,
             release_events + expiry_events + cross_expiry_events,
-            tuple(adjustments),
+            tuple(rl_loss_events),
             tuple(release_resolutions),
-            tuple(
-                entry
-                for platform_id in self._platform_ids
-                if any(
-                    getattr(ledger.entry(platform_id), field_name) != 0
-                    for field_name in _LEDGER_FIELDS
-                )
-                for entry in (ledger.entry(platform_id),)
-            ),
+            (),
         )
 
     def _release_arrivals(
@@ -2743,7 +2705,7 @@ class Environment:
     ) -> tuple[
         SettlementWorldState,
         tuple[ParcelLifecycleEvent, ...],
-        tuple[BoundaryTransitionAdjustment, ...],
+        tuple[OriginRLLossEvent, ...],
     ]:
         expired = tuple(
             sorted(
@@ -2767,7 +2729,7 @@ class Environment:
             return world, (), ()
         lifecycles = dict(world.lifecycles_by_parcel_id)
         events: list[ParcelLifecycleEvent] = []
-        adjustments: list[BoundaryTransitionAdjustment] = []
+        losses: list[OriginRLLossEvent] = []
         for parcel in expired:
             lifecycles[parcel.parcel_id] = ParcelLifecycle(
                 parcel_id=parcel.parcel_id,
@@ -2790,15 +2752,13 @@ class Environment:
                     vehicle_id=None,
                 )
             )
-            adjustments.append(
-                BoundaryTransitionAdjustment(
+            losses.append(
+                OriginRLLossEvent(
                     parcel_id=parcel.parcel_id,
                     origin_platform_id=parcel.origin_platform_id,
-                    outcome_code=DecisionOutcomeCode.EXPIRED,
-                    reward_adjustment_amount=(
-                        self._config.reward.expiry_penalty_amount
-                    ),
-                    done=True,
+                    event_type=RLLossEventType.UNSERVED_FARE_LOSS,
+                    raw_amount=-float(parcel.fare_amount),
+                    resolved_time_s=current_time_s,
                 )
             )
         return (
@@ -2812,7 +2772,7 @@ class Environment:
                 revision=world.revision + 1,
             ),
             tuple(events),
-            tuple(adjustments),
+            tuple(losses),
         )
 
     def _expire_cross_pool_pickups(
@@ -2825,6 +2785,7 @@ class Environment:
         SettlementWorldState,
         tuple[ParcelLifecycleEvent, ...],
         tuple[ReleaseResolution, ...],
+        tuple[OriginRLLossEvent, ...],
     ]:
         expired = tuple(
             sorted(
@@ -2846,10 +2807,11 @@ class Environment:
             )
         )
         if not expired:
-            return world, (), ()
+            return world, (), (), ()
         lifecycles = dict(world.lifecycles_by_parcel_id)
         events: list[ParcelLifecycleEvent] = []
         resolutions: list[ReleaseResolution] = []
+        losses: list[OriginRLLossEvent] = []
         for parcel in expired:
             lifecycles[parcel.parcel_id] = ParcelLifecycle(
                 parcel_id=parcel.parcel_id,
@@ -2877,7 +2839,17 @@ class Environment:
                     parcel_id=parcel.parcel_id,
                     origin_platform_id=parcel.origin_platform_id,
                     outcome_code=DecisionOutcomeCode.RELEASE_EXPIRED,
-                    reward_amount=0.0,
+                    resolved_time_s=current_time_s,
+                )
+            )
+            # Cross-pool expiry is the parcel's terminal fate: the frozen
+            # payment never happened, so the exactly-once RL loss is -fare.
+            losses.append(
+                OriginRLLossEvent(
+                    parcel_id=parcel.parcel_id,
+                    origin_platform_id=parcel.origin_platform_id,
+                    event_type=RLLossEventType.UNSERVED_FARE_LOSS,
+                    raw_amount=-float(parcel.fare_amount),
                     resolved_time_s=current_time_s,
                 )
             )
@@ -2893,6 +2865,7 @@ class Environment:
             ),
             tuple(events),
             tuple(resolutions),
+            tuple(losses),
         )
 
     @staticmethod
@@ -2906,7 +2879,6 @@ class Environment:
                 parcel_id=parcel.parcel_id,
                 origin_platform_id=parcel.origin_platform_id,
                 outcome_code=DecisionOutcomeCode.RELEASE_EXPIRED,
-                reward_amount=0.0,
                 resolved_time_s=current_time_s,
             )
             for parcel in sorted(
@@ -3153,6 +3125,7 @@ class Environment:
         *,
         result: SettlementResult,
         outcomes_by_platform: dict[str, list[DecisionOutcome]],
+        rl_loss_events_by_platform: dict[str, list[OriginRLLossEvent]],
         origin_receipts_by_platform: dict[
             str,
             list[OriginAssignmentReceipt],
@@ -3200,6 +3173,8 @@ class Environment:
             item_economic_attributions_by_platform[
                 attribution.origin_platform_id
             ].append(attribution)
+        for event in result.rl_loss_events:
+            rl_loss_events_by_platform[event.origin_platform_id].append(event)
 
     @staticmethod
     def _assert_complete_decision_outcomes(

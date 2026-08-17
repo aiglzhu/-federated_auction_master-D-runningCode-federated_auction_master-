@@ -16,7 +16,6 @@ from typing import Any, Mapping, TextIO
 
 from artifact_schema import (
     EXPERIMENT_MANIFEST_SCHEMA_VERSION,
-    PROFIT_REPORT_SCHEMA_VERSION,
     behavior_versions,
     source_control_provenance,
 )
@@ -81,9 +80,8 @@ from training.utils.ProgressUtils import (
 )
 from training.utils.MetricPlotUtils import TrainingMetricArtifactManager
 from utility import (
-    PROFIT_REPORT_DEPRECATED_ALIASES,
     add_platform_profit_breakdowns,
-    economic_profit_from_breakdown,
+    normalize_decision_reward,
     platform_profit_total,
     profit_report_payload,
 )
@@ -344,7 +342,8 @@ class ExperimentRunSummary:
         str,
         PlatformProfitBreakdown,
     ]
-    decision_outcome_score_totals: Mapping[str, float]
+    rl_opportunity_loss_totals: Mapping[str, float]
+    fare_endowment_totals: Mapping[str, float]
     process_audit: Mapping[str, Any]
     cooperation_metrics: Mapping[str, Any]
 
@@ -374,13 +373,21 @@ class ExperimentRunSummary:
         rewards = {
             platform_id: float(value)
             for platform_id, value
-            in sorted(self.decision_outcome_score_totals.items())
+            in sorted(self.rl_opportunity_loss_totals.items())
+        }
+        fare_endowments = {
+            platform_id: float(value)
+            for platform_id, value
+            in sorted(self.fare_endowment_totals.items())
         }
         if any(
             not isinstance(platform_id, str)
             or not platform_id
             or not isfinite(profits[platform_id])
             or not isfinite(rewards.get(platform_id, float("nan")))
+            or not isfinite(
+                fare_endowments.get(platform_id, float("nan"))
+            )
             for platform_id in profits
         ):
             raise ValueError(
@@ -390,6 +397,7 @@ class ExperimentRunSummary:
             profits.keys()
             == breakdowns.keys()
             == rewards.keys()
+            == fare_endowments.keys()
         ):
             raise ValueError(
                 "summary profit and reward participant sets differ"
@@ -420,8 +428,13 @@ class ExperimentRunSummary:
         )
         object.__setattr__(
             self,
-            "decision_outcome_score_totals",
+            "rl_opportunity_loss_totals",
             MappingProxyType(rewards),
+        )
+        object.__setattr__(
+            self,
+            "fare_endowment_totals",
+            MappingProxyType(fare_endowments),
         )
         object.__setattr__(
             self,
@@ -478,47 +491,21 @@ class ExperimentRunSummary:
             "experiment_manifest_path": str(
                 self.experiment_manifest_path
             ),
-            "profit_report_schema_version": (
-                PROFIT_REPORT_SCHEMA_VERSION
+            **profit_report_payload(
+                platform_profit_totals=self.platform_profit_totals,
+                platform_profit_breakdowns=(
+                    self.platform_profit_breakdowns
+                ),
+                rl_opportunity_loss_totals=(
+                    self.rl_opportunity_loss_totals
+                ),
+                fare_endowment_totals=self.fare_endowment_totals,
             ),
-            "economic_profit_totals": dict(
-                self.platform_profit_totals
-            ),
-            "economic_profit_components": {
-                platform_id: economic_profit_from_breakdown(
-                    breakdown
-                ).to_dict()
-                for platform_id, breakdown
-                in self.platform_profit_breakdowns.items()
-            },
-            "decision_outcome_score_totals": dict(
-                self.decision_outcome_score_totals
-            ),
-            "platform_profit_totals": dict(
-                self.platform_profit_totals
-            ),
-            "platform_profit_breakdowns": {
-                platform_id: breakdown.to_dict()
-                for platform_id, breakdown
-                in self.platform_profit_breakdowns.items()
-            },
-            "decision_outcome_score_totals": dict(
-                self.decision_outcome_score_totals
-            ),
-            "platform_reward_totals": dict(
-                self.decision_outcome_score_totals
-            ),
-            "deprecated_aliases": dict(PROFIT_REPORT_DEPRECATED_ALIASES),
             "process_audit": dict(self.process_audit),
             "cooperation_metrics": dict(
                 self.cooperation_metrics
             ),
         }
-
-    @property
-    def platform_reward_totals(self) -> Mapping[str, float]:
-        """Deprecated alias for action-attributable rewards."""
-        return self.decision_outcome_score_totals
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -531,7 +518,8 @@ class _ExecutionTotals:
         str,
         PlatformProfitBreakdown,
     ]
-    decision_outcome_score_totals: Mapping[str, float]
+    rl_opportunity_loss_totals: Mapping[str, float]
+    fare_endowment_totals: Mapping[str, float]
     process_audit: Mapping[str, Any]
     cooperation_metrics: Mapping[str, Any]
 
@@ -970,7 +958,8 @@ def execute_experiment(
         platform_profit_breakdowns=(
             totals.platform_profit_breakdowns
         ),
-        decision_outcome_score_totals=totals.decision_outcome_score_totals,
+        rl_opportunity_loss_totals=totals.rl_opportunity_loss_totals,
+        fare_endowment_totals=totals.fare_endowment_totals,
         process_audit=totals.process_audit,
         cooperation_metrics=totals.cooperation_metrics,
     )
@@ -1298,7 +1287,8 @@ def _execute_flta(
             platform_profit_breakdowns=(
                 result.platform_profit_breakdowns
             ),
-            decision_outcome_score_totals=result.decision_outcome_score_totals,
+            rl_opportunity_loss_totals=result.rl_opportunity_loss_totals,
+            fare_endowment_totals=result.fare_endowment_totals,
             process_audit=trainer.audit_snapshot.to_dict(),
             cooperation_metrics=(
                 runtime.environment.serving_quality.to_dict()
@@ -1378,7 +1368,19 @@ def _execute_flta(
                 platform_profit_breakdowns=(
                     result.platform_profit_breakdowns
                 ),
-                decision_outcome_score_totals=result.decision_outcome_score_totals,
+                rl_opportunity_loss_totals=(
+                    result.rl_opportunity_loss_totals
+                ),
+                rl_local_cost_totals=result.rl_local_cost_totals,
+                rl_cross_payment_totals=result.rl_cross_payment_totals,
+                rl_lost_fare_totals=result.rl_lost_fare_totals,
+                fare_endowment_totals=result.fare_endowment_totals,
+                origin_reconciliation_errors=(
+                    result.origin_reconciliation_errors
+                ),
+                platform_reconciliation_errors=(
+                    result.platform_reconciliation_errors
+                ),
                 cooperation_metrics=result.cooperation_metrics,
                 monitoring_metrics_by_platform=(
                     result.monitoring_metrics_by_platform
@@ -1412,7 +1414,8 @@ def _execute_flta(
         platform_profit_breakdowns=(
             result.platform_profit_breakdowns
         ),
-        decision_outcome_score_totals=result.decision_outcome_score_totals,
+        rl_opportunity_loss_totals=result.rl_opportunity_loss_totals,
+        fare_endowment_totals=result.fare_endowment_totals,
         process_audit=trainer.audit_snapshot.to_dict(),
         cooperation_metrics=result.cooperation_metrics,
     )
@@ -1470,7 +1473,8 @@ def _execute_greedy(
         / f"{artifact_stem}.jsonl"
     )
     total_steps = 0
-    decision_outcome_scores = _zero_rewards(config)
+    rl_opportunity_loss_totals = _zero_rewards(config)
+    fare_endowment_totals = _zero_rewards(config)
     profit_breakdowns = _zero_profit_breakdowns(config)
     action_counts = {action.name: 0 for action in ParcelAction}
     outcome_counts = {
@@ -1507,7 +1511,8 @@ def _execute_greedy(
                 )
                 (
                     steps,
-                    episode_decision_outcome_scores,
+                    episode_rl_opportunity_loss_totals,
+                    episode_fare_endowment_totals,
                     episode_profit_breakdowns,
                     episode_actions,
                     episode_outcomes,
@@ -1528,11 +1533,22 @@ def _execute_greedy(
                     outcome_counts[name] += count
                 for name, count in episode_lifecycle.items():
                     lifecycle_counts[name] += count
-                decision_outcome_scores = {
+                rl_opportunity_loss_totals = {
                     platform_id: fsum(
                         (
-                            decision_outcome_scores[platform_id],
-                            episode_decision_outcome_scores[platform_id],
+                            rl_opportunity_loss_totals[platform_id],
+                            episode_rl_opportunity_loss_totals[
+                                platform_id
+                            ],
+                        )
+                    )
+                    for platform_id in config.platform_ids
+                }
+                fare_endowment_totals = {
+                    platform_id: fsum(
+                        (
+                            fare_endowment_totals[platform_id],
+                            episode_fare_endowment_totals[platform_id],
                         )
                     )
                     for platform_id in config.platform_ids
@@ -1561,8 +1577,11 @@ def _execute_greedy(
                         platform_profit_breakdowns=(
                             episode_profit_breakdowns
                         ),
-                        decision_outcome_score_totals=(
-                            episode_decision_outcome_scores
+                        rl_opportunity_loss_totals=(
+                            episode_rl_opportunity_loss_totals
+                        ),
+                        fare_endowment_totals=(
+                            episode_fare_endowment_totals
                         ),
                     ),
                     cooperation_metrics=(
@@ -1591,7 +1610,8 @@ def _execute_greedy(
         global_step_count=total_steps,
         platform_profit_totals=profit_totals,
         platform_profit_breakdowns=profit_breakdowns,
-        decision_outcome_score_totals=decision_outcome_scores,
+        rl_opportunity_loss_totals=rl_opportunity_loss_totals,
+        fare_endowment_totals=fare_endowment_totals,
         process_audit={
             "episode_count": episode_count,
             "joint_step_count": total_steps,
@@ -1615,13 +1635,15 @@ def _run_greedy_episode(
 ) -> tuple[
     int,
     Mapping[str, float],
+    Mapping[str, float],
     Mapping[str, PlatformProfitBreakdown],
     Mapping[str, int],
     Mapping[str, int],
     Mapping[str, int],
 ]:
     observations = environment.reset(seed)
-    rewards = _zero_rewards(config)
+    rl_opportunity_loss_totals = _zero_rewards(config)
+    fare_endowment_totals = _zero_rewards(config)
     action_counts = {action.name: 0 for action in ParcelAction}
     outcome_counts = {
         outcome.value: 0 for outcome in DecisionOutcomeCode
@@ -1653,21 +1675,38 @@ def _run_greedy_episode(
         for platform_result in joint_result.platform_results.values():
             for outcome in platform_result.decision_outcomes:
                 outcome_counts[outcome.outcome_code.value] += 1
-        rewards = {
+        rl_opportunity_loss_totals = {
             platform_id: fsum(
                 (
-                    rewards[platform_id],
-                    *(
-                        outcome.reward_amount
-                        for outcome in joint_result.platform_results[
-                            platform_id
-                        ].decision_outcomes
+                    rl_opportunity_loss_totals[platform_id],
+                    normalize_decision_reward(
+                        fsum(
+                            event.raw_amount
+                            for event in joint_result.platform_results[
+                                platform_id
+                            ].rl_loss_events
+                        ),
+                        config.reward.normalization_scale,
                     ),
-                    *(
-                        adjustment.reward_adjustment_amount
-                        for adjustment in joint_result.platform_results[
+                )
+            )
+            for platform_id in config.platform_ids
+        }
+        fare_endowment_totals = {
+            platform_id: fsum(
+                (
+                    fare_endowment_totals[platform_id],
+                    fsum(
+                        attribution.raw_item_economic_reward_amount
+                        for attribution in joint_result.platform_results[
                             platform_id
-                        ].boundary_adjustments
+                        ].item_economic_attributions
+                    ),
+                    fsum(
+                        -event.raw_amount
+                        for event in joint_result.platform_results[
+                            platform_id
+                        ].rl_loss_events
                     ),
                 )
             )
@@ -1695,7 +1734,8 @@ def _run_greedy_episode(
     }
     return (
         step_count,
-        MappingProxyType(rewards),
+        MappingProxyType(rl_opportunity_loss_totals),
+        MappingProxyType(fare_endowment_totals),
         metrics.platform_profit_breakdowns,
         MappingProxyType(action_counts),
         MappingProxyType(outcome_counts),

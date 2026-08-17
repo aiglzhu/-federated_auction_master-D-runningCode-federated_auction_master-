@@ -960,63 +960,6 @@ class FLTAPlatformPolicy:
             decisions=tuple(decisions),
         )
 
-    def encode_states(
-        self,
-        context: PolicyDecisionContext,
-    ) -> Mapping[str, EncodedDecisionState]:
-        """Build deterministic bootstrap states without consuming DDQN RNG.
-
-        These are *not* claimed as the behavior states of a future action
-        batch.  They exist solely for a previous WAIT transition: parcels are
-        ordered as usual and each predecessor is temporarily removed as WAIT,
-        so every surviving parcel has one reproducible next-frame state.
-        """
-        lock = self._require_context_lock(context)
-        self._profiler.count("bootstrap_state_encodings")
-        observation = context.raw_environment_observation
-        if not observation.waiting_pickups:
-            return MappingProxyType({})
-        sequential = self._begin_sequential_batch(observation)
-        states: dict[str, EncodedDecisionState] = {}
-        if isinstance(sequential, _SequentialDecisionBatch):
-            while sequential.has_pending:
-                pickup = sequential.next_pickup()
-                self._profiler.count("state_encodings")
-                states[pickup.parcel_id] = self._state_for(
-                    pickup=pickup,
-                    context=context,
-                    lock=lock,
-                    local_observation=sequential.local_features_for(pickup),
-                    action_mask=sequential.action_mask_for(
-                        pickup,
-                        step_size_s=self._step_size_s,
-                    ),
-                )
-                sequential.apply(pickup=pickup, action=ParcelAction.WAIT)
-        else:
-            for pickup in sorted(
-                observation.waiting_pickups,
-                key=_pickup_order_key,
-            ):
-                self._profiler.count("state_encodings")
-                states[pickup.parcel_id] = self._state_for(
-                    pickup=pickup,
-                    context=context,
-                    lock=lock,
-                    local_observation=tuple(
-                        float(value)
-                        for value in self._encoder.encode(
-                            pickup=pickup,
-                            observation=observation,
-                        )
-                    ),
-                    action_mask=self._action_mask(
-                        pickup=pickup,
-                        observation=observation,
-                    ),
-                )
-        return MappingProxyType(states)
-
     def _state_for(
         self,
         *,
