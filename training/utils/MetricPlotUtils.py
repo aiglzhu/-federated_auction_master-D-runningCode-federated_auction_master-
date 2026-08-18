@@ -6,7 +6,7 @@ from __future__ import annotations
 import csv
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from math import isfinite
+from math import fsum, isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -18,6 +18,7 @@ from matplotlib import pyplot as plt
 
 DEFAULT_PLATFORM_IDS = ("P1", "P2", "P3", "P4")
 ALL_PLATFORM_ID = "ALL"
+AVERAGE_PLATFORM_ID = "AVG"
 
 _METRIC_COLUMNS = (
     "rl_opportunity_loss",
@@ -174,6 +175,14 @@ class MetricReport:
         return self.values.local_count / self.values.decision_count
 
     @property
+    def origin_profit(self) -> float:
+        """Economic profit excluding the exogenous serving channel."""
+        return float(
+            self.values.platform_profit
+            - self.values.serving_cross_utility_amount
+        )
+
+    @property
     def wait_action_rate(self) -> float:
         if self.values.decision_count == 0:
             return 0.0
@@ -231,6 +240,22 @@ class MetricReport:
             ),
             "cross_economy_revenue_share": self.cross_economy_revenue_share,
         }
+
+
+def _average_series(
+    samples: Sequence[tuple[int, Mapping[str, MetricReport]]],
+    platform_ids: Sequence[str],
+    extractor: object,
+) -> list[float]:
+    """Per-sample mean of one metric across platforms (total / N)."""
+    return [
+        fsum(
+            extractor(reports[platform_id])
+            for platform_id in platform_ids
+        )
+        / len(platform_ids)
+        for _, reports in samples
+    ]
 
 
 def build_metric_reports(
@@ -398,7 +423,11 @@ class TrainingMetricArtifactManager:
                 ("rl_local_cost", "RL LOCAL execution cost (raw)"),
                 ("rl_cross_payment", "RL cross payment (raw)"),
                 ("rl_lost_fare", "RL lost fare (raw)"),
-                ("platform_profit", "Platform profit"),
+                ("platform_profit", "Full platform profit"),
+                (
+                    "origin_profit",
+                    "Origin profit (excluding serving)",
+                ),
             ),
         )
         self._write_action_mix_plot(
@@ -458,7 +487,11 @@ class TrainingMetricArtifactManager:
                 ("rl_local_cost", "RL LOCAL execution cost (raw)"),
                 ("rl_cross_payment", "RL cross payment (raw)"),
                 ("rl_lost_fare", "RL lost fare (raw)"),
-                ("platform_profit", "Platform profit per step"),
+                ("platform_profit", "Full platform profit"),
+                (
+                    "origin_profit",
+                    "Origin profit (excluding serving)",
+                ),
             ),
         )
         self._write_action_mix_plot(
@@ -634,6 +667,18 @@ class TrainingMetricArtifactManager:
                     linewidth=2.6 if platform_id == ALL_PLATFORM_ID else 2.0,
                     label=platform_id,
                 )
+            average_values = _average_series(
+                samples,
+                self._platform_ids,
+                lambda report: float(getattr(report, metric_name)),
+            )
+            axis.plot(
+                x_values,
+                _rolling_mean(average_values, smoothing_window),
+                linewidth=2.6,
+                linestyle="--",
+                label=AVERAGE_PLATFORM_ID,
+            )
             axis.set_title(title)
             axis.set_ylabel(metric_name)
             axis.grid(alpha=0.25)
@@ -698,6 +743,20 @@ class TrainingMetricArtifactManager:
                     linewidth=2.6 if platform_id == ALL_PLATFORM_ID else 2.0,
                     label=platform_id,
                 )
+            average_values = _average_series(
+                samples,
+                self._platform_ids,
+                lambda report: float(
+                    getattr(report.values, metric_name)
+                ),
+            )
+            axis.plot(
+                x_values,
+                _rolling_mean(average_values, smoothing_window),
+                linewidth=2.6,
+                linestyle="--",
+                label=AVERAGE_PLATFORM_ID,
+            )
             axis.set_title(title)
             axis.set_ylabel(metric_name)
             axis.grid(alpha=0.25)
@@ -741,6 +800,18 @@ class TrainingMetricArtifactManager:
                     linewidth=2.6 if platform_id == ALL_PLATFORM_ID else 2.0,
                     label=platform_id,
                 )
+            average_values = _average_series(
+                samples,
+                self._platform_ids,
+                lambda report: float(getattr(report, metric_name)),
+            )
+            axis.plot(
+                x_values,
+                _rolling_mean(average_values, smoothing_window),
+                linewidth=2.6,
+                linestyle="--",
+                label=AVERAGE_PLATFORM_ID,
+            )
             axis.set_title(title)
             axis.set_ylabel(metric_name)
             axis.grid(alpha=0.25)
@@ -761,13 +832,14 @@ class TrainingMetricArtifactManager:
     ) -> None:
         figure, axis = plt.subplots(figsize=(9, 5))
         x_values = [sample_index for sample_index, _ in samples]
+        def _extract(report: MetricReport) -> float:
+            if hasattr(report, metric_name):
+                return float(getattr(report, metric_name))
+            return float(getattr(report.values, metric_name))
+
         for platform_id in (*self._platform_ids, ALL_PLATFORM_ID):
             values = [
-                float(getattr(reports[platform_id], metric_name))
-                if hasattr(reports[platform_id], metric_name)
-                else float(
-                    getattr(reports[platform_id].values, metric_name)
-                )
+                _extract(reports[platform_id])
                 for _, reports in samples
             ]
             mean_values = _rolling_mean(values, smoothing_window)
@@ -785,6 +857,18 @@ class TrainingMetricArtifactManager:
                 linewidth=2.6 if is_all else 2.0,
                 label=platform_id,
             )
+        average_values = _average_series(
+            samples,
+            self._platform_ids,
+            _extract,
+        )
+        axis.plot(
+            x_values,
+            _rolling_mean(average_values, smoothing_window),
+            linewidth=2.6,
+            linestyle="--",
+            label=AVERAGE_PLATFORM_ID,
+        )
         axis.set_title(title)
         axis.set_xlabel(index_name)
         axis.set_ylabel(metric_name)

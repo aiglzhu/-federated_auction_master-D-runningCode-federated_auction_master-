@@ -39,19 +39,18 @@ def test_replay_batch_is_one_shared_transition_envelope() -> None:
         behavior_federated_round_id=0,
         behavior_federated_model_version=0,
         items=(first, second),
-        reward_amount=-0.25,
+        reward_amount=0.25,
         next_state=future,
         done=False,
         raw_local_cost_total=2.0,
-        raw_cross_payment_total=0.5,
-        raw_lost_fare_total=0.0,
+        raw_local_fare_total=7.0,
     )
 
     assert batch.items == (first, second)
-    assert batch.reward_amount == pytest.approx(-0.25)
+    assert batch.reward_amount == pytest.approx(0.25)
     assert batch.next_state == future
     assert batch.done is False
-    assert batch.raw_opportunity_loss_total == pytest.approx(-2.5)
+    assert batch.raw_opportunity_loss_total == pytest.approx(5.0)
     # The item-owned transition topology was removed by the refactor.
     assert not hasattr(batch, "transitions")
 
@@ -91,13 +90,11 @@ def test_optimizer_uses_one_shared_target_per_batch(
         frame="frame-1",
         values=(0.1, 0.2),
         reward=-3.0 / scale,
-        raw_local_cost_total=3.0,
     )
     batch2 = _batch(
         frame="frame-2",
         values=(0.3,),
         reward=-10.0 / scale,
-        raw_local_cost_total=10.0,
     )
     agent.remember_batches((batch1, batch2))
 
@@ -191,7 +188,6 @@ def test_swapping_item_order_does_not_change_batch_target(
         frame="frame-2",
         values=(0.3,),
         reward=-10.0 / scale,
-        raw_local_cost_total=10.0,
     )
     agent_a.remember_batches((batch1_a, batch2))
     agent_b.remember_batches((batch1_b, batch2))
@@ -315,7 +311,6 @@ def _batch(
     frame: str,
     values: tuple[float, ...],
     reward: float,
-    raw_local_cost_total: float = 0.0,
 ) -> DDQNReplayBatch:
     items = tuple(
         _item(
@@ -332,7 +327,6 @@ def _batch(
         items=items,
         reward=reward,
         next_state=future,
-        raw_local_cost_total=raw_local_cost_total,
     )
 
 
@@ -342,7 +336,6 @@ def _batch_from_items(
     items: tuple[DDQNDecisionItem, ...],
     reward: float,
     next_state: EncodedDecisionState,
-    raw_local_cost_total: float = 0.0,
 ) -> DDQNReplayBatch:
     return DDQNReplayBatch(
         platform_id="P1",
@@ -353,7 +346,6 @@ def _batch_from_items(
         reward_amount=reward,
         next_state=next_state,
         done=False,
-        raw_local_cost_total=raw_local_cost_total,
     )
 
 

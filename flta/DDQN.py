@@ -100,8 +100,9 @@ class DDQNDecisionItem:
 class DDQNReplayBatch:
     """One physical synchronized platform batch = one RL transition envelope.
 
-    Every parcel action in the batch learns the same batch-level opportunity
-    loss and the same successor state; parcel order is audit metadata only.
+    Every parcel action in the batch learns the same batch-level fallback
+    reward (LOCAL f-c, RELEASE -p, expiry -f, WAIT 0) and the same successor
+    state; parcel order is audit metadata only.
     """
 
     platform_id: str
@@ -113,8 +114,10 @@ class DDQNReplayBatch:
     next_state: EncodedDecisionState | None
     done: bool
     raw_local_cost_total: float = 0.0
+    raw_local_fare_total: float = 0.0
     raw_cross_payment_total: float = 0.0
     raw_lost_fare_total: float = 0.0
+    raw_serving_cost_total: float = 0.0
     physical_span_steps: int = 1
     empty_frame_count: int = 0
 
@@ -153,8 +156,10 @@ class DDQNReplayBatch:
         for name in (
             "reward_amount",
             "raw_local_cost_total",
+            "raw_local_fare_total",
             "raw_cross_payment_total",
             "raw_lost_fare_total",
+            "raw_serving_cost_total",
         ):
             if not isfinite(float(getattr(self, name))):
                 raise ValueError(f"{name} must be finite")
@@ -188,12 +193,14 @@ class DDQNReplayBatch:
 
     @property
     def raw_opportunity_loss_total(self) -> float:
-        """Signed raw batch opportunity loss; the reward is its scaled form."""
+        """Signed raw batch reward total; ``reward_amount`` is its scaled form."""
 
         return opportunity_loss_total(
+            local_fare_total=self.raw_local_fare_total,
             local_cost_total=self.raw_local_cost_total,
             cross_payment_total=self.raw_cross_payment_total,
             lost_fare_total=self.raw_lost_fare_total,
+            serving_cost_total=self.raw_serving_cost_total,
         )
 
 

@@ -141,14 +141,21 @@ def test_local_and_cross_commits_emit_authoritative_rl_loss_events(
     assert local_event.raw_amount == pytest.approx(-travel_cost(1.0, 1.0))
     assert local_event.assignment_id is None
 
-    # §29 F: a CROSS commit emits exactly one frozen-payment loss event.
-    assert len(cross.rl_loss_events) == 1
+    # §29 F: a CROSS commit emits one frozen-payment event (origin) plus one
+    # serving-cost event (serving platform): serving enters the reward as -c.
+    assert len(cross.rl_loss_events) == 2
     cross_event = cross.rl_loss_events[0]
     assert cross_event.parcel_id == "pickup-cross"
     assert cross_event.origin_platform_id == "P1"
     assert cross_event.event_type is RLLossEventType.CROSS_PAYMENT
     assert cross_event.raw_amount == pytest.approx(-terms.payment_amount)
     assert cross_event.assignment_id == cross_assignment.assignment_id
+    serving_event = cross.rl_loss_events[1]
+    assert serving_event.parcel_id == "pickup-cross"
+    assert serving_event.origin_platform_id == "P2"
+    assert serving_event.event_type is RLLossEventType.SERVING_COST
+    assert serving_event.raw_amount == pytest.approx(-terms.travel_cost_amount)
+    assert serving_event.assignment_id == cross_assignment.assignment_id
 
     completion = engine.resolve_assignment_completions(
         world=cross.world,
@@ -175,7 +182,9 @@ def test_local_and_cross_commits_emit_authoritative_rl_loss_events(
     assert completion.item_economic_attributions == ()
     assert completion.rl_loss_events == ()
     assert completion.origin_assignment_receipts[0].origin_utility_amount == 7.0
-    assert completion.serving_assignment_receipts[0].winner_utility_amount == 2.0
+    assert completion.serving_assignment_receipts[0].winner_utility_amount == pytest.approx(
+        cross_serving_utility(terms)
+    )
     assert all(
         assignment.economics_settled
         for assignment in completion.world.assignments_by_id.values()
@@ -184,7 +193,7 @@ def test_local_and_cross_commits_emit_authoritative_rl_loss_events(
 
 
 def test_serving_isolation_changes_profit_but_not_rl_reward() -> None:
-    """§29 J: serving cross utility enters PnL, never the origin RL reward."""
+    """§29 J: serving enters PnL as p-c, but the RL reward as -c only."""
 
     road, frame, world = _world()
     engine = SettlementEngine(
@@ -220,15 +229,18 @@ def test_serving_isolation_changes_profit_but_not_rl_reward() -> None:
         cross_serving_utility(terms)
     )
 
-    # ...but the RL opportunity loss is exactly -payment: the serving-side
-    # p-c income never leaks into the origin reward channel.
-    assert len(cross.rl_loss_events) == 1
-    event = cross.rl_loss_events[0]
-    assert event.origin_platform_id == "P1"
-    assert event.event_type is RLLossEventType.CROSS_PAYMENT
-    assert event.raw_amount == pytest.approx(-terms.payment_amount)
+    # ...but the RL reward is -payment for the origin and -travel_cost for
+    # the server: the p-c serving income never leaks into the RL channel.
+    assert len(cross.rl_loss_events) == 2
+    origin_event, serving_event = cross.rl_loss_events
+    assert origin_event.origin_platform_id == "P1"
+    assert origin_event.event_type is RLLossEventType.CROSS_PAYMENT
+    assert origin_event.raw_amount == pytest.approx(-terms.payment_amount)
+    assert serving_event.origin_platform_id == "P2"
+    assert serving_event.event_type is RLLossEventType.SERVING_COST
+    assert serving_event.raw_amount == pytest.approx(-terms.travel_cost_amount)
     assert sum(item.raw_amount for item in cross.rl_loss_events) == pytest.approx(
-        -terms.payment_amount
+        -terms.payment_amount - terms.travel_cost_amount
     )
     assert (
         sum(item.raw_amount for item in cross.rl_loss_events)

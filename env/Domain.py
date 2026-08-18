@@ -1576,11 +1576,12 @@ class DecisionOutcome:
 
 
 class RLLossEventType(str, Enum):
-    """Authoritative origin-side opportunity-loss event sources."""
+    """Authoritative RL value-event sources."""
 
     LOCAL_EXECUTION_COST = "local_execution_cost"
     CROSS_PAYMENT = "cross_payment"
     UNSERVED_FARE_LOSS = "unserved_fare_loss"
+    SERVING_COST = "serving_cost"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True, repr=False)
@@ -1599,6 +1600,7 @@ class OriginRLLossEvent:
     raw_amount: float
     resolved_time_s: int
     assignment_id: str | None = None
+    fare_amount: float | None = None
 
     def __post_init__(self) -> None:
         _require_ids(
@@ -1610,10 +1612,22 @@ class OriginRLLossEvent:
         _require_finite("raw_amount", self.raw_amount)
         if self.raw_amount > 0:
             raise ValueError("RL opportunity loss must be non-positive")
-        if self.event_type is RLLossEventType.CROSS_PAYMENT:
+        if self.event_type is RLLossEventType.LOCAL_EXECUTION_COST:
+            if self.fare_amount is None or not isfinite(self.fare_amount):
+                raise ValueError("LOCAL RL event must carry its frozen fare")
+            if self.fare_amount <= 0:
+                raise ValueError("LOCAL RL event fare must be positive")
+        elif self.fare_amount is not None:
+            raise ValueError("non-LOCAL RL event cannot carry a fare")
+        if self.event_type in {
+            RLLossEventType.CROSS_PAYMENT,
+            RLLossEventType.SERVING_COST,
+        }:
             _require_id("assignment_id", self.assignment_id)
         elif self.assignment_id is not None:
-            raise ValueError("non-payment RL loss cannot retain an assignment")
+            raise ValueError(
+                "non-settlement RL event cannot retain an assignment"
+            )
         _require_nonnegative_int("resolved_time_s", self.resolved_time_s)
 
 

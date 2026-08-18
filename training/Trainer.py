@@ -128,11 +128,11 @@ class ReleaseDecisionEvidence:
 
 @dataclass(slots=True, kw_only=True)
 class _PendingDDQNBatch:
-    """One physical batch awaiting its shared successor and loss events.
+    """One physical batch awaiting its shared successor and value events.
 
-    Every parcel action in the batch learns the same batch-level opportunity
-    loss: the raw magnitudes of LOCAL execution costs, cross payments, and
-    lost fares committed inside the batch's semi-MDP interval.
+    Every parcel action in the batch learns the same batch-level fallback
+    reward: LOCAL f-c, RELEASE -p, expiry -f, WAIT 0; serving and drop-off
+    income never enter.
     """
 
     platform_id: str
@@ -143,8 +143,10 @@ class _PendingDDQNBatch:
     physical_span_steps: int = 1
     empty_frame_count: int = 0
     raw_local_cost_total: float = field(init=False)
+    raw_local_fare_total: float = field(init=False)
     raw_cross_payment_total: float = field(init=False)
     raw_lost_fare_total: float = field(init=False)
+    raw_serving_cost_total: float = field(init=False)
 
     def __post_init__(self) -> None:
         _require_id("platform_id", self.platform_id)
@@ -176,8 +178,10 @@ class _PendingDDQNBatch:
                 "empty_frame_count must leave one decision frame"
             )
         self.raw_local_cost_total = 0.0
+        self.raw_local_fare_total = 0.0
         self.raw_cross_payment_total = 0.0
         self.raw_lost_fare_total = 0.0
+        self.raw_serving_cost_total = 0.0
 
     def add_loss_events(
         self,
@@ -188,18 +192,17 @@ class _PendingDDQNBatch:
         for event in events:
             if event.origin_platform_id != self.platform_id:
                 raise ValueError(
-                    "RL loss event belongs to another platform"
+                    "RL event belongs to another platform"
                 )
             if not isfinite(event.raw_amount):
-                raise ValueError("RL loss event amount must be finite")
-            if event.raw_amount > 0:
-                raise ValueError(
-                    "RL loss event amount must be non-positive"
-                )
+                raise ValueError("RL event amount must be finite")
             magnitude = -event.raw_amount
             if event.event_type is RLLossEventType.LOCAL_EXECUTION_COST:
                 self.raw_local_cost_total = fsum(
                     (self.raw_local_cost_total, magnitude)
+                )
+                self.raw_local_fare_total = fsum(
+                    (self.raw_local_fare_total, event.fare_amount)
                 )
             elif event.event_type is RLLossEventType.CROSS_PAYMENT:
                 self.raw_cross_payment_total = fsum(
@@ -209,8 +212,12 @@ class _PendingDDQNBatch:
                 self.raw_lost_fare_total = fsum(
                     (self.raw_lost_fare_total, magnitude)
                 )
+            elif event.event_type is RLLossEventType.SERVING_COST:
+                self.raw_serving_cost_total = fsum(
+                    (self.raw_serving_cost_total, magnitude)
+                )
             else:
-                raise ValueError("unknown RL loss event type")
+                raise ValueError("unknown RL event type")
 
     def advance_empty_frame(self) -> None:
         """Extend the interval across an empty physical frame."""
@@ -221,9 +228,11 @@ class _PendingDDQNBatch:
     @property
     def raw_opportunity_loss_total(self) -> float:
         return opportunity_loss_total(
+            local_fare_total=self.raw_local_fare_total,
             local_cost_total=self.raw_local_cost_total,
             cross_payment_total=self.raw_cross_payment_total,
             lost_fare_total=self.raw_lost_fare_total,
+            serving_cost_total=self.raw_serving_cost_total,
         )
 
     def finalize(
@@ -250,8 +259,10 @@ class _PendingDDQNBatch:
             next_state=next_state,
             done=done,
             raw_local_cost_total=self.raw_local_cost_total,
+            raw_local_fare_total=self.raw_local_fare_total,
             raw_cross_payment_total=self.raw_cross_payment_total,
             raw_lost_fare_total=self.raw_lost_fare_total,
+            raw_serving_cost_total=self.raw_serving_cost_total,
             physical_span_steps=self.physical_span_steps,
             empty_frame_count=self.empty_frame_count,
         )
@@ -1009,8 +1020,10 @@ class EpisodeTrainingResult:
     ]
     rl_opportunity_loss_totals: Mapping[str, float]
     rl_local_cost_totals: Mapping[str, float]
+    rl_local_fare_totals: Mapping[str, float]
     rl_cross_payment_totals: Mapping[str, float]
     rl_lost_fare_totals: Mapping[str, float]
+    rl_serving_cost_totals: Mapping[str, float]
     fare_endowment_totals: Mapping[str, float]
     monitoring_metrics_by_platform: Mapping[
         str,
@@ -1077,6 +1090,10 @@ class EpisodeTrainingResult:
             "rl_local_cost_totals",
             self.rl_local_cost_totals,
         )
+        local_fares = _freeze_finite_totals(
+            "rl_local_fare_totals",
+            self.rl_local_fare_totals,
+        )
         cross_payments = _freeze_finite_totals(
             "rl_cross_payment_totals",
             self.rl_cross_payment_totals,
@@ -1084,6 +1101,10 @@ class EpisodeTrainingResult:
         lost_fares = _freeze_finite_totals(
             "rl_lost_fare_totals",
             self.rl_lost_fare_totals,
+        )
+        serving_costs = _freeze_finite_totals(
+            "rl_serving_cost_totals",
+            self.rl_serving_cost_totals,
         )
         fare_endowment = _freeze_finite_totals(
             "fare_endowment_totals",
@@ -1099,8 +1120,10 @@ class EpisodeTrainingResult:
         )
         for name, totals in (
             ("rl_local_cost_totals", local_costs),
+            ("rl_local_fare_totals", local_fares),
             ("rl_cross_payment_totals", cross_payments),
             ("rl_lost_fare_totals", lost_fares),
+            ("rl_serving_cost_totals", serving_costs),
             ("fare_endowment_totals", fare_endowment),
         ):
             if any(value < 0.0 for value in totals.values()):
@@ -1110,8 +1133,10 @@ class EpisodeTrainingResult:
             == breakdowns.keys()
             == rl_loss.keys()
             == local_costs.keys()
+            == local_fares.keys()
             == cross_payments.keys()
             == lost_fares.keys()
+            == serving_costs.keys()
             == fare_endowment.keys()
             == origin_errors.keys()
             == platform_errors.keys()
@@ -1176,9 +1201,11 @@ class EpisodeTrainingResult:
                     "episode own-action credit differs from origin economics"
                 )
             raw_loss_total = opportunity_loss_total(
+                local_fare_total=local_fares[platform_id],
                 local_cost_total=local_costs[platform_id],
                 cross_payment_total=cross_payments[platform_id],
                 lost_fare_total=lost_fares[platform_id],
+                serving_cost_total=serving_costs[platform_id],
             )
             origin_error = origin_economic - fsum(
                 (fare_endowment[platform_id], raw_loss_total)
@@ -1343,6 +1370,11 @@ class EpisodeTrainingResult:
         )
         object.__setattr__(
             self,
+            "rl_local_fare_totals",
+            local_fares,
+        )
+        object.__setattr__(
+            self,
             "rl_cross_payment_totals",
             cross_payments,
         )
@@ -1350,6 +1382,11 @@ class EpisodeTrainingResult:
             self,
             "rl_lost_fare_totals",
             lost_fares,
+        )
+        object.__setattr__(
+            self,
+            "rl_serving_cost_totals",
+            serving_costs,
         )
         object.__setattr__(
             self,
@@ -1857,8 +1894,10 @@ class MultiPlatformTrainer:
         "_environment",
         "_episode_rl_opportunity_loss_totals",
         "_episode_rl_local_cost_totals",
+        "_episode_rl_local_fare_totals",
         "_episode_rl_cross_payment_totals",
         "_episode_rl_lost_fare_totals",
+        "_episode_rl_serving_cost_totals",
         "_episode_fare_endowment_totals",
         "_episode_finalized_replay_batch_totals",
         "_episode_action_counts",
@@ -2051,10 +2090,16 @@ class MultiPlatformTrainer:
         self._episode_rl_local_cost_totals = {
             platform_id: 0.0 for platform_id in platform_ids
         }
+        self._episode_rl_local_fare_totals = {
+            platform_id: 0.0 for platform_id in platform_ids
+        }
         self._episode_rl_cross_payment_totals = {
             platform_id: 0.0 for platform_id in platform_ids
         }
         self._episode_rl_lost_fare_totals = {
+            platform_id: 0.0 for platform_id in platform_ids
+        }
+        self._episode_rl_serving_cost_totals = {
             platform_id: 0.0 for platform_id in platform_ids
         }
         self._episode_fare_endowment_totals = {
@@ -2865,11 +2910,19 @@ class MultiPlatformTrainer:
             platform_id: 0.0
             for platform_id in self._platform_ids
         }
+        self._episode_rl_local_fare_totals = {
+            platform_id: 0.0
+            for platform_id in self._platform_ids
+        }
         self._episode_rl_cross_payment_totals = {
             platform_id: 0.0
             for platform_id in self._platform_ids
         }
         self._episode_rl_lost_fare_totals = {
+            platform_id: 0.0
+            for platform_id in self._platform_ids
+        }
+        self._episode_rl_serving_cost_totals = {
             platform_id: 0.0
             for platform_id in self._platform_ids
         }
@@ -3118,26 +3171,29 @@ class MultiPlatformTrainer:
         for platform_id in self._platform_ids:
             platform_result = joint_result.platform_results[platform_id]
             events = platform_result.rl_loss_events
-            step_loss_raw = fsum(
-                event.raw_amount for event in events
+            ledger_delta = joint_result.platform_results[
+                platform_id
+            ].ledger_delta
+            decisions = action_batches[platform_id].decisions
+            # Step value = the raw totals of the batches finalized this step,
+            # so event accounting always matches batch accounting exactly.
+            step_reward_raw = fsum(
+                batch.raw_opportunity_loss_total
+                for batch in replay_batches[platform_id]
             )
-            step_rl_opportunity_loss = normalize_decision_reward(
-                step_loss_raw,
+            step_rl_reward = normalize_decision_reward(
+                step_reward_raw,
                 self._config.reward.normalization_scale,
             )
             self._episode_rl_opportunity_loss_totals[platform_id] = fsum(
                 (
                     self._episode_rl_opportunity_loss_totals[platform_id],
-                    step_rl_opportunity_loss,
+                    step_rl_reward,
                 )
             )
-            ledger_delta = joint_result.platform_results[
-                platform_id
-            ].ledger_delta
             step_breakdown = platform_profit_breakdown(ledger_delta)
-            decisions = action_batches[platform_id].decisions
             step_metrics = PlatformMetricValues(
-                rl_opportunity_loss=step_rl_opportunity_loss,
+                rl_opportunity_loss=step_rl_reward,
                 rl_local_cost=rl_loss_magnitude_total(
                     events,
                     RLLossEventType.LOCAL_EXECUTION_COST,
@@ -3331,14 +3387,16 @@ class MultiPlatformTrainer:
                 abs_tol=1e-9,
             ):
                 raise RuntimeError(
-                    "finalized replay reward differs from event-based "
-                    "opportunity loss"
+                    "finalized replay reward differs from step revenue"
                 )
         origin_reconciliation_errors: dict[str, float] = {}
         platform_reconciliation_errors: dict[str, float] = {}
         for platform_id in self._platform_ids:
             breakdown = self._episode_profit_breakdowns[platform_id]
             raw_loss_total = opportunity_loss_total(
+                local_fare_total=(
+                    self._episode_rl_local_fare_totals[platform_id]
+                ),
                 local_cost_total=(
                     self._episode_rl_local_cost_totals[platform_id]
                 ),
@@ -3347,6 +3405,9 @@ class MultiPlatformTrainer:
                 ),
                 lost_fare_total=(
                     self._episode_rl_lost_fare_totals[platform_id]
+                ),
+                serving_cost_total=(
+                    self._episode_rl_serving_cost_totals[platform_id]
                 ),
             )
             origin_reconciliation_errors[platform_id] = fsum(
@@ -3385,10 +3446,12 @@ class MultiPlatformTrainer:
                 self._episode_rl_opportunity_loss_totals
             ),
             rl_local_cost_totals=self._episode_rl_local_cost_totals,
+            rl_local_fare_totals=self._episode_rl_local_fare_totals,
             rl_cross_payment_totals=(
                 self._episode_rl_cross_payment_totals
             ),
             rl_lost_fare_totals=self._episode_rl_lost_fare_totals,
+            rl_serving_cost_totals=self._episode_rl_serving_cost_totals,
             fare_endowment_totals=self._episode_fare_endowment_totals,
             monitoring_metrics_by_platform=(
                 self._episode_monitoring_metrics
@@ -4335,27 +4398,49 @@ class MultiPlatformTrainer:
                     decision.parcel_id for decision in decisions
                 )
             if events:
-                if current is None:
-                    raise RuntimeError(
-                        "predecision_uncontrolled_loss: platform "
-                        f"{platform_id!r} emitted an origin RL loss event "
-                        "without an active pending decision batch"
-                    )
+                controllable = tuple(
+                    event
+                    for event in events
+                    if event.event_type
+                    in {
+                        RLLossEventType.LOCAL_EXECUTION_COST,
+                        RLLossEventType.CROSS_PAYMENT,
+                        RLLossEventType.UNSERVED_FARE_LOSS,
+                    }
+                )
                 predecision = tuple(
                     sorted(
                         event.parcel_id
-                        for event in events
+                        for event in controllable
                         if event.parcel_id not in decided_ids
                     )
                 )
                 if predecision:
                     raise RuntimeError(
                         "predecision_uncontrolled_loss: platform "
-                        f"{platform_id!r} emitted origin RL loss events for "
+                        f"{platform_id!r} emitted origin RL events for "
                         "parcels that never entered a decision batch: "
                         f"{predecision}"
                     )
-                current.add_loss_events(events)
+                if controllable:
+                    if current is None:
+                        raise RuntimeError(
+                            "predecision_uncontrolled_loss: platform "
+                            f"{platform_id!r} emitted an origin RL event "
+                            "without an active pending decision batch"
+                        )
+                    current.add_loss_events(controllable)
+                # Serving costs are exogenous (auction-driven); they land on
+                # the active interval when one exists, else are dropped.
+                if current is not None:
+                    current.add_loss_events(
+                        tuple(
+                            event
+                            for event in events
+                            if event.event_type
+                            is RLLossEventType.SERVING_COST
+                        )
+                    )
 
             expected_non_action_profit = fsum(
                 (
@@ -4399,11 +4484,33 @@ class MultiPlatformTrainer:
                     origin_economic,
                 )
             )
+            local_fare = fsum(
+                event.fare_amount
+                for event in events
+                if event.event_type is RLLossEventType.LOCAL_EXECUTION_COST
+            )
+            # Serving costs that found no active interval never reach the
+            # reward, so they are excluded from the fare endowment to keep
+            # ``origin = F + G`` exact.
+            dropped_serving_cost = (
+                fsum(
+                    -event.raw_amount
+                    for event in events
+                    if event.event_type is RLLossEventType.SERVING_COST
+                )
+                if current is None
+                else 0.0
+            )
+            # Fare endowment = fare of parcels resolved NON-locally (matched
+            # or expired) plus absorbed serving costs. LOCAL keeps its own
+            # fare in the reward, so its fare is excluded.
             self._episode_fare_endowment_totals[platform_id] = fsum(
                 (
                     self._episode_fare_endowment_totals[platform_id],
                     attributed,
                     *(-event.raw_amount for event in events),
+                    -local_fare,
+                    -dropped_serving_cost,
                 )
             )
             if current is not None and not decisions:
@@ -4448,6 +4555,12 @@ class MultiPlatformTrainer:
                         batch.raw_local_cost_total,
                     )
                 )
+                self._episode_rl_local_fare_totals[platform_id] = fsum(
+                    (
+                        self._episode_rl_local_fare_totals[platform_id],
+                        batch.raw_local_fare_total,
+                    )
+                )
                 self._episode_rl_cross_payment_totals[platform_id] = fsum(
                     (
                         self._episode_rl_cross_payment_totals[platform_id],
@@ -4458,6 +4571,12 @@ class MultiPlatformTrainer:
                     (
                         self._episode_rl_lost_fare_totals[platform_id],
                         batch.raw_lost_fare_total,
+                    )
+                )
+                self._episode_rl_serving_cost_totals[platform_id] = fsum(
+                    (
+                        self._episode_rl_serving_cost_totals[platform_id],
+                        batch.raw_serving_cost_total,
                     )
                 )
                 self._episode_finalized_empty_frame_counts[

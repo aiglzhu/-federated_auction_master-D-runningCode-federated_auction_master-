@@ -667,6 +667,7 @@ class SettlementEngine:
                     event_type=RLLossEventType.LOCAL_EXECUTION_COST,
                     raw_amount=-float(assignment.frozen_travel_cost_amount),
                     resolved_time_s=world.frame.current_time_s,
+                    fare_amount=float(assignment.frozen_fare_amount),
                 )
             )
             decision_outcomes.append(
@@ -838,6 +839,14 @@ class SettlementEngine:
                     origin_platform_id=parcel.origin_platform_id,
                     event_type=RLLossEventType.CROSS_PAYMENT,
                     raw_amount=-float(terms.payment_amount),
+                    resolved_time_s=world.frame.current_time_s,
+                    assignment_id=assignment.assignment_id,
+                ),
+                OriginRLLossEvent(
+                    parcel_id=parcel.parcel_id,
+                    origin_platform_id=serving_platform_id,
+                    event_type=RLLossEventType.SERVING_COST,
+                    raw_amount=-float(terms.travel_cost_amount),
                     resolved_time_s=world.frame.current_time_s,
                     assignment_id=assignment.assignment_id,
                 ),

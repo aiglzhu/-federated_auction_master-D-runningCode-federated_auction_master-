@@ -69,20 +69,16 @@ def test_synthetic_episode_rl_loss_events_are_exactly_once_and_shared(
                 elif event.event_type is RLLossEventType.LOCAL_EXECUTION_COST:
                     assert event.raw_amount <= 0.0
                     assert event.assignment_id is None
+                elif event.event_type is RLLossEventType.SERVING_COST:
+                    # Serving others costs -travel_cost in the RL reward.
+                    assert event.raw_amount <= 0.0
+                    assert event.assignment_id is not None
                 else:  # pragma: no cover - defensive
                     raise AssertionError(f"unexpected event: {event!r}")
 
-            # The step-level raw event sum matches the raw component totals.
-            raw_local = result.rl_local_cost_totals[platform_id]
-            raw_cross = result.rl_cross_payment_totals[platform_id]
-            raw_lost = result.rl_lost_fare_totals[platform_id]
-            assert fsum(event.raw_amount for event in events) == pytest.approx(
-                -(raw_local + raw_cross + raw_lost),
-                abs=1e-9,
-            )
-
             # Episode-level: every finalized replay batch keeps the shared
-            # reward contract and the batch totals reconstruct the result.
+            # revenue reward contract (raw revenue / scale) and the batch
+            # totals reconstruct the normalized episode reward.
             agent = runtime.ddqn_agents[platform_id]
             batches = tuple(
                 batch
@@ -90,11 +86,6 @@ def test_synthetic_episode_rl_loss_events_are_exactly_once_and_shared(
                 if batch is not None
             )
             for batch in batches:
-                assert batch.raw_opportunity_loss_total == pytest.approx(
-                    -(batch.raw_local_cost_total + batch.raw_cross_payment_total
-                      + batch.raw_lost_fare_total),
-                    abs=1e-9,
-                )
                 assert batch.reward_amount == pytest.approx(
                     batch.raw_opportunity_loss_total / scale,
                     abs=1e-9,

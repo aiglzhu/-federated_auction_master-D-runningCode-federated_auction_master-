@@ -153,7 +153,7 @@ RELEASE_HISTORY_DIM = 0  # RELEASE 历史仅用于审计和联邦标签，不输
 RELEASE_HISTORY_WINDOW_SIZE = 100  # RELEASE 历史窗口长度。
 FEDERATED_EMBEDDING_DIM = 1  # 联邦跨平台价值标量维度。
 DDQN_HIDDEN_DIMS = (64, 64)  # DDQN 隐藏层维度。
-DDQN_GAMMA = 1.0  # 机会损失契约强制 gamma=1：负成本不允许被延迟折扣套利。
+DDQN_GAMMA = 1.0  # 负成本项（-p / -f）不允许被延迟折扣套利。
 DDQN_LEARNING_RATE = 0.001  # DDQN 学习率。
 DDQN_BATCH_SIZE = 64  # 每次 DDQN 更新均匀采样的已完成物理批次数。
 REPLAY_CAPACITY = 100_000  # 每个平台保留的已完成物理批次数上限。

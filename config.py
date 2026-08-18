@@ -864,8 +864,8 @@ class DDQNConfig:
             raise ValueError("ddqn.gamma must be finite and at most 1.0")
         if self.gamma != 1.0:
             raise ValueError(
-                "opportunity-loss contract requires ddqn.gamma == 1.0: "
-                "negative costs must not be discounted by waiting"
+                "fallback contract requires ddqn.gamma == 1.0: negative "
+                "RELEASE/expiry costs must not be discounted by waiting"
             )
         _require_positive("ddqn.learning_rate", self.learning_rate)
         _require_nonnegative("ddqn.warmup_transitions", self.warmup_transitions)

@@ -116,6 +116,68 @@ def cross_serving_utility(terms: CrossEconomicTerms) -> float:
     return terms.payment_amount - terms.travel_cost_amount
 
 
+def local_value(fare: float, execution_cost: float) -> float:
+    """RL value of a committed LOCAL parcel: fare minus frozen cost.
+
+    LOCAL is the primary strategy, so it keeps its full positive value.
+    """
+
+    _require_positive("fare", fare)
+    _require_nonnegative("execution_cost", execution_cost)
+    return float(fare) - float(execution_cost)
+
+
+def opportunity_loss_total(
+    local_fare_total: float,
+    local_cost_total: float,
+    cross_payment_total: float,
+    lost_fare_total: float,
+    serving_cost_total: float,
+) -> float:
+    """Batch-shared reward under the fallback contract.
+
+    ``+local_fare - local_cost - cross_payment - lost_fare - serving_cost``:
+    LOCAL keeps f-c, RELEASE pays -p at match time, expiry pays -f, serving
+    others costs -c, and WAIT contributes nothing.
+    """
+
+    for name in (
+        "local_fare_total",
+        "local_cost_total",
+        "cross_payment_total",
+        "lost_fare_total",
+        "serving_cost_total",
+    ):
+        _require_nonnegative(name, locals()[name])
+    return fsum(
+        (
+            local_fare_total,
+            -local_cost_total,
+            -cross_payment_total,
+            -lost_fare_total,
+            -serving_cost_total,
+        )
+    )
+
+
+def batch_opportunity_loss(
+    local_fares: Sequence[float],
+    local_costs: Sequence[float],
+    payments: Sequence[float],
+    lost_fares: Sequence[float],
+    serving_costs: Sequence[float],
+) -> float:
+    """One physical batch's shared fallback-contract reward."""
+
+    return opportunity_loss_total(
+        local_fare_total=fsum(float(value) for value in local_fares),
+        local_cost_total=fsum(float(value) for value in local_costs),
+        cross_payment_total=fsum(float(value) for value in payments),
+        lost_fare_total=fsum(float(value) for value in lost_fares),
+        serving_cost_total=fsum(float(value) for value in serving_costs),
+    )
+
+
 def local_opportunity_loss(execution_cost: float) -> float:
     """RL credit for a committed LOCAL parcel: minus its frozen execution cost."""
 
@@ -135,37 +197,6 @@ def unserved_fare_loss(fare: float) -> float:
 
     _require_positive("fare", fare)
     return -float(fare)
-
-
-def opportunity_loss_total(
-    local_cost_total: float,
-    cross_payment_total: float,
-    lost_fare_total: float,
-) -> float:
-    """Signed raw opportunity loss from the three raw magnitude totals.
-
-    Single canonical identity for the batch-shared contract:
-    ``-(local + cross payment + lost fare)``; WAIT contributes nothing and
-    serving/drop-off income never enters.
-    """
-
-    for name in ("local_cost_total", "cross_payment_total", "lost_fare_total"):
-        _require_nonnegative(name, locals()[name])
-    return -fsum((local_cost_total, cross_payment_total, lost_fare_total))
-
-
-def batch_opportunity_loss(
-    local_costs: Sequence[float],
-    payments: Sequence[float],
-    lost_fares: Sequence[float],
-) -> float:
-    """One physical batch's shared opportunity-loss reward."""
-
-    return opportunity_loss_total(
-        local_cost_total=fsum(float(value) for value in local_costs),
-        cross_payment_total=fsum(float(value) for value in payments),
-        lost_fare_total=fsum(float(value) for value in lost_fares),
-    )
 
 
 def rl_loss_magnitude_total(
@@ -232,15 +263,14 @@ def double_dqn_target(
 ) -> Tensor:
     """Batch-shared Double-DQN target: ``reward + gamma * (1-done) * Q^-(s', a*)``.
 
-    The opportunity-loss contract fixes ``gamma=1.0``; there is no per-item
-    or per-step discount, so a physical batch's target is copied to every
-    parcel action it contains.
+    The fallback contract fixes ``gamma=1.0``: negative RELEASE/expiry costs
+    must not be arbitraged away by waiting.
     """
     import torch
 
     _require_finite("gamma", gamma)
     if gamma != 1.0:
-        raise ValueError("opportunity-loss contract requires gamma == 1.0")
+        raise ValueError("fallback contract requires gamma == 1.0")
     if online_next_q.ndim != 2 or online_next_q.shape[1] != 3:
         raise ValueError("online_next_q must have shape [batch, 3]")
     if target_next_q.shape != online_next_q.shape:

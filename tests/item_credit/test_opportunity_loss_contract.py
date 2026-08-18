@@ -70,16 +70,18 @@ def test_unserved_fare_loss_equals_zero_profit_minus_fare() -> None:
 
 def test_wait_has_zero_immediate_opportunity_loss() -> None:
     """§29 A: WAIT contributes no term, so an empty batch loss is zero."""
-    assert batch_opportunity_loss([], [], []) == 0.0
+    assert batch_opportunity_loss([], [], [], [], []) == 0.0
 
 
-def test_batch_opportunity_loss_sums_all_three_components() -> None:
+def test_batch_opportunity_loss_sums_all_components() -> None:
     total = batch_opportunity_loss(
+        local_fares=[15.0],
         local_costs=[3.0, 1.0],
         payments=[5.0],
         lost_fares=[15.0],
+        serving_costs=[2.0],
     )
-    assert total == pytest.approx(-(3.0 + 1.0 + 5.0 + 15.0))
+    assert total == pytest.approx(15.0 - (3.0 + 1.0) - 5.0 - 15.0 - 2.0)
 
 
 def test_opportunity_loss_helpers_reject_invalid_inputs() -> None:
@@ -109,8 +111,7 @@ def _target_tensors() -> tuple[
 
 
 def test_double_dqn_target_gamma_one_returns_reward_plus_bootstrap() -> None:
-    """§29 B: gamma=1 accepted; nonterminal target = reward + bootstrap,
-    terminal target = reward."""
+    """Fallback contract fixes gamma=1.0: target = reward + bootstrap."""
     reward, done, online, target, mask = _target_tensors()
     result = double_dqn_target(
         reward=reward,
@@ -125,10 +126,10 @@ def test_double_dqn_target_gamma_one_returns_reward_plus_bootstrap() -> None:
     assert torch.allclose(result, torch.tensor((9.0, -3.0)))
 
 
-def test_double_dqn_target_rejects_non_one_gamma() -> None:
-    """§29 B: gamma != 1.0 is rejected by the opportunity-loss contract."""
+def test_double_dqn_target_rejects_any_gamma_but_one() -> None:
+    """gamma != 1.0 is rejected (0.95 and 0.99 included)."""
     reward, done, online, target, mask = _target_tensors()
-    for gamma in (0.99, 1.0001):
+    for gamma in (0.95, 0.99):
         with pytest.raises(ValueError, match="gamma"):
             double_dqn_target(
                 reward=reward,
@@ -140,14 +141,26 @@ def test_double_dqn_target_rejects_non_one_gamma() -> None:
             )
 
 
-def test_ddqn_config_rejects_non_one_gamma() -> None:
-    """§29 B: the main-mode DDQN config must fix gamma == 1.0."""
+def test_double_dqn_target_rejects_gamma_above_one() -> None:
+    """gamma > 1.0 is rejected by the target."""
+    reward, done, online, target, mask = _target_tensors()
     with pytest.raises(ValueError, match="gamma"):
-        replace(DDQNConfig(), gamma=0.99).validate()
-    with pytest.raises(ValueError, match="gamma"):
-        replace(DDQNConfig(), gamma=1.0001).validate()
-    # The contract default (and any explicit 1.0) validates cleanly.
+        double_dqn_target(
+            reward=reward,
+            done=done,
+            gamma=1.0001,
+            online_next_q=online,
+            target_next_q=target,
+            next_action_mask=mask,
+        )
+
+
+def test_ddqn_config_requires_unit_gamma() -> None:
+    """The fallback DDQN config accepts only gamma == 1.0."""
     replace(DDQNConfig(), gamma=1.0).validate()
+    for gamma in (0.95, 0.99, 1.0001):
+        with pytest.raises(ValueError, match="gamma"):
+            replace(DDQNConfig(), gamma=gamma).validate()
 
 
 def test_origin_rl_loss_event_rejects_positive_amount() -> None:
@@ -169,6 +182,7 @@ def test_non_payment_event_cannot_carry_assignment() -> None:
             event_type=RLLossEventType.LOCAL_EXECUTION_COST,
             raw_amount=-3.0,
             resolved_time_s=0,
+            fare_amount=15.0,
             assignment_id="a1",
         )
     # A payment event is the only type allowed (and required) to name one.
@@ -179,4 +193,34 @@ def test_non_payment_event_cannot_carry_assignment() -> None:
             event_type=RLLossEventType.CROSS_PAYMENT,
             raw_amount=-5.0,
             resolved_time_s=0,
+        )
+
+
+def test_origin_rl_loss_event_enforces_fare_amount_rules() -> None:
+    """LOCAL requires a positive frozen fare; non-LOCAL cannot carry one."""
+    with pytest.raises(ValueError, match="fare"):
+        OriginRLLossEvent(
+            parcel_id="p1",
+            origin_platform_id="P1",
+            event_type=RLLossEventType.LOCAL_EXECUTION_COST,
+            raw_amount=-3.0,
+            resolved_time_s=0,
+        )
+    with pytest.raises(ValueError, match="positive"):
+        OriginRLLossEvent(
+            parcel_id="p1",
+            origin_platform_id="P1",
+            event_type=RLLossEventType.LOCAL_EXECUTION_COST,
+            raw_amount=-3.0,
+            resolved_time_s=0,
+            fare_amount=0.0,
+        )
+    with pytest.raises(ValueError, match="fare"):
+        OriginRLLossEvent(
+            parcel_id="p1",
+            origin_platform_id="P1",
+            event_type=RLLossEventType.UNSERVED_FARE_LOSS,
+            raw_amount=-15.0,
+            resolved_time_s=0,
+            fare_amount=15.0,
         )

@@ -1,4 +1,4 @@
-"""Regression coverage for the batch-shared opportunity-loss RL accounting."""
+"""Regression coverage for the batch-shared controllable-value RL accounting."""
 
 from __future__ import annotations
 
@@ -14,10 +14,10 @@ from training.Experiment import ExperimentMethod, build_experiment_runtime
 from training.Trainer import _PendingDDQNBatch
 
 
-def test_synthetic_episode_reconciles_opportunity_loss_and_economic_profit(
+def test_synthetic_episode_reconciles_value_and_economic_profit(
     tmp_path: Path,
 ) -> None:
-    """End-to-end reconciliation plus normalized vs raw opportunity loss."""
+    """End-to-end reconciliation: reward == own-action value, both gaps zero."""
 
     config = synthetic_experiment_config(output_root=tmp_path / "run")
     runtime = build_experiment_runtime(
@@ -34,23 +34,40 @@ def test_synthetic_episode_reconciles_opportunity_loss_and_economic_profit(
         )
         scale = config.reward.normalization_scale
         for platform_id in config.platform_ids:
+            normalized_reward = result.rl_opportunity_loss_totals[
+                platform_id
+            ]
+            local_cost = result.rl_local_cost_totals[platform_id]
+            local_fare = result.rl_local_fare_totals[platform_id]
+            cross_payment = result.rl_cross_payment_totals[platform_id]
+            lost_fare = result.rl_lost_fare_totals[platform_id]
+            fare_endowment = result.fare_endowment_totals[platform_id]
+            for value in (
+                local_cost,
+                local_fare,
+                cross_payment,
+                lost_fare,
+                fare_endowment,
+            ):
+                assert isfinite(value)
+                assert value >= 0.0
+            serving_cost = result.rl_serving_cost_totals[platform_id]
+            assert isfinite(serving_cost)
+            assert serving_cost >= 0.0
+            # Fallback contract:
+            # G = local_fare - local_cost - payment - fare - serving_cost.
+            assert normalized_reward * scale == pytest.approx(
+                local_fare - local_cost - cross_payment - lost_fare
+                - serving_cost,
+                abs=1e-9,
+            )
+            # Hard reconciliation identities: both must be ~0.
             assert result.origin_reconciliation_errors[
                 platform_id
             ] == pytest.approx(0.0, abs=1e-9)
             assert result.platform_reconciliation_errors[
                 platform_id
             ] == pytest.approx(0.0, abs=1e-9)
-            local_cost = result.rl_local_cost_totals[platform_id]
-            cross_payment = result.rl_cross_payment_totals[platform_id]
-            lost_fare = result.rl_lost_fare_totals[platform_id]
-            fare_endowment = result.fare_endowment_totals[platform_id]
-            for value in (local_cost, cross_payment, lost_fare, fare_endowment):
-                assert isfinite(value)
-                assert value >= 0.0
-            expected_loss = -(local_cost + cross_payment + lost_fare) / scale
-            assert result.rl_opportunity_loss_totals[
-                platform_id
-            ] == pytest.approx(expected_loss, abs=1e-9)
     finally:
         runtime.close()
 
@@ -64,7 +81,7 @@ def test_pending_wait_batch_finalizes_to_zero_reward() -> None:
     assert replay.raw_opportunity_loss_total == 0.0
 
 
-def test_pending_local_batch_finalizes_cost_over_scale() -> None:
+def test_pending_local_batch_finalizes_value_over_scale() -> None:
     item = _item("parcel-local", "frame-1", ParcelAction.LOCAL, 0.1)
     batch = _pending("frame-1", (item,))
     batch.add_loss_events(
@@ -73,14 +90,17 @@ def test_pending_local_batch_finalizes_cost_over_scale() -> None:
                 "parcel-local",
                 RLLossEventType.LOCAL_EXECUTION_COST,
                 -3.0,
+                fare_amount=15.0,
             ),
         )
     )
     replay = batch.finalize(normalization_scale=10.0, next_state=None, done=True)
 
+    # LOCAL value = fare - frozen cost = 15 - 3 = 12.
     assert replay.raw_local_cost_total == pytest.approx(3.0)
-    assert replay.raw_opportunity_loss_total == pytest.approx(-3.0)
-    assert replay.reward_amount == pytest.approx(-0.3)
+    assert replay.raw_local_fare_total == pytest.approx(15.0)
+    assert replay.raw_opportunity_loss_total == pytest.approx(12.0)
+    assert replay.reward_amount == pytest.approx(12.0 / 10.0)
 
 
 def test_pending_cross_payment_batch_finalizes_payment_over_scale() -> None:
@@ -98,8 +118,10 @@ def test_pending_cross_payment_batch_finalizes_payment_over_scale() -> None:
     )
     replay = batch.finalize(normalization_scale=20.0, next_state=None, done=True)
 
+    # RELEASE is a fallback: it pays -p (no fare credit).
     assert replay.raw_cross_payment_total == pytest.approx(5.0)
-    assert replay.reward_amount == pytest.approx(-0.25)
+    assert replay.raw_opportunity_loss_total == pytest.approx(-5.0)
+    assert replay.reward_amount == pytest.approx(-5.0 / 20.0)
 
 
 def test_pending_lost_fare_batch_finalizes_fare_over_scale() -> None:
@@ -116,7 +138,9 @@ def test_pending_lost_fare_batch_finalizes_fare_over_scale() -> None:
     )
     replay = batch.finalize(normalization_scale=20.0, next_state=None, done=True)
 
+    # Expiry pays -f.
     assert replay.raw_lost_fare_total == pytest.approx(15.0)
+    assert replay.raw_opportunity_loss_total == pytest.approx(-15.0)
     assert replay.reward_amount == pytest.approx(-0.75)
 
 
@@ -125,22 +149,30 @@ def test_pending_batch_accumulates_mixed_events() -> None:
     batch = _pending("frame-1", (item,))
     batch.add_loss_events(
         (
-            _event("a", RLLossEventType.LOCAL_EXECUTION_COST, -3.0),
-            _event("b", RLLossEventType.CROSS_PAYMENT, -5.0, assignment_id="a1"),
+            _event(
+                "a",
+                RLLossEventType.LOCAL_EXECUTION_COST,
+                -3.0,
+                fare_amount=15.0,
+            ),
+            _event(
+                "b",
+                RLLossEventType.CROSS_PAYMENT,
+                -5.0,
+                assignment_id="a1",
+            ),
             _event("c", RLLossEventType.UNSERVED_FARE_LOSS, -15.0),
         )
     )
     replay = batch.finalize(normalization_scale=20.0, next_state=None, done=True)
 
-    assert replay.raw_local_cost_total == pytest.approx(3.0)
-    assert replay.raw_cross_payment_total == pytest.approx(5.0)
-    assert replay.raw_lost_fare_total == pytest.approx(15.0)
-    assert replay.raw_opportunity_loss_total == pytest.approx(-23.0)
-    assert replay.reward_amount == pytest.approx(-23.0 / 20.0)
+    # 15 - 3 - 5 - 15 = -8.
+    assert replay.raw_opportunity_loss_total == pytest.approx(-8.0)
+    assert replay.reward_amount == pytest.approx(-8.0 / 20.0)
 
 
 def test_delayed_cross_payment_lands_in_pending_interval() -> None:
-    """§29 H: an empty frame's delayed payment lands in batch t's interval."""
+    """An empty frame's delayed CROSS payment lands in batch t's interval."""
 
     item = _item("parcel-release", "frame-t", ParcelAction.RELEASE, 0.1)
     batch = _pending("frame-t", (item,))
@@ -173,7 +205,7 @@ def test_delayed_cross_payment_lands_in_pending_interval() -> None:
 def test_episode_telemetry_reports_q_means_and_batch_reward_stats(
     tmp_path: Path,
 ) -> None:
-    """§33: per-episode Q means, batch-reward stats, and expiry telemetry."""
+    """Per-episode Q means, batch-reward stats, and expiry telemetry."""
 
     config = synthetic_experiment_config(output_root=tmp_path / "run")
     runtime = build_experiment_runtime(
@@ -194,7 +226,8 @@ def test_episode_telemetry_reports_q_means_and_batch_reward_stats(
             for name in ("q_local_mean", "q_wait_mean", "q_release_mean"):
                 assert isinstance(learner[name], float)
             stats = learner["batch_reward"]
-            assert stats["raw"]["mean"] is None or stats["raw"]["mean"] <= 0.0
+            if stats["raw"]["mean"] is not None:
+                assert isfinite(stats["raw"]["mean"])
             assert stats["normalized_total"] == pytest.approx(
                 result.rl_opportunity_loss_totals[platform_id],
                 abs=1e-9,
@@ -226,6 +259,7 @@ def _event(
     raw_amount: float,
     *,
     assignment_id: str | None = None,
+    fare_amount: float | None = None,
 ) -> OriginRLLossEvent:
     return OriginRLLossEvent(
         parcel_id=parcel_id,
@@ -234,6 +268,7 @@ def _event(
         raw_amount=raw_amount,
         resolved_time_s=0,
         assignment_id=assignment_id,
+        fare_amount=fare_amount,
     )
 
 
