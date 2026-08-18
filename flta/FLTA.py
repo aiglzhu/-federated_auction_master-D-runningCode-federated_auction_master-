@@ -291,8 +291,23 @@ class _SequentialDecisionBatch:
         return bool(self._pending_by_parcel_id)
 
     def next_pickup(self) -> ParcelDecisionObservation:
+        """Next decision item under the value-first shadow ordering.
+
+        Every LOCAL-feasible pending parcel (exact insertion edges exist in
+        the current shadow) is sequenced before infeasible ones.  Feasible
+        parcels order by descending fare, then deadline, then arrival, then
+        id; infeasible ones order by deadline only.  Feasibility is read
+        dynamically here because each ``apply`` refreshes the shadow edges.
+        """
         if not self._pending_by_parcel_id:
             raise RuntimeError("sequential batch has no pending pickup")
+        feasible = [
+            pickup
+            for parcel_id, pickup in self._pending_by_parcel_id.items()
+            if self._edges_by_parcel_id[parcel_id]
+        ]
+        if feasible:
+            return min(feasible, key=_value_first_pickup_order_key)
         return min(
             self._pending_by_parcel_id.values(),
             key=_pickup_order_key,
@@ -364,10 +379,14 @@ class _SequentialDecisionBatch:
         self._require_pending(pickup)
         current_time_s = self._observation.frame.current_time_s
         is_unexpired = pickup.deadline_s >= current_time_s
+        wait_horizon_s = (
+            step_size_s
+            * self._config.parcel.wait_mask_advance_steps
+        )
         return (
             is_unexpired
             and bool(self._edges_by_parcel_id[pickup.parcel_id]),
-            is_unexpired and pickup.deadline_s >= current_time_s + step_size_s,
+            is_unexpired and pickup.deadline_s >= current_time_s + wait_horizon_s,
             is_unexpired,
         )
 
@@ -838,6 +857,7 @@ class FLTAPlatformPolicy:
         "_last_states_by_parcel_id",
         "_profiler",
         "_step_size_s",
+        "_wait_mask_advance_steps",
         "platform_id",
     )
 
@@ -848,6 +868,7 @@ class FLTAPlatformPolicy:
         agent: DDQNDecisionAgent,
         encoder: LocalObservationEncoder,
         step_size_s: int,
+        wait_mask_advance_steps: int,
         profiler: PerformanceProfiler | None = None,
     ) -> None:
         _require_id("platform_id", platform_id)
@@ -864,11 +885,20 @@ class FLTAPlatformPolicy:
             or step_size_s <= 0
         ):
             raise ValueError("step_size_s must be a positive integer")
+        if (
+            not isinstance(wait_mask_advance_steps, int)
+            or isinstance(wait_mask_advance_steps, bool)
+            or wait_mask_advance_steps <= 0
+        ):
+            raise ValueError(
+                "wait_mask_advance_steps must be a positive integer"
+            )
         self.platform_id = platform_id
         self._agent = agent
         self._encoder = encoder
         self._profiler = profiler or PerformanceProfiler()
         self._step_size_s = step_size_s
+        self._wait_mask_advance_steps = wait_mask_advance_steps
         self._active_lock: FLTABehaviorLock | None = None
         self._last_decision_frame_id: str | None = None
         self._last_states_by_parcel_id: Mapping[
@@ -1038,9 +1068,12 @@ class FLTAPlatformPolicy:
         is_unexpired = (
             is_waiting and pickup.deadline_s >= current_time_s
         )
-        survives_next_batch = (
+        wait_horizon_s = (
+            self._step_size_s * self._wait_mask_advance_steps
+        )
+        survives_wait_horizon = (
             is_unexpired
-            and pickup.deadline_s >= current_time_s + self._step_size_s
+            and pickup.deadline_s >= current_time_s + wait_horizon_s
         )
         return (
             is_unexpired
@@ -1048,7 +1081,7 @@ class FLTAPlatformPolicy:
                 pickup=pickup,
                 observation=observation,
             ),
-            survives_next_batch,
+            survives_wait_horizon,
             is_unexpired,
         )
 
@@ -1224,6 +1257,9 @@ class FLTA:
                     agent=agents[platform_id],
                     encoder=encoders[platform_id],
                     step_size_s=config.simulation.step_size_s,
+                    wait_mask_advance_steps=(
+                        config.parcel.wait_mask_advance_steps
+                    ),
                     profiler=self._profiler,
                 )
                 for platform_id in platform_ids
@@ -1661,6 +1697,17 @@ def _pickup_order_key(
     pickup: ParcelDecisionObservation,
 ) -> tuple[int, int, str]:
     return (pickup.deadline_s, pickup.arrival_time_s, pickup.parcel_id)
+
+
+def _value_first_pickup_order_key(
+    pickup: ParcelDecisionObservation,
+) -> tuple[float, int, int, str]:
+    return (
+        -pickup.fare_amount,
+        pickup.deadline_s,
+        pickup.arrival_time_s,
+        pickup.parcel_id,
+    )
 
 
 def _validate_platform_observation(

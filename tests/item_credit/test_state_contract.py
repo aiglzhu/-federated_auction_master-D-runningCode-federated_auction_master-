@@ -157,6 +157,8 @@ def test_opportunity_loss_lineage_and_checkpoint_schema_reject_old_state() -> No
 def _sequential_fixture(
     *,
     include_edges: bool = True,
+    fare_amounts: tuple[float, ...] = (5.0, 5.0),
+    deadline_offsets_s: tuple[int, ...] = (600, 900),
 ) -> tuple[
     ExperimentConfig,
     RoadNetwork,
@@ -200,12 +202,13 @@ def _sequential_fixture(
             region_id="R1",
             arrival_time_s=now,
             deadline_s=now + deadline_offset_s,
-            fare_amount=5.0,
+            fare_amount=fare_amount,
             status=ParcelStatus.WAITING,
         )
-        for parcel_id, deadline_offset_s in (
-            ("first", 600),
-            ("second", 900),
+        for parcel_id, deadline_offset_s, fare_amount in zip(
+            ("first", "second"),
+            deadline_offsets_s,
+            fare_amounts,
         )
     )
     observation = PlatformObservation(
@@ -246,4 +249,61 @@ def _sequential_fixture(
             road_network=road,
         ),
         observation,
+    )
+
+
+def test_sequential_order_prefers_feasible_highest_value_then_deadline() -> None:
+    _, _, encoder, observation = _sequential_fixture(
+        fare_amounts=(3.0, 9.0),
+    )
+    sequential = encoder.begin_sequential_batch(observation)
+
+    # Both parcels are LOCAL-feasible: value-first puts fare 9 before fare 3
+    # even though fare 3 carries the earlier deadline.
+    first = sequential.next_pickup()
+    assert first.parcel_id == "second"
+    sequential.apply(pickup=first, action=ParcelAction.LOCAL)
+
+    # The remaining parcel is still feasible after the shadow route update.
+    second = sequential.next_pickup()
+    assert second.parcel_id == "first"
+    sequential.apply(pickup=second, action=ParcelAction.LOCAL)
+    assert not sequential.has_pending
+
+
+def test_sequential_order_falls_back_to_deadline_when_none_feasible() -> None:
+    _, _, encoder, observation = _sequential_fixture(
+        include_edges=False,
+        fare_amounts=(9.0, 3.0),
+    )
+    sequential = encoder.begin_sequential_batch(observation)
+
+    # No exact insertion exists anywhere: the infeasible tier ignores value
+    # and orders by deadline, so the higher-value later parcel waits.
+    assert sequential.next_pickup().parcel_id == "first"
+
+
+def test_wait_mask_requires_configured_advance_window() -> None:
+    config, _, encoder, observation = _sequential_fixture(
+        deadline_offsets_s=(50, 150),
+    )
+    assert config.parcel.wait_mask_advance_steps == 5
+    sequential = encoder.begin_sequential_batch(observation)
+    pickups = {
+        pickup.parcel_id: pickup
+        for pickup in observation.waiting_pickups
+    }
+    window_s = 20 * config.parcel.wait_mask_advance_steps  # 100 s
+
+    # deadline 50 s: legal for RELEASE only; WAIT is masked early.
+    assert sequential.action_mask_for(pickups["first"], step_size_s=20) == (
+        True,
+        False,
+        True,
+    )
+    # deadline 150 s: survives the 100 s advance window, so WAIT stays legal.
+    assert sequential.action_mask_for(pickups["second"], step_size_s=20) == (
+        True,
+        True,
+        True,
     )

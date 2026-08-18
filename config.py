@@ -458,7 +458,7 @@ class DatasetConfig:
 
 @dataclass(frozen=True, slots=True)
 class ParcelConfig:
-    """Pickup deadlines, feature scaling, and synthetic parcel defaults."""
+    """Pickup deadlines, feature scaling, synthetic parcels, and WAIT horizon."""
 
     pickup_deadline_policy: Literal["fixed", "uniform"] = (
         arguments.PICKUP_DEADLINE_POLICY
@@ -475,6 +475,9 @@ class ParcelConfig:
     synthetic_capacity_units_per_parcel: int = (
         arguments.SYNTHETIC_CAPACITY_UNITS_PER_PARCEL
     )
+    # WAIT 动作合法需至少再存活 N 个决策步（N * step_size_s 秒），
+    # 为截止前的强制 RELEASE 预留窗口。
+    wait_mask_advance_steps: int = arguments.WAIT_MASK_ADVANCE_STEPS
 
     def validate(self) -> None:
         if self.pickup_deadline_policy not in {"fixed", "uniform"}:
@@ -512,6 +515,14 @@ class ParcelConfig:
             "parcel.synthetic_capacity_units_per_parcel",
             self.synthetic_capacity_units_per_parcel,
         )
+        if (
+            not isinstance(self.wait_mask_advance_steps, int)
+            or isinstance(self.wait_mask_advance_steps, bool)
+            or self.wait_mask_advance_steps <= 0
+        ):
+            raise ValueError(
+                "parcel.wait_mask_advance_steps must be a positive integer"
+            )
 
 
 def _validate_fleet_values(
