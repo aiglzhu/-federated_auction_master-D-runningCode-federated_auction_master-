@@ -147,6 +147,11 @@ class _PendingDDQNBatch:
     raw_cross_payment_total: float = field(init=False)
     raw_lost_fare_total: float = field(init=False)
     raw_serving_cost_total: float = field(init=False)
+    successor_state: EncodedDecisionState | None = field(init=False)
+    successor_done: bool = field(init=False)
+    successor_captured: bool = field(init=False)
+    release_parcel_ids: set[str] = field(init=False)
+    unresolved_release_ids: set[str] = field(init=False)
 
     def __post_init__(self) -> None:
         _require_id("platform_id", self.platform_id)
@@ -182,6 +187,36 @@ class _PendingDDQNBatch:
         self.raw_cross_payment_total = 0.0
         self.raw_lost_fare_total = 0.0
         self.raw_serving_cost_total = 0.0
+        self.successor_state = None
+        self.successor_done = False
+        self.successor_captured = False
+        self.release_parcel_ids = {
+            item.parcel_id
+            for item in items
+            if item.action is ParcelAction.RELEASE
+        }
+        self.unresolved_release_ids = set(self.release_parcel_ids)
+
+    def capture_successor(
+        self,
+        next_state: EncodedDecisionState | None,
+        done: bool,
+    ) -> None:
+        """Freeze the shared successor; the batch finalizes once releases resolve."""
+        if self.successor_captured:
+            raise RuntimeError("successor already captured")
+        if done != (next_state is None):
+            raise ValueError("terminal successor must omit state")
+        self.successor_state = next_state
+        self.successor_done = done
+        self.successor_captured = True
+
+    def resolve_release(self, parcel_id: str) -> None:
+        self.unresolved_release_ids.discard(parcel_id)
+
+    @property
+    def ready(self) -> bool:
+        return self.successor_captured and not self.unresolved_release_ids
 
     def add_loss_events(
         self,
@@ -239,9 +274,11 @@ class _PendingDDQNBatch:
         self,
         *,
         normalization_scale: float,
-        next_state: EncodedDecisionState | None,
-        done: bool,
     ) -> DDQNReplayBatch:
+        if not self.successor_captured:
+            raise RuntimeError("cannot finalize a batch without a successor")
+        if not self.successor_done and self.unresolved_release_ids:
+            raise RuntimeError("cannot finalize a batch awaiting releases")
         return DDQNReplayBatch(
             platform_id=self.platform_id,
             decision_frame_id=self.decision_frame_id,
@@ -256,8 +293,8 @@ class _PendingDDQNBatch:
                 self.raw_opportunity_loss_total,
                 normalization_scale,
             ),
-            next_state=next_state,
-            done=done,
+            next_state=self.successor_state,
+            done=self.successor_done,
             raw_local_cost_total=self.raw_local_cost_total,
             raw_local_fare_total=self.raw_local_fare_total,
             raw_cross_payment_total=self.raw_cross_payment_total,
@@ -1924,6 +1961,8 @@ class MultiPlatformTrainer:
         "_platform_ids",
         "_profiler",
         "_pending_ddqn_batches",
+        "_deferred_ddqn_batches",
+        "_released_parcel_batches",
         "_pending_release_evidence",
         "_stage_reporter",
         "_validation_runner",
@@ -2081,6 +2120,14 @@ class MultiPlatformTrainer:
         self._pending_ddqn_batches: dict[
             str,
             _PendingDDQNBatch | None,
+        ] | None = None
+        self._deferred_ddqn_batches: dict[
+            str,
+            list[_PendingDDQNBatch],
+        ] | None = None
+        self._released_parcel_batches: dict[
+            str,
+            dict[str, _PendingDDQNBatch],
         ] | None = None
         self._episode_step_count = 0
         self._episode_start_clock_advances = 0
@@ -2898,6 +2945,12 @@ class MultiPlatformTrainer:
             platform_id: None
             for platform_id in self._platform_ids
         }
+        self._deferred_ddqn_batches = {
+            platform_id: [] for platform_id in self._platform_ids
+        }
+        self._released_parcel_batches = {
+            platform_id: {} for platform_id in self._platform_ids
+        }
         self._episode_step_count = 0
         self._episode_start_clock_advances = (
             self._environment.clock_advance_count
@@ -3351,6 +3404,10 @@ class MultiPlatformTrainer:
             )
             or any(
                 pending_ddqn[platform_id] is not None
+                for platform_id in self._platform_ids
+            )
+            or any(
+                self._deferred_ddqn_batches[platform_id]
                 for platform_id in self._platform_ids
             )
         ):
@@ -4294,15 +4351,18 @@ class MultiPlatformTrainer:
                     raise ValueError(
                         "next nonempty batch has no first behavior state"
                     ) from error
-                completed[platform_id] = (
-                    previous.finalize(
-                        normalization_scale=(
-                            self._config.reward.normalization_scale
+                previous.capture_successor(next_state=next_state, done=False)
+                if previous.ready:
+                    completed[platform_id] = (
+                        previous.finalize(
+                            normalization_scale=(
+                                self._config.reward.normalization_scale
+                            ),
                         ),
-                        next_state=next_state,
-                        done=False,
-                    ),
-                )
+                    )
+                else:
+                    self._deferred_ddqn_batches[platform_id].append(previous)
+                    completed[platform_id] = ()
                 pending[platform_id] = None
             else:
                 completed[platform_id] = ()
@@ -4397,22 +4457,25 @@ class MultiPlatformTrainer:
                 decided_ids.update(
                     decision.parcel_id for decision in decisions
                 )
+                for parcel_id, batch in (
+                    (item.parcel_id, current)
+                    for item in items
+                    if item.action is ParcelAction.RELEASE
+                ):
+                    self._released_parcel_batches[platform_id][
+                        parcel_id
+                    ] = batch
+            released_batches = self._released_parcel_batches[platform_id]
             if events:
-                controllable = tuple(
-                    event
-                    for event in events
-                    if event.event_type
-                    in {
-                        RLLossEventType.LOCAL_EXECUTION_COST,
-                        RLLossEventType.CROSS_PAYMENT,
-                        RLLossEventType.UNSERVED_FARE_LOSS,
-                    }
-                )
                 predecision = tuple(
                     sorted(
                         event.parcel_id
-                        for event in controllable
-                        if event.parcel_id not in decided_ids
+                        for event in events
+                        if (
+                            event.event_type
+                            is not RLLossEventType.SERVING_COST
+                            and event.parcel_id not in decided_ids
+                        )
                     )
                 )
                 if predecision:
@@ -4422,25 +4485,44 @@ class MultiPlatformTrainer:
                         "parcels that never entered a decision batch: "
                         f"{predecision}"
                     )
-                if controllable:
-                    if current is None:
-                        raise RuntimeError(
-                            "predecision_uncontrolled_loss: platform "
-                            f"{platform_id!r} emitted an origin RL event "
-                            "without an active pending decision batch"
-                        )
-                    current.add_loss_events(controllable)
-                # Serving costs are exogenous (auction-driven); they land on
-                # the active interval when one exists, else are dropped.
-                if current is not None:
-                    current.add_loss_events(
-                        tuple(
-                            event
-                            for event in events
-                            if event.event_type
-                            is RLLossEventType.SERVING_COST
+                for event in events:
+                    if event.event_type is RLLossEventType.SERVING_COST:
+                        # Exogenous serving cost; active interval or dropped.
+                        if current is not None:
+                            current.add_loss_events((event,))
+                        continue
+                    owner = released_batches.get(event.parcel_id)
+                    if owner is None:
+                        # LOCAL lands per-step on this step's batch; a
+                        # waiting parcel's expiry lands on its last-decision
+                        # batch (the open one).
+                        if current is None:
+                            raise RuntimeError(
+                                "predecision_uncontrolled_loss: platform "
+                                f"{platform_id!r} emitted an origin RL event "
+                                "without an active pending decision batch"
+                            )
+                        current.add_loss_events((event,))
+                    else:
+                        # A released parcel's -p or -f binds to the batch
+                        # that made the RELEASE decision.
+                        owner.add_loss_events((event,))
+                        owner.resolve_release(event.parcel_id)
+            # Finalize deferred batches whose releases have now resolved.
+            deferred = self._deferred_ddqn_batches[platform_id]
+            retained: list = []
+            for batch in deferred:
+                if batch.ready:
+                    built.append(
+                        batch.finalize(
+                            normalization_scale=(
+                                self._config.reward.normalization_scale
+                            ),
                         )
                     )
+                else:
+                    retained.append(batch)
+            deferred[:] = retained
 
             expected_non_action_profit = fsum(
                 (
@@ -4517,16 +4599,27 @@ class MultiPlatformTrainer:
                 current.advance_empty_frame()
             if joint_result.done:
                 if current is not None:
+                    current.capture_successor(next_state=None, done=True)
                     built.append(
                         current.finalize(
                             normalization_scale=(
                                 self._config.reward.normalization_scale
                             ),
-                            next_state=None,
-                            done=True,
                         )
                     )
                     pending[platform_id] = None
+                deferred = self._deferred_ddqn_batches[platform_id]
+                for batch in deferred:
+                    if not batch.successor_captured:
+                        batch.capture_successor(next_state=None, done=True)
+                    built.append(
+                        batch.finalize(
+                            normalization_scale=(
+                                self._config.reward.normalization_scale
+                            ),
+                        )
+                    )
+                deferred.clear()
             output[platform_id] = tuple(built)
             self._profiler.count(
                 "replay_batches_completed",

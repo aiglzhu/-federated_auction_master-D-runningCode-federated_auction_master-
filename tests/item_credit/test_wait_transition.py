@@ -21,7 +21,8 @@ from training.Trainer import _PendingDDQNBatch, _record_wait_streak_outcome
 def test_wait_pending_batch_finalizes_to_zero_reward() -> None:
     item = _item("parcel-wait", "frame-1", ParcelAction.WAIT, 0.1)
     batch = _pending("frame-1", (item,))
-    replay = batch.finalize(normalization_scale=10.0, next_state=None, done=True)
+    batch.capture_successor(next_state=None, done=True)
+    replay = batch.finalize(normalization_scale=10.0)
 
     assert replay.reward_amount == 0.0
     assert replay.raw_opportunity_loss_total == 0.0

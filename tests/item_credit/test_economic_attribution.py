@@ -75,7 +75,8 @@ def test_synthetic_episode_reconciles_value_and_economic_profit(
 def test_pending_wait_batch_finalizes_to_zero_reward() -> None:
     item = _item("parcel-wait", "frame-1", ParcelAction.WAIT, 0.1)
     batch = _pending("frame-1", (item,))
-    replay = batch.finalize(normalization_scale=10.0, next_state=None, done=True)
+    batch.capture_successor(next_state=None, done=True)
+    replay = batch.finalize(normalization_scale=10.0)
 
     assert replay.reward_amount == 0.0
     assert replay.raw_opportunity_loss_total == 0.0
@@ -94,7 +95,8 @@ def test_pending_local_batch_finalizes_value_over_scale() -> None:
             ),
         )
     )
-    replay = batch.finalize(normalization_scale=10.0, next_state=None, done=True)
+    batch.capture_successor(next_state=None, done=True)
+    replay = batch.finalize(normalization_scale=10.0)
 
     # LOCAL value = fare - frozen cost = 15 - 3 = 12.
     assert replay.raw_local_cost_total == pytest.approx(3.0)
@@ -116,7 +118,8 @@ def test_pending_cross_payment_batch_finalizes_payment_over_scale() -> None:
             ),
         )
     )
-    replay = batch.finalize(normalization_scale=20.0, next_state=None, done=True)
+    batch.capture_successor(next_state=None, done=True)
+    replay = batch.finalize(normalization_scale=20.0)
 
     # RELEASE is a fallback: it pays -p (no fare credit).
     assert replay.raw_cross_payment_total == pytest.approx(5.0)
@@ -136,7 +139,8 @@ def test_pending_lost_fare_batch_finalizes_fare_over_scale() -> None:
             ),
         )
     )
-    replay = batch.finalize(normalization_scale=20.0, next_state=None, done=True)
+    batch.capture_successor(next_state=None, done=True)
+    replay = batch.finalize(normalization_scale=20.0)
 
     # Expiry pays -f.
     assert replay.raw_lost_fare_total == pytest.approx(15.0)
@@ -164,7 +168,8 @@ def test_pending_batch_accumulates_mixed_events() -> None:
             _event("c", RLLossEventType.UNSERVED_FARE_LOSS, -15.0),
         )
     )
-    replay = batch.finalize(normalization_scale=20.0, next_state=None, done=True)
+    batch.capture_successor(next_state=None, done=True)
+    replay = batch.finalize(normalization_scale=20.0)
 
     # 15 - 3 - 5 - 15 = -8.
     assert replay.raw_opportunity_loss_total == pytest.approx(-8.0)
@@ -177,6 +182,10 @@ def test_delayed_cross_payment_lands_in_pending_interval() -> None:
     item = _item("parcel-release", "frame-t", ParcelAction.RELEASE, 0.1)
     batch = _pending("frame-t", (item,))
     batch.advance_empty_frame()
+    next_state = _state("frame-t+2", 0.2)
+    batch.capture_successor(next_state=next_state, done=False)
+    # The delayed CROSS payment resolves the release, then the batch
+    # finalizes with the captured successor.
     batch.add_loss_events(
         (
             _event(
@@ -187,12 +196,8 @@ def test_delayed_cross_payment_lands_in_pending_interval() -> None:
             ),
         )
     )
-    next_state = _state("frame-t+2", 0.2)
-    replay = batch.finalize(
-        normalization_scale=20.0,
-        next_state=next_state,
-        done=False,
-    )
+    batch.resolve_release("parcel-release")
+    replay = batch.finalize(normalization_scale=20.0)
 
     assert replay.raw_cross_payment_total == pytest.approx(5.0)
     assert replay.reward_amount == pytest.approx(-0.25)
