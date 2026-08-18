@@ -73,15 +73,16 @@ def test_wait_has_zero_immediate_opportunity_loss() -> None:
     assert batch_opportunity_loss([], [], [], [], []) == 0.0
 
 
-def test_batch_opportunity_loss_sums_all_components() -> None:
+def test_batch_opportunity_loss_sums_components() -> None:
     total = batch_opportunity_loss(
         local_fares=[15.0],
         local_costs=[3.0, 1.0],
         payments=[5.0],
-        lost_fares=[15.0],
+        lost_fares=[],
         serving_costs=[2.0],
     )
-    assert total == pytest.approx(15.0 - (3.0 + 1.0) - 5.0 - 15.0 - 2.0)
+    # v5-exp0: expiry contributes nothing, so lost_fares is passed empty.
+    assert total == pytest.approx(15.0 - (3.0 + 1.0) - 5.0 - 2.0)
 
 
 def test_opportunity_loss_helpers_reject_invalid_inputs() -> None:

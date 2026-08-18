@@ -244,9 +244,9 @@ class _PendingDDQNBatch:
                     (self.raw_cross_payment_total, magnitude)
                 )
             elif event.event_type is RLLossEventType.UNSERVED_FARE_LOSS:
-                self.raw_lost_fare_total = fsum(
-                    (self.raw_lost_fare_total, magnitude)
-                )
+                # Expiry contributes nothing to the learned reward in the
+                # v5-exp0 experiment; the fare stays economic-only.
+                continue
             elif event.event_type is RLLossEventType.SERVING_COST:
                 self.raw_serving_cost_total = fsum(
                     (self.raw_serving_cost_total, magnitude)
@@ -4571,6 +4571,13 @@ class MultiPlatformTrainer:
                 for event in events
                 if event.event_type is RLLossEventType.LOCAL_EXECUTION_COST
             )
+            # Expired fares stay economic-only (v5-exp0): excluded from the
+            # fare endowment, mirroring their exclusion from the reward.
+            expired_fare = fsum(
+                -event.raw_amount
+                for event in events
+                if event.event_type is RLLossEventType.UNSERVED_FARE_LOSS
+            )
             # Serving costs that found no active interval never reach the
             # reward, so they are excluded from the fare endowment to keep
             # ``origin = F + G`` exact.
@@ -4583,15 +4590,15 @@ class MultiPlatformTrainer:
                 if current is None
                 else 0.0
             )
-            # Fare endowment = fare of parcels resolved NON-locally (matched
-            # or expired) plus absorbed serving costs. LOCAL keeps its own
-            # fare in the reward, so its fare is excluded.
+            # Fare endowment = matched fares plus absorbed serving costs;
+            # LOCAL fares live inside the reward and expired fares are out.
             self._episode_fare_endowment_totals[platform_id] = fsum(
                 (
                     self._episode_fare_endowment_totals[platform_id],
                     attributed,
                     *(-event.raw_amount for event in events),
                     -local_fare,
+                    -expired_fare,
                     -dropped_serving_cost,
                 )
             )
