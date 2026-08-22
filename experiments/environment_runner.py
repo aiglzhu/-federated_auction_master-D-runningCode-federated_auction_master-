@@ -110,6 +110,20 @@ class ChengduPointRunner:
 
     def _config_for_point(self, point: ExperimentPoint) -> ExperimentConfig:
         base = self.base_config
+        pickup_deadline_s = (
+            12 * 60
+            if point.preset == "formal"
+            else base.parcel.pickup_deadline_max_s
+        )
+        parcel = (
+            replace(
+                base.parcel,
+                pickup_deadline_min_s=pickup_deadline_s,
+                pickup_deadline_max_s=pickup_deadline_s,
+            )
+            if point.preset == "formal"
+            else base.parcel
+        )
         platform_ids = tuple(
             f"P{index}" for index in range(1, point.platform_num + 1)
         )
@@ -173,7 +187,7 @@ class ChengduPointRunner:
             start_time_s=point.window_start_s,
             end_time_s=(
                 point.window_end_s
-                + base.parcel.pickup_deadline_max_s
+                + pickup_deadline_s
             ),
         )
         ev = replace(base.ev, platform_overrides=ev_overrides)
@@ -186,6 +200,7 @@ class ChengduPointRunner:
             master_seed=point.seed,
             paths=paths,
             dataset=dataset,
+            parcel=parcel,
             simulation=simulation,
             ev=ev,
             federated=federated,

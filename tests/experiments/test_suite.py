@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
 
+from config import PlatformSourceFiles, synthetic_experiment_config
+from experiments.environment_runner import ChengduPointRunner
 from experiments.metrics import AlgorithmResult, aggregate_algorithm_result
 from experiments.orchestrator import (
     CallbackPointRunner,
@@ -46,6 +48,71 @@ def test_formal_default_uses_pickup_total_and_long_window() -> None:
     assert point.dropoff_total == (3 * 50_000 + 3) // 7
     assert point.window_start_s == 8 * 60 * 60
     assert point.window_end_s == 22 * 60 * 60
+
+
+def test_runner_deadline_is_formal_fixed_and_small_inherits_base(
+    tmp_path: Path,
+) -> None:
+    base = synthetic_experiment_config(output_root=tmp_path / "run")
+    dataset = base.dataset
+    dataset = replace(
+        dataset,
+        train_source_files=(
+            *dataset.train_source_files,
+            "synthetic-train-p3",
+            "synthetic-train-p4",
+        ),
+        validation_source_files=(
+            *dataset.validation_source_files,
+            "synthetic-validation-p3",
+            "synthetic-validation-p4",
+        ),
+        test_source_files=(
+            *dataset.test_source_files,
+            "synthetic-test-p3",
+            "synthetic-test-p4",
+        ),
+        platform_source_files=(
+            *dataset.platform_source_files,
+            PlatformSourceFiles(
+                platform_id="P3",
+                train_source_files=("synthetic-train-p3",),
+                validation_source_files=("synthetic-validation-p3",),
+                test_source_files=("synthetic-test-p3",),
+            ),
+            PlatformSourceFiles(
+                platform_id="P4",
+                train_source_files=("synthetic-train-p4",),
+                validation_source_files=("synthetic-validation-p4",),
+                test_source_files=("synthetic-test-p4",),
+            ),
+        ),
+    )
+    runner = ChengduPointRunner(base_config=replace(base, dataset=dataset))
+
+    formal_point = build_sweep_points(
+        preset="formal", axis="default", master_seed=12
+    )[0]
+    formal = runner._config_for_point(formal_point)
+    assert formal.parcel.pickup_deadline_min_s == 720
+    assert formal.parcel.pickup_deadline_max_s == 720
+    assert formal.simulation.end_time_s == formal_point.window_end_s + 720
+
+    small_point = build_sweep_points(
+        preset="small", axis="default", master_seed=12
+    )[0]
+    small = runner._config_for_point(small_point)
+    assert (
+        small.parcel.pickup_deadline_min_s
+        == base.parcel.pickup_deadline_min_s
+    )
+    assert (
+        small.parcel.pickup_deadline_max_s
+        == base.parcel.pickup_deadline_max_s
+    )
+    assert small.simulation.end_time_s == (
+        small_point.window_end_s + base.parcel.pickup_deadline_max_s
+    )
 
 
 def test_even_split_and_parcel_ratio_are_deterministic() -> None:
