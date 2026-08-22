@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from hashlib import blake2b, sha256
 import json
@@ -35,6 +35,7 @@ from config import (
 )
 from env.Domain import (
     DecisionOutcomeCode,
+    LocalMatcher,
     ParcelAction,
     PlatformObservation,
     PlatformProfitBreakdown,
@@ -67,6 +68,7 @@ from flta.Privacy import (
     RegionSignatureIndex,
     RegionSignatureVerifier,
 )
+from performance import PerformanceProfiler
 from training.Trainer import (
     EpisodeTrainingResult,
     MultiPlatformTrainer,
@@ -100,6 +102,13 @@ class RunMode(str, Enum):
     TRAIN = "train"
     EVAL = "eval"
     TEST = "test"
+
+
+class CheckpointLoadMode(str, Enum):
+    """How a checkpoint contributes state to a new runtime."""
+
+    FULL = "full"
+    WEIGHTS_ONLY = "weights_only"
 
 
 def _dataset_split_for_mode(mode: RunMode) -> DatasetSplit:
@@ -659,11 +668,21 @@ def build_experiment_runtime(
     config: ExperimentConfig,
     method: ExperimentMethod | str,
     checkpoint_path: Path | None = None,
+    checkpoint_load_mode: CheckpointLoadMode | str = (
+        CheckpointLoadMode.FULL
+    ),
+    prepared_splits_override: PreparedEnvironmentSplits | None = None,
+    runtime_split: DatasetSplit = DatasetSplit.TRAIN,
+    local_matchers_override: Mapping[str, LocalMatcher] | None = None,
+    performance_profiler: PerformanceProfiler | None = None,
     config_resolution: ResolvedExperimentConfig | None = None,
     stage_reporter: StageReporter | None = None,
 ) -> ExperimentRuntime:
     """Build a complete runtime without reading legacy JSON settings."""
     resolved_method = ExperimentMethod(method)
+    resolved_checkpoint_mode = CheckpointLoadMode(checkpoint_load_mode)
+    if not isinstance(runtime_split, DatasetSplit):
+        raise TypeError("runtime_split must be a DatasetSplit")
     config.validate()
     resolution = (
         ResolvedExperimentConfig(
@@ -685,17 +704,35 @@ def build_experiment_runtime(
         raise ValueError(
             "greedy runtime does not accept a DDQN checkpoint"
         )
+    if (
+        checkpoint_path is None
+        and resolved_checkpoint_mode is CheckpointLoadMode.WEIGHTS_ONLY
+    ):
+        raise ValueError("weights-only loading requires a checkpoint")
     config.prepare_output_directories()
     runtime_randomness = _build_runtime_randomness(config)
-    prepared_splits = (
-        Environment.prepare_split_bundle_from_config(
-            config,
-            stage_reporter=stage_reporter,
+    prepared_splits = prepared_splits_override
+    if prepared_splits is None:
+        prepared_splits = (
+            Environment.prepare_split_bundle_from_config(
+                config,
+                stage_reporter=stage_reporter,
+            )
+            if stage_reporter is not None
+            else Environment.prepare_split_bundle_from_config(config)
         )
-        if stage_reporter is not None
-        else Environment.prepare_split_bundle_from_config(config)
+    elif not isinstance(prepared_splits, PreparedEnvironmentSplits):
+        raise TypeError(
+            "prepared_splits_override must be PreparedEnvironmentSplits"
+        )
+    prepared_platform_ids = (
+        prepared_splits.train.task_partition.manifest.platform_ids
     )
-    prepared = prepared_splits.train
+    if tuple(prepared_platform_ids) != tuple(config.platform_ids):
+        raise ValueError(
+            "prepared split platforms differ from runtime configuration"
+        )
+    prepared = prepared_splits.by_split[runtime_split]
     services = _build_environment_services(
         config=config,
         prepared=prepared,
@@ -703,6 +740,13 @@ def build_experiment_runtime(
             runtime_randomness.private_random_providers
         ),
     )
+    if local_matchers_override is not None:
+        override = dict(local_matchers_override)
+        if tuple(sorted(override)) != tuple(sorted(config.platform_ids)):
+            raise ValueError(
+                "local_matchers_override must cover every platform"
+            )
+        services = replace(services, local_matchers=override)
     environment = Environment.from_prepared(
         config=config,
         prepared=prepared,
@@ -754,6 +798,7 @@ def build_experiment_runtime(
     )
     if (
         checkpoint is not None
+        and resolved_checkpoint_mode is CheckpointLoadMode.FULL
         and config.flta_mode.federation_enabled
     ):
         server, clients = (
@@ -774,6 +819,15 @@ def build_experiment_runtime(
             pairwise_key_providers=(
                 runtime_randomness.pairwise_key_providers
             ),
+        )
+    if (
+        checkpoint is not None
+        and resolved_checkpoint_mode is CheckpointLoadMode.WEIGHTS_ONLY
+    ):
+        _load_checkpoint_weights_by_platform_cycle(
+            checkpoint=checkpoint,
+            agents=agents,
+            federated_clients=clients,
         )
     local_encoders = {
         platform_id: ConfiguredLocalObservationEncoder(
@@ -804,6 +858,7 @@ def build_experiment_runtime(
         ),
         federated_clients=clients,
         environment_services=services,
+        profiler=performance_profiler,
     )
     trainer = MultiPlatformTrainer(
         config=config,
@@ -823,7 +878,10 @@ def build_experiment_runtime(
         ),
         stage_reporter=stage_reporter,
     )
-    if checkpoint is not None:
+    if (
+        checkpoint is not None
+        and resolved_checkpoint_mode is CheckpointLoadMode.FULL
+    ):
         trainer.load_checkpoint_state(
             checkpoint,
             federation_already_resumed=(
@@ -1124,6 +1182,63 @@ def _build_federated_components(
         for platform_id in config.platform_ids
     }
     return server, MappingProxyType(clients)
+
+
+def _checkpoint_source_platform(platform_id: str) -> str:
+    """Map P1, P5, P9, ... to the same four-platform model slot."""
+
+    if not platform_id.startswith("P"):
+        raise ValueError(
+            "weights-only platform IDs must use the P<number> form"
+        )
+    try:
+        platform_number = int(platform_id[1:])
+    except ValueError as error:
+        raise ValueError(
+            "weights-only platform IDs must use the P<number> form"
+        ) from error
+    if platform_number <= 0 or platform_id != f"P{platform_number}":
+        raise ValueError(
+            "weights-only platform IDs must use the canonical P<number> form"
+        )
+    return f"P{((platform_number - 1) % 4) + 1}"
+
+
+def _load_checkpoint_weights_by_platform_cycle(
+    *,
+    checkpoint: TrainerCheckpoint,
+    agents: Mapping[str, PrivateDDQNAgent],
+    federated_clients: Mapping[str, FederatedClient],
+) -> None:
+    """Load inference weights without restoring simulation/training state."""
+
+    ddqn_states = checkpoint.ddqn_states_by_platform
+    client_states = checkpoint.federated_clients_by_platform
+    for platform_id, agent in agents.items():
+        source_platform_id = _checkpoint_source_platform(platform_id)
+        if source_platform_id not in ddqn_states:
+            raise ValueError(
+                "checkpoint lacks weights for model slot "
+                f"{source_platform_id} required by {platform_id}"
+            )
+        source_state = ddqn_states[source_platform_id]
+        agent.online_network.load_state_dict(source_state["online_network"])
+        agent.target_network.load_state_dict(source_state["target_network"])
+        agent.target_network.requires_grad_(False)
+        agent.target_network.eval()
+
+        client = federated_clients.get(platform_id)
+        if client is None:
+            continue
+        if source_platform_id not in client_states:
+            raise ValueError(
+                "checkpoint lacks federated weights for model slot "
+                f"{source_platform_id} required by {platform_id}"
+            )
+        client.behavior_network.load_state_dict(
+            client_states[source_platform_id].behavior_network_state
+        )
+        client.behavior_network.eval()
 
 
 def _build_runtime_randomness(

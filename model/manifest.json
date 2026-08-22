@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "model_file": "flta-episode-000350.pt",
+  "sha256": "6250799c9d89e8e6d3b65e5f052cc255d265d56b8f13db0d9fd2cee6815f453a",
+  "size_bytes": 21607295,
+  "source_run": "output/v4_chengdu_4platform_10ev_300parcel_deadline720_ep500",
+  "source_checkpoint_episode": 350,
+  "source_config_hash": "9afd23a44dfa2e9fabfeb4ff6a463a694fcc4d397079d9f12805544122758bfe",
+  "source_master_seed": 20260717,
+  "selection_panel": "evaluation-seeds-0-1-2",
+  "selection_metric": "origin_economic_profit_mean",
+  "selection_value": 19669.766775012482,
+  "load_mode": "weights_only",
+  "platform_mapping": "Pn reuses P(((n - 1) mod 4) + 1)"
+}

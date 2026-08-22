@@ -3057,9 +3057,10 @@ class MultiPlatformTrainer:
         )
         self._validate_context_barrier(builds, frame)
         action_batches = self._run_platform_tasks(
-            lambda platform_id: self._flta.policy_for(
-                platform_id
-            ).decide(builds[platform_id].context)
+            lambda platform_id: self._decide_platform_action(
+                platform_id,
+                builds[platform_id].context,
+            )
         )
         self._validate_action_barrier(
             action_batches=action_batches,
@@ -4204,6 +4205,16 @@ class MultiPlatformTrainer:
                 own_release_history=release_histories[platform_id],
             )
         )
+
+    def _decide_platform_action(
+        self,
+        platform_id: str,
+        context: PolicyDecisionContext,
+    ) -> PlatformActionBatch:
+        """Run one private decision batch under the opt-in BPT profiler."""
+
+        with self._profiler.measure(f"local_decision:{platform_id}"):
+            return self._flta.policy_for(platform_id).decide(context)
 
     def _run_platform_tasks(
         self,
