@@ -2,7 +2,8 @@
 
 多平台 EV 取派任务的同步仿真与训练框架。平台使用
 `LOCAL / WAIT / RELEASE` 三动作 DDQN，并通过联邦 cross-value 与跨平台拍卖处理
-`RELEASE` 包裹。唯一命令行入口是 `run_experiment.py`。
+`RELEASE` 包裹。训练与单方法评估入口是 `run_experiment.py`；共享环境的 baseline
+对比实验入口是 `python -m experiments.run_suite`。
 
 > 当前 README 只说明可复现的安装、配置和运行方式。正式研究结论必须来自固定配置、
 > 多个训练 seed、固定 validation panel 和一次性 held-out test；smoke、synthetic 与
@@ -24,7 +25,7 @@ conda env update -n flta -f environment.yml --prune
 ```
 
 要求 Python 3.11。默认环境包含 PyTorch 2.5.1、CUDA 12.1、TensorBoard、NumPy、
-SciPy、NetworkX、Matplotlib 和 tqdm。
+SciPy、NetworkX、Matplotlib、Rich 和 tqdm。
 
 ## 2. 成都数据
 
@@ -37,17 +38,21 @@ dataset/Didichuxing/Chengdu/dataset/
 └── order_20161121 ... order_20161130   test
 ```
 
-同时需要以下道路数据：
+同时需要成都 OSM 道路数据：
 
 ```text
-dataset/Didichuxing/Chengdu/roadnetwork/chengdu.graphml
-dataset/Didichuxing/Chengdu/roadnetwork/regions/region_nodes.data
-dataset/Didichuxing/Chengdu/roadnetwork/regions/region_centers.data
+dataset/Didichuxing/Chengdu/roadnetwork/map_ChengDu
+```
 
 > 0816 后成都主 adapter 改为读取 `roadnetwork/map_ChengDu`，构建无向最大连通图；
 > 固定参考订单 `order_20161101` 生成 100 个 legacy-grid Region 和 100 个 Station。
-> 上面两行预计算 CSV 仅保留给历史测试，不再作为主路径前置条件。
-```
+> `regions/region_nodes.data` 和 `regions/region_centers.data` 仅保留给历史测试，
+> 不再作为主路径前置条件。
+
+Region/Station 的空间边界生成后保持不变。订单先按坐标剔除边界外记录，再进入
+配额采样和地图匹配；不会为了容纳某一批订单动态扩大地图范围。每个平台在每个 split
+使用显式的 2--3 天源文件。平台数超过 4 时按 P1--P4 周期复用数据池，例如
+P1/P5/P9 共用一组源文件，但在加载阶段进行稳定互斥分配，平台之间不会获得同一订单。
 
 生成带 `tag/fare/capacity` 的确定性 v2 数据。相同 seed 与原始文件会逐字节复现：
 
@@ -69,9 +74,7 @@ Test-Path dataset/Didichuxing/Chengdu/dataset/order_20161101
 Test-Path dataset/Didichuxing/Chengdu/dataset/order_20161130
 Test-Path dataset/Didichuxing/Chengdu/parcel_v2/metadata.json
 Test-Path dataset/Didichuxing/Chengdu/parcel_v2/order_20161130
-Test-Path dataset/Didichuxing/Chengdu/roadnetwork/chengdu.graphml
-Test-Path dataset/Didichuxing/Chengdu/roadnetwork/regions/region_nodes.data
-Test-Path dataset/Didichuxing/Chengdu/roadnetwork/regions/region_centers.data
+Test-Path dataset/Didichuxing/Chengdu/roadnetwork/map_ChengDu
 ```
 
 以上只检查代表性路径；完整的 30 个订单文件与配置约束由配置解析阶段统一校验。
@@ -308,3 +311,86 @@ tensorboard/   TensorBoard events（tensorboard_enabled=true 时）
 ```powershell
 conda run -n flta tensorboard --logdir output/formal-2000/tensorboard
 ```
+
+## 9. Baseline 对比实验
+
+对比套件实现于 `baseline/Methods.py` 和 `experiments/`，支持以下方法：
+
+| 方法 | 本地阶段 | 跨平台阶段 |
+|---|---|---|
+| `localsum` | batch 内一次贪心匹配 | 同 Region 中可用 EV 最多的平台承接 |
+| `rl-capa` | 非 RL CAPA 动态阈值划分 local/release 池 | 复用现有隐私竞价，不启用 FL |
+| `mra` | MRA round-based 匹配 | 与 LocalSum 相同 |
+| `impgta` | 使用带权重和噪声的未来真实订单作为预测 | 与 LocalSum 相同 |
+| `fed-ltd` | 稀疏 KM/Hungarian，本地匹配后处理残差二分图 | 同 Region 候选 EV 中随机选择一次 |
+| `flta` | 当前 FLTA 策略和本地匹配 | 当前隐私竞价与联邦机制 |
+
+baseline 只能替换 parcel 决策、本地匹配和跨平台选择机制。环境时钟、batch 推进、
+路径规划、车辆状态、任务生命周期、结算和收益账本仍由同一个 `Environment` 执行。
+每个点位只准备一次数据；所有方法使用相同的 point seed、订单划分和准备结果指纹，
+然后分别在全新的等价环境实例上运行。没有竞价的算法统一使用
+`sharing_rate * fare` 作为跨平台 payment。
+
+### 9.1 实验点位
+
+`small` 用于快速门禁，窗口为 `[08:00, 09:00)`；`formal` 使用
+`[08:00, 22:00)` 和固定 720 秒 pickup deadline。`parcel_num` 表示全平台 pickup
+总数，drop-off 总数按 pickup 的 `3/7` 确定性生成。
+
+| 轴 | small | formal |
+|---|---|---|
+| `parcel_num` | 100, 200, 300, 400, 500 | 5k, 20k, 50k, 100k, 200k |
+| `ev_num` | 5, 10, 15, 20, 30 | 1k, 2k, 3k, 4k, 5k |
+| `capacity` | 10, 20, 30, 40, 50 | 25, 50, 75, 100, 125 |
+| `platform_num` | 2, 3, 4 | 2, 4, 8, 12, 16 |
+| `serving_range` (km) | 0.5, 1.0, 1.5, 2.0, 2.5 | 0.5, 1.0, 1.5, 2.0, 2.5 |
+
+`default` 是额外的单点门禁流程。正式实验默认只跑一个 master seed；需要时可用
+`--master-seeds` 显式传入多个 seed。
+
+### 9.2 运行
+
+先检查全部正式点位，不加载地图或模型：
+
+```powershell
+conda run -n flta python -m experiments.run_suite `
+  --preset formal --experiment all `
+  --output-dir output/baseline-experiments/formal-dry-run `
+  --max-workers 2 --dry-run
+```
+
+运行 small 单点门禁：
+
+```powershell
+conda run -n flta python -m experiments.run_suite `
+  --preset small --experiment default `
+  --output-dir output/baseline-experiments/small-default
+```
+
+运行全部正式流程：
+
+```powershell
+conda run -n flta python -m experiments.run_suite `
+  --preset formal --experiment all `
+  --output-dir output/baseline-experiments/formal `
+  --max-workers 2
+```
+
+点位级并行限制为 `1` 或 `2` 个 worker，默认 `1`；FLTA 算法调用始终串行，避免
+同时加载多个模型造成 OOM。Rich 进度条默认以 10 Hz 自动刷新；非交互环境可使用
+`--no-progress`。默认 FLTA 权重为 `model/flta-episode-000350.pt`，这是从 episode 350
+完整 checkpoint 提取的纯 tensor artifact，评估时通过 `torch.load(weights_only=True)`
+加载，不恢复训练环境、optimizer 或 replay。
+
+### 9.3 指标与产物
+
+- OP：`local(fare-cost) + origin_cross(fare-payment) + serving_cross(payment-cost)`。
+- AR：进入 `LOCAL_COMMITTED` 或 `CROSS_COMMITTED` 的唯一 pickup 数 / pickup 总数。
+- BPT：非空平台 batch 的本地决策与匹配时间；报告 mean、sum、median、p95 和 count。
+
+每个流程输出总览 `summary.json` 和 OP/AR/BPT 对比图。每个算法、点位还输出
+`metrics.json`、`platform_timeseries.csv` 和 `platform_profit_composition.png`，其中
+时间序列图分别展示各平台累计总收益、本地收益、分享订单收益和承接订单收益。
+
+仓库已用真实成都 `small/default` 点位完成六算法闭环；该结果只用于实现门禁，不能替代
+formal 全点位实验，也不能据此宣称某算法在全部规模上最优。
