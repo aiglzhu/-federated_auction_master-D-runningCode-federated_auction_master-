@@ -333,20 +333,23 @@ baseline 只能替换 parcel 决策、本地匹配和跨平台选择机制。环
 
 ### 9.1 实验点位
 
-`small` 用于快速门禁，窗口为 `[08:00, 09:00)`；`formal` 使用
-`[08:00, 22:00)` 和固定 720 秒 pickup deadline。`parcel_num` 表示全平台 pickup
-总数，drop-off 总数按 pickup 的 `3/7` 确定性生成。
+`small` 用于快速门禁，窗口为 `[08:00, 09:00)`；`formal_cd` 使用
+`[08:00, 22:00)` 和固定 720 秒 pickup deadline。`formal` 仍是兼容别名，解析后
+统一记录为 `formal_cd`。`parcel_num` 表示全平台 pickup 总数，drop-off 总数按
+pickup 的 `3/7` 确定性生成。
 
 | 轴 | small | formal |
 |---|---|---|
 | `parcel_num` | 100, 200, 300, 400, 500 | 5k, 20k, 50k, 100k, 200k |
 | `ev_num` | 5, 10, 15, 20, 30 | 1k, 2k, 3k, 4k, 5k |
-| `capacity` | 10, 20, 30, 40, 50 | 25, 50, 75, 100, 125 |
+| `capacity` | 10, 20, 30, 40, 50 | 20, 30, 50, 80, 100 |
 | `platform_num` | 2, 3, 4 | 2, 4, 8, 12, 16 |
-| `serving_range` (km) | 0.5, 1.0, 1.5, 2.0, 2.5 | 0.5, 1.0, 1.5, 2.0, 2.5 |
+| `serving_range` (km) | 0.5, 1.0, 1.5, 2.0, 2.5 | 1, 2, 5, 10, 20 |
 
-`default` 是额外的单点门禁流程。正式实验默认只跑一个 master seed；需要时可用
-`--master-seeds` 显式传入多个 seed。
+`default` 是额外的单点门禁流程。small default 使用 300 pickup、10 EV、容量 30、
+4 平台和 1.5 km；formal_cd default 使用 20,000 pickup、2,000 EV、容量 50、
+4 平台和 5 km。正式实验默认只跑一个 master seed；需要时可用 `--master-seeds`
+显式传入多个 seed。
 
 ### 9.2 运行
 
@@ -354,7 +357,7 @@ baseline 只能替换 parcel 决策、本地匹配和跨平台选择机制。环
 
 ```powershell
 conda run -n flta python -m experiments.run_suite `
-  --preset formal --experiment all `
+  --preset formal_cd --experiment all `
   --output-dir output/baseline-experiments/formal-dry-run `
   --max-workers 2 --dry-run
 ```
@@ -371,16 +374,17 @@ conda run -n flta python -m experiments.run_suite `
 
 ```powershell
 conda run -n flta python -m experiments.run_suite `
-  --preset formal --experiment all `
+  --preset formal_cd --experiment all `
   --output-dir output/baseline-experiments/formal `
   --max-workers 2
 ```
 
 点位级并行限制为 `1` 或 `2` 个 worker，默认 `1`；FLTA 算法调用始终串行，避免
 同时加载多个模型造成 OOM。Rich 进度条默认以 10 Hz 自动刷新；非交互环境可使用
-`--no-progress`。默认 FLTA 权重为 `model/flta-episode-000350.pt`，这是从 episode 350
-完整 checkpoint 提取的纯 tensor artifact，评估时通过 `torch.load(weights_only=True)`
-加载，不恢复训练环境、optimizer 或 replay。
+`--no-progress`。仓库中的 `model/flta-episode-000350.pt` 来自 expiry-zero reward
+实验，当前 `expiry=-fare` lineage 会主动拒绝加载。新 FLTA 权重必须从包含当前 reward
+schema 的训练提交生成；评估仍通过 `torch.load(weights_only=True)` 加载纯 tensor
+artifact，不恢复训练环境、optimizer 或 replay。
 
 ### 9.3 指标与产物
 
@@ -388,9 +392,14 @@ conda run -n flta python -m experiments.run_suite `
 - AR：进入 `LOCAL_COMMITTED` 或 `CROSS_COMMITTED` 的唯一 pickup 数 / pickup 总数。
 - BPT：非空平台 batch 的本地决策与匹配时间；报告 mean、sum、median、p95 和 count。
 
-每个流程输出总览 `summary.json` 和 OP/AR/BPT 对比图。每个算法、点位还输出
-`metrics.json`、`platform_timeseries.csv` 和 `platform_profit_composition.png`，其中
-时间序列图分别展示各平台累计总收益、本地收益、分享订单收益和承接订单收益。
+每个流程均输出 `summary.json`、`metrics.csv`；每个算法、点位保留 `metrics.json`
+和 `platform_timeseries.csv`。五个非 default sweep 各输出 OP、AR、BPT 三张独立的
+六算法对比图，共 15 张。只有 default 输出平台收益时间图：每个算法分别输出总收益、
+本地收益、分享订单收益、承接订单收益四张图，共 24 张。每张图将 P1--P4 与
+`average` 五条曲线画在同一个坐标轴，横轴使用 `HH:MM` 真实时间；720 秒 deadline
+排空阶段可使 formal_cd 曲线延伸至 22:12。绘图不修改原始逐 step CSV，而是每
+6 个 20 秒 step 将累计收益做首尾差，得到该 2 分钟窗口内的收益；`average` 是同一
+2 分钟窗口四个平台收益之和除以 4。raw seed 目录不重复生成 PNG。
 
 仓库已用真实成都 `small/default` 点位完成六算法闭环；该结果只用于实现门禁，不能替代
 formal 全点位实验，也不能据此宣称某算法在全部规模上最优。
