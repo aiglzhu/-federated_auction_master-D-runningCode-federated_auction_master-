@@ -1,0 +1,211 @@
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+from experiments.metrics import AlgorithmResult, aggregate_algorithm_result
+from experiments.orchestrator import (
+    CallbackPointRunner,
+    ExperimentOrchestrator,
+)
+from experiments.run_suite import main as run_suite_main
+from experiments.specs import (
+    ALGORITHM_METHODS,
+    build_sweep_points,
+    parcel_totals,
+    split_total_evenly,
+)
+
+
+def test_small_axis_values_and_federation_totals() -> None:
+    expected = {
+        "parcel_num": (100, 200, 300, 400, 500),
+        "ev_num": (5, 10, 15, 20, 30),
+        "capacity": (10, 20, 30, 40, 50),
+        "platform_num": (2, 3, 4),
+        "serving_range": (0.5, 1.0, 1.5, 2.0, 2.5),
+    }
+    for axis, values in expected.items():
+        points = build_sweep_points(preset="small", axis=axis, master_seed=11)
+        assert tuple(point.axis_value for point in points) == values
+        for point in points:
+            assert point.window_start_s == 8 * 60 * 60
+            assert point.window_end_s == 9 * 60 * 60
+            assert point.pickup_total == point.parcel_num
+            assert point.dropoff_total == (3 * point.parcel_num + 3) // 7
+            assert sum(point.ev_counts_by_platform.values()) == point.ev_num
+
+
+def test_formal_default_uses_pickup_total_and_long_window() -> None:
+    point = build_sweep_points(preset="formal", axis="default", master_seed=12)[0]
+    assert point.parcel_num == 50_000
+    assert point.pickup_total == 50_000
+    assert point.dropoff_total == (3 * 50_000 + 3) // 7
+    assert point.window_start_s == 8 * 60 * 60
+    assert point.window_end_s == 22 * 60 * 60
+
+
+def test_even_split_and_parcel_ratio_are_deterministic() -> None:
+    assert dict(split_total_evenly(10, 3)) == {"P1": 4, "P2": 3, "P3": 3}
+    assert parcel_totals(100) == (100, 43)
+    assert parcel_totals(500) == (500, 214)
+
+
+def test_metrics_use_component_sum_for_op_and_explicit_ar_bpt() -> None:
+    result = AlgorithmResult(
+        method="localsum",
+        platform_series={
+            "P1": [
+                {
+                    "timestamp_s": 1,
+                    "local_profit": 10,
+                    "origin_cross_profit": 2,
+                    "serving_cross_profit": 1,
+                    "total_profit": 999,
+                    "matched_orders": 3,
+                    "total_orders": 5,
+                    "batch_processing_time_s": 2,
+                }
+            ],
+            "P2": [
+                {
+                    "timestamp_s": 1,
+                    "local_profit": 4,
+                    "origin_cross_profit": 1,
+                    "serving_cross_profit": 0,
+                    "total_profit": -20,
+                    "matched_orders": 1,
+                    "total_orders": 5,
+                    "batch_processing_time_s": 4,
+                }
+            ],
+        },
+        matched_orders=4,
+        total_orders=10,
+        batch_processing_time_s=1.25,
+    )
+    metrics = aggregate_algorithm_result(result)
+    assert metrics.overall_profit == pytest.approx(18)
+    assert metrics.answer_rate == pytest.approx(0.4)
+    assert metrics.batch_processing_time_s == pytest.approx(3.0)
+    assert metrics.batch_processing_time_sum_ms == pytest.approx(6000)
+    assert metrics.batch_processing_time_mean_ms == pytest.approx(3000)
+    assert metrics.batch_processing_time_median_ms == pytest.approx(3000)
+    assert metrics.batch_processing_time_p95_ms == pytest.approx(3900)
+    assert metrics.batch_processing_time_count == 2
+
+
+@dataclass
+class _Breakdown:
+    local_utility_amount: float = 2
+    origin_cross_utility_amount: float = 3
+    serving_cross_utility_amount: float = 1
+
+
+def test_breakdown_payload_is_normalized_without_mapping_only_assumptions() -> None:
+    result = AlgorithmResult.from_payload(
+        "mra",
+        {"platform_profit_breakdowns": {"P1": _Breakdown()}},
+    )
+    metrics = aggregate_algorithm_result(result)
+    assert metrics.overall_profit == pytest.approx(6)
+    assert metrics.platform_series["P1"][0].local_profit == pytest.approx(2)
+
+
+class _FakeRunner:
+    def __init__(self) -> None:
+        self.prepare_calls: list[str] = []
+        self.algorithm_calls: list[tuple[str, str, int, int]] = []
+        self.prepared: dict[str, object] = {}
+
+    def prepare(self, point):
+        prepared = object()
+        self.prepare_calls.append(point.point_id)
+        self.prepared[point.point_id] = prepared
+        return prepared
+
+    def run_algorithm(self, method, point, prepared, seed, progress):
+        assert prepared is self.prepared[point.point_id]
+        self.algorithm_calls.append((method, point.point_id, id(prepared), seed))
+        progress("fake")
+        series = {
+            platform_id: [
+                {
+                    "timestamp_s": point.window_start_s,
+                    "step_index": 0,
+                    "local_profit": 1,
+                    "origin_cross_profit": 2,
+                    "serving_cross_profit": 3,
+                    "total_profit": 6,
+                    "matched_orders": 1,
+                    "total_orders": 2,
+                    "batch_processing_time_s": 0.5,
+                }
+            ]
+            for platform_id in point.pickup_counts_by_platform
+        }
+        return {
+            "platform_series": series,
+            "matched_orders": point.platform_num,
+            "total_orders": point.platform_num * 2,
+            "batch_processing_time_s": 0.5,
+        }
+
+
+def test_orchestrator_prepares_once_and_passes_same_seed_in_method_order(
+    tmp_path: Path,
+) -> None:
+    points = build_sweep_points(preset="small", axis="default", master_seed=41)
+    runner = _FakeRunner()
+    orchestrator = ExperimentOrchestrator(
+        point_runner=runner,
+        methods=ALGORITHM_METHODS,
+        output_dir=tmp_path,
+        max_workers=2,
+        progress_enabled=False,
+    )
+    result = orchestrator.run(points)
+
+    assert result.effective_max_workers == 2
+    assert runner.prepare_calls == [points[0].point_id]
+    assert [call[0] for call in runner.algorithm_calls] == list(ALGORITHM_METHODS)
+    assert {call[2] for call in runner.algorithm_calls} == {
+        id(runner.prepared[points[0].point_id])
+    }
+    assert {call[3] for call in runner.algorithm_calls} == {points[0].seed}
+    assert (tmp_path / "summary.json").exists()
+    assert (tmp_path / "metrics.csv").exists()
+    for method in ALGORITHM_METHODS:
+        method_dir = tmp_path / points[0].point_id / method
+        assert (method_dir / "metrics.json").exists()
+        csv_path = method_dir / "platform_timeseries.csv"
+        assert csv_path.exists()
+        assert "batch_processing_time_p95_ms" in csv_path.read_text(encoding="utf-8")
+        metrics_payload = json.loads((method_dir / "metrics.json").read_text(encoding="utf-8"))
+        assert metrics_payload["seed"] == points[0].seed
+        assert metrics_payload["batch_processing_time_mean_ms"] == pytest.approx(500)
+    assert result.points[0].artifacts["localsum"]["metrics_json"].endswith(
+        "metrics.json"
+    )
+
+
+def test_cli_dry_run_exposes_point_generation(tmp_path: Path) -> None:
+    assert (
+        run_suite_main(
+            [
+                "--preset",
+                "small",
+                "--axis",
+                "ev_num",
+                "--output-dir",
+                str(tmp_path),
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    payload = json.loads((tmp_path / "points.json").read_text(encoding="utf-8"))
+    assert [point["ev_num"] for point in payload["points"]] == [5, 10, 15, 20, 30]

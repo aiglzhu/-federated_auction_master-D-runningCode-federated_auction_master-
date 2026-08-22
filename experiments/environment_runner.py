@@ -1,0 +1,505 @@
+"""Concrete experiment bridge for the shared Chengdu environment."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from math import fsum
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Mapping
+
+from baseline import BaselineMethod, build_baseline_components
+from baseline.Greedy import build_neutral_greedy_context
+from config import (
+    DatasetSplit,
+    ExperimentConfig,
+    PlatformEVConfig,
+)
+from env.Domain import (
+    DecisionOutcomeCode,
+    LocalMatcher,
+    PlatformLocalActionView,
+)
+from env.Environment import Environment, PreparedEnvironmentSplits
+from performance import PerformanceProfiler
+from training.Experiment import (
+    CheckpointLoadMode,
+    ExperimentMethod,
+    _build_environment_services,
+    _build_runtime_randomness,
+    build_experiment_runtime,
+)
+
+from .metrics import AlgorithmResult, PlatformMetricSample
+from .specs import ExperimentPoint
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedExperimentPoint:
+    """One immutable config/input bundle shared by every method at a point."""
+
+    config: ExperimentConfig
+    splits: PreparedEnvironmentSplits
+
+
+class _TimedLocalMatcher:
+    """Measure matcher planning without changing its proposals."""
+
+    __slots__ = ("inner", "last_elapsed_s", "platform_id")
+
+    def __init__(self, inner: LocalMatcher, platform_id: str) -> None:
+        self.inner = inner
+        self.platform_id = platform_id
+        self.last_elapsed_s = 0.0
+
+    def reset_interval(self) -> None:
+        self.last_elapsed_s = 0.0
+
+    def plan(self, local_actions, own_shadow_state, planning):
+        from time import perf_counter
+
+        started = perf_counter()
+        try:
+            return self.inner.plan(
+                local_actions,
+                own_shadow_state,
+                planning,
+            )
+        finally:
+            self.last_elapsed_s = max(0.0, perf_counter() - started)
+
+
+class ChengduPointRunner:
+    """Run all methods through the repository's authoritative simulator."""
+
+    def __init__(
+        self,
+        *,
+        base_config: ExperimentConfig | None = None,
+        checkpoint_path: Path = Path("model/flta-episode-000350.pt"),
+        output_root: Path = Path("output/baseline_experiments/runtime"),
+        dataset_split: DatasetSplit = DatasetSplit.TEST,
+    ) -> None:
+        self.base_config = base_config or ExperimentConfig()
+        self.checkpoint_path = Path(checkpoint_path)
+        self.output_root = Path(output_root)
+        self.dataset_split = dataset_split
+        if not isinstance(dataset_split, DatasetSplit):
+            raise TypeError("dataset_split must be a DatasetSplit")
+
+    def prepare(self, point: ExperimentPoint) -> PreparedExperimentPoint:
+        config = self._config_for_point(point)
+        splits = Environment.prepare_split_bundle_from_config(config)
+        return PreparedExperimentPoint(config=config, splits=splits)
+
+    def run_algorithm(
+        self,
+        method: str,
+        point: ExperimentPoint,
+        prepared: PreparedExperimentPoint,
+        seed: int,
+        progress,
+    ) -> AlgorithmResult:
+        if seed != point.seed:
+            raise ValueError("algorithm seed differs from prepared point seed")
+        if method == "flta":
+            progress("loading selected FLTA weights")
+            return self._run_flta(prepared, seed)
+        progress("running shared environment")
+        return self._run_baseline(method, prepared, seed)
+
+    def _config_for_point(self, point: ExperimentPoint) -> ExperimentConfig:
+        base = self.base_config
+        platform_ids = tuple(
+            f"P{index}" for index in range(1, point.platform_num + 1)
+        )
+        pickup_counts = tuple(
+            point.pickup_counts_by_platform[platform_id]
+            for platform_id in platform_ids
+        )
+        dropoff_counts = tuple(
+            point.dropoff_counts_by_platform[platform_id]
+            for platform_id in platform_ids
+        )
+        capacity = int(point.capacity)
+        ev_overrides = tuple(
+            PlatformEVConfig(
+                platform_id=platform_id,
+                vehicles_per_platform=(
+                    point.ev_counts_by_platform[platform_id]
+                ),
+                speed_km_per_s=base.ev.speed_km_per_s,
+                vehicle_capacity=capacity,
+                service_radius_km=point.serving_range_km,
+                dropoff_load_target=min(
+                    capacity,
+                    base.ev.dropoff_load_target,
+                ),
+            )
+            for platform_id in platform_ids
+        )
+        point_root = self.output_root / point.point_id
+        paths = replace(
+            base.paths,
+            output_root=point_root,
+            checkpoint_dir=point_root / "checkpoints",
+            manifest_dir=point_root / "manifests",
+            training_log_path=point_root / "logs" / "training.jsonl",
+            tensorboard_log_dir=point_root / "tensorboard",
+        )
+        dataset = replace(
+            base.dataset,
+            pickup_count_per_platform=max(pickup_counts),
+            dropoff_count_per_platform=max(dropoff_counts),
+            pickup_counts_per_platform=pickup_counts,
+            dropoff_counts_per_platform=dropoff_counts,
+            max_source_records=max(
+                base.dataset.max_source_records,
+                max(
+                    pickup + dropoff
+                    for pickup, dropoff in zip(
+                        pickup_counts,
+                        dropoff_counts,
+                        strict=True,
+                    )
+                ),
+            ),
+            arrival_window_start_s=point.window_start_s,
+            arrival_window_end_s=point.window_end_s,
+        )
+        simulation = replace(
+            base.simulation,
+            platform_num=point.platform_num,
+            start_time_s=point.window_start_s,
+            end_time_s=(
+                point.window_end_s
+                + base.parcel.pickup_deadline_max_s
+            ),
+        )
+        ev = replace(base.ev, platform_overrides=ev_overrides)
+        federated = replace(
+            base.federated,
+            participant_platform_ids=platform_ids,
+        )
+        config = replace(
+            base,
+            master_seed=point.seed,
+            paths=paths,
+            dataset=dataset,
+            simulation=simulation,
+            ev=ev,
+            federated=federated,
+        )
+        config.validate()
+        return config
+
+    def _run_baseline(
+        self,
+        method: str,
+        prepared_point: PreparedExperimentPoint,
+        seed: int,
+    ) -> AlgorithmResult:
+        config = prepared_point.config
+        prepared = prepared_point.splits.by_split[self.dataset_split]
+        randomness = _build_runtime_randomness(config)
+        common_services = _build_environment_services(
+            config=config,
+            prepared=prepared,
+            private_random_providers=randomness.private_random_providers,
+        )
+        future = {
+            platform_id: prepared.task_partition.datasets[
+                platform_id
+            ].pickup_parcels
+            for platform_id in config.platform_ids
+        }
+        components = build_baseline_components(
+            BaselineMethod.parse(method),
+            config,
+            prepared,
+            future_parcels_by_platform=future,
+            random_seed=seed,
+            release_sanitizers=common_services.release_sanitizers,
+            serving_quality_provider=(
+                common_services.serving_quality_provider
+            ),
+            existing_cross_bidders=common_services.cross_bidders,
+            existing_auctioneer=common_services.auctioneer,
+        )
+        environment = Environment.from_prepared(
+            config=config,
+            prepared=prepared,
+            **components.environment_kwargs(),
+        )
+        try:
+            observations = environment.reset(seed)
+            series, matched, matched_parcel_ids = _empty_episode_accumulators(
+                config
+            )
+            step_index = 0
+            while not environment.done:
+                nonempty = {
+                    platform_id: bool(
+                        observations[platform_id].waiting_pickups
+                    )
+                    for platform_id in config.platform_ids
+                }
+                actions = {
+                    platform_id: components.policies[platform_id].decide(
+                        build_neutral_greedy_context(
+                            observation=observations[platform_id],
+                            config=config,
+                        )
+                    )
+                    for platform_id in config.platform_ids
+                }
+                result = environment.step(actions)
+                bpt = components.batch_processing_time_s_by_platform
+                _consume_step(
+                    result=result,
+                    prepared=prepared,
+                    series=series,
+                    matched=matched,
+                    matched_parcel_ids=matched_parcel_ids,
+                    step_index=step_index,
+                    bpt_by_platform={
+                        platform_id: (
+                            bpt[platform_id] if nonempty[platform_id] else None
+                        )
+                        for platform_id in config.platform_ids
+                    },
+                )
+                observations = result.next_platform_observations
+                step_index += 1
+        finally:
+            environment.close()
+        return _algorithm_result(
+            method=method,
+            seed=seed,
+            prepared=prepared,
+            series=series,
+            matched=matched,
+        )
+
+    def _run_flta(
+        self,
+        prepared_point: PreparedExperimentPoint,
+        seed: int,
+    ) -> AlgorithmResult:
+        if not self.checkpoint_path.is_file():
+            raise FileNotFoundError(
+                f"selected FLTA checkpoint does not exist: {self.checkpoint_path}"
+            )
+        config = prepared_point.config
+        prepared = prepared_point.splits.by_split[self.dataset_split]
+        profiler = PerformanceProfiler(enabled=True)
+        base_services = _build_environment_services(
+            config=config,
+            prepared=prepared,
+            private_random_providers=(
+                _build_runtime_randomness(config).private_random_providers
+            ),
+        )
+        timed_matchers = {
+            platform_id: _TimedLocalMatcher(
+                base_services.local_matchers[platform_id],
+                platform_id,
+            )
+            for platform_id in config.platform_ids
+        }
+        runtime = build_experiment_runtime(
+            config=config,
+            method=ExperimentMethod.FLTA,
+            checkpoint_path=self.checkpoint_path,
+            checkpoint_load_mode=CheckpointLoadMode.WEIGHTS_ONLY,
+            prepared_splits_override=prepared_point.splits,
+            runtime_split=self.dataset_split,
+            local_matchers_override=timed_matchers,
+            performance_profiler=profiler,
+        )
+        trainer = runtime.trainer
+        if trainer is None:
+            runtime.close()
+            raise RuntimeError("FLTA runtime has no trainer")
+        series, matched, matched_parcel_ids = _empty_episode_accumulators(
+            config
+        )
+        step_index = 0
+        try:
+            observations = trainer.start_episode(
+                seed=seed,
+                explore=False,
+                learning=False,
+            )
+            while not runtime.environment.done:
+                nonempty = {
+                    platform_id: bool(
+                        observations[platform_id].waiting_pickups
+                    )
+                    for platform_id in config.platform_ids
+                }
+                before = _profile_timings_ms(profiler)
+                for matcher in timed_matchers.values():
+                    matcher.reset_interval()
+                training_step = trainer.step()
+                after = _profile_timings_ms(profiler)
+                result = training_step.joint_result
+                _consume_step(
+                    result=result,
+                    prepared=prepared,
+                    series=series,
+                    matched=matched,
+                    matched_parcel_ids=matched_parcel_ids,
+                    step_index=step_index,
+                    bpt_by_platform={
+                        platform_id: (
+                            (
+                                max(
+                                    0.0,
+                                    after.get(
+                                        f"local_decision:{platform_id}",
+                                        0.0,
+                                    )
+                                    - before.get(
+                                        f"local_decision:{platform_id}",
+                                        0.0,
+                                    ),
+                                )
+                                / 1000.0
+                                + timed_matchers[
+                                    platform_id
+                                ].last_elapsed_s
+                            )
+                            if nonempty[platform_id]
+                            else None
+                        )
+                        for platform_id in config.platform_ids
+                    },
+                )
+                observations = result.next_platform_observations
+                step_index += 1
+            trainer.finish_episode()
+        finally:
+            runtime.close()
+        return _algorithm_result(
+            method="flta",
+            seed=seed,
+            prepared=prepared,
+            series=series,
+            matched=matched,
+        )
+
+
+def _profile_timings_ms(profiler: PerformanceProfiler) -> Mapping[str, float]:
+    return {
+        str(name): float(value)
+        for name, value in dict(
+            profiler.snapshot().get("timings_ms", {})
+        ).items()
+    }
+
+
+def _empty_episode_accumulators(config: ExperimentConfig):
+    return (
+        {
+            platform_id: []
+            for platform_id in config.platform_ids
+        },
+        {platform_id: 0 for platform_id in config.platform_ids},
+        {platform_id: set() for platform_id in config.platform_ids},
+    )
+
+
+def _consume_step(
+    *,
+    result,
+    prepared,
+    series: dict[str, list[PlatformMetricSample]],
+    matched: dict[str, int],
+    matched_parcel_ids: dict[str, set[str]],
+    step_index: int,
+    bpt_by_platform: Mapping[str, float | None],
+) -> None:
+    for platform_id, platform_result in result.platform_results.items():
+        previous = series[platform_id][-1] if series[platform_id] else None
+        ledger = platform_result.ledger_delta
+        local = (0.0 if previous is None else previous.local_profit) + (
+            ledger.local_utility_amount
+        )
+        origin = (
+            0.0 if previous is None else previous.origin_cross_profit
+        ) + ledger.origin_cross_utility_amount
+        serving = (
+            0.0 if previous is None else previous.serving_cross_profit
+        ) + ledger.serving_cross_utility_amount
+        for outcome in platform_result.decision_outcomes:
+            if (
+                outcome.outcome_code
+                in {
+                    DecisionOutcomeCode.LOCAL_COMMITTED,
+                    DecisionOutcomeCode.CROSS_COMMITTED,
+                }
+                and outcome.parcel_id not in matched_parcel_ids[platform_id]
+            ):
+                matched_parcel_ids[platform_id].add(outcome.parcel_id)
+                matched[platform_id] += 1
+        total_orders = len(
+            prepared.task_partition.datasets[platform_id].pickup_parcels
+        )
+        series[platform_id].append(
+            PlatformMetricSample(
+                timestamp_s=float(
+                    platform_result.next_observation.frame.current_time_s
+                ),
+                step_index=step_index,
+                total_profit=fsum((local, origin, serving)),
+                local_profit=local,
+                origin_cross_profit=origin,
+                serving_cross_profit=serving,
+                matched_orders=matched[platform_id],
+                total_orders=total_orders,
+                batch_processing_time_s=bpt_by_platform[platform_id],
+            )
+        )
+
+
+def _algorithm_result(
+    *,
+    method: str,
+    seed: int,
+    prepared,
+    series: Mapping[str, list[PlatformMetricSample]],
+    matched: Mapping[str, int],
+) -> AlgorithmResult:
+    total_orders = sum(
+        len(dataset.pickup_parcels)
+        for dataset in prepared.task_partition.datasets.values()
+    )
+    return AlgorithmResult(
+        method=method,
+        platform_series=MappingProxyType(
+            {
+                platform_id: tuple(samples)
+                for platform_id, samples in series.items()
+            }
+        ),
+        matched_orders=sum(matched.values()),
+        total_orders=total_orders,
+        metadata={
+            "seed": seed,
+            "dataset_split": prepared.dataset_split.value,
+            "prepared_fingerprint": prepared.prepared_fingerprint,
+            "partition_fingerprint": (
+                prepared.task_partition.manifest.fingerprint
+            ),
+        },
+    )
+
+
+def create_runner() -> ChengduPointRunner:
+    """Default factory retained for ``--runner-module`` integrations."""
+
+    return ChengduPointRunner()
+
+
+__all__ = ("ChengduPointRunner", "PreparedExperimentPoint", "create_runner")

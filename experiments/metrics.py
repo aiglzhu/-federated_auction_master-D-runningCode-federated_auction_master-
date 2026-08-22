@@ -1,0 +1,674 @@
+"""Metric contracts and aggregation for algorithm-independent experiments."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from math import fsum, isfinite
+from types import MappingProxyType
+from typing import Any, Mapping, Sequence
+
+
+def _finite(name: str, value: float | int) -> float:
+    number = float(value)
+    if not isfinite(number):
+        raise ValueError(f"{name} must be finite")
+    return number
+
+
+def _optional_nonnegative_int(name: str, value: int | None) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer or None")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class PlatformMetricSample:
+    """One cumulative platform sample, normally emitted after a batch/step."""
+
+    timestamp_s: float
+    step_index: int
+    total_profit: float
+    local_profit: float
+    origin_cross_profit: float
+    serving_cross_profit: float
+    matched_orders: int | None = None
+    total_orders: int | None = None
+    batch_processing_time_s: float | None = None
+
+    def __post_init__(self) -> None:
+        if _finite("timestamp_s", self.timestamp_s) < 0:
+            raise ValueError("timestamp_s must be non-negative")
+        if type(self.step_index) is not int or self.step_index < 0:
+            raise ValueError("step_index must be a non-negative integer")
+        for name in (
+            "total_profit",
+            "local_profit",
+            "origin_cross_profit",
+            "serving_cross_profit",
+        ):
+            _finite(name, getattr(self, name))
+        _optional_nonnegative_int("matched_orders", self.matched_orders)
+        _optional_nonnegative_int("total_orders", self.total_orders)
+        if (
+            self.matched_orders is not None
+            and self.total_orders is not None
+            and self.matched_orders > self.total_orders
+        ):
+            raise ValueError("matched_orders cannot exceed total_orders")
+        if self.batch_processing_time_s is not None:
+            if _finite("batch_processing_time_s", self.batch_processing_time_s) < 0:
+                raise ValueError("batch_processing_time_s must be non-negative")
+
+    @classmethod
+    def from_mapping(
+        cls,
+        value: Mapping[str, Any],
+        *,
+        step_index: int = 0,
+    ) -> PlatformMetricSample:
+        """Accept the canonical names plus existing ledger-style aliases."""
+
+        def first(*names: str, default: Any = None) -> Any:
+            for name in names:
+                if name in value:
+                    return value[name]
+            return default
+
+        local = float(
+            first("local_profit", "local_utility_amount", default=0.0)
+        )
+        origin = float(
+            first(
+                "origin_cross_profit",
+                "origin_cross_utility_amount",
+                default=0.0,
+            )
+        )
+        serving = float(
+            first(
+                "serving_cross_profit",
+                "serving_cross_utility_amount",
+                default=0.0,
+            )
+        )
+        total = first("total_profit", "platform_profit", default=None)
+        if total is None:
+            total = local + origin + serving
+        timestamp = first(
+            "timestamp_s",
+            "time_s",
+            "current_time_s",
+            "timestamp",
+            default=step_index,
+        )
+        bpt = first(
+            "batch_processing_time_s",
+            "decision_time_s",
+            "BPT",
+            "bpt",
+            default=None,
+        )
+        bpt_ms = first("batch_processing_time_ms", "decision_time_ms", default=None)
+        if bpt is None and bpt_ms is not None:
+            bpt = float(bpt_ms) / 1000.0
+        return cls(
+            timestamp_s=float(timestamp),
+            step_index=int(first("step_index", "step", default=step_index)),
+            total_profit=float(total),
+            local_profit=local,
+            origin_cross_profit=origin,
+            serving_cross_profit=serving,
+            matched_orders=first(
+                "matched_orders",
+                "answered_orders",
+                "matched_count",
+                default=None,
+            ),
+            total_orders=first(
+                "total_orders",
+                "all_orders",
+                "parcel_count",
+                default=None,
+            ),
+            batch_processing_time_s=None if bpt is None else float(bpt),
+        )
+
+    def to_dict(self) -> dict[str, float | int | None]:
+        return {
+            "timestamp_s": float(self.timestamp_s),
+            "step_index": self.step_index,
+            "total_profit": float(self.total_profit),
+            "local_profit": float(self.local_profit),
+            "origin_cross_profit": float(self.origin_cross_profit),
+            "serving_cross_profit": float(self.serving_cross_profit),
+            "matched_orders": self.matched_orders,
+            "total_orders": self.total_orders,
+            "batch_processing_time_s": (
+                None
+                if self.batch_processing_time_s is None
+                else float(self.batch_processing_time_s)
+            ),
+        }
+
+
+def _percentile(values: Sequence[float], percentile: float) -> float:
+    """Return a deterministic linearly interpolated percentile."""
+
+    if not values:
+        return 0.0
+    ordered = tuple(sorted(float(value) for value in values))
+    position = (len(ordered) - 1) * percentile
+    lower = int(position)
+    upper = min(lower + 1, len(ordered) - 1)
+    fraction = position - lower
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * fraction
+
+
+@dataclass(frozen=True, slots=True)
+class BatchTimeStatistics:
+    """Batch processing statistics in milliseconds per platform-batch."""
+
+    count: int
+    sum_ms: float
+    mean_ms: float
+    median_ms: float
+    p95_ms: float
+
+    @classmethod
+    def from_seconds(cls, values: Sequence[float]) -> "BatchTimeStatistics":
+        milliseconds = tuple(float(value) * 1000.0 for value in values)
+        if any(value < 0 or not isfinite(value) for value in milliseconds):
+            raise ValueError("batch processing times must be finite and non-negative")
+        count = len(milliseconds)
+        if not count:
+            return cls(0, 0.0, 0.0, 0.0, 0.0)
+        total = fsum(milliseconds)
+        return cls(
+            count=count,
+            sum_ms=total,
+            mean_ms=total / count,
+            median_ms=_percentile(milliseconds, 0.5),
+            p95_ms=_percentile(milliseconds, 0.95),
+        )
+
+    def to_dict(self) -> dict[str, float | int]:
+        return {
+            "batch_processing_time_sum_ms": float(self.sum_ms),
+            "batch_processing_time_mean_ms": float(self.mean_ms),
+            "batch_processing_time_median_ms": float(self.median_ms),
+            "batch_processing_time_p95_ms": float(self.p95_ms),
+            "batch_processing_time_count": self.count,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class AlgorithmResult:
+    """Raw strategy output accepted by the experiment orchestrator."""
+
+    method: str
+    platform_series: Mapping[str, Sequence[PlatformMetricSample | Mapping[str, Any]]] = ()
+    matched_orders: int | None = None
+    total_orders: int | None = None
+    batch_processing_time_s: float | None = None
+    metadata: Mapping[str, Any] = ()
+
+    def __post_init__(self) -> None:
+        if not self.method:
+            raise ValueError("algorithm result method must be non-empty")
+        normalized: dict[str, tuple[PlatformMetricSample, ...]] = {}
+        for platform_id, values in dict(self.platform_series).items():
+            if not platform_id:
+                raise ValueError("platform IDs must be non-empty")
+            samples = tuple(
+                item
+                if isinstance(item, PlatformMetricSample)
+                else PlatformMetricSample.from_mapping(item, step_index=index)
+                for index, item in enumerate(values)
+            )
+            if any(
+                right.step_index < left.step_index
+                for left, right in zip(samples, samples[1:])
+            ):
+                raise ValueError("platform samples must be ordered by step_index")
+            normalized[platform_id] = samples
+        object.__setattr__(self, "platform_series", MappingProxyType(dict(sorted(normalized.items()))))
+        object.__setattr__(self, "matched_orders", _optional_nonnegative_int("matched_orders", self.matched_orders))
+        object.__setattr__(self, "total_orders", _optional_nonnegative_int("total_orders", self.total_orders))
+        if (
+            self.matched_orders is not None
+            and self.total_orders is not None
+            and self.matched_orders > self.total_orders
+        ):
+            raise ValueError("matched_orders cannot exceed total_orders")
+        if self.batch_processing_time_s is not None:
+            if _finite("batch_processing_time_s", self.batch_processing_time_s) < 0:
+                raise ValueError("batch_processing_time_s must be non-negative")
+        object.__setattr__(self, "metadata", MappingProxyType(dict(self.metadata)))
+
+    @classmethod
+    def from_payload(
+        cls,
+        method: str,
+        payload: AlgorithmResult | Mapping[str, Any],
+    ) -> AlgorithmResult:
+        """Normalize a callback payload without importing any baseline module."""
+
+        if isinstance(payload, cls):
+            if payload.method == method:
+                return payload
+            return cls(
+                method=method,
+                platform_series=payload.platform_series,
+                matched_orders=payload.matched_orders,
+                total_orders=payload.total_orders,
+                batch_processing_time_s=payload.batch_processing_time_s,
+                metadata=payload.metadata,
+            )
+        if not isinstance(payload, Mapping):
+            raise TypeError("algorithm runner must return AlgorithmResult or mapping")
+        nested = payload.get("metrics")
+        source = nested if isinstance(nested, Mapping) else payload
+        series = source.get(
+            "platform_series",
+            source.get("platform_metrics", source.get("time_series", {})),
+        )
+        if not series and isinstance(source.get("platform_profit_breakdowns"), Mapping):
+            def breakdown_value(breakdown: Any, *names: str) -> float:
+                if isinstance(breakdown, Mapping):
+                    for name in names:
+                        if name in breakdown:
+                            return float(breakdown[name])
+                    return 0.0
+                for name in names:
+                    value = getattr(breakdown, name, None)
+                    if value is not None:
+                        return float(value)
+                return 0.0
+
+            series = {
+                platform_id: [
+                    {
+                        "total_profit": breakdown_value(
+                            breakdown,
+                            "total_profit",
+                            "total",
+                        ),
+                        "local_profit": breakdown_value(
+                            breakdown,
+                            "local_profit",
+                            "local_utility_amount",
+                        ),
+                        "origin_cross_profit": breakdown_value(
+                            breakdown,
+                            "origin_cross_profit",
+                            "origin_cross_utility_amount",
+                        ),
+                        "serving_cross_profit": breakdown_value(
+                            breakdown,
+                            "serving_cross_profit",
+                            "serving_cross_utility_amount",
+                        ),
+                    }
+                ]
+                for platform_id, breakdown in source["platform_profit_breakdowns"].items()
+            }
+        batch_time_s = source.get(
+            "batch_processing_time_s",
+            source.get("BPT", source.get("bpt")),
+        )
+        if batch_time_s is None and source.get("batch_processing_time_ms") is not None:
+            batch_time_s = float(source["batch_processing_time_ms"]) / 1000.0
+        return cls(
+            method=method,
+            platform_series=series or {},
+            matched_orders=source.get(
+                "matched_orders", source.get("answered_orders", source.get("matched_count"))
+            ),
+            total_orders=source.get(
+                "total_orders", source.get("all_orders", source.get("parcel_count"))
+            ),
+            batch_processing_time_s=batch_time_s,
+            metadata=source.get("metadata", {}),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PlatformAggregate:
+    platform_id: str
+    total_profit: float
+    local_profit: float
+    origin_cross_profit: float
+    serving_cross_profit: float
+    batch_processing_time_s: float
+    batch_processing_time_sum_ms: float = 0.0
+    batch_processing_time_mean_ms: float = 0.0
+    batch_processing_time_median_ms: float = 0.0
+    batch_processing_time_p95_ms: float = 0.0
+    batch_processing_time_count: int = 0
+
+    def to_dict(self) -> dict[str, float | str]:
+        return {
+            "platform_id": self.platform_id,
+            "total_profit": float(self.total_profit),
+            "local_profit": float(self.local_profit),
+            "origin_cross_profit": float(self.origin_cross_profit),
+            "serving_cross_profit": float(self.serving_cross_profit),
+            "batch_processing_time_s": float(self.batch_processing_time_s),
+            "batch_processing_time_sum_ms": float(self.batch_processing_time_sum_ms),
+            "batch_processing_time_mean_ms": float(self.batch_processing_time_mean_ms),
+            "batch_processing_time_median_ms": float(
+                self.batch_processing_time_median_ms
+            ),
+            "batch_processing_time_p95_ms": float(self.batch_processing_time_p95_ms),
+            "batch_processing_time_count": self.batch_processing_time_count,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class AggregatedAlgorithmResult:
+    """Normalized OP/AR/BPT plus immutable platform time-series."""
+
+    method: str
+    overall_profit: float
+    answer_rate: float
+    batch_processing_time_s: float
+    matched_orders: int
+    total_orders: int
+    platform_aggregates: Mapping[str, PlatformAggregate]
+    platform_series: Mapping[str, tuple[PlatformMetricSample, ...]]
+    metadata: Mapping[str, Any]
+    batch_processing_time_sum_ms: float = 0.0
+    batch_processing_time_mean_ms: float = 0.0
+    batch_processing_time_median_ms: float = 0.0
+    batch_processing_time_p95_ms: float = 0.0
+    batch_processing_time_count: int = 0
+
+    def to_dict(
+        self,
+        *,
+        include_platform_series: bool = True,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "method": self.method,
+            "overall_profit": float(self.overall_profit),
+            "answer_rate": float(self.answer_rate),
+            "batch_processing_time_s": float(self.batch_processing_time_s),
+            "batch_processing_time_sum_ms": float(self.batch_processing_time_sum_ms),
+            "batch_processing_time_mean_ms": float(self.batch_processing_time_mean_ms),
+            "batch_processing_time_median_ms": float(
+                self.batch_processing_time_median_ms
+            ),
+            "batch_processing_time_p95_ms": float(self.batch_processing_time_p95_ms),
+            "batch_processing_time_count": self.batch_processing_time_count,
+            "matched_orders": self.matched_orders,
+            "total_orders": self.total_orders,
+            "platform_aggregates": {
+                platform_id: aggregate.to_dict()
+                for platform_id, aggregate in self.platform_aggregates.items()
+            },
+            "metadata": dict(self.metadata),
+        }
+        if include_platform_series:
+            payload["platform_series"] = {
+                platform_id: [sample.to_dict() for sample in samples]
+                for platform_id, samples in self.platform_series.items()
+            }
+        return payload
+
+
+def aggregate_algorithm_result(result: AlgorithmResult) -> AggregatedAlgorithmResult:
+    """Compute OP, AR and BPT from the same canonical platform samples."""
+
+    platform_aggregates: dict[str, PlatformAggregate] = {}
+    matched_values: list[int] = []
+    total_values: list[int] = []
+    all_batch_times_s: list[float] = []
+    for platform_id, samples in result.platform_series.items():
+        if not samples:
+            continue
+        final = samples[-1]
+        bpt_values = tuple(
+            sample.batch_processing_time_s
+            for sample in samples
+            if sample.batch_processing_time_s is not None
+        )
+        all_batch_times_s.extend(bpt_values)
+        platform_bpt = BatchTimeStatistics.from_seconds(bpt_values)
+        platform_aggregates[platform_id] = PlatformAggregate(
+            platform_id=platform_id,
+            total_profit=final.total_profit,
+            local_profit=final.local_profit,
+            origin_cross_profit=final.origin_cross_profit,
+            serving_cross_profit=final.serving_cross_profit,
+            batch_processing_time_s=platform_bpt.mean_ms / 1000.0,
+            batch_processing_time_sum_ms=platform_bpt.sum_ms,
+            batch_processing_time_mean_ms=platform_bpt.mean_ms,
+            batch_processing_time_median_ms=platform_bpt.median_ms,
+            batch_processing_time_p95_ms=platform_bpt.p95_ms,
+            batch_processing_time_count=platform_bpt.count,
+        )
+        if final.matched_orders is not None:
+            matched_values.append(final.matched_orders)
+        if final.total_orders is not None:
+            total_values.append(final.total_orders)
+    matched = result.matched_orders if result.matched_orders is not None else sum(matched_values)
+    total = result.total_orders if result.total_orders is not None else sum(total_values)
+    overall_profit = fsum(
+        aggregate.local_profit
+        + aggregate.origin_cross_profit
+        + aggregate.serving_cross_profit
+        for aggregate in platform_aggregates.values()
+    )
+    if not all_batch_times_s and result.batch_processing_time_s is not None:
+        # A scalar callback result is retained as one observation when a runner
+        # does not expose its per-batch samples.
+        all_batch_times_s.append(float(result.batch_processing_time_s))
+    batch_stats = BatchTimeStatistics.from_seconds(all_batch_times_s)
+    return AggregatedAlgorithmResult(
+        method=result.method,
+        overall_profit=overall_profit,
+        answer_rate=(float(matched) / total if total else 0.0),
+        batch_processing_time_s=batch_stats.mean_ms / 1000.0,
+        matched_orders=matched,
+        total_orders=total,
+        platform_aggregates=MappingProxyType(dict(sorted(platform_aggregates.items()))),
+        platform_series=result.platform_series,
+        metadata=result.metadata,
+        batch_processing_time_sum_ms=batch_stats.sum_ms,
+        batch_processing_time_mean_ms=batch_stats.mean_ms,
+        batch_processing_time_median_ms=batch_stats.median_ms,
+        batch_processing_time_p95_ms=batch_stats.p95_ms,
+        batch_processing_time_count=batch_stats.count,
+    )
+
+
+def aggregate_algorithm_results(
+    results: Sequence[AggregatedAlgorithmResult],
+    *,
+    metadata: Mapping[str, Any] | None = None,
+) -> AggregatedAlgorithmResult:
+    """Average one algorithm across independent master-seed results."""
+
+    resolved = tuple(results)
+    if not resolved:
+        raise ValueError("at least one algorithm result is required")
+    if len(resolved) == 1 and metadata is None:
+        return resolved[0]
+    method = resolved[0].method
+    if any(result.method != method for result in resolved):
+        raise ValueError("cannot aggregate different algorithm methods")
+
+    def mean(values: Sequence[float]) -> float:
+        return fsum(float(value) for value in values) / len(values)
+
+    platform_ids = tuple(
+        sorted(
+            {
+                platform_id
+                for result in resolved
+                for platform_id in result.platform_series
+            }
+        )
+    )
+    platform_series: dict[str, tuple[PlatformMetricSample, ...]] = {}
+    platform_aggregates: dict[str, PlatformAggregate] = {}
+    for platform_id in platform_ids:
+        sample_lists = [
+            result.platform_series.get(platform_id, ()) for result in resolved
+        ]
+        nonempty = [samples for samples in sample_lists if samples]
+        if not nonempty:
+            continue
+        sample_count = min(len(samples) for samples in nonempty)
+        samples: list[PlatformMetricSample] = []
+        for index in range(sample_count):
+            aligned = [samples[index] for samples in nonempty]
+            matched_values = [
+                sample.matched_orders
+                for sample in aligned
+                if sample.matched_orders is not None
+            ]
+            total_values = [
+                sample.total_orders
+                for sample in aligned
+                if sample.total_orders is not None
+            ]
+            matched = (
+                None if not matched_values else int(round(mean(matched_values)))
+            )
+            total = (
+                None if not total_values else int(round(mean(total_values)))
+            )
+            if matched is not None and total is not None:
+                matched = min(matched, total)
+            bpt_values = [
+                sample.batch_processing_time_s
+                for sample in aligned
+                if sample.batch_processing_time_s is not None
+            ]
+            local = mean([sample.local_profit for sample in aligned])
+            origin = mean([sample.origin_cross_profit for sample in aligned])
+            serving = mean([sample.serving_cross_profit for sample in aligned])
+            samples.append(
+                PlatformMetricSample(
+                    timestamp_s=mean([sample.timestamp_s for sample in aligned]),
+                    step_index=index,
+                    total_profit=fsum((local, origin, serving)),
+                    local_profit=local,
+                    origin_cross_profit=origin,
+                    serving_cross_profit=serving,
+                    matched_orders=matched,
+                    total_orders=total,
+                    batch_processing_time_s=(
+                        None if not bpt_values else mean(bpt_values)
+                    ),
+                )
+            )
+        platform_series[platform_id] = tuple(samples)
+
+        source_aggregates = [
+            result.platform_aggregates[platform_id]
+            for result in resolved
+            if platform_id in result.platform_aggregates
+        ]
+        if source_aggregates:
+            platform_aggregates[platform_id] = PlatformAggregate(
+                platform_id=platform_id,
+                total_profit=mean(
+                    [aggregate.total_profit for aggregate in source_aggregates]
+                ),
+                local_profit=mean(
+                    [aggregate.local_profit for aggregate in source_aggregates]
+                ),
+                origin_cross_profit=mean(
+                    [
+                        aggregate.origin_cross_profit
+                        for aggregate in source_aggregates
+                    ]
+                ),
+                serving_cross_profit=mean(
+                    [
+                        aggregate.serving_cross_profit
+                        for aggregate in source_aggregates
+                    ]
+                ),
+                batch_processing_time_s=mean(
+                    [
+                        aggregate.batch_processing_time_s
+                        for aggregate in source_aggregates
+                    ]
+                ),
+                batch_processing_time_sum_ms=mean(
+                    [
+                        aggregate.batch_processing_time_sum_ms
+                        for aggregate in source_aggregates
+                    ]
+                ),
+                batch_processing_time_mean_ms=mean(
+                    [
+                        aggregate.batch_processing_time_mean_ms
+                        for aggregate in source_aggregates
+                    ]
+                ),
+                batch_processing_time_median_ms=mean(
+                    [
+                        aggregate.batch_processing_time_median_ms
+                        for aggregate in source_aggregates
+                    ]
+                ),
+                batch_processing_time_p95_ms=mean(
+                    [
+                        aggregate.batch_processing_time_p95_ms
+                        for aggregate in source_aggregates
+                    ]
+                ),
+                batch_processing_time_count=int(
+                    round(
+                        mean(
+                            [
+                                aggregate.batch_processing_time_count
+                                for aggregate in source_aggregates
+                            ]
+                        )
+                    )
+                ),
+            )
+
+    matched = int(round(mean([result.matched_orders for result in resolved])))
+    total = int(round(mean([result.total_orders for result in resolved])))
+    aggregate_metadata = dict(resolved[0].metadata)
+    aggregate_metadata.update(
+        {"seed_count": len(resolved), "aggregate": "mean"}
+    )
+    if metadata is not None:
+        aggregate_metadata.update(metadata)
+    return AggregatedAlgorithmResult(
+        method=method,
+        overall_profit=mean([result.overall_profit for result in resolved]),
+        answer_rate=mean([result.answer_rate for result in resolved]),
+        batch_processing_time_s=mean(
+            [result.batch_processing_time_s for result in resolved]
+        ),
+        matched_orders=matched,
+        total_orders=total,
+        platform_aggregates=MappingProxyType(platform_aggregates),
+        platform_series=MappingProxyType(platform_series),
+        metadata=aggregate_metadata,
+        batch_processing_time_sum_ms=mean(
+            [result.batch_processing_time_sum_ms for result in resolved]
+        ),
+        batch_processing_time_mean_ms=mean(
+            [result.batch_processing_time_mean_ms for result in resolved]
+        ),
+        batch_processing_time_median_ms=mean(
+            [result.batch_processing_time_median_ms for result in resolved]
+        ),
+        batch_processing_time_p95_ms=mean(
+            [result.batch_processing_time_p95_ms for result in resolved]
+        ),
+        batch_processing_time_count=int(
+            round(mean([result.batch_processing_time_count for result in resolved]))
+        ),
+    )
