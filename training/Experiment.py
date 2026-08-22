@@ -14,9 +14,13 @@ from tempfile import NamedTemporaryFile
 from types import MappingProxyType
 from typing import Any, Mapping, TextIO
 
+import torch
+
 from artifact_schema import (
     EXPERIMENT_MANIFEST_SCHEMA_VERSION,
+    MECHANISM_LINEAGE,
     behavior_versions,
+    legacy_checkpoint_rejection_message,
     source_control_provenance,
 )
 from baseline.Greedy import (
@@ -109,6 +113,21 @@ class CheckpointLoadMode(str, Enum):
 
     FULL = "full"
     WEIGHTS_ONLY = "weights_only"
+
+
+_WEIGHTS_ONLY_ARTIFACT_SCHEMA_VERSION = 1
+_WEIGHTS_ONLY_ARTIFACT_KIND = "flta_tensor_weights"
+_WEIGHTS_ONLY_PLATFORM_IDS = ("P1", "P2", "P3", "P4")
+_WEIGHTS_ONLY_ARTIFACT_KEYS = frozenset(
+    {
+        "schema_version",
+        "kind",
+        "mechanism_lineage",
+        "source_checkpoint_schema_version",
+        "ddqn_states_by_platform",
+        "federated_behavior_networks_by_platform",
+    }
+)
 
 
 def _dataset_split_for_mode(mode: RunMode) -> DatasetSplit:
@@ -789,13 +808,20 @@ def build_experiment_runtime(
         )
         for platform_id in config.platform_ids
     }
-    checkpoint = (
-        None
-        if checkpoint_path is None
-        else MultiPlatformTrainer.load_checkpoint_file(
-            Path(checkpoint_path)
+    checkpoint: TrainerCheckpoint | None = None
+    weights_artifact: Mapping[str, Any] | None = None
+    if checkpoint_path is not None:
+        loaded_checkpoint = _load_runtime_checkpoint(
+            Path(checkpoint_path), resolved_checkpoint_mode
         )
-    )
+        if resolved_checkpoint_mode is CheckpointLoadMode.FULL:
+            if not isinstance(loaded_checkpoint, TrainerCheckpoint):
+                raise TypeError("full checkpoint loader returned invalid state")
+            checkpoint = loaded_checkpoint
+        else:
+            if not isinstance(loaded_checkpoint, Mapping):
+                raise TypeError("weights-only loader returned invalid state")
+            weights_artifact = loaded_checkpoint
     if (
         checkpoint is not None
         and resolved_checkpoint_mode is CheckpointLoadMode.FULL
@@ -821,11 +847,12 @@ def build_experiment_runtime(
             ),
         )
     if (
-        checkpoint is not None
+        weights_artifact is not None
         and resolved_checkpoint_mode is CheckpointLoadMode.WEIGHTS_ONLY
     ):
+        assert weights_artifact is not None
         _load_checkpoint_weights_by_platform_cycle(
-            checkpoint=checkpoint,
+            checkpoint=weights_artifact,
             agents=agents,
             federated_clients=clients,
         )
@@ -1184,6 +1211,121 @@ def _build_federated_components(
     return server, MappingProxyType(clients)
 
 
+def _load_runtime_checkpoint(
+    path: Path,
+    mode: CheckpointLoadMode,
+) -> TrainerCheckpoint | Mapping[str, Any]:
+    """Load either the trusted full checkpoint or a tensor-only artifact."""
+
+    if mode is CheckpointLoadMode.FULL:
+        return MultiPlatformTrainer.load_checkpoint_file(path)
+    if mode is CheckpointLoadMode.WEIGHTS_ONLY:
+        return _load_weights_only_artifact(path)
+    raise ValueError(f"unsupported checkpoint load mode: {mode!r}")
+
+
+def _load_weights_only_artifact(path: Path) -> Mapping[str, Any]:
+    """Safely load and validate the tensor-only inference artifact."""
+
+    artifact = torch.load(
+        Path(path),
+        map_location="cpu",
+        weights_only=True,
+    )
+    if not isinstance(artifact, Mapping):
+        raise ValueError("weights-only artifact must be a mapping")
+    if frozenset(artifact) != _WEIGHTS_ONLY_ARTIFACT_KEYS:
+        raise ValueError("weights-only artifact has an unexpected structure")
+    if (
+        type(artifact["schema_version"]) is not int
+        or artifact["schema_version"] != _WEIGHTS_ONLY_ARTIFACT_SCHEMA_VERSION
+    ):
+        raise ValueError("unsupported weights-only artifact schema")
+    if (
+        type(artifact["kind"]) is not str
+        or artifact["kind"] != _WEIGHTS_ONLY_ARTIFACT_KIND
+    ):
+        raise ValueError("weights-only artifact kind is invalid")
+    if (
+        type(artifact["mechanism_lineage"]) is not str
+        or artifact["mechanism_lineage"] != MECHANISM_LINEAGE
+    ):
+        raise ValueError(
+            legacy_checkpoint_rejection_message(
+                "weights-only",
+                artifact["mechanism_lineage"],
+            )
+        )
+    if (
+        type(artifact["source_checkpoint_schema_version"]) is not int
+        or artifact["source_checkpoint_schema_version"] != 9
+    ):
+        raise ValueError("weights-only source checkpoint schema is invalid")
+
+    ddqn_states = _validate_tensor_state_mapping(
+        artifact["ddqn_states_by_platform"],
+        required_keys=("online_network", "target_network"),
+        context="DDQN weights",
+    )
+    federated_states = _validate_tensor_state_mapping(
+        artifact["federated_behavior_networks_by_platform"],
+        required_keys=None,
+        context="federated behavior weights",
+    )
+    return {
+        "ddqn_states_by_platform": ddqn_states,
+        "federated_behavior_networks_by_platform": federated_states,
+    }
+
+
+def _validate_tensor_state_mapping(
+    value: Any,
+    *,
+    required_keys: tuple[str, ...] | None,
+    context: str,
+) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{context} must be a mapping")
+    if frozenset(value) != frozenset(_WEIGHTS_ONLY_PLATFORM_IDS):
+        raise ValueError(f"{context} must cover P1..P4 exactly")
+    normalized: dict[str, Any] = {}
+    for platform_id in _WEIGHTS_ONLY_PLATFORM_IDS:
+        state = value[platform_id]
+        if not isinstance(state, Mapping):
+            raise ValueError(f"{context} for {platform_id} must be a mapping")
+        if required_keys is not None:
+            if frozenset(state) != frozenset(required_keys):
+                raise ValueError(
+                    f"{context} for {platform_id} has an unexpected structure"
+                )
+            normalized[platform_id] = {
+                name: _validate_tensor_state(
+                    state[name],
+                    context=f"{context} {platform_id}/{name}",
+                )
+                for name in required_keys
+            }
+        else:
+            normalized[platform_id] = _validate_tensor_state(
+                state,
+                context=f"{context} {platform_id}",
+            )
+    return normalized
+
+
+def _validate_tensor_state(value: Any, *, context: str) -> dict[str, torch.Tensor]:
+    if not isinstance(value, Mapping) or not value:
+        raise ValueError(f"{context} must be a non-empty tensor mapping")
+    normalized: dict[str, torch.Tensor] = {}
+    for name, tensor in value.items():
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"{context} contains an invalid tensor name")
+        if not isinstance(tensor, torch.Tensor):
+            raise ValueError(f"{context} contains non-tensor data")
+        normalized[name] = tensor.detach().cpu()
+    return normalized
+
+
 def _checkpoint_source_platform(platform_id: str) -> str:
     """Map P1, P5, P9, ... to the same four-platform model slot."""
 
@@ -1206,14 +1348,14 @@ def _checkpoint_source_platform(platform_id: str) -> str:
 
 def _load_checkpoint_weights_by_platform_cycle(
     *,
-    checkpoint: TrainerCheckpoint,
+    checkpoint: Mapping[str, Any],
     agents: Mapping[str, PrivateDDQNAgent],
     federated_clients: Mapping[str, FederatedClient],
 ) -> None:
     """Load inference weights without restoring simulation/training state."""
 
-    ddqn_states = checkpoint.ddqn_states_by_platform
-    client_states = checkpoint.federated_clients_by_platform
+    ddqn_states = checkpoint["ddqn_states_by_platform"]
+    client_states = checkpoint["federated_behavior_networks_by_platform"]
     for platform_id, agent in agents.items():
         source_platform_id = _checkpoint_source_platform(platform_id)
         if source_platform_id not in ddqn_states:
@@ -1235,9 +1377,7 @@ def _load_checkpoint_weights_by_platform_cycle(
                 "checkpoint lacks federated weights for model slot "
                 f"{source_platform_id} required by {platform_id}"
             )
-        client.behavior_network.load_state_dict(
-            client_states[source_platform_id].behavior_network_state
-        )
+        client.behavior_network.load_state_dict(client_states[source_platform_id])
         client.behavior_network.eval()
 
 

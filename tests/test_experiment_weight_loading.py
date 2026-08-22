@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from training.Experiment import (
+    CheckpointLoadMode,
+    _load_runtime_checkpoint,
     _checkpoint_source_platform,
     _load_checkpoint_weights_by_platform_cycle,
 )
@@ -54,16 +58,19 @@ def test_weights_only_loader_reuses_ddqn_and_federated_model_slots() -> None:
         platform_id: SimpleNamespace(behavior_network=_NetworkProbe())
         for platform_id in agents
     }
-    checkpoint = SimpleNamespace(
-        ddqn_states_by_platform={
+    checkpoint = {
+        "ddqn_states_by_platform": {
             "P1": {"online_network": "online-1", "target_network": "target-1"},
             "P2": {"online_network": "online-2", "target_network": "target-2"},
         },
-        federated_clients_by_platform={
-            "P1": SimpleNamespace(behavior_network_state="federated-1"),
-            "P2": SimpleNamespace(behavior_network_state="federated-2"),
+        "federated_behavior_networks_by_platform": {
+            "P1": {"behavior": "federated-1"},
+            "P2": {"behavior": "federated-2"},
         },
-    )
+    }
+
+    # The helper only indexes the source slot; the probes do not require real
+    # tensors for this focused platform-cycle contract test.
 
     _load_checkpoint_weights_by_platform_cycle(
         checkpoint=checkpoint,
@@ -76,6 +83,46 @@ def test_weights_only_loader_reuses_ddqn_and_federated_model_slots() -> None:
     assert agents["P5"].target_network.loaded == "target-1"
     assert agents["P5"].target_network.requires_grad is False
     assert agents["P5"].target_network.eval_called
-    assert clients["P5"].behavior_network.loaded == "federated-1"
-    assert clients["P10"].behavior_network.loaded == "federated-2"
+    assert clients["P5"].behavior_network.loaded == {"behavior": "federated-1"}
+    assert clients["P10"].behavior_network.loaded == {"behavior": "federated-2"}
     assert clients["P5"].behavior_network.eval_called
+
+
+def test_weights_only_runtime_loader_uses_safe_tensor_artifact(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tensor = torch.zeros(1)
+    artifact = {
+        "schema_version": 1,
+        "kind": "flta_tensor_weights",
+        "mechanism_lineage": "update-0817-batch-shared-opportunity-loss",
+        "source_checkpoint_schema_version": 9,
+        "ddqn_states_by_platform": {
+            platform_id: {
+                "online_network": {"weight": tensor},
+                "target_network": {"weight": tensor},
+            }
+            for platform_id in ("P1", "P2", "P3", "P4")
+        },
+        "federated_behavior_networks_by_platform": {
+            platform_id: {"weight": tensor}
+            for platform_id in ("P1", "P2", "P3", "P4")
+        },
+    }
+    path = tmp_path / "weights.pt"
+    torch.save(artifact, path)
+
+    def fail_full_loader(_path: Path):
+        pytest.fail("weights-only loading called the full checkpoint loader")
+
+    monkeypatch.setattr(
+        "training.Experiment.MultiPlatformTrainer.load_checkpoint_file",
+        fail_full_loader,
+    )
+    loaded = _load_runtime_checkpoint(path, CheckpointLoadMode.WEIGHTS_ONLY)
+
+    assert set(loaded["ddqn_states_by_platform"]) == {"P1", "P2", "P3", "P4"}
+    assert loaded["ddqn_states_by_platform"]["P1"]["online_network"][
+        "weight"
+    ].device.type == "cpu"
