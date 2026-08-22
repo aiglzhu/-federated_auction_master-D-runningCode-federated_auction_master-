@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from artifact_schema import MECHANISM_LINEAGE
 from training.Experiment import (
     CheckpointLoadMode,
     _load_runtime_checkpoint,
@@ -96,8 +97,8 @@ def test_weights_only_runtime_loader_uses_safe_tensor_artifact(
     artifact = {
         "schema_version": 1,
         "kind": "flta_tensor_weights",
-        "mechanism_lineage": "update-0817-batch-shared-opportunity-loss",
-        "source_checkpoint_schema_version": 9,
+        "mechanism_lineage": MECHANISM_LINEAGE,
+        "source_checkpoint_schema_version": 10,
         "ddqn_states_by_platform": {
             platform_id: {
                 "online_network": {"weight": tensor},
@@ -126,3 +127,19 @@ def test_weights_only_runtime_loader_uses_safe_tensor_artifact(
     assert loaded["ddqn_states_by_platform"]["P1"]["online_network"][
         "weight"
     ].device.type == "cpu"
+
+    artifact["mechanism_lineage"] = (
+        "update-0817-batch-shared-opportunity-loss"
+    )
+    torch.save(artifact, path)
+    with pytest.raises(ValueError, match="checkpoint rejected"):
+        _load_runtime_checkpoint(path, CheckpointLoadMode.WEIGHTS_ONLY)
+
+    artifact["mechanism_lineage"] = MECHANISM_LINEAGE
+    artifact["source_checkpoint_schema_version"] = 9
+    torch.save(artifact, path)
+    with pytest.raises(
+        ValueError,
+        match="source checkpoint schema is invalid",
+    ):
+        _load_runtime_checkpoint(path, CheckpointLoadMode.WEIGHTS_ONLY)

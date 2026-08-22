@@ -127,7 +127,7 @@ def test_pending_cross_payment_batch_finalizes_payment_over_scale() -> None:
     assert replay.reward_amount == pytest.approx(-5.0 / 20.0)
 
 
-def test_pending_lost_fare_batch_finalizes_zero() -> None:
+def test_pending_lost_fare_batch_finalizes_fare_over_scale() -> None:
     item = _item("parcel-expired", "frame-1", ParcelAction.WAIT, 0.1)
     batch = _pending("frame-1", (item,))
     batch.add_loss_events(
@@ -142,10 +142,10 @@ def test_pending_lost_fare_batch_finalizes_zero() -> None:
     batch.capture_successor(next_state=None, done=True)
     replay = batch.finalize(normalization_scale=20.0)
 
-    # v5-exp0: expiry contributes nothing to the learned reward.
-    assert replay.raw_lost_fare_total == 0.0
-    assert replay.raw_opportunity_loss_total == 0.0
-    assert replay.reward_amount == 0.0
+    # Expiry contributes the full lost fare to the batch reward.
+    assert replay.raw_lost_fare_total == pytest.approx(15.0)
+    assert replay.raw_opportunity_loss_total == pytest.approx(-15.0)
+    assert replay.reward_amount == pytest.approx(-15.0 / 20.0)
 
 
 def test_pending_batch_accumulates_mixed_events() -> None:
@@ -171,9 +171,9 @@ def test_pending_batch_accumulates_mixed_events() -> None:
     batch.capture_successor(next_state=None, done=True)
     replay = batch.finalize(normalization_scale=20.0)
 
-    # 15 - 3 - 5 - 0(expiry excluded) = 7.
-    assert replay.raw_opportunity_loss_total == pytest.approx(7.0)
-    assert replay.reward_amount == pytest.approx(7.0 / 20.0)
+    # 15 - 3 - 5 - 15 = -8.
+    assert replay.raw_opportunity_loss_total == pytest.approx(-8.0)
+    assert replay.reward_amount == pytest.approx(-8.0 / 20.0)
 
 
 def test_delayed_cross_payment_lands_in_pending_interval() -> None:

@@ -1258,7 +1258,7 @@ def _load_weights_only_artifact(path: Path) -> Mapping[str, Any]:
         )
     if (
         type(artifact["source_checkpoint_schema_version"]) is not int
-        or artifact["source_checkpoint_schema_version"] != 9
+        or artifact["source_checkpoint_schema_version"] != 10
     ):
         raise ValueError("weights-only source checkpoint schema is invalid")
 

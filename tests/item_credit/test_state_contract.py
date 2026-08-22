@@ -137,8 +137,8 @@ def test_local_margin_stays_out_of_authorized_federated_features() -> None:
 
 
 def test_opportunity_loss_lineage_and_checkpoint_schema_reject_old_state() -> None:
-    assert MECHANISM_LINEAGE == "update-0817-batch-shared-opportunity-loss"
-    assert DDQN_CHECKPOINT_SCHEMA_VERSION == 12
+    assert MECHANISM_LINEAGE == "v5-mixed-attribution-expiry-fare"
+    assert DDQN_CHECKPOINT_SCHEMA_VERSION == 13
     assert CHECKPOINT_CONFIG_SCHEMA_VERSION == 13
     assert CONFIG_SCHEMA_VERSION == 31
     agent = PrivateDDQNAgent(
@@ -149,7 +149,7 @@ def test_opportunity_loss_lineage_and_checkpoint_schema_reject_old_state() -> No
         replay_seed=3,
     )
     legacy_state = agent.checkpoint_state()
-    legacy_state["schema_version"] = 10
+    legacy_state["schema_version"] = 12
     with pytest.raises(ValueError, match="checkpoint schema"):
         agent.load_checkpoint_state(legacy_state)
 
