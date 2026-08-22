@@ -112,7 +112,7 @@ class ChengduPointRunner:
         base = self.base_config
         pickup_deadline_s = (
             12 * 60
-            if point.preset == "formal"
+            if point.preset in {"formal_cd", "formal"}
             else base.parcel.pickup_deadline_max_s
         )
         parcel = (
@@ -121,7 +121,7 @@ class ChengduPointRunner:
                 pickup_deadline_min_s=pickup_deadline_s,
                 pickup_deadline_max_s=pickup_deadline_s,
             )
-            if point.preset == "formal"
+            if point.preset in {"formal_cd", "formal"}
             else base.parcel
         )
         platform_ids = tuple(

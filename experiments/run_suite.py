@@ -9,12 +9,21 @@ from pathlib import Path
 from typing import Any
 
 from .flows import EXPERIMENTS, run_all, run_experiment, resolve_experiment
-from .specs import ALGORITHM_METHODS, DEFAULT_COMPARISON_AXIS, build_sweep_points
+from .specs import (
+    ALGORITHM_METHODS,
+    DEFAULT_COMPARISON_AXIS,
+    build_sweep_points,
+    get_preset,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run a shared-seed experiment sweep.")
-    parser.add_argument("--preset", choices=("small", "formal"), default="small")
+    parser.add_argument(
+        "--preset",
+        choices=("small", "formal_cd", "formal"),
+        default="small",
+    )
     parser.add_argument(
         "--experiment",
         choices=(*EXPERIMENTS, "all"),
@@ -74,6 +83,7 @@ def _load_runner(spec: str) -> Any:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    preset = get_preset(args.preset).name
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     if args.dry_run:
@@ -81,12 +91,12 @@ def main(argv: list[str] | None = None) -> int:
             if args.axis is not None:
                 raise SystemExit("--axis cannot be combined with --experiment all")
             payload = {
-                "preset": args.preset,
+                "preset": preset,
                 "experiments": {
                     experiment: [
                         point.to_dict()
                         for point in build_sweep_points(
-                            preset=args.preset,
+                            preset=preset,
                             axis=experiment,
                             master_seed=args.master_seed,
                         )
@@ -97,12 +107,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             selected = resolve_experiment(args.experiment, axis=args.axis)
             points = build_sweep_points(
-                preset=args.preset,
+                preset=preset,
                 axis=selected,
                 master_seed=args.master_seed,
             )
             payload = {
-                "preset": args.preset,
+                "preset": preset,
                 "experiment": selected,
                 "axis": selected,
                 "master_seeds": args.master_seeds or [args.master_seed],
@@ -135,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("--axis cannot be combined with --experiment all")
         results = run_all(
             point_runner=runner,
-            preset=args.preset,
+            preset=preset,
             methods=args.methods,
             master_seed=args.master_seed,
             master_seeds=args.master_seeds,
@@ -154,7 +164,7 @@ def main(argv: list[str] | None = None) -> int:
             point_runner=runner,
             experiment=args.experiment,
             axis=args.axis,
-            preset=args.preset,
+            preset=preset,
             methods=args.methods,
             master_seed=args.master_seed,
             master_seeds=args.master_seeds,

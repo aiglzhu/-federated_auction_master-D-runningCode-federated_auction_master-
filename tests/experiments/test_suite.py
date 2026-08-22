@@ -41,13 +41,39 @@ def test_small_axis_values_and_federation_totals() -> None:
             assert sum(point.ev_counts_by_platform.values()) == point.ev_num
 
 
-def test_formal_default_uses_pickup_total_and_long_window() -> None:
-    point = build_sweep_points(preset="formal", axis="default", master_seed=12)[0]
-    assert point.parcel_num == 50_000
-    assert point.pickup_total == 50_000
-    assert point.dropoff_total == (3 * 50_000 + 3) // 7
-    assert point.window_start_s == 8 * 60 * 60
-    assert point.window_end_s == 22 * 60 * 60
+def test_small_default_uses_four_platforms() -> None:
+    point = build_sweep_points(preset="small", axis="default", master_seed=12)[0]
+    assert point.parcel_num == 300
+    assert point.ev_num == 10
+    assert point.platform_num == 4
+    assert tuple(point.pickup_counts_by_platform) == ("P1", "P2", "P3", "P4")
+
+
+def test_formal_cd_axes_default_and_alias_are_canonical() -> None:
+    expected = {
+        "parcel_num": (5000, 20000, 50000, 100000, 200000),
+        "ev_num": (1000, 2000, 3000, 4000, 5000),
+        "capacity": (20, 30, 50, 80, 100),
+        "platform_num": (2, 4, 8, 12, 16),
+        "serving_range": (1, 2, 5, 10, 20),
+    }
+    for axis, values in expected.items():
+        points = build_sweep_points(preset="formal_cd", axis=axis, master_seed=12)
+        assert tuple(point.axis_value for point in points) == values
+        assert all(point.preset == "formal_cd" for point in points)
+
+    canonical = build_sweep_points(
+        preset="formal_cd", axis="default", master_seed=12
+    )[0]
+    alias = build_sweep_points(preset="formal", axis="default", master_seed=12)[0]
+    assert canonical.to_dict() == alias.to_dict()
+    assert canonical.parcel_num == 20_000
+    assert canonical.ev_num == 2_000
+    assert canonical.capacity == 50
+    assert canonical.platform_num == 4
+    assert canonical.serving_range_km == 5
+    assert canonical.window_start_s == 8 * 60 * 60
+    assert canonical.window_end_s == 22 * 60 * 60
 
 
 def test_runner_deadline_is_formal_fixed_and_small_inherits_base(
@@ -90,13 +116,14 @@ def test_runner_deadline_is_formal_fixed_and_small_inherits_base(
     )
     runner = ChengduPointRunner(base_config=replace(base, dataset=dataset))
 
-    formal_point = build_sweep_points(
-        preset="formal", axis="default", master_seed=12
-    )[0]
-    formal = runner._config_for_point(formal_point)
-    assert formal.parcel.pickup_deadline_min_s == 720
-    assert formal.parcel.pickup_deadline_max_s == 720
-    assert formal.simulation.end_time_s == formal_point.window_end_s + 720
+    for preset in ("formal_cd", "formal"):
+        formal_point = build_sweep_points(
+            preset=preset, axis="default", master_seed=12
+        )[0]
+        formal = runner._config_for_point(formal_point)
+        assert formal.parcel.pickup_deadline_min_s == 720
+        assert formal.parcel.pickup_deadline_max_s == 720
+        assert formal.simulation.end_time_s == formal_point.window_end_s + 720
 
     small_point = build_sweep_points(
         preset="small", axis="default", master_seed=12
@@ -254,9 +281,14 @@ def test_orchestrator_prepares_once_and_passes_same_seed_in_method_order(
         metrics_payload = json.loads((method_dir / "metrics.json").read_text(encoding="utf-8"))
         assert metrics_payload["seed"] == points[0].seed
         assert metrics_payload["batch_processing_time_mean_ms"] == pytest.approx(500)
+        assert not list(method_dir.glob("*.png"))
     assert result.points[0].artifacts["localsum"]["metrics_json"].endswith(
         "metrics.json"
     )
+    assert set(result.points[0].artifacts["localsum"]) == {
+        "metrics_json",
+        "platform_timeseries_csv",
+    }
 
 
 def test_cli_dry_run_exposes_point_generation(tmp_path: Path) -> None:

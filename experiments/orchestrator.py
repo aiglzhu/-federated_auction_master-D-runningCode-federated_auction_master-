@@ -284,11 +284,6 @@ class ExperimentOrchestrator:
             encoding="utf-8",
         )
         self._write_metrics_csv(result_with_artifacts)
-        plot_sweep_comparison(
-            result_with_artifacts.points,
-            self.output_dir / f"comparison_{result.axis_name}.png",
-            axis_name=result.axis_name,
-        )
         return result_with_artifacts
 
     def _write_metrics_csv(self, result: ExperimentSuiteResult) -> None:
@@ -443,6 +438,9 @@ def _write_aggregate_outputs(
                 algorithm_result,
                 point_dir / method,
                 seed=point_summary.point.seed,
+                include_platform_plots=(
+                    result.axis_name == DEFAULT_COMPARISON_AXIS
+                ),
             )
         point_summaries.append(
             PointSummary(
@@ -475,11 +473,12 @@ def _write_aggregate_outputs(
         output_dir / "metrics.csv",
         master_seed=None,
     )
-    plot_sweep_comparison(
-        result_with_artifacts.points,
-        output_dir / f"comparison_{result.axis_name}.png",
-        axis_name=result.axis_name,
-    )
+    if result.axis_name != DEFAULT_COMPARISON_AXIS:
+        plot_sweep_comparison(
+            result_with_artifacts.points,
+            output_dir,
+            axis_name=result.axis_name,
+        )
     return result_with_artifacts
 
 

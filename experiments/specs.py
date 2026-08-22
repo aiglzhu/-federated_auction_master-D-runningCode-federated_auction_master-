@@ -41,13 +41,13 @@ _AXIS_VALUES: Mapping[str, Mapping[str, tuple[int | float, ...]]] = {
             "serving_range": (0.5, 1.0, 1.5, 2.0, 2.5),
         }
     ),
-    "formal": MappingProxyType(
+    "formal_cd": MappingProxyType(
         {
             "parcel_num": (5000, 20000, 50000, 100000, 200000),
             "ev_num": (1000, 2000, 3000, 4000, 5000),
-            "capacity": (25, 50, 75, 100, 125),
+            "capacity": (20, 30, 50, 80, 100),
             "platform_num": (2, 4, 8, 12, 16),
-            "serving_range": (0.5, 1.0, 1.5, 2.0, 2.5),
+            "serving_range": (1, 2, 5, 10, 20),
         }
     ),
 }
@@ -93,27 +93,31 @@ PRESETS: Mapping[str, PresetSpec] = MappingProxyType(
                 "parcel_num": 300,
                 "ev_num": 10,
                 "capacity": 30,
-                "platform_num": 3,
+                "platform_num": 4,
                 "serving_range": 1.5,
             },
             window_start_s=8 * 60 * 60,
             window_end_s=9 * 60 * 60,
         ),
-        "formal": PresetSpec(
-            name="formal",
-            axis_values=_AXIS_VALUES["formal"],
+        "formal_cd": PresetSpec(
+            name="formal_cd",
+            axis_values=_AXIS_VALUES["formal_cd"],
             defaults={
-                "parcel_num": 50_000,
-                "ev_num": 3_000,
+                "parcel_num": 20_000,
+                "ev_num": 2_000,
                 "capacity": 50,
                 "platform_num": 4,
-                "serving_range": 1.0,
+                "serving_range": 5,
             },
             window_start_s=8 * 60 * 60,
             window_end_s=22 * 60 * 60,
         ),
     }
 )
+
+# Keep the historical name as a lookup alias while retaining one canonical
+# preset identity for point IDs, seeds, and downstream runner configuration.
+PRESETS = MappingProxyType({**PRESETS, "formal": PRESETS["formal_cd"]})
 
 
 def get_preset(name: str) -> PresetSpec:
@@ -210,7 +214,8 @@ class ExperimentPoint:
     ev_counts_by_platform: Mapping[str, int]
 
     def __post_init__(self) -> None:
-        get_preset(self.preset)
+        selected = get_preset(self.preset)
+        object.__setattr__(self, "preset", selected.name)
         if self.axis_name != DEFAULT_COMPARISON_AXIS and self.axis_name not in SWEEP_AXES:
             raise ValueError(f"unsupported point axis: {self.axis_name}")
         if self.axis_name == DEFAULT_COMPARISON_AXIS and self.axis_value is not None:

@@ -127,6 +127,34 @@ def test_cli_selects_named_experiment_and_keeps_axis_alias(tmp_path: Path) -> No
     ]
 
 
+def test_cli_accepts_formal_cd_and_formal_alias(tmp_path: Path) -> None:
+    for preset in ("formal_cd", "formal"):
+        output_dir = tmp_path / preset
+        assert (
+            run_suite_main(
+                [
+                    "--preset",
+                    preset,
+                    "--experiment",
+                    "default",
+                    "--output-dir",
+                    str(output_dir),
+                    "--dry-run",
+                ]
+            )
+            == 0
+        )
+        payload = json.loads((output_dir / "points.json").read_text())
+        assert payload["preset"] == "formal_cd"
+        point = payload["points"][0]
+        assert point["preset"] == "formal_cd"
+        assert point["parcel_num"] == 20_000
+        assert point["ev_num"] == 2_000
+        assert point["capacity"] == 50.0
+        assert point["platform_num"] == 4
+        assert point["serving_range_km"] == 5.0
+
+
 def test_run_all_exposes_six_shared_flow_entries() -> None:
     results = run_all(
         point_runner=_Runner(),
@@ -173,6 +201,50 @@ def test_multi_seed_writes_raw_csv_and_cross_seed_aggregate(
     csv_payload = csv_paths[0].read_text()
     assert "timestamp_s" in csv_payload
     assert "P1" in csv_payload
+    assert not list((output_dir / "raw").rglob("*.png"))
+    aggregate_pngs = list((output_dir / "aggregate").rglob("*.png"))
+    assert len(aggregate_pngs) == 4
+    assert {path.name for path in aggregate_pngs} == {
+        "platform_total_profit.png",
+        "platform_local_profit.png",
+        "platform_origin_cross_profit.png",
+        "platform_serving_cross_profit.png",
+    }
+    assert not list(output_dir.glob("comparison_*.png"))
+    artifact_keys = set(result.points[0].artifacts["localsum"])
+    assert artifact_keys == {
+        "metrics_json",
+        "platform_timeseries_csv",
+        "platform_total_profit_png",
+        "platform_local_profit_png",
+        "platform_origin_cross_profit_png",
+        "platform_serving_cross_profit_png",
+    }
+
+
+def test_nondefault_output_has_three_comparison_pngs_only(tmp_path: Path) -> None:
+    output_dir = tmp_path / "capacity"
+    result = run_sweep(
+        point_runner=_Runner(),
+        axis="capacity",
+        methods=("localsum",),
+        output_dir=output_dir,
+        progress_enabled=False,
+    )
+
+    comparison_pngs = list(output_dir.glob("*.png"))
+    assert len(comparison_pngs) == 3
+    assert {path.name for path in comparison_pngs} == {
+        "overall_profit_vs_capacity.png",
+        "answer_rate_vs_capacity.png",
+        "batch_processing_time_vs_capacity.png",
+    }
+    assert not list((output_dir / "raw").rglob("*.png"))
+    assert not list((output_dir / "aggregate").rglob("*.png"))
+    assert set(result.points[0].artifacts["localsum"]) == {
+        "metrics_json",
+        "platform_timeseries_csv",
+    }
 
 
 def test_only_flta_algorithm_calls_are_serialized() -> None:
@@ -203,70 +275,129 @@ def test_point_summary_and_rich_reporter_have_runtime_safe_defaults() -> None:
     assert reporter.completed == 1
 
 
-def test_platform_plot_places_legend_below_title(monkeypatch, tmp_path: Path) -> None:
-    class _Axis:
-        def plot(self, *args, **kwargs):
-            pass
-
-        def set_title(self, title):
-            pass
-
-        def set_xlabel(self, label):
-            pass
-
-        def grid(self, *args, **kwargs):
-            pass
-
-        def get_legend_handles_labels(self):
-            return (["handle"], ["P1"])
-
-    class _Axes:
-        def __init__(self) -> None:
-            self.flat = tuple(_Axis() for _ in range(4))
-
-    class _Figure:
-        def __init__(self) -> None:
-            self.legend_kwargs = None
-            self.suptitle_kwargs = None
-            self.tight_rect = None
-            self.saved_path = None
-
-        def legend(self, *args, **kwargs):
-            self.legend_kwargs = kwargs
-
-        def suptitle(self, *args, **kwargs):
-            self.suptitle_kwargs = kwargs
-
-        def tight_layout(self, *, rect):
-            self.tight_rect = rect
-
-        def savefig(self, path, *, dpi):
-            self.saved_path = (path, dpi)
-
-    class _Pyplot:
-        def __init__(self) -> None:
-            self.figure = _Figure()
-            self.axes = _Axes()
-
-        def subplots(self, rows, columns, **kwargs):
-            assert (rows, columns) == (2, 2)
-            assert kwargs["figsize"] == (12, 8)
-            return self.figure, self.axes
-
-        def close(self, figure):
-            assert figure is self.figure
-
-    pyplot = _Pyplot()
-    monkeypatch.setattr(utility, "_matplotlib", lambda: pyplot)
-    point = build_sweep_points(preset="small", axis="default", master_seed=5)[0]
-    result = utility.plot_platform_series(
-        aggregate_algorithm_result(_result("localsum", point)),
-        tmp_path / "platform.png",
+def _multi_platform_result(method: str = "localsum"):
+    start = 8 * 60 * 60
+    series = {}
+    for index in range(1, 5):
+        platform_id = f"P{index}"
+        series[platform_id] = [
+            {
+                "timestamp_s": start + (step + 1) * 20,
+                "step_index": step,
+                "local_profit": float(index + step),
+                "origin_cross_profit": float(step),
+                "serving_cross_profit": float(index),
+                "total_profit": float(index + 2 * step),
+                "matched_orders": step,
+                "total_orders": 12,
+            }
+            for step in range(12)
+        ]
+    return aggregate_algorithm_result(
+        AlgorithmResult(
+            method=method,
+            platform_series=series,
+            matched_orders=0,
+            total_orders=40,
+        )
     )
 
-    assert result == tmp_path / "platform.png"
-    assert len(pyplot.axes.flat) == 4
-    assert pyplot.figure.legend_kwargs["loc"] == "upper center"
-    assert pyplot.figure.legend_kwargs["bbox_to_anchor"] == (0.5, 0.94)
-    assert pyplot.figure.suptitle_kwargs["y"] == 0.99
-    assert pyplot.figure.tight_rect == (0, 0, 1, 0.84)
+
+def test_platform_plots_use_two_minute_profit_and_same_window_average(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg", force=True)
+    from matplotlib import pyplot as real_pyplot
+
+    captured_figures = []
+
+    class _PyplotProxy:
+        def __getattr__(self, name):
+            return getattr(real_pyplot, name)
+
+        def close(self, figure):
+            captured_figures.append(figure)
+            real_pyplot.close(figure)
+
+    monkeypatch.setattr(utility, "_matplotlib", lambda: _PyplotProxy())
+    result = _multi_platform_result()
+    artifacts = utility.write_algorithm_artifacts(
+        result,
+        tmp_path / "algorithm",
+        include_platform_plots=True,
+    )
+
+    pngs = sorted((tmp_path / "algorithm").glob("*.png"))
+    assert len(pngs) == 4
+    assert set(artifacts) == {
+        "metrics_json",
+        "platform_timeseries_csv",
+        "platform_total_profit_png",
+        "platform_local_profit_png",
+        "platform_origin_cross_profit_png",
+        "platform_serving_cross_profit_png",
+    }
+    axis = captured_figures[-1].axes[0]
+    assert {line.get_label() for line in axis.get_lines()} == {
+        "P1",
+        "P2",
+        "P3",
+        "P4",
+        "average",
+    }
+    total_axis = captured_figures[0].axes[0]
+    average_line = next(
+        line for line in total_axis.get_lines() if line.get_label() == "average"
+    )
+    start = 8 * 60 * 60
+    assert average_line.get_xdata().tolist() == [
+        start + 120,
+        start + 240,
+    ]
+    assert average_line.get_ydata().tolist() == [12.5, 12.0]
+    formatter = axis.xaxis.get_major_formatter()
+    assert formatter(8 * 60 * 60, 0) == "08:00"
+    assert axis.get_xlabel() == "time (HH:MM)"
+    assert axis.get_ylabel() == "profit per 2 min"
+
+
+def test_sweep_comparison_writes_three_independent_figures(tmp_path: Path) -> None:
+    points = build_sweep_points(preset="small", axis="capacity", master_seed=5)
+    summaries = tuple(
+        PointSummary(
+            point=point,
+            algorithms={
+                method: aggregate_algorithm_result(_result(method, point))
+                for method in (
+                    "localsum",
+                    "rl-capa",
+                    "mra",
+                    "impgta",
+                    "fed-ltd",
+                    "flta",
+                )
+            },
+        )
+        for point in points
+    )
+
+    paths = utility.plot_sweep_comparison(
+        summaries,
+        tmp_path,
+        axis_name="capacity",
+    )
+
+    assert set(paths) == {
+        "overall_profit",
+        "answer_rate",
+        "batch_processing_time",
+    }
+    assert len(list(tmp_path.glob("*.png"))) == 3
+    assert utility.plot_sweep_comparison(
+        summaries,
+        tmp_path / "default.png",
+        axis_name="default",
+    ) == {}

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass
 import json
+from dataclasses import dataclass
+from math import fsum
 from pathlib import Path
 from sys import stderr
 from threading import Lock
 from time import monotonic
-from typing import Any, Sequence, TextIO
+from typing import Any, Mapping, Sequence, TextIO
 
 from .metrics import AggregatedAlgorithmResult
 
@@ -207,47 +208,125 @@ def write_platform_series_csv(
     return output_path
 
 
+_PROFIT_FIELDS: tuple[tuple[str, str], ...] = (
+    ("total_profit", "Total profit"),
+    ("local_profit", "Local profit"),
+    ("origin_cross_profit", "Origin cross profit"),
+    ("serving_cross_profit", "Serving cross profit"),
+)
+_PROFIT_INTERVAL_STEPS = 6
+_PROFIT_INTERVAL_MINUTES = 2
+
+
+def _clock_label(value: float, _position: float | None = None) -> str:
+    """Format a seconds-since-midnight value as a real clock time."""
+
+    total_minutes = (max(0, round(float(value))) // 60) % (24 * 60)
+    hours, minutes = divmod(total_minutes, 60)
+    return f"{hours:02d}:{minutes:02d}"
+
+
+def _set_clock_x_axis(axis: Any) -> None:
+    from matplotlib.ticker import FuncFormatter
+
+    axis.xaxis.set_major_formatter(FuncFormatter(_clock_label))
+    axis.set_xlabel("time (HH:MM)")
+
+
+def _platform_field_series(
+    result: AggregatedAlgorithmResult,
+    field: str,
+) -> tuple[dict[str, tuple[list[float], list[float]]], list[float], list[float]]:
+    """Convert cumulative samples into same-window platform profit curves."""
+
+    if field not in {name for name, _title in _PROFIT_FIELDS}:
+        raise ValueError(f"unsupported platform profit field: {field}")
+
+    platform_curves: dict[str, tuple[list[float], list[float]]] = {}
+    values_by_window: dict[str, dict[int, tuple[float, float]]] = {}
+    for platform_id, samples in result.platform_series.items():
+        ordered = sorted(samples, key=lambda sample: sample.step_index)
+        if not ordered:
+            continue
+        endpoints: dict[int, Any] = {}
+        for sample in ordered:
+            window_index = int(sample.step_index) // _PROFIT_INTERVAL_STEPS
+            endpoints[window_index] = sample
+        previous_cumulative = 0.0
+        window_values: dict[int, tuple[float, float]] = {}
+        for window_index, sample in sorted(endpoints.items()):
+            cumulative = float(getattr(sample, field))
+            window_values[window_index] = (
+                float(sample.timestamp_s),
+                cumulative - previous_cumulative,
+            )
+            previous_cumulative = cumulative
+        values_by_window[platform_id] = window_values
+        platform_curves[platform_id] = (
+            [timestamp for timestamp, _value in window_values.values()],
+            [value for _timestamp, value in window_values.values()],
+        )
+
+    average_timestamps: list[float] = []
+    average_values: list[float] = []
+    if values_by_window:
+        common_windows = set.intersection(
+            *(set(values) for values in values_by_window.values())
+        )
+        for window_index in sorted(common_windows):
+            aligned = [
+                values[window_index]
+                for values in values_by_window.values()
+            ]
+            average_timestamps.append(aligned[0][0])
+            average_values.append(
+                fsum(value for _timestamp, value in aligned) / len(aligned)
+            )
+    return platform_curves, average_timestamps, average_values
+
+
 def plot_platform_series(
     result: AggregatedAlgorithmResult,
     output_path: Path,
+    *,
+    field: str = "total_profit",
 ) -> Path | None:
-    """Plot one algorithm/point's cumulative platform profit components."""
+    """Plot one profit component for all platforms plus their average."""
 
     plt = _matplotlib()
     if plt is None:
         return None
+    title = dict(_PROFIT_FIELDS).get(field)
+    if title is None:
+        raise ValueError(f"unsupported platform profit field: {field}")
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    figure, axes = plt.subplots(2, 2, figsize=(12, 8), sharex=False)
-    fields = (
-        ("total_profit", "Total profit"),
-        ("local_profit", "Local profit"),
-        ("origin_cross_profit", "Origin cross profit"),
-        ("serving_cross_profit", "Serving cross profit"),
+    platform_curves, average_timestamps, average_values = _platform_field_series(
+        result,
+        field,
     )
-    for axis, (field, title) in zip(axes.flat, fields):
-        for platform_id, samples in result.platform_series.items():
-            if not samples:
-                continue
-            axis.plot(
-                [sample.timestamp_s for sample in samples],
-                [getattr(sample, field) for sample in samples],
-                label=platform_id,
-            )
-        axis.set_title(title)
-        axis.set_xlabel("time (s)")
-        axis.grid(True, alpha=0.25)
-    handles, labels = axes.flat[0].get_legend_handles_labels()
-    if handles:
-        figure.legend(
-            handles,
-            labels,
-            loc="upper center",
-            bbox_to_anchor=(0.5, 0.94),
-            ncol=min(6, len(labels)),
-            frameon=False,
+    figure, axis = plt.subplots(figsize=(10, 5.5))
+    for platform_id, (timestamps, values) in platform_curves.items():
+        axis.plot(timestamps, values, label=platform_id)
+    if average_timestamps:
+        axis.plot(
+            average_timestamps,
+            average_values,
+            label="average",
+            color="black",
+            linestyle="--",
+            linewidth=2.2,
+            zorder=10,
         )
-    figure.suptitle(f"{result.method}: cumulative platform profit", y=0.99)
-    figure.tight_layout(rect=(0, 0, 1, 0.84))
+    axis.set_title(
+        f"{result.method}: {title} per {_PROFIT_INTERVAL_MINUTES} min"
+    )
+    axis.set_ylabel(f"profit per {_PROFIT_INTERVAL_MINUTES} min")
+    _set_clock_x_axis(axis)
+    axis.grid(True, alpha=0.25)
+    handles, _labels = axis.get_legend_handles_labels()
+    if handles:
+        axis.legend(loc="best")
+    figure.tight_layout()
     figure.savefig(output_path, dpi=150)
     plt.close(figure)
     return output_path
@@ -258,14 +337,21 @@ def plot_sweep_comparison(
     output_path: Path,
     *,
     axis_name: str,
-) -> Path | None:
-    """Render the OP/AR/BPT comparison for one flow."""
+) -> Mapping[str, Path]:
+    """Render three independent OP/AR/BPT comparisons for one sweep."""
 
+    if axis_name == "default":
+        return {}
     plt = _matplotlib()
     if plt is None:
-        return None
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    figure, axes = plt.subplots(1, 3, figsize=(15, 4.8))
+        return {}
+    output_path = Path(output_path)
+    output_dir = (
+        output_path.parent
+        if output_path.suffix.lower() == ".png"
+        else output_path
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
     methods = tuple(
         sorted(
             {
@@ -280,14 +366,18 @@ def plot_sweep_comparison(
         for index, point in enumerate(point_summaries)
     ]
     metrics = (
-        ("overall_profit", "Overall profit (OP)"),
-        ("answer_rate", "Answer rate (AR)"),
+        ("overall_profit", "Overall profit (OP)", "overall_profit"),
+        ("answer_rate", "Answer rate (AR)", "answer_rate"),
         (
             "batch_processing_time_mean_ms",
             "Batch processing time (mean ms/platform-batch)",
+            "batch_processing_time",
         ),
     )
-    for axis, (field, title) in zip(axes, metrics):
+    paths: dict[str, Path] = {}
+    for field, title, filename_token in metrics:
+        path = output_dir / f"{filename_token}_vs_{_token(axis_name)}.png"
+        figure, axis = plt.subplots(figsize=(7, 5))
         for method in methods:
             values = [
                 getattr(point.algorithms[method], field)
@@ -297,12 +387,13 @@ def plot_sweep_comparison(
         axis.set_title(title)
         axis.set_xlabel(axis_name)
         axis.grid(True, alpha=0.25)
-    if methods:
-        axes[0].legend(loc="best")
-    figure.tight_layout()
-    figure.savefig(output_path, dpi=150)
-    plt.close(figure)
-    return output_path
+        if methods:
+            axis.legend(loc="best")
+        figure.tight_layout()
+        figure.savefig(path, dpi=150)
+        plt.close(figure)
+        paths[filename_token] = path
+    return paths
 
 
 def write_algorithm_artifacts(
@@ -311,8 +402,9 @@ def write_algorithm_artifacts(
     *,
     seed: int | None = None,
     master_seed: int | None = None,
+    include_platform_plots: bool = False,
 ) -> dict[str, str]:
-    """Write one algorithm's normalized JSON, CSV, and component figure."""
+    """Write one algorithm's normalized JSON/CSV and optional profit figures."""
 
     output_dir.mkdir(parents=True, exist_ok=True)
     json_path = output_dir / "metrics.json"
@@ -331,14 +423,17 @@ def write_algorithm_artifacts(
         seed=seed,
         master_seed=master_seed,
     )
-    plot_path = plot_platform_series(
-        result,
-        output_dir / "platform_profit_composition.png",
-    )
     artifacts = {
         "metrics_json": str(json_path),
         "platform_timeseries_csv": str(csv_path),
     }
-    if plot_path is not None:
-        artifacts["platform_profit_composition_png"] = str(plot_path)
+    if include_platform_plots:
+        for field, _title in _PROFIT_FIELDS:
+            plot_path = plot_platform_series(
+                result,
+                output_dir / f"platform_{field}.png",
+                field=field,
+            )
+            if plot_path is not None:
+                artifacts[f"platform_{field}_png"] = str(plot_path)
     return artifacts
