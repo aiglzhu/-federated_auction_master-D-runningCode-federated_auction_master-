@@ -1,6 +1,6 @@
 # Baseline Experiment Suite
 
-Status: ready-for-agent
+Status: ready-for-human
 
 ## Goal
 
