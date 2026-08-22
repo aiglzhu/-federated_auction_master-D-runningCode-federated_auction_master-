@@ -117,6 +117,8 @@ class ChengduPreparationAdapter:
                 config.paths.dataset_root,
                 config.dataset,
                 platform_ids=config.platform_ids,
+                region_index=region_index,
+                master_seed=config.master_seed,
             )
         return _prepare_pools(
             config=config,
@@ -386,9 +388,10 @@ def _synthetic_pool(
     road_network: RoadNetwork,
 ) -> CanonicalOrderPool:
     sources = config.dataset.source_files_for_platform(platform_id, split)
+    pickup_quota, dropoff_quota = config.dataset.quota_for_platform(platform_id)
     required = (
-        config.dataset.pickup_count_per_platform
-        + config.dataset.dropoff_count_per_platform
+        pickup_quota
+        + dropoff_quota
     )
     per_kind = max(required, config.regions.region_count * 4)
     orders: list[CanonicalOrder] = []
@@ -439,10 +442,14 @@ def _combine_platform_pools(
     """Combine source audits only; order selection has already stayed local."""
 
     source_ids: list[str] = []
+    seen_source_ids: set[str] = set()
     orders: list[CanonicalOrder] = []
     for platform_id in sorted(pools_by_platform):
         pool = pools_by_platform[platform_id]
-        source_ids.extend(pool.source_ids)
+        for source_id in pool.source_ids:
+            if source_id not in seen_source_ids:
+                seen_source_ids.add(source_id)
+                source_ids.append(source_id)
         orders.extend(pool.orders)
     return CanonicalOrderPool(
         role=split,

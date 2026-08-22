@@ -112,7 +112,7 @@ _SUPPORTED_ENVIRONMENT_CHECKPOINT_SCHEMA_VERSIONS = frozenset(
 _GENERATED_ENVIRONMENT_ID_PREFIX = "environment:"
 _GENERATED_ENVIRONMENT_ID_HEX_LENGTH = 20
 _DATA_SPLIT_ALGORITHM_VERSION = (
-    "source-files-first-semantic-guard-v1"
+    "source-files-first-semantic-guard-v2"
 )
 _LEDGER_FIELDS = (
     "local_utility_amount",

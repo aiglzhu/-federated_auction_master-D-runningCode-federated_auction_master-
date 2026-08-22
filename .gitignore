@@ -15,6 +15,7 @@ tmp/
 *.pth
 *.ckpt
 *.log
+!model/flta-episode-000350.pt
 
 # Downloaded or raw datasets (not source code)
 dataset/Didichuxing/Chengdu/dataset/
@@ -41,3 +42,9 @@ tests/*
 !tests/item_credit/*.py
 !tests/dataset/
 !tests/dataset/*.py
+!tests/experiments/
+!tests/experiments/*.py
+!tests/baseline/
+tests/baseline/*
+!tests/baseline/test_methods.py
+!tests/test_experiment_weight_loading.py

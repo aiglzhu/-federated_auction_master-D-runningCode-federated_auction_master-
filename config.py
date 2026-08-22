@@ -294,6 +294,11 @@ class DatasetConfig:
     max_map_match_distance_m: float = arguments.MAX_MAP_MATCH_DISTANCE_M
     pickup_count_per_platform: int = arguments.PICKUP_COUNT_PER_PLATFORM
     dropoff_count_per_platform: int = arguments.DROPOFF_COUNT_PER_PLATFORM
+    # Optional P1..Pn overrides.  ``None`` preserves the historical uniform
+    # quota fields above; callers can use these tuples to represent a quotient
+    # plus remainder allocation without changing the old config contract.
+    pickup_counts_per_platform: tuple[int, ...] | None = None
+    dropoff_counts_per_platform: tuple[int, ...] | None = None
     max_source_records: int = arguments.MAX_SOURCE_RECORDS
     arrival_window_start_s: int = arguments.ARRIVAL_WINDOW_START_S
     arrival_window_end_s: int = arguments.ARRIVAL_WINDOW_END_S
@@ -338,8 +343,12 @@ class DatasetConfig:
         if type(self.platform_source_files) is not tuple:
             raise ValueError("platform source files must be a tuple")
         platform_ids: list[str] = []
-        source_owners_by_split: dict[DatasetSplit, dict[str, str]] = {
-            split: {} for split in DatasetSplit
+        # A source file may intentionally be shared by platforms in the same
+        # modulo group (for example P1/P5/P9/P13).  Split ownership remains
+        # disjoint; platform-level exclusivity is enforced while loading the
+        # shared stream rather than by rejecting the manifest here.
+        mapped_sources_by_split: dict[DatasetSplit, set[str]] = {
+            split: set() for split in DatasetSplit
         }
         for mapping in self.platform_source_files:
             if not isinstance(mapping, PlatformSourceFiles):
@@ -364,22 +373,11 @@ class DatasetConfig:
                             "platform source mapping references a file outside "
                             f"the {split.value} split: {source_file}"
                         )
-                    previous_owner = source_owners_by_split[split].get(
-                        source_file
-                    )
-                    if previous_owner is not None:
-                        raise ValueError(
-                            "platform source mapping reuses a split file: "
-                            f"{source_file} ({previous_owner}, "
-                            f"{mapping.platform_id})"
-                        )
-                    source_owners_by_split[split][source_file] = (
-                        mapping.platform_id
-                    )
+                    mapped_sources_by_split[split].add(source_file)
         if len(set(platform_ids)) != len(platform_ids):
             raise ValueError("platform source mapping platform IDs must be unique")
         for split in DatasetSplit:
-            mapped_source_files = set(source_owners_by_split[split])
+            mapped_source_files = mapped_sources_by_split[split]
             expected_source_files = set(source_files_by_split[split])
             if mapped_source_files != expected_source_files:
                 raise ValueError(
@@ -412,6 +410,21 @@ class DatasetConfig:
         _require_nonnegative(
             "dataset.dropoff_count_per_platform", self.dropoff_count_per_platform
         )
+        for name, values in (
+            ("dataset.pickup_counts_per_platform", self.pickup_counts_per_platform),
+            ("dataset.dropoff_counts_per_platform", self.dropoff_counts_per_platform),
+        ):
+            if values is None:
+                continue
+            if type(values) is not tuple or not values or len(values) > 16:
+                raise ValueError(
+                    f"{name} must be a non-empty tuple with at most 16 entries"
+                )
+            if any(
+                type(value) is not int or value < 0
+                for value in values
+            ):
+                raise ValueError(f"{name} must contain non-negative integers")
         _require_positive("dataset.max_source_records", self.max_source_records)
         _require_nonnegative(
             "dataset.arrival_window_start_s",
@@ -453,7 +466,55 @@ class DatasetConfig:
         for mapping in self.platform_source_files:
             if mapping.platform_id == platform_id:
                 return mapping.source_files_for(split)
+
+        # Chengdu experiments use four source groups.  Additional platforms
+        # reuse the corresponding group by index, while the loader performs a
+        # seeded, mutually-exclusive allocation from the shared stream.
+        if self.adapter == "chengdu" and platform_id.startswith("P"):
+            suffix = platform_id[1:]
+            if suffix.isdigit() and int(suffix) > 0:
+                base_platform_id = f"P{(int(suffix) - 1) % 4 + 1}"
+                for mapping in self.platform_source_files:
+                    if mapping.platform_id == base_platform_id:
+                        return mapping.source_files_for(split)
         raise KeyError(f"unknown platform source mapping: {platform_id}")
+
+    @staticmethod
+    def _platform_index(platform_id: str) -> int:
+        if not isinstance(platform_id, str) or not platform_id.startswith("P"):
+            raise KeyError(f"invalid platform ID: {platform_id}")
+        suffix = platform_id[1:]
+        if not suffix.isdigit() or int(suffix) <= 0:
+            raise KeyError(f"invalid platform ID: {platform_id}")
+        return int(suffix) - 1
+
+    def pickup_quota_for_platform(self, platform_id: str) -> int:
+        index = self._platform_index(platform_id)
+        if self.pickup_counts_per_platform is not None:
+            try:
+                return self.pickup_counts_per_platform[index]
+            except IndexError as error:
+                raise KeyError(
+                    f"pickup quota override has no entry for {platform_id}"
+                ) from error
+        return self.pickup_count_per_platform
+
+    def dropoff_quota_for_platform(self, platform_id: str) -> int:
+        index = self._platform_index(platform_id)
+        if self.dropoff_counts_per_platform is not None:
+            try:
+                return self.dropoff_counts_per_platform[index]
+            except IndexError as error:
+                raise KeyError(
+                    f"dropoff quota override has no entry for {platform_id}"
+                ) from error
+        return self.dropoff_count_per_platform
+
+    def quota_for_platform(self, platform_id: str) -> tuple[int, int]:
+        return (
+            self.pickup_quota_for_platform(platform_id),
+            self.dropoff_quota_for_platform(platform_id),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -669,8 +730,8 @@ class SimulationConfig:
     step_size_s: int = arguments.SIMULATION_STEP_SIZE_S
 
     def validate(self) -> None:
-        if self.platform_num < 2:
-            raise ValueError("simulation.platform_num must be at least 2")
+        if not 2 <= self.platform_num <= 16:
+            raise ValueError("simulation.platform_num must be within 2..16")
         _require_nonnegative("simulation.start_time_s", self.start_time_s)
         if self.end_time_s <= self.start_time_s:
             raise ValueError("simulation end time must be after start time")
@@ -1340,24 +1401,22 @@ class ExperimentConfig:
                 "EV override references unknown platforms: "
                 f"{sorted(unknown_fleet_platforms)}"
             )
-        mapped_platform_ids = tuple(
-            mapping.platform_id
-            for mapping in self.dataset.platform_source_files
-        )
-        if not frozenset(self.platform_ids).issubset(
-            frozenset(mapped_platform_ids)
-        ):
-            raise ValueError(
-                "configured platform IDs must have source mappings"
-            )
-        requested_records_per_platform = (
-            self.dataset.pickup_count_per_platform
-            + self.dataset.dropoff_count_per_platform
-        )
-        if requested_records_per_platform > self.dataset.max_source_records:
-            raise ValueError(
-                "requested platform records exceed its source limit"
-            )
+        for platform_id in self.platform_ids:
+            try:
+                self.dataset.source_files_for_platform(
+                    platform_id,
+                    DatasetSplit.TRAIN,
+                )
+            except KeyError as error:
+                raise ValueError(
+                    f"configured platform ID has no source mapping: {platform_id}"
+                ) from error
+            try:
+                self.dataset.quota_for_platform(platform_id)
+            except KeyError as error:
+                raise ValueError(
+                    f"configured platform ID has no quota override: {platform_id}"
+                ) from error
         if (
             self.dataset.arrival_window_start_s
             < self.simulation.start_time_s
@@ -1587,6 +1646,13 @@ class ExperimentConfig:
             "test_source_files",
         ):
             dataset[field_name] = tuple(dataset[field_name])
+        for field_name in (
+            "pickup_counts_per_platform",
+            "dropoff_counts_per_platform",
+        ):
+            dataset.setdefault(field_name, None)
+            if dataset[field_name] is not None:
+                dataset[field_name] = tuple(dataset[field_name])
         dataset["platform_source_files"] = tuple(
             PlatformSourceFiles(
                 platform_id=item["platform_id"],
@@ -1709,9 +1775,9 @@ class ResolvedExperimentConfig:
 
     def to_manifest_dict(self) -> dict[str, Any]:
         self.validate()
-        total_parcels = self.config.simulation.platform_num * (
-            self.config.dataset.pickup_count_per_platform
-            + self.config.dataset.dropoff_count_per_platform
+        total_parcels = sum(
+            sum(self.config.dataset.quota_for_platform(platform_id))
+            for platform_id in self.config.platform_ids
         )
         return {
             "schema_version": CONFIG_RESOLUTION_SCHEMA_VERSION,
