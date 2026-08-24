@@ -24,6 +24,7 @@ from env.Environment import Environment, PreparedEnvironmentSplits
 from performance import PerformanceProfiler
 from training.Experiment import (
     CheckpointLoadMode,
+    CheckpointCompatibilityError,
     ExperimentMethod,
     _build_environment_services,
     _build_runtime_randomness,
@@ -76,12 +77,14 @@ class ChengduPointRunner:
         self,
         *,
         base_config: ExperimentConfig | None = None,
-        checkpoint_path: Path = Path("model/flta-episode-000350.pt"),
+        checkpoint_path: Path | None = None,
         output_root: Path = Path("output/baseline_experiments/runtime"),
         dataset_split: DatasetSplit = DatasetSplit.TEST,
     ) -> None:
         self.base_config = base_config or ExperimentConfig()
-        self.checkpoint_path = Path(checkpoint_path)
+        self.checkpoint_path = (
+            None if checkpoint_path is None else Path(checkpoint_path)
+        )
         self.output_root = Path(output_root)
         self.dataset_split = dataset_split
         if not isinstance(dataset_split, DatasetSplit):
@@ -301,9 +304,17 @@ class ChengduPointRunner:
         prepared_point: PreparedExperimentPoint,
         seed: int,
     ) -> AlgorithmResult:
+        if self.checkpoint_path is None:
+            return _unavailable_result(
+                method="flta",
+                seed=seed,
+                reason="explicit FLTA checkpoint is required for numeric inference",
+            )
         if not self.checkpoint_path.is_file():
-            raise FileNotFoundError(
-                f"selected FLTA checkpoint does not exist: {self.checkpoint_path}"
+            return _unavailable_result(
+                method="flta",
+                seed=seed,
+                reason=f"selected FLTA checkpoint does not exist: {self.checkpoint_path}",
             )
         config = prepared_point.config
         prepared = prepared_point.splits.by_split[self.dataset_split]
@@ -322,20 +333,34 @@ class ChengduPointRunner:
             )
             for platform_id in config.platform_ids
         }
-        runtime = build_experiment_runtime(
-            config=config,
-            method=ExperimentMethod.FLTA,
-            checkpoint_path=self.checkpoint_path,
-            checkpoint_load_mode=CheckpointLoadMode.WEIGHTS_ONLY,
-            prepared_splits_override=prepared_point.splits,
-            runtime_split=self.dataset_split,
-            local_matchers_override=timed_matchers,
-            performance_profiler=profiler,
-        )
+        try:
+            runtime = build_experiment_runtime(
+                config=config,
+                method=ExperimentMethod.FLTA,
+                checkpoint_path=self.checkpoint_path,
+                checkpoint_load_mode=CheckpointLoadMode.WEIGHTS_ONLY,
+                prepared_splits_override=prepared_point.splits,
+                runtime_split=self.dataset_split,
+                local_matchers_override=timed_matchers,
+                performance_profiler=profiler,
+            )
+        except CheckpointCompatibilityError as error:
+            # Checkpoint loading and tensor-shape/lineage validation happen in
+            # runtime construction.  Episode errors are deliberately outside
+            # this narrow boundary and continue to propagate to the caller.
+            return _unavailable_result(
+                method="flta",
+                seed=seed,
+                reason=f"FLTA checkpoint is incompatible: {error}",
+            )
         trainer = runtime.trainer
         if trainer is None:
             runtime.close()
-            raise RuntimeError("FLTA runtime has no trainer")
+            return _unavailable_result(
+                method="flta",
+                seed=seed,
+                reason="FLTA runtime has no inference trainer",
+            )
         series, matched, matched_parcel_ids = _empty_episode_accumulators(
             config
         )
@@ -508,6 +533,22 @@ def _algorithm_result(
                 prepared.task_partition.manifest.fingerprint
             ),
         },
+    )
+
+
+def _unavailable_result(
+    *,
+    method: str,
+    seed: int,
+    reason: str,
+) -> AlgorithmResult:
+    """Return an explicit non-numeric result for a skipped method."""
+    return AlgorithmResult(
+        method=method,
+        platform_series={},
+        metadata={"seed": seed},
+        status="unavailable",
+        reason=reason,
     )
 
 

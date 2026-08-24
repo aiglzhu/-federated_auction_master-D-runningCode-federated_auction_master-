@@ -352,7 +352,7 @@ def plot_sweep_comparison(
         else output_path
     )
     output_dir.mkdir(parents=True, exist_ok=True)
-    methods = tuple(
+    method_names = tuple(
         sorted(
             {
                 method
@@ -361,6 +361,23 @@ def plot_sweep_comparison(
             }
         )
     )
+    methods: tuple[str, ...] = ()
+    available_methods: list[str] = []
+    for method in method_names:
+        statuses = {
+            point.algorithms[method].status_value
+            for point in point_summaries
+            if method in point.algorithms
+        }
+        if statuses == {"available"}:
+            available_methods.append(method)
+        elif "available" in statuses and "unavailable" in statuses:
+            raise ValueError(
+                f"cannot plot mixed available/unavailable results for {method}"
+            )
+    methods = tuple(available_methods)
+    if not methods:
+        return {}
     x_values = [
         index if point.point.axis_value is None else point.point.axis_value
         for index, point in enumerate(point_summaries)
@@ -417,6 +434,8 @@ def write_algorithm_artifacts(
         json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True),
         encoding="utf-8",
     )
+    if not result.is_available:
+        return {"metrics_json": str(json_path)}
     csv_path = write_platform_series_csv(
         result,
         output_dir / "platform_timeseries.csv",

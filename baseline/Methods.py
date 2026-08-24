@@ -43,11 +43,12 @@ from env.Domain import (
     RoutePlanningService,
     SealedBidIntent,
     ServingQualitySnapshot,
+    StopType,
     VehicleSnapshot,
     VehicleStatus,
     VerifiedSealedIntent,
 )
-from env.utils.GraphUtils import RegionIndex, RoadNetwork
+from env.utils.GraphUtils import RegionIndex, RoadNetwork, StationIndex
 from env.utils.RouteUtils import RoutePlanningServiceImpl
 from utility import local_net_utility
 
@@ -89,6 +90,7 @@ class BaselineMethod(str, Enum):
 class BaselineConfig:
     """Small method configuration independent of the global experiment config."""
 
+    utility_balance_gamma: float = 0.5
     omega: float = 0.7
     local_payment_ratio: float = 0.2
     sharing_rate: float = 0.3
@@ -106,6 +108,7 @@ class BaselineConfig:
 
     def __post_init__(self) -> None:
         for name in (
+            "utility_balance_gamma",
             "omega",
             "local_payment_ratio",
             "sharing_rate",
@@ -119,6 +122,8 @@ class BaselineConfig:
             value = float(getattr(self, name))
             if not isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and non-negative")
+        if self.utility_balance_gamma > 1.0:
+            raise ValueError("utility_balance_gamma must be in [0, 1]")
         if self.future_horizon_s < 0:
             raise ValueError("future_horizon_s must be non-negative")
         if self.random_seed < 0:
@@ -184,6 +189,9 @@ def _method_config(config: Any, *, seed: int = 0) -> BaselineConfig:
     reward = _config_value(config, "reward", None)
     routing = _config_value(config, "routing", None)
     return BaselineConfig(
+        utility_balance_gamma=float(
+            _config_value(config, "baseline_utility_balance_gamma", 0.5)
+        ),
         omega=float(_config_value(config, "baseline_omega", 0.7)),
         local_payment_ratio=float(
             _config_value(config, "baseline_local_payment_ratio", 0.2)
@@ -308,6 +316,7 @@ class _LocalAlgorithm:
         "platform_id",
         "config",
         "road_network",
+        "station_index",
         "cache",
         "future_parcels",
         "_threshold_sum",
@@ -324,12 +333,14 @@ class _LocalAlgorithm:
         platform_id: str,
         road_network: RoadNetwork,
         config: BaselineConfig,
+        station_index: StationIndex | None = None,
         future_parcels: Sequence[Any] = (),
     ) -> None:
         self.method = method
         self.platform_id = platform_id
         self.config = config
         self.road_network = road_network
+        self.station_index = station_index
         self.cache = _PlanCache()
         self.future_parcels = tuple(future_parcels)
         self._threshold_sum = 0.0
@@ -508,21 +519,111 @@ class _LocalAlgorithm:
             if option.vehicle_id in available_vehicle_ids
         )
 
-    def _release_utility(self, request: PickupPlanningRequest) -> float:
-        """Origin utility when the request enters the release pool."""
-        return self._fare(request) * (1.0 - self.config.local_payment_ratio)
+    def _capa_distance_km(
+        self,
+        source_node_id: str,
+        target_node_id: str,
+        distance_cache: dict[tuple[str, str], float],
+    ) -> float:
+        key = (source_node_id, target_node_id)
+        distance = distance_cache.get(key)
+        if distance is None:
+            distance = (
+                self.road_network.shortest_distance_m(
+                    source_node_id,
+                    target_node_id,
+                )
+                / 1000.0
+            )
+            if not isfinite(distance):
+                raise ValueError(
+                    "CAPA route segment is unreachable: "
+                    f"{source_node_id}->{target_node_id}"
+                )
+            distance_cache[key] = distance
+        return distance
+
+    def _capa_pair_components(
+        self,
+        request: PickupPlanningRequest,
+        option: RouteInsertionOption,
+        vehicle: VehicleSnapshot,
+        distance_cache: dict[tuple[str, str], float],
+    ) -> tuple[float, float]:
+        """Return CAPA Eq.6's capacity and best-insertion detour ratios.
+
+        The reference CAPA utility is intentionally independent of fare,
+        payment, or local net profit.  ``RouteInsertionOption`` already
+        identifies the exact insertion selected by the private planner; the
+        original route segment is recovered from the immutable planning
+        snapshot to compute ``base / (pickup detour)``.
+        """
+        capacity_ratio = 1.0 - (
+            (vehicle.load_count + request.capacity_units) / vehicle.max_capacity
+        )
+
+        route_nodes = [
+            vehicle.current_road_node_id,
+            *(stop.road_node_id for stop in vehicle.route_stops),
+        ]
+        if (
+            not vehicle.route_stops
+            or vehicle.route_stops[-1].stop_type is not StopType.STATION_RETURN
+        ):
+            if self.station_index is None:
+                raise ValueError(
+                    "CAPA requires prepared.station_index for its return endpoint"
+                )
+            return_endpoint = self.station_index.nearest_station(
+                route_nodes[-1],
+            ).road_node_id
+            route_nodes.append(return_endpoint)
+        insertion_index = option.insertion_index
+        if not 0 <= insertion_index < len(route_nodes) - 1:
+            raise ValueError(
+                "CAPA insertion index has no corresponding route segment"
+            )
+
+        start = route_nodes[insertion_index]
+        end = route_nodes[insertion_index + 1]
+        base_distance_km = self._capa_distance_km(
+            start,
+            end,
+            distance_cache,
+        )
+        detour_distance_km = (
+            self._capa_distance_km(start, request.road_node_id, distance_cache)
+            + self._capa_distance_km(
+                request.road_node_id,
+                end,
+                distance_cache,
+            )
+        )
+        detour_ratio = (
+            1.0
+            if detour_distance_km <= 0.0
+            else base_distance_km / detour_distance_km
+        )
+        return capacity_ratio, detour_ratio
 
     def _capa_pair_utility(
         self,
         request: PickupPlanningRequest,
         option: RouteInsertionOption,
+        vehicle: VehicleSnapshot,
+        distance_cache: dict[tuple[str, str], float],
     ) -> float:
-        """CAPA's local-plus-release utility for one feasible EV-task pair."""
-        return local_net_utility(
-            self._fare(request),
-            option.extra_distance_km,
-            self.config.travel_cost_per_km,
-        ) + self._release_utility(request)
+        """Compute CAPA Eq.6 for one feasible EV-task pair."""
+        capacity_ratio, detour_ratio = self._capa_pair_components(
+            request,
+            option,
+            vehicle,
+            distance_cache,
+        )
+        return (
+            self.config.utility_balance_gamma * capacity_ratio
+            + (1.0 - self.config.utility_balance_gamma) * detour_ratio
+        )
 
     def _localsum(
         self,
@@ -558,11 +659,44 @@ class _LocalAlgorithm:
         state: PlatformPlanningSnapshot,
         planning: RoutePlanningService,
     ) -> tuple[LocalAssignmentProposal, ...]:
-        all_scores = [
-            self._capa_pair_utility(request, option)
-            for request in requests
-            for option in self._available_options(request, state, planning)
-        ]
+        vehicles_by_id = {
+            vehicle.vehicle_id: vehicle
+            for vehicle in state.vehicles
+        }
+        distance_cache: dict[tuple[str, str], float] = {}
+        all_scores: list[float] = []
+        best_by_request: dict[
+            str,
+            tuple[PickupPlanningRequest, RouteInsertionOption, float],
+        ] = {}
+        for request in requests:
+            for option in self._available_options(request, state, planning):
+                vehicle = vehicles_by_id.get(option.vehicle_id)
+                if vehicle is None:
+                    raise ValueError(
+                        "CAPA option names a vehicle absent from planning state"
+                    )
+                score = self._capa_pair_utility(
+                    request,
+                    option,
+                    vehicle,
+                    distance_cache,
+                )
+                all_scores.append(score)
+                current = best_by_request.get(request.parcel_id)
+                if (
+                    current is None
+                    or score > current[2]
+                    or (
+                        _close(score, current[2])
+                        and _option_priority(option) < _option_priority(current[1])
+                    )
+                ):
+                    best_by_request[request.parcel_id] = (
+                        request,
+                        option,
+                        score,
+                    )
         self._threshold_sum += float(sum(all_scores))
         self._threshold_count += len(all_scores)
         threshold = (
@@ -573,15 +707,37 @@ class _LocalAlgorithm:
             / self._threshold_count
         )
         shadow = state
+        shadow_vehicles_by_id = vehicles_by_id
         proposals: list[LocalAssignmentProposal] = []
         for request in requests:
-            options = self._available_options(request, shadow, planning)
+            fixed = best_by_request.get(request.parcel_id)
+            if fixed is None:
+                continue
+            _, fixed_option, fixed_score = fixed
+            if fixed_score < threshold:
+                continue
+            vehicle = shadow_vehicles_by_id.get(fixed_option.vehicle_id)
+            if vehicle is None:
+                continue
+            options = tuple(
+                option
+                for option in self._available_options(request, shadow, planning)
+                if option.vehicle_id == fixed_option.vehicle_id
+            )
             if not options:
                 continue
-            option = min(options, key=_option_priority)
-            score = self._capa_pair_utility(request, option)
-            if score < threshold:
-                continue
+            option = min(
+                options,
+                key=lambda candidate: (
+                    -self._capa_pair_utility(
+                        request,
+                        candidate,
+                        vehicle,
+                        distance_cache,
+                    ),
+                    *_option_priority(candidate),
+                ),
+            )
             proposals.append(
                 _proposal(
                     frame=state.frame,
@@ -592,6 +748,9 @@ class _LocalAlgorithm:
                 )
             )
             shadow = _shadow_after(shadow, option)
+            shadow_vehicles_by_id = {
+                item.vehicle_id: item for item in shadow.vehicles
+            }
         return tuple(proposals)
 
     def _mra(
@@ -1265,6 +1424,7 @@ def build_baseline_components(
         raise ValueError("config or prepared must provide platform_ids")
     road_network = getattr(prepared, "road_network", None)
     region_index = getattr(prepared, "region_index", None)
+    station_index = getattr(prepared, "station_index", None)
     if road_network is None:
         raise ValueError("prepared must provide road_network")
     baseline_config = _method_config(
@@ -1278,6 +1438,11 @@ def build_baseline_components(
             platform_id=platform_id,
             road_network=road_network,
             config=baseline_config,
+            station_index=(
+                station_index
+                if resolved in {BaselineMethod.CAPA, BaselineMethod.RL_CAPA}
+                else None
+            ),
             future_parcels=tuple(future.get(platform_id, ())),
         )
         for platform_id in platform_ids

@@ -52,7 +52,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--checkpoint",
         type=Path,
-        default=Path("model/flta-episode-000350.pt"),
+        default=None,
+        help="explicit FLTA weights-only checkpoint; omitted means FLTA unavailable",
     )
     parser.add_argument("--base-config", type=Path, default=None)
     parser.add_argument(

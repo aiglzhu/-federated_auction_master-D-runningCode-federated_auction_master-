@@ -30,6 +30,7 @@ from env.Domain import (
     RouteStop,
     ServingQualitySnapshot,
     StationQueueSnapshot,
+    Station,
     VehicleSnapshot,
     VehicleStatus,
     VerifiedSealedIntent,
@@ -42,9 +43,8 @@ from env.Domain import (
     StopType,
     RouteInsertionOption,
 )
-from env.utils.GraphUtils import Region, RegionIndex, RoadNetwork
+from env.utils.GraphUtils import Region, RegionIndex, RoadNetwork, StationIndex
 from env.utils.RouteUtils import RoutePlanningServiceImpl
-from utility import local_net_utility
 
 
 def _network() -> tuple[RoadNetwork, RegionIndex]:
@@ -80,6 +80,7 @@ def _vehicle(
     capacity: int = 1,
     *,
     vehicle_id: str = "P1-EV1",
+    current_road_node_id: str = "station",
     status: VehicleStatus = VehicleStatus.IDLE,
     load_count: int = 0,
     route_stops: tuple[RouteStop, ...] = (),
@@ -88,7 +89,7 @@ def _vehicle(
     return VehicleSnapshot(
         vehicle_id=vehicle_id,
         platform_id="P1",
-        current_road_node_id="station",
+        current_road_node_id=current_road_node_id,
         current_location=GeoPoint(longitude_deg=0.0, latitude_deg=0.0),
         status=status,
         max_capacity=capacity,
@@ -103,11 +104,17 @@ def _vehicle(
     )
 
 
-def _pickup(parcel_id: str, fare: float, deadline: int) -> ParcelDecisionObservation:
+def _pickup(
+    parcel_id: str,
+    fare: float,
+    deadline: int,
+    *,
+    road_node_id: str = "pickup",
+) -> ParcelDecisionObservation:
     return ParcelDecisionObservation(
         parcel_id=parcel_id,
         origin_platform_id="P1",
-        road_node_id="pickup",
+        road_node_id=road_node_id,
         location=GeoPoint(longitude_deg=1.0, latitude_deg=0.0),
         region_id="R1",
         arrival_time_s=0,
@@ -155,9 +162,21 @@ def _context(observation: PlatformObservation) -> object:
 
 def _prepared() -> tuple[SimpleNamespace, dict[str, object]]:
     road_network, region_index = _network()
+    station_index = StationIndex(
+        stations=(
+            Station(
+                station_id="S1",
+                region_id="R1",
+                road_node_id="station",
+                location=GeoPoint(longitude_deg=0.0, latitude_deg=0.0),
+            ),
+        ),
+        road_network=road_network,
+    )
     prepared = SimpleNamespace(
         road_network=road_network,
         region_index=region_index,
+        station_index=station_index,
         platform_ids=("P1",),
     )
     return prepared, {"P1": object()}
@@ -209,7 +228,7 @@ def test_localsum_is_deadline_ordered_and_waits_on_the_unmatched_tail() -> None:
     assert components.policies["P1"].last_decision_time_s >= 0.0
 
 
-def test_capa_threshold_uses_observation_fares_and_feasible_pair_history() -> None:
+def test_capa_eq6_threshold_uses_capacity_detour_pair_history() -> None:
     prepared, sanitizers = _prepared()
     components = build_baseline_components(
         BaselineMethod.CAPA,
@@ -221,10 +240,22 @@ def test_capa_threshold_uses_observation_fares_and_feasible_pair_history() -> No
     observation = PlatformObservation(
         frame=_frame(),
         platform_id="P1",
-        waiting_pickups=(_pickup("high", fare=10.0, deadline=100),),
+        waiting_pickups=(
+            _pickup("high", fare=10.0, deadline=100, road_node_id="station"),
+        ),
         vehicles=(
-            _vehicle(capacity=1, vehicle_id="P1-EV1"),
-            _vehicle(capacity=1, vehicle_id="P1-EV2"),
+            _vehicle(
+                capacity=4,
+                vehicle_id="P1-EV1",
+                current_road_node_id="pickup",
+                load_count=1,
+            ),
+            _vehicle(
+                capacity=4,
+                vehicle_id="P1-EV2",
+                load_count=1,
+                current_road_node_id="pickup",
+            ),
         ),
         station_queues=(),
     )
@@ -243,49 +274,41 @@ def test_capa_threshold_uses_observation_fares_and_feasible_pair_history() -> No
 
     algorithm = components.policies["P1"]._algorithm
     assert algorithm._threshold_count == 3
-    assert algorithm._threshold_sum == pytest.approx(
-        sum(
-            local_net_utility(
-                10.0,
-                option.extra_distance_km,
-                algorithm.config.travel_cost_per_km,
-            )
-            + 10.0 * (1.0 - algorithm.config.local_payment_ratio)
-            for option in RoutePlanningServiceImpl(
-                "P1",
-                prepared.road_network,
-            ).feasible_insertions(
-                _request("high"),
-                PlatformPlanningSnapshot(
-                    frame=_frame(),
-                    platform_id="P1",
-                    vehicles=(
-                        _vehicle(capacity=1, vehicle_id="P1-EV1"),
-                        _vehicle(capacity=1, vehicle_id="P1-EV2"),
-                    ),
-                ),
-            )
-        )
-        + sum(
-            local_net_utility(
-                1.0,
-                option.extra_distance_km,
-                algorithm.config.travel_cost_per_km,
-            )
-            + 1.0 * (1.0 - algorithm.config.local_payment_ratio)
-            for option in RoutePlanningServiceImpl(
-                "P1",
-                prepared.road_network,
-            ).feasible_insertions(
-                _request("low"),
-                PlatformPlanningSnapshot(
-                    frame=_frame(2),
-                    platform_id="P1",
-                    vehicles=(_vehicle(capacity=1),),
-                ),
-            )
-        )
+    # The empty route is closed through the nearest Station endpoint.  From
+    # the non-station current node to the station request, detour/base = 1;
+    # with capacity ratio 0.5, Eq.6 is 0.75 for both first-batch pairs.  The
+    # capacity-one second-batch pair contributes zero, independent of fare.
+    assert algorithm._threshold_sum == pytest.approx(2 * 0.75)
+
+
+def test_capa_keeps_initial_best_vehicle_when_shadow_invalidates_it() -> None:
+    prepared, _ = _prepared()
+    algorithm = _LocalAlgorithm(
+        method=BaselineMethod.CAPA,
+        platform_id="P1",
+        road_network=prepared.road_network,
+        station_index=prepared.station_index,
+        config=BaselineConfig(omega=0.0),
     )
+    requests = (_request("p1", deadline=100), _request("p2", deadline=101))
+    state = PlatformPlanningSnapshot(
+        frame=_frame(),
+        platform_id="P1",
+        vehicles=(
+            _vehicle(capacity=1, vehicle_id="P1-EV1"),
+            _vehicle(capacity=1, vehicle_id="P1-EV2"),
+        ),
+    )
+
+    proposals = algorithm._capa(
+        requests,
+        state,
+        RoutePlanningServiceImpl("P1", prepared.road_network),
+    )
+
+    assert [(item.parcel_id, item.vehicle_id) for item in proposals] == [
+        ("p1", "P1-EV1"),
+    ]
 
 
 def test_localsum_does_not_use_a_full_ev_after_a_dropoff() -> None:

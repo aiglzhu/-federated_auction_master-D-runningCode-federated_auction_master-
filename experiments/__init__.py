@@ -2,6 +2,7 @@
 
 from .metrics import (
     AggregatedAlgorithmResult,
+    AlgorithmStatus,
     AlgorithmResult,
     BatchTimeStatistics,
     PlatformMetricSample,
@@ -40,6 +41,7 @@ from .specs import (
 __all__ = [
     "ALGORITHM_METHODS",
     "AggregatedAlgorithmResult",
+    "AlgorithmStatus",
     "AlgorithmResult",
     "BatchTimeStatistics",
     "CallbackPointRunner",

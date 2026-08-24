@@ -2,15 +2,23 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from baseline.Greedy import GreedyLocalMatcher
 from config import synthetic_experiment_config
 from env.Domain import DecisionOutcomeCode
 from env.Environment import Environment
 from experiments.environment_runner import (
+    ChengduPointRunner,
     _consume_step,
     _empty_episode_accumulators,
 )
-from training.Experiment import ExperimentMethod, build_experiment_runtime
+from experiments.metrics import AlgorithmResult
+from training.Experiment import (
+    CheckpointCompatibilityError,
+    ExperimentMethod,
+    build_experiment_runtime,
+)
 
 
 def _step_result(*outcomes: tuple[str, DecisionOutcomeCode], timestamp: int):
@@ -101,3 +109,59 @@ def test_flta_runtime_accepts_local_matcher_override(tmp_path) -> None:
         )
     finally:
         runtime.close()
+
+
+def test_flta_without_explicit_checkpoint_is_unavailable_without_numeric_curve(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepared = SimpleNamespace()
+
+    omitted = ChengduPointRunner(checkpoint_path=None)
+    assert omitted.checkpoint_path is None
+    omitted_result = omitted._run_flta(prepared, seed=7)
+
+    missing = ChengduPointRunner(checkpoint_path=tmp_path / "missing.pt")
+    missing_result = missing._run_flta(prepared, seed=7)
+
+    for result in (omitted_result, missing_result):
+        assert isinstance(result, AlgorithmResult)
+        assert result.status == "unavailable"
+        assert result.reason
+        assert result.platform_series == {}
+        payload = result.to_dict()
+        assert payload["status"] == "unavailable"
+        assert payload["reason"]
+        assert "overall_profit" not in payload
+
+    config = synthetic_experiment_config(output_root=tmp_path / "runtime")
+    prepared_point = SimpleNamespace(
+        config=config,
+        splits=Environment.prepare_split_bundle_from_config(config),
+    )
+    selected = tmp_path / "selected.pt"
+    selected.write_bytes(b"checkpoint")
+    selected_runner = ChengduPointRunner(checkpoint_path=selected)
+
+    def ordinary_build_error(**_kwargs):
+        raise ValueError("ordinary runtime construction bug")
+
+    monkeypatch.setattr(
+        "experiments.environment_runner.build_experiment_runtime",
+        ordinary_build_error,
+    )
+    with pytest.raises(ValueError, match="ordinary runtime construction bug"):
+        selected_runner._run_flta(prepared_point, seed=7)
+
+    def incompatible_checkpoint(**_kwargs):
+        raise CheckpointCompatibilityError("checkpoint tensor shape mismatch")
+
+    monkeypatch.setattr(
+        "experiments.environment_runner.build_experiment_runtime",
+        incompatible_checkpoint,
+    )
+    unavailable = selected_runner._run_flta(prepared_point, seed=7)
+    assert unavailable.status == "unavailable"
+    assert unavailable.reason == (
+        "FLTA checkpoint is incompatible: checkpoint tensor shape mismatch"
+    )

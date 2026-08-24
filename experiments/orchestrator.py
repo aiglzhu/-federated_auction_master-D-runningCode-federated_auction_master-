@@ -309,6 +309,8 @@ def _write_metrics_csv_file(
         "axis_value",
         "seed",
         "method",
+        "status",
+        "reason",
         "overall_profit",
         "answer_rate",
         "batch_processing_time_s",
@@ -326,6 +328,7 @@ def _write_metrics_csv_file(
         writer.writeheader()
         for point in result.points:
             for method, metrics in point.algorithms.items():
+                unavailable = not metrics.is_available
                 writer.writerow(
                     {
                         "master_seed": master_seed,
@@ -335,28 +338,48 @@ def _write_metrics_csv_file(
                         "axis_value": point.point.axis_value,
                         "seed": point.point.seed,
                         "method": method,
-                        "overall_profit": metrics.overall_profit,
-                        "answer_rate": metrics.answer_rate,
+                        "status": metrics.status_value,
+                        "reason": metrics.reason,
+                        "overall_profit": (
+                            None if unavailable else metrics.overall_profit
+                        ),
+                        "answer_rate": None if unavailable else metrics.answer_rate,
                         "batch_processing_time_s": (
-                            metrics.batch_processing_time_s
+                            None
+                            if unavailable
+                            else metrics.batch_processing_time_s
                         ),
                         "batch_processing_time_sum_ms": (
-                            metrics.batch_processing_time_sum_ms
+                            None
+                            if unavailable
+                            else metrics.batch_processing_time_sum_ms
                         ),
                         "batch_processing_time_mean_ms": (
-                            metrics.batch_processing_time_mean_ms
+                            None
+                            if unavailable
+                            else metrics.batch_processing_time_mean_ms
                         ),
                         "batch_processing_time_median_ms": (
-                            metrics.batch_processing_time_median_ms
+                            None
+                            if unavailable
+                            else metrics.batch_processing_time_median_ms
                         ),
                         "batch_processing_time_p95_ms": (
-                            metrics.batch_processing_time_p95_ms
+                            None
+                            if unavailable
+                            else metrics.batch_processing_time_p95_ms
                         ),
                         "batch_processing_time_count": (
-                            metrics.batch_processing_time_count
+                            None
+                            if unavailable
+                            else metrics.batch_processing_time_count
                         ),
-                        "matched_orders": metrics.matched_orders,
-                        "total_orders": metrics.total_orders,
+                        "matched_orders": (
+                            None if unavailable else metrics.matched_orders
+                        ),
+                        "total_orders": (
+                            None if unavailable else metrics.total_orders
+                        ),
                     }
                 )
 

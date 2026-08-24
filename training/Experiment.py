@@ -115,6 +115,10 @@ class CheckpointLoadMode(str, Enum):
     WEIGHTS_ONLY = "weights_only"
 
 
+class CheckpointCompatibilityError(ValueError):
+    """A checkpoint cannot be loaded or applied to this runtime."""
+
+
 _WEIGHTS_ONLY_ARTIFACT_SCHEMA_VERSION = 1
 _WEIGHTS_ONLY_ARTIFACT_KIND = "flta_tensor_weights"
 _WEIGHTS_ONLY_PLATFORM_IDS = ("P1", "P2", "P3", "P4")
@@ -811,9 +815,13 @@ def build_experiment_runtime(
     checkpoint: TrainerCheckpoint | None = None
     weights_artifact: Mapping[str, Any] | None = None
     if checkpoint_path is not None:
-        loaded_checkpoint = _load_runtime_checkpoint(
-            Path(checkpoint_path), resolved_checkpoint_mode
-        )
+        try:
+            loaded_checkpoint = _load_runtime_checkpoint(
+                Path(checkpoint_path), resolved_checkpoint_mode
+            )
+        except CheckpointCompatibilityError:
+            environment.close()
+            raise
         if resolved_checkpoint_mode is CheckpointLoadMode.FULL:
             if not isinstance(loaded_checkpoint, TrainerCheckpoint):
                 raise TypeError("full checkpoint loader returned invalid state")
@@ -851,11 +859,15 @@ def build_experiment_runtime(
         and resolved_checkpoint_mode is CheckpointLoadMode.WEIGHTS_ONLY
     ):
         assert weights_artifact is not None
-        _load_checkpoint_weights_by_platform_cycle(
-            checkpoint=weights_artifact,
-            agents=agents,
-            federated_clients=clients,
-        )
+        try:
+            _load_checkpoint_weights_by_platform_cycle(
+                checkpoint=weights_artifact,
+                agents=agents,
+                federated_clients=clients,
+            )
+        except CheckpointCompatibilityError:
+            environment.close()
+            raise
     local_encoders = {
         platform_id: ConfiguredLocalObservationEncoder(
             platform_id=platform_id,
@@ -1218,10 +1230,19 @@ def _load_runtime_checkpoint(
     """Load either the trusted full checkpoint or a tensor-only artifact."""
 
     if mode is CheckpointLoadMode.FULL:
-        return MultiPlatformTrainer.load_checkpoint_file(path)
-    if mode is CheckpointLoadMode.WEIGHTS_ONLY:
-        return _load_weights_only_artifact(path)
-    raise ValueError(f"unsupported checkpoint load mode: {mode!r}")
+        loader = MultiPlatformTrainer.load_checkpoint_file
+    elif mode is CheckpointLoadMode.WEIGHTS_ONLY:
+        loader = _load_weights_only_artifact
+    else:
+        raise ValueError(f"unsupported checkpoint load mode: {mode!r}")
+    try:
+        return loader(path)
+    except CheckpointCompatibilityError:
+        raise
+    except Exception as error:
+        raise CheckpointCompatibilityError(
+            f"checkpoint loading/validation failed: {error}"
+        ) from error
 
 
 def _load_weights_only_artifact(path: Path) -> Mapping[str, Any]:
@@ -1354,31 +1375,44 @@ def _load_checkpoint_weights_by_platform_cycle(
 ) -> None:
     """Load inference weights without restoring simulation/training state."""
 
-    ddqn_states = checkpoint["ddqn_states_by_platform"]
-    client_states = checkpoint["federated_behavior_networks_by_platform"]
-    for platform_id, agent in agents.items():
-        source_platform_id = _checkpoint_source_platform(platform_id)
-        if source_platform_id not in ddqn_states:
-            raise ValueError(
-                "checkpoint lacks weights for model slot "
-                f"{source_platform_id} required by {platform_id}"
+    try:
+        ddqn_states = checkpoint["ddqn_states_by_platform"]
+        client_states = checkpoint["federated_behavior_networks_by_platform"]
+        for platform_id, agent in agents.items():
+            source_platform_id = _checkpoint_source_platform(platform_id)
+            if source_platform_id not in ddqn_states:
+                raise ValueError(
+                    "checkpoint lacks weights for model slot "
+                    f"{source_platform_id} required by {platform_id}"
+                )
+            source_state = ddqn_states[source_platform_id]
+            agent.online_network.load_state_dict(
+                source_state["online_network"]
             )
-        source_state = ddqn_states[source_platform_id]
-        agent.online_network.load_state_dict(source_state["online_network"])
-        agent.target_network.load_state_dict(source_state["target_network"])
-        agent.target_network.requires_grad_(False)
-        agent.target_network.eval()
+            agent.target_network.load_state_dict(
+                source_state["target_network"]
+            )
+            agent.target_network.requires_grad_(False)
+            agent.target_network.eval()
 
-        client = federated_clients.get(platform_id)
-        if client is None:
-            continue
-        if source_platform_id not in client_states:
-            raise ValueError(
-                "checkpoint lacks federated weights for model slot "
-                f"{source_platform_id} required by {platform_id}"
+            client = federated_clients.get(platform_id)
+            if client is None:
+                continue
+            if source_platform_id not in client_states:
+                raise ValueError(
+                    "checkpoint lacks federated weights for model slot "
+                    f"{source_platform_id} required by {platform_id}"
+                )
+            client.behavior_network.load_state_dict(
+                client_states[source_platform_id]
             )
-        client.behavior_network.load_state_dict(client_states[source_platform_id])
-        client.behavior_network.eval()
+            client.behavior_network.eval()
+    except CheckpointCompatibilityError:
+        raise
+    except Exception as error:
+        raise CheckpointCompatibilityError(
+            f"checkpoint weights are incompatible: {error}"
+        ) from error
 
 
 def _build_runtime_randomness(

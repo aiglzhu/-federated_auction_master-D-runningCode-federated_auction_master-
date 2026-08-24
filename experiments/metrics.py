@@ -3,9 +3,26 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 from math import fsum, isfinite
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
+
+
+class AlgorithmStatus(str, Enum):
+    """Availability state for one numeric algorithm result."""
+
+    AVAILABLE = "available"
+    UNAVAILABLE = "unavailable"
+
+
+def _algorithm_status(value: AlgorithmStatus | str) -> AlgorithmStatus:
+    try:
+        return value if isinstance(value, AlgorithmStatus) else AlgorithmStatus(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            "algorithm status must be 'available' or 'unavailable'"
+        ) from error
 
 
 def _finite(name: str, value: float | int) -> float:
@@ -213,10 +230,26 @@ class AlgorithmResult:
     total_orders: int | None = None
     batch_processing_time_s: float | None = None
     metadata: Mapping[str, Any] = ()
+    status: AlgorithmStatus | str = AlgorithmStatus.AVAILABLE
+    reason: str | None = None
 
     def __post_init__(self) -> None:
         if not self.method:
             raise ValueError("algorithm result method must be non-empty")
+        status = _algorithm_status(self.status)
+        if status is AlgorithmStatus.UNAVAILABLE:
+            if self.reason is None or not str(self.reason).strip():
+                raise ValueError("unavailable algorithm results require a reason")
+            if self.platform_series:
+                raise ValueError(
+                    "unavailable algorithm results cannot contain numeric series"
+                )
+        object.__setattr__(self, "status", status)
+        object.__setattr__(
+            self,
+            "reason",
+            None if self.reason is None else str(self.reason),
+        )
         normalized: dict[str, tuple[PlatformMetricSample, ...]] = {}
         for platform_id, values in dict(self.platform_series).items():
             if not platform_id:
@@ -247,6 +280,39 @@ class AlgorithmResult:
                 raise ValueError("batch_processing_time_s must be non-negative")
         object.__setattr__(self, "metadata", MappingProxyType(dict(self.metadata)))
 
+    @property
+    def is_available(self) -> bool:
+        """Whether this result contains usable numeric metrics."""
+        return _algorithm_status(self.status) is AlgorithmStatus.AVAILABLE
+
+    @property
+    def status_value(self) -> str:
+        """Return the canonical serialized availability value."""
+        return _algorithm_status(self.status).value
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize status first and omit numeric values when unavailable."""
+        payload: dict[str, Any] = {
+            "method": self.method,
+            "status": self.status_value,
+            "reason": self.reason,
+            "metadata": dict(self.metadata),
+        }
+        if not self.is_available:
+            return payload
+        payload.update(
+            {
+                "platform_series": {
+                    platform_id: [sample.to_dict() for sample in samples]
+                    for platform_id, samples in self.platform_series.items()
+                },
+                "matched_orders": self.matched_orders,
+                "total_orders": self.total_orders,
+                "batch_processing_time_s": self.batch_processing_time_s,
+            }
+        )
+        return payload
+
     @classmethod
     def from_payload(
         cls,
@@ -265,11 +331,24 @@ class AlgorithmResult:
                 total_orders=payload.total_orders,
                 batch_processing_time_s=payload.batch_processing_time_s,
                 metadata=payload.metadata,
+                status=payload.status,
+                reason=payload.reason,
             )
         if not isinstance(payload, Mapping):
             raise TypeError("algorithm runner must return AlgorithmResult or mapping")
         nested = payload.get("metrics")
         source = nested if isinstance(nested, Mapping) else payload
+        status = _algorithm_status(
+            source.get("status", payload.get("status", AlgorithmStatus.AVAILABLE))
+        )
+        reason = source.get("reason", payload.get("reason"))
+        if status is AlgorithmStatus.UNAVAILABLE:
+            return cls(
+                method=method,
+                metadata=source.get("metadata", payload.get("metadata", {})),
+                status=status,
+                reason=reason,
+            )
         series = source.get(
             "platform_series",
             source.get("platform_metrics", source.get("time_series", {})),
@@ -330,7 +409,9 @@ class AlgorithmResult:
                 "total_orders", source.get("all_orders", source.get("parcel_count"))
             ),
             batch_processing_time_s=batch_time_s,
-            metadata=source.get("metadata", {}),
+            metadata=source.get("metadata", payload.get("metadata", {})),
+            status=status,
+            reason=reason,
         )
 
 
@@ -384,6 +465,18 @@ class AggregatedAlgorithmResult:
     batch_processing_time_median_ms: float = 0.0
     batch_processing_time_p95_ms: float = 0.0
     batch_processing_time_count: int = 0
+    status: AlgorithmStatus | str = AlgorithmStatus.AVAILABLE
+    reason: str | None = None
+
+    @property
+    def is_available(self) -> bool:
+        """Whether this result contains usable numeric metrics."""
+        return _algorithm_status(self.status) is AlgorithmStatus.AVAILABLE
+
+    @property
+    def status_value(self) -> str:
+        """Return the canonical serialized availability value."""
+        return _algorithm_status(self.status).value
 
     def to_dict(
         self,
@@ -392,24 +485,38 @@ class AggregatedAlgorithmResult:
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "method": self.method,
-            "overall_profit": float(self.overall_profit),
-            "answer_rate": float(self.answer_rate),
-            "batch_processing_time_s": float(self.batch_processing_time_s),
-            "batch_processing_time_sum_ms": float(self.batch_processing_time_sum_ms),
-            "batch_processing_time_mean_ms": float(self.batch_processing_time_mean_ms),
-            "batch_processing_time_median_ms": float(
-                self.batch_processing_time_median_ms
-            ),
-            "batch_processing_time_p95_ms": float(self.batch_processing_time_p95_ms),
-            "batch_processing_time_count": self.batch_processing_time_count,
-            "matched_orders": self.matched_orders,
-            "total_orders": self.total_orders,
-            "platform_aggregates": {
-                platform_id: aggregate.to_dict()
-                for platform_id, aggregate in self.platform_aggregates.items()
-            },
+            "status": self.status_value,
+            "reason": self.reason,
             "metadata": dict(self.metadata),
         }
+        if not self.is_available:
+            return payload
+        payload.update(
+            {
+                "overall_profit": float(self.overall_profit),
+                "answer_rate": float(self.answer_rate),
+                "batch_processing_time_s": float(self.batch_processing_time_s),
+                "batch_processing_time_sum_ms": float(
+                    self.batch_processing_time_sum_ms
+                ),
+                "batch_processing_time_mean_ms": float(
+                    self.batch_processing_time_mean_ms
+                ),
+                "batch_processing_time_median_ms": float(
+                    self.batch_processing_time_median_ms
+                ),
+                "batch_processing_time_p95_ms": float(
+                    self.batch_processing_time_p95_ms
+                ),
+                "batch_processing_time_count": self.batch_processing_time_count,
+                "matched_orders": self.matched_orders,
+                "total_orders": self.total_orders,
+                "platform_aggregates": {
+                    platform_id: aggregate.to_dict()
+                    for platform_id, aggregate in self.platform_aggregates.items()
+                },
+            }
+        )
         if include_platform_series:
             payload["platform_series"] = {
                 platform_id: [sample.to_dict() for sample in samples]
@@ -420,6 +527,21 @@ class AggregatedAlgorithmResult:
 
 def aggregate_algorithm_result(result: AlgorithmResult) -> AggregatedAlgorithmResult:
     """Compute OP, AR and BPT from the same canonical platform samples."""
+
+    if result.status is AlgorithmStatus.UNAVAILABLE:
+        return AggregatedAlgorithmResult(
+            method=result.method,
+            overall_profit=0.0,
+            answer_rate=0.0,
+            batch_processing_time_s=0.0,
+            matched_orders=0,
+            total_orders=0,
+            platform_aggregates=MappingProxyType({}),
+            platform_series=MappingProxyType({}),
+            metadata=result.metadata,
+            status=AlgorithmStatus.UNAVAILABLE,
+            reason=result.reason,
+        )
 
     platform_aggregates: dict[str, PlatformAggregate] = {}
     matched_values: list[int] = []
@@ -499,6 +621,38 @@ def aggregate_algorithm_results(
     method = resolved[0].method
     if any(result.method != method for result in resolved):
         raise ValueError("cannot aggregate different algorithm methods")
+    statuses = {_algorithm_status(result.status) for result in resolved}
+    if len(statuses) > 1:
+        raise ValueError(
+            "cannot aggregate available and unavailable results for one method"
+        )
+    if statuses == {AlgorithmStatus.UNAVAILABLE}:
+        aggregate_metadata = dict(resolved[0].metadata)
+        aggregate_metadata.update(
+            {"seed_count": len(resolved), "aggregate": "unavailable"}
+        )
+        if metadata is not None:
+            aggregate_metadata.update(metadata)
+        reasons = tuple(
+            dict.fromkeys(
+                str(result.reason)
+                for result in resolved
+                if result.reason
+            )
+        )
+        return AggregatedAlgorithmResult(
+            method=method,
+            overall_profit=0.0,
+            answer_rate=0.0,
+            batch_processing_time_s=0.0,
+            matched_orders=0,
+            total_orders=0,
+            platform_aggregates=MappingProxyType({}),
+            platform_series=MappingProxyType({}),
+            metadata=aggregate_metadata,
+            status=AlgorithmStatus.UNAVAILABLE,
+            reason="; ".join(reasons) or "algorithm unavailable",
+        )
 
     def mean(values: Sequence[float]) -> float:
         return fsum(float(value) for value in values) / len(values)
