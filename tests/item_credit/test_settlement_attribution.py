@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import fields, replace
+from pathlib import Path
 
 import networkx as nx
 import pytest
 
-from config import AuctionConfig, RewardConfig
+from baseline.Methods import BaselineMethod, build_baseline_components
+from config import AuctionConfig, RewardConfig, synthetic_experiment_config
 from env.Domain import (
     CrossEconomicTerms,
     DecisionFrameRef,
@@ -17,6 +19,7 @@ from env.Domain import (
     LocalAssignmentProposal,
     Parcel,
     ParcelAction,
+    ParcelDecision,
     ParcelLifecycle,
     ParcelLifecycleEvent,
     ParcelStatus,
@@ -26,13 +29,20 @@ from env.Domain import (
     RLLossEventType,
     RouteInsertionOption,
     RouteStop,
+    PlatformActionBatch,
     StopType,
     VehicleSnapshot,
     VehicleStatus,
 )
 from env.utils.GraphUtils import RoadNetwork
 from env.utils.RouteUtils import InsertionPlanner
-from env.utils.SettlementUtils import SettlementEngine, SettlementWorldState
+from env.Environment import Environment
+from env.utils.SettlementUtils import (
+    CrossTruthValidation,
+    SettlementEngine,
+    SettlementWorldState,
+)
+from training.Experiment import _build_environment_services, _build_runtime_randomness
 from utility import (
     cross_origin_utility,
     cross_serving_utility,
@@ -248,6 +258,129 @@ def test_serving_isolation_changes_profit_but_not_rl_reward() -> None:
             cross_origin_utility(terms) + cross_serving_utility(terms)
         )
     )
+
+
+def test_random_cross_draw_validates_one_handle_and_resamples_next_frame(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    config = synthetic_experiment_config(output_root=tmp_path / "run")
+    prepared = Environment.prepare_split_bundle_from_config(config).train
+    randomness = _build_runtime_randomness(config)
+    services = _build_environment_services(
+        config=config,
+        prepared=prepared,
+        private_random_providers=randomness.private_random_providers,
+    )
+    components = build_baseline_components(
+        BaselineMethod.IMPGTA,
+        config,
+        prepared,
+        future_parcels_by_platform={
+            platform_id: prepared.task_partition.datasets[platform_id].pickup_parcels
+            for platform_id in config.platform_ids
+        },
+        random_seed=config.master_seed,
+        release_sanitizers=services.release_sanitizers,
+        serving_quality_provider=services.serving_quality_provider,
+    )
+    environment = Environment.from_prepared(
+        config=config,
+        prepared=prepared,
+        **components.environment_kwargs(),
+    )
+    calls: list[tuple[str, str, int, int]] = []
+    original_verify = SettlementEngine.verify_cross_intents
+
+    def spy_verify(self, *, world, release_bindings, candidate_bundles, serving_quality):
+        assert len(release_bindings) == 1
+        calls.append(
+            (
+                world.frame.decision_frame_id,
+                release_bindings[0].parcel_id,
+                len(candidate_bundles),
+                len(
+                    candidate_bundles[0].private_receipt.private_candidate_vehicle_ids
+                )
+                if candidate_bundles
+                else 0,
+            )
+        )
+        verification = original_verify(
+            self,
+            world=world,
+            release_bindings=release_bindings,
+            candidate_bundles=candidate_bundles,
+            serving_quality=serving_quality,
+        )
+        # Simulate the selected EV failing private feasibility in this batch.
+        if len(calls) == 1:
+            return CrossTruthValidation(
+                frame=verification.frame,
+                base_world_revision=verification.base_world_revision,
+                verified_server_intents=(),
+                valid_bidder_counts_by_parcel_token={},
+                _private_bindings_by_intent_token={},
+            )
+        return verification
+
+    monkeypatch.setattr(SettlementEngine, "verify_cross_intents", spy_verify)
+    try:
+        observations = environment.reset(seed=config.master_seed)
+        def actions_for(
+            current_observations, release_parcel_id: str | None = None
+        ) -> dict[str, PlatformActionBatch]:
+            return {
+                platform_id: PlatformActionBatch(
+                    frame=observation.frame,
+                    platform_id=platform_id,
+                    decisions=tuple(
+                        ParcelDecision(
+                            parcel_id=item.parcel_id,
+                            action=(
+                                ParcelAction.RELEASE
+                                if item.parcel_id == release_parcel_id
+                                else ParcelAction.WAIT
+                            ),
+                        )
+                        for item in observation.waiting_pickups
+                    ),
+                )
+                for platform_id, observation in current_observations.items()
+            }
+
+        for _ in range(10):
+            if any(
+                observation.waiting_pickups
+                for observation in observations.values()
+            ):
+                break
+            observations = environment.step(
+                actions_for(observations)
+            ).next_platform_observations
+        release_id = next(
+            item.parcel_id
+            for observation in observations.values()
+            for item in observation.waiting_pickups
+        )
+        first = environment.step(actions_for(observations, release_id))
+        assert len(calls) == 1
+        assert calls[0][1:] == (release_id, 1, 1)
+        assert all(
+            result.ledger_delta.origin_cross_utility_amount == pytest.approx(0.0)
+            and result.ledger_delta.serving_cross_utility_amount == pytest.approx(0.0)
+            for result in first.platform_results.values()
+        )
+        assert environment._world.lifecycles_by_parcel_id[release_id].status is ParcelStatus.CROSS_POOL
+
+        environment.step(actions_for(first.next_platform_observations))
+        assert len(calls) == 2
+        assert calls[1][1] == release_id
+        assert calls[1][0] != calls[0][0]
+        assert calls[1][2] == 1
+        assert calls[1][3] == 1
+    finally:
+        environment.close()
 
 
 def test_local_conflict_emits_no_rl_loss_event(

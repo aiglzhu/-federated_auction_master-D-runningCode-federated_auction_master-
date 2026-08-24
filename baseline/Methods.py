@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from hashlib import blake2b
 import random
-from math import isclose, isfinite
+from math import isfinite
 from time import perf_counter
 from types import MappingProxyType
 from typing import Any, Iterable, Mapping, Sequence
@@ -926,7 +926,15 @@ class BaselineLocalMatcher(LocalMatcher):
 
 
 class RegionalPriorityCrossBidder(CrossBidder):
-    """Privacy-preserving bidder whose offer encodes regional EV abundance."""
+    """Privacy-preserving bidder backed by region-scoped EV handles.
+
+    ``pool-random`` and ``residual-random`` publish one opaque platform bundle
+    whose private receipt contains the region's EV handles.  The environment
+    samples one handle from the global pool before private feasibility
+    validation.
+    The legacy ``all``/``first-random`` modes remain available for the
+    auction-backed paths.
+    """
 
     __slots__ = (
         "platform_id",
@@ -960,8 +968,25 @@ class RegionalPriorityCrossBidder(CrossBidder):
         self._local_algorithm = local_algorithm
         if not 0.0 <= self._sharing_rate <= 1.0:
             raise ValueError("sharing_rate must be in [0, 1]")
-        if candidate_mode not in {"all", "first-random"}:
+        if candidate_mode not in {
+            "all",
+            "first-random",
+            "pool-random",
+            "residual-random",
+        }:
             raise ValueError("unknown candidate mode")
+
+    @property
+    def candidate_mode(self) -> str:
+        """Private construction mode used by the environment seam."""
+        return self._candidate_mode
+
+    @property
+    def cross_selection_mode(self) -> str:
+        """Whether the environment must make one global random draw."""
+        if self._candidate_mode in {"pool-random", "residual-random"}:
+            return "random-single"
+        return "auction"
 
     def build_intents(
         self,
@@ -977,25 +1002,47 @@ class RegionalPriorityCrossBidder(CrossBidder):
             if self._local_algorithm is not None
             else frozenset()
         )
-        available = tuple(
-            vehicle
-            for vehicle in sorted(own_planning_state.vehicles, key=lambda item: item.vehicle_id)
-            if (
-                vehicle.vehicle_id not in locally_reserved
-                and vehicle.status is not VehicleStatus.RETURNING
-                and vehicle.load_count < vehicle.max_capacity
+        if self._candidate_mode == "pool-random":
+            # Sampling must see every current same-Region EV handle.  Status,
+            # capacity, route, and cost are private validation facts and must
+            # not pre-filter the uniform draw.
+            available = tuple(
+                sorted(
+                    own_planning_state.vehicles,
+                    key=lambda item: item.vehicle_id,
+                )
             )
-        )
-        by_region: dict[str, list[VehicleSnapshot]] = {}
+        else:
+            available = tuple(
+                vehicle
+                for vehicle in sorted(
+                    own_planning_state.vehicles,
+                    key=lambda item: item.vehicle_id,
+                )
+                if (
+                    vehicle.vehicle_id not in locally_reserved
+                    and vehicle.status is not VehicleStatus.RETURNING
+                    and vehicle.load_count < vehicle.max_capacity
+                )
+            )
+        by_region: dict[str, tuple[str, ...]] = {}
+        vehicles_by_region: dict[str, list[VehicleSnapshot]] = {}
         for vehicle in available:
             region_id = self._vehicle_region(vehicle)
             if region_id is not None:
-                by_region.setdefault(region_id, []).append(vehicle)
+                vehicles_by_region.setdefault(region_id, []).append(vehicle)
+        by_region = {
+            region_id: tuple(vehicle.vehicle_id for vehicle in vehicles)
+            for region_id, vehicles in vehicles_by_region.items()
+        }
         bundles: list[CandidateIntentBundle] = []
         for descriptor in sorted(public_snapshot.descriptors, key=lambda item: item.parcel_token):
             if self._token_registry is not None and self._token_registry.owns(descriptor.parcel_token):
                 continue
-            candidates = list(by_region.get(descriptor.obfuscated_region_id, ()))
+            candidate_ids = by_region.get(descriptor.obfuscated_region_id, ())
+            candidates = vehicles_by_region.get(
+                descriptor.obfuscated_region_id, ()
+            )
             if not candidates:
                 continue
             if self._candidate_mode == "first-random":
@@ -1007,40 +1054,55 @@ class RegionalPriorityCrossBidder(CrossBidder):
             payment = float(descriptor.fare_amount) * self._sharing_rate
             if payment <= 0.0:
                 continue
-            count = len(by_region.get(descriptor.obfuscated_region_id, ()))
-            intent_token = _opaque_id(
-                "baseline-intent",
-                self.platform_id,
-                descriptor.parcel_token,
-                str(self._query_index),
+            candidate_groups = (
+                (candidate_ids,)
+                if self._candidate_mode in {"pool-random", "residual-random"}
+                else (tuple(candidates),)
             )
-            self._query_index += 1
-            # Lower offers win in the shared reverse auction.  The tiny
-            # deterministic discount encodes the regional count without
-            # exposing that count in the sealed payload.
-            epsilon = payment / (1000.0 * (count + 1))
-            offer = max(payment - epsilon * count, payment * 0.5)
-            bundles.append(
-                CandidateIntentBundle(
-                    server_payload=SealedBidIntent(
-                        intent_token=intent_token,
-                        parcel_token=descriptor.parcel_token,
-                        bidder_platform_id=self.platform_id,
-                        privacy_query_id=f"baseline-query:{intent_token}",
-                        decision_frame_id=descriptor.decision_frame_id,
-                        frozen_offer_amount=offer,
-                    ),
-                    private_receipt=CandidatePrivateReceipt(
-                        intent_token=intent_token,
-                        bidder_platform_id=self.platform_id,
-                        true_potential_component=0.0,
-                        true_beta=0.0,
-                        private_candidate_vehicle_ids=tuple(
-                            vehicle.vehicle_id for vehicle in candidates
-                        ),
-                    ),
+            for candidate_group in candidate_groups:
+                intent_token = _opaque_id(
+                    "baseline-intent",
+                    self.platform_id,
+                    descriptor.parcel_token,
+                    str(self._query_index),
                 )
-            )
+                self._query_index += 1
+                if self._candidate_mode in {"pool-random", "residual-random"}:
+                    offer = payment
+                else:
+                    count = len(by_region.get(descriptor.obfuscated_region_id, ()))
+                    # Lower offers win in the shared reverse auction.  This
+                    # legacy encoding is never used by random fixed-payment
+                    # strategies.
+                    epsilon = payment / (1000.0 * (count + 1))
+                    offer = max(payment - epsilon * count, payment * 0.5)
+                bundles.append(
+                    CandidateIntentBundle(
+                        server_payload=SealedBidIntent(
+                            intent_token=intent_token,
+                            parcel_token=descriptor.parcel_token,
+                            bidder_platform_id=self.platform_id,
+                            privacy_query_id=f"baseline-query:{intent_token}",
+                            decision_frame_id=descriptor.decision_frame_id,
+                            frozen_offer_amount=offer,
+                        ),
+                        private_receipt=CandidatePrivateReceipt(
+                            intent_token=intent_token,
+                            bidder_platform_id=self.platform_id,
+                            true_potential_component=0.0,
+                            true_beta=0.0,
+                            private_candidate_vehicle_ids=(
+                                candidate_group
+                                if self._candidate_mode
+                                in {"pool-random", "residual-random"}
+                                else tuple(
+                                    vehicle.vehicle_id
+                                    for vehicle in candidate_group
+                                )
+                            ),
+                        ),
+                    )
+                )
         return tuple(bundles)
 
     def _vehicle_region(self, vehicle: VehicleSnapshot) -> str | None:
@@ -1108,45 +1170,8 @@ class FixedPaymentRegionalAuctioneer:
         return tuple(awards)
 
 
-def _decode_regional_candidate_count(
-    frozen_offer_amount: float | None,
-    payment_amount: float,
-) -> int:
-    """Decode the bidder's bounded abundance discount into an EV count.
-
-    RegionalPriorityCrossBidder encodes ``count`` as
-    ``payment * (1 - count / (1000 * (count + 1)))``.  Invalid or legacy
-    offers conservatively contribute one ticket rather than making the
-    auctioneer retry a failed draw.
-    """
-    if (
-        frozen_offer_amount is None
-        or not isfinite(frozen_offer_amount)
-        or not isfinite(payment_amount)
-        or payment_amount <= 0.0
-    ):
-        return 1
-    ratio = frozen_offer_amount / payment_amount
-    if not 0.5 <= ratio <= 1.0:
-        return 1
-    encoded = 1000.0 * (1.0 - ratio)
-    if not 0.0 < encoded < 1.0:
-        return 1
-    raw_count = encoded / (1.0 - encoded)
-    count = int(round(raw_count))
-    expected_ratio = 1.0 - count / (1000.0 * (count + 1))
-    if count < 1 or not isclose(
-        ratio,
-        expected_ratio,
-        rel_tol=1e-9,
-        abs_tol=1e-12,
-    ):
-        return 1
-    return count
-
-
 class SeededRandomFixedPaymentAuctioneer(FixedPaymentRegionalAuctioneer):
-    """Fed-LTD auction adapter: sample one original EV uniformly."""
+    """Fed-LTD fixed-payment adapter after the global EV draw."""
 
     def settle(
         self,
@@ -1154,52 +1179,9 @@ class SeededRandomFixedPaymentAuctioneer(FixedPaymentRegionalAuctioneer):
         verified_opaque_intents: tuple[VerifiedSealedIntent, ...],
         serving_quality: ServingQualitySnapshot,
     ) -> tuple[OpaqueAuctionAward, ...]:
-        del serving_quality
-        lots_by_token = {lot.parcel_token: lot for lot in lots}
-        grouped: dict[str, list[VerifiedSealedIntent]] = {}
-        for intent in verified_opaque_intents:
-            grouped.setdefault(intent.server_payload.parcel_token, []).append(intent)
-        awards: list[OpaqueAuctionAward] = []
-        for token in sorted(lots_by_token):
-            candidates = sorted(
-                grouped.get(token, ()),
-                key=lambda item: item.server_payload.intent_token,
-            )
-            if not candidates:
-                continue
-            payment = lots_by_token[token].fare_amount * self.sharing_rate
-            if payment <= 0.0:
-                continue
-            weights = tuple(
-                _decode_regional_candidate_count(
-                    item.server_payload.frozen_offer_amount,
-                    payment,
-                )
-                for item in candidates
-            )
-            rng = random.Random(_stable_seed(self.seed, token))
-            draw = rng.randrange(sum(weights))
-            for index, weight in enumerate(weights):
-                if draw < weight:
-                    winner = candidates[index].server_payload
-                    break
-                draw -= weight
-            if winner.frozen_offer_amount is None:
-                continue
-            if winner.frozen_offer_amount > payment:
-                continue
-            awards.append(
-                OpaqueAuctionAward(
-                    parcel_token=token,
-                    winner_intent_token=winner.intent_token,
-                    winner_platform_id=winner.bidder_platform_id,
-                    payment_amount=payment,
-                    winner_bid_amount=winner.frozen_offer_amount,
-                    valid_bidder_count=len(candidates),
-                    decision_frame_id=lots_by_token[token].decision_frame_id,
-                )
-            )
-        return tuple(awards)
+        # The environment has already made the one global EV draw.  Reuse
+        # the fixed-payment contract without another candidate selection.
+        return super().settle(lots, verified_opaque_intents, serving_quality)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1343,7 +1325,15 @@ def build_baseline_components(
         )
     if region_index is None:
         raise ValueError("prepared must provide region_index for cross baselines")
-    candidate_mode = "first-random" if resolved is BaselineMethod.FED_LTD else "all"
+    candidate_mode = (
+        "residual-random"
+        if resolved is BaselineMethod.FED_LTD
+        else (
+            "pool-random"
+            if resolved in {BaselineMethod.MRA, BaselineMethod.IMPGTA}
+            else "all"
+        )
+    )
     bidders = MappingProxyType(
         {
             platform_id: RegionalPriorityCrossBidder(

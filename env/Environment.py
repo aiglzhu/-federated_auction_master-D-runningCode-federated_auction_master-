@@ -16,6 +16,7 @@ from dataclasses import asdict, dataclass, replace
 from hashlib import blake2b, sha256
 import heapq
 import json
+import random
 from math import ceil, fsum, isfinite
 from types import MappingProxyType
 
@@ -31,6 +32,7 @@ from env.Domain import (
     Assignment,
     Auctioneer,
     CandidateIntentBundle,
+    CandidatePrivateReceipt,
     CrossBidder,
     DecisionFrameRef,
     DecisionOutcome,
@@ -1646,14 +1648,38 @@ class Environment:
         ordered_tokens = tuple(
             binding.parcel_token for binding in bindings
         )
+        random_single_attempt = self._cross_selection_mode() == "random-single"
         for parcel_token in ordered_tokens:
             binding = binding_by_token[parcel_token]
+            candidate_bundles_for_lot = tuple(
+                bundles_by_token[parcel_token]
+            )
+            if random_single_attempt:
+                origin_platform_id = working_world.parcels_by_id[
+                    binding.parcel_id
+                ].origin_platform_id
+                candidate_bundles_for_lot = tuple(
+                    bundle
+                    for bundle in candidate_bundles_for_lot
+                    if bundle.server_payload.bidder_platform_id
+                    != origin_platform_id
+                )
+                selected_bundle = self._select_random_cross_bundle(
+                    parcel_token=parcel_token,
+                    frame=settled_frame,
+                    candidate_bundles=candidate_bundles_for_lot,
+                )
+                if selected_bundle is None:
+                    continue
+                # A random fixed-payment strategy makes exactly one opaque
+                # handle choice before private feasibility validation.  A
+                # failed verification leaves the release in CROSS_POOL and
+                # deliberately does not trigger another candidate attempt.
+                candidate_bundles_for_lot = (selected_bundle,)
             verification = self._settlement.verify_cross_intents(
                 world=working_world,
                 release_bindings=(binding,),
-                candidate_bundles=tuple(
-                    bundles_by_token[parcel_token]
-                ),
+                candidate_bundles=candidate_bundles_for_lot,
                 serving_quality=self._serving_quality,
             )
             if not verification.verified_server_intents:
@@ -2096,6 +2122,76 @@ class Environment:
             tuple(item[0] for item in descriptor_binding_pairs),
             tuple(item[1] for item in descriptor_binding_pairs),
         )
+
+    def _cross_selection_mode(self) -> str:
+        """Return the common cross selection mode for this environment."""
+        modes = {
+            getattr(bidder, "cross_selection_mode", "auction")
+            for bidder in self._cross_bidders.values()
+        }
+        if len(modes) != 1:
+            raise ValueError(
+                "cross bidders must agree on the cross selection mode"
+            )
+        return next(iter(modes))
+
+    def _select_random_cross_bundle(
+        self,
+        *,
+        parcel_token: str,
+        frame: DecisionFrameRef,
+        candidate_bundles: tuple[CandidateIntentBundle, ...],
+    ) -> CandidateIntentBundle | None:
+        """Draw one opaque EV handle uniformly from the global pool."""
+        if not candidate_bundles:
+            return None
+        ordered = tuple(
+            sorted(
+                candidate_bundles,
+                key=lambda item: (
+                    item.server_payload.bidder_platform_id,
+                    item.server_payload.intent_token,
+                ),
+            )
+        )
+        counts = tuple(
+            len(bundle.private_receipt.private_candidate_vehicle_ids)
+            for bundle in ordered
+        )
+        total = sum(counts)
+        if total <= 0:
+            return None
+        rng = random.Random(
+            _stable_token(
+                "cross-random",
+                str(self._config.master_seed),
+                parcel_token,
+                frame.decision_frame_id,
+                str(frame.current_time_s),
+            )
+        )
+        offset = rng.randrange(total)
+        for bundle, count in zip(ordered, counts):
+            if offset < count:
+                vehicle_id = (
+                    bundle.private_receipt.private_candidate_vehicle_ids[offset]
+                )
+                return replace(
+                    bundle,
+                    private_receipt=CandidatePrivateReceipt(
+                        intent_token=bundle.private_receipt.intent_token,
+                        bidder_platform_id=(
+                            bundle.private_receipt.bidder_platform_id
+                        ),
+                        true_potential_component=(
+                            bundle.private_receipt.true_potential_component
+                        ),
+                        true_beta=bundle.private_receipt.true_beta,
+                        private_candidate_vehicle_ids=(vehicle_id,),
+                    ),
+                )
+            offset -= count
+        raise AssertionError("random EV offset exceeded candidate pool")
 
     def _collect_all_sealed_intents(
         self,

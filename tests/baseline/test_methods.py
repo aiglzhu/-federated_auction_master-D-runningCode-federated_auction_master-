@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import networkx as nx
@@ -9,6 +10,7 @@ from baseline.Methods import (
     BaselineConfig,
     BaselineMethod,
     FixedPaymentRegionalAuctioneer,
+    RegionalPriorityCrossBidder,
     SeededRandomFixedPaymentAuctioneer,
     _LocalAlgorithm,
     _request_from_observation,
@@ -527,6 +529,70 @@ def test_local_plan_ev_is_removed_from_cross_residual_candidates() -> None:
     )
 
 
+def test_random_pool_publishes_one_bundle_with_all_same_region_ev_handles() -> None:
+    road_network, region_index = _network()
+    bidder = RegionalPriorityCrossBidder(
+        platform_id="P2",
+        region_index=region_index,
+        sharing_rate=0.3,
+        seed=17,
+        candidate_mode="pool-random",
+    )
+    frame = _frame()
+    public = SanitizedPublicSnapshot(
+        frame=frame,
+        descriptors=(
+            PublicParcelDescriptor(
+                parcel_token="released-token",
+                obfuscated_region_id="R1",
+                fare_amount=10.0,
+                decision_frame_id=frame.decision_frame_id,
+            ),
+        ),
+    )
+    vehicles = (
+        replace(_vehicle(vehicle_id="P1-EV1"), platform_id="P2"),
+        replace(
+            _vehicle(
+                vehicle_id="P1-EV2",
+                status=VehicleStatus.RETURNING,
+                load_count=1,
+                route_stops=(
+                    RouteStop(
+                        stop_id="return:P1-EV2",
+                        stop_type=StopType.STATION_RETURN,
+                        road_node_id="station",
+                        parcel_id=None,
+                        station_id="station",
+                        deadline_s=None,
+                        load_delta=0,
+                    ),
+                ),
+            ),
+            platform_id="P2",
+        ),
+    )
+
+    bundles = bidder.build_intents(
+        public,
+        PlatformPlanningSnapshot(
+            frame=frame,
+            platform_id="P2",
+            vehicles=vehicles,
+        ),
+    )
+
+    assert len(bundles) == 1
+    assert bundles[0].private_receipt.private_candidate_vehicle_ids == (
+        "P1-EV1",
+        "P1-EV2",
+    )
+    assert all(
+        bundle.server_payload.frozen_offer_amount == pytest.approx(3.0)
+        for bundle in bundles
+    )
+
+
 def test_policy_ignores_vehicle_with_redacted_route_stop() -> None:
     prepared, sanitizers = _prepared()
     components = build_baseline_components(
@@ -592,54 +658,6 @@ def test_fixed_payment_auctioneer_tie_break_is_seeded_and_payment_is_fixed() -> 
     assert first[0].winner_bid_amount == 3.0
 
 
-def test_fed_ltd_random_auction_weights_original_candidate_counts() -> None:
-    payment = 3.0
-
-    def intent(token: str, platform_id: str, candidate_count: int) -> VerifiedSealedIntent:
-        offer = payment * (
-            1.0 - candidate_count / (1000.0 * (candidate_count + 1))
-        )
-        return VerifiedSealedIntent(
-            server_payload=SealedBidIntent(
-                intent_token=f"{platform_id}-{token}",
-                parcel_token=token,
-                bidder_platform_id=platform_id,
-                privacy_query_id=f"query-{platform_id}-{token}",
-                decision_frame_id="frame-1",
-                frozen_offer_amount=offer,
-            ),
-            opaque_eligibility_token=f"eligibility-{platform_id}-{token}",
-        )
-
-    lots = tuple(
-        OpaqueAuctionLot(
-            parcel_token=f"parcel-{index}",
-            fare_amount=10.0,
-            decision_frame_id="frame-1",
-        )
-        for index in range(400)
-    )
-    intents = tuple(
-        item
-        for lot in lots
-        for item in (
-            intent(lot.parcel_token, "P1", 1),
-            intent(lot.parcel_token, "P2", 3),
-        )
-    )
-    quality = ServingQualitySnapshot(
-        ledger_version=0,
-        scores_by_platform_id={"P1": 0.5, "P2": 0.5},
-    )
-    auctioneer = SeededRandomFixedPaymentAuctioneer(sharing_rate=0.3, seed=4)
-    first = auctioneer.settle(lots, intents, quality)
-    second = auctioneer.settle(lots, intents, quality)
-
-    assert first == second
-    p2_wins = sum(award.winner_platform_id == "P2" for award in first)
-    assert 260 <= p2_wins <= 340
-
-
 def test_factory_exposes_environment_components_and_batch_bpt() -> None:
     prepared, sanitizers = _prepared()
     components = build_baseline_components(
@@ -664,17 +682,18 @@ def test_factory_exposes_environment_components_and_batch_bpt() -> None:
 
 
 @pytest.mark.parametrize(
-    ("method", "expects_local_reservation"),
+    ("method", "expects_local_reservation", "expected_mode"),
     (
-        (BaselineMethod.LOCALSUM, False),
-        (BaselineMethod.MRA, False),
-        (BaselineMethod.IMPGTA, False),
-        (BaselineMethod.FED_LTD, True),
+        (BaselineMethod.LOCALSUM, False, "auction"),
+        (BaselineMethod.MRA, False, "random-single"),
+        (BaselineMethod.IMPGTA, False, "random-single"),
+        (BaselineMethod.FED_LTD, True, "random-single"),
     ),
 )
 def test_factory_wires_local_reservation_only_for_fed_ltd(
     method: BaselineMethod,
     expects_local_reservation: bool,
+    expected_mode: str,
 ) -> None:
     prepared, sanitizers = _prepared()
     components = build_baseline_components(
@@ -688,3 +707,8 @@ def test_factory_wires_local_reservation_only_for_fed_ltd(
     bidder = components.cross_bidders["P1"]
 
     assert (bidder._local_algorithm is not None) is expects_local_reservation
+    assert bidder.cross_selection_mode == expected_mode
+    if method is BaselineMethod.FED_LTD:
+        assert bidder.candidate_mode == "residual-random"
+    elif method in {BaselineMethod.MRA, BaselineMethod.IMPGTA}:
+        assert bidder.candidate_mode == "pool-random"
