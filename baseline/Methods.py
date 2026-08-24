@@ -376,13 +376,18 @@ class _LocalAlgorithm:
         plan = self.plan(requests, state, planning)
         self.cache.put(plan)
         selected = plan.selected_ids
+        unmatched_action = (
+            ParcelAction.WAIT
+            if self.method is BaselineMethod.LOCALSUM
+            else ParcelAction.RELEASE
+        )
         decisions = tuple(
             ParcelDecision(
                 parcel_id=request.parcel_id,
                 action=(
                     ParcelAction.LOCAL
                     if request.parcel_id in selected
-                    else ParcelAction.RELEASE
+                    else unmatched_action
                 ),
             )
             for request in requests
@@ -853,7 +858,7 @@ class _LocalAlgorithm:
 
 
 class BaselineBatchPolicy:
-    """Policy adapter that emits a complete LOCAL/RELEASE action batch."""
+    """Policy adapter that emits a complete LOCAL/WAIT/RELEASE action batch."""
 
     __slots__ = ("_algorithm", "platform_id")
 

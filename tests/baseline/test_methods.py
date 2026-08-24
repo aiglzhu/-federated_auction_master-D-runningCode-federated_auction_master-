@@ -172,7 +172,7 @@ def _config(**kwargs: object) -> SimpleNamespace:
     )
 
 
-def test_localsum_is_deadline_ordered_and_releases_the_unmatched_tail() -> None:
+def test_localsum_is_deadline_ordered_and_waits_on_the_unmatched_tail() -> None:
     prepared, sanitizers = _prepared()
     components = build_baseline_components(
         BaselineMethod.LOCALSUM,
@@ -202,7 +202,7 @@ def test_localsum_is_deadline_ordered_and_releases_the_unmatched_tail() -> None:
 
     assert tuple((item.parcel_id, item.action) for item in batch.decisions) == (
         ("urgent", ParcelAction.LOCAL),
-        ("later", ParcelAction.RELEASE),
+        ("later", ParcelAction.WAIT),
     )
     assert components.policies["P1"].last_decision_time_s >= 0.0
 
@@ -321,7 +321,7 @@ def test_localsum_does_not_use_a_full_ev_after_a_dropoff() -> None:
 
     batch = components.policies["P1"].decide(_context(observation))
 
-    assert batch.decisions[0].action is ParcelAction.RELEASE
+    assert batch.decisions[0].action is ParcelAction.WAIT
 
 
 def test_mra_single_feasible_pair_uses_singleton_bid_and_commits() -> None:
@@ -556,7 +556,7 @@ def test_policy_ignores_vehicle_with_redacted_route_stop() -> None:
     batch = components.policies["P1"].decide(_context(observation))
 
     assert batch.decisions == (
-        ParcelDecision(parcel_id="waiting", action=ParcelAction.RELEASE),
+        ParcelDecision(parcel_id="waiting", action=ParcelAction.WAIT),
     )
 
 
