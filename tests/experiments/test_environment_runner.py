@@ -1,12 +1,21 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
 from baseline.Greedy import GreedyLocalMatcher
 from config import synthetic_experiment_config
-from env.Domain import DecisionOutcomeCode
+from env.Domain import (
+    DecisionOutcomeCode,
+    ParcelAction,
+    ParcelDecision,
+    ParcelStatus,
+    ParcelType,
+    PlatformActionBatch,
+    RLLossEventType,
+)
 from env.Environment import Environment
 from experiments.environment_runner import (
     ChengduPointRunner,
@@ -17,6 +26,8 @@ from experiments.metrics import AlgorithmResult
 from training.Experiment import (
     CheckpointCompatibilityError,
     ExperimentMethod,
+    _build_environment_services,
+    _build_runtime_randomness,
     build_experiment_runtime,
 )
 
@@ -86,6 +97,174 @@ def test_ar_counts_unique_committed_outcomes_without_origin_receipts() -> None:
 
     assert matched == {"P1": 2}
     assert series["P1"][-1].matched_orders == 2
+
+
+def test_pickup_progress_snapshot_counts_terminal_states() -> None:
+    environment = object.__new__(Environment)
+    environment._parcels = (
+        SimpleNamespace(parcel_id="future", parcel_type=ParcelType.PICKUP),
+        SimpleNamespace(parcel_id="assigned", parcel_type=ParcelType.PICKUP),
+        SimpleNamespace(parcel_id="expired", parcel_type=ParcelType.PICKUP),
+    )
+    environment._world = SimpleNamespace(
+        lifecycles_by_parcel_id={
+            "future": SimpleNamespace(status=ParcelStatus.FUTURE),
+            "assigned": SimpleNamespace(status=ParcelStatus.LOCAL_ASSIGNED),
+            "expired": SimpleNamespace(status=ParcelStatus.EXPIRED),
+        }
+    )
+    environment._done = False
+    environment._pickup_terminal_stop = False
+
+    snapshot = environment.pickup_progress_snapshot
+    assert snapshot.total == 3
+    assert snapshot.future == 1
+    assert snapshot.assigned == 1
+    assert snapshot.expired == 1
+    assert snapshot.terminal is False
+    assert environment.done is False
+    assert environment.pickup_terminal_stop is False
+
+
+def _build_synthetic_baseline_environment(config):
+    prepared = Environment.prepare_split_bundle_from_config(config).test
+    randomness = _build_runtime_randomness(config)
+    services = _build_environment_services(
+        config=config,
+        prepared=prepared,
+        private_random_providers=randomness.private_random_providers,
+    )
+    return Environment.from_prepared(
+        config=config,
+        prepared=prepared,
+        **services.environment_kwargs(),
+    )
+
+
+def _actions_for(observations, action: ParcelAction):
+    return {
+        platform_id: PlatformActionBatch(
+            frame=observation.frame,
+            platform_id=platform_id,
+            decisions=tuple(
+                ParcelDecision(
+                    parcel_id=pickup.parcel_id,
+                    action=action,
+                )
+                for pickup in observation.waiting_pickups
+            ),
+        )
+        for platform_id, observation in observations.items()
+    }
+
+
+class _MinimalTrainerProbe:
+    """Exercise the trainer's environment boundary without a model."""
+
+    def __init__(self, environment: Environment) -> None:
+        self.environment = environment
+        self.observations = None
+
+    def start_episode(self, seed: int) -> None:
+        self.observations = self.environment.reset(seed)
+
+    def step(self):
+        assert self.observations is not None
+        result = self.environment.step(
+            _actions_for(self.observations, ParcelAction.LOCAL)
+        )
+        self.observations = result.next_platform_observations
+        return result
+
+    def finish_episode(self) -> None:
+        if not self.environment.done:
+            raise RuntimeError("probe cannot finish a nonterminal episode")
+
+
+def test_pickup_terminal_stop_is_step_internal_and_opt_in(tmp_path) -> None:
+    environment = _build_synthetic_baseline_environment(
+        synthetic_experiment_config(output_root=tmp_path / "runner")
+    )
+    try:
+        trainer = _MinimalTrainerProbe(environment)
+        trainer.start_episode(seed=17)
+        default_terminal = None
+        for _ in range(6):
+            default_terminal = trainer.step()
+            if environment.pickup_progress_snapshot.terminal:
+                break
+        assert environment.pickup_progress_snapshot.terminal is True
+        assert environment.done is False
+        assert default_terminal is not None
+        assert default_terminal.done is False
+        assert all(
+            result.done is False
+            for result in default_terminal.platform_results.values()
+        )
+
+        environment.enable_pickup_terminal_stop()
+        trainer.start_episode(seed=17)
+        early_terminal = None
+        for _ in range(6):
+            early_terminal = trainer.step()
+            if environment.done:
+                break
+        assert early_terminal is not None
+        assert early_terminal.done is True
+        assert all(
+            result.done is True
+            for result in early_terminal.platform_results.values()
+        )
+        trainer.finish_episode()
+    finally:
+        environment.close()
+
+
+def test_clock_terminal_expires_waiting_pickups_once(tmp_path) -> None:
+    base = synthetic_experiment_config(output_root=tmp_path / "terminal")
+    config = replace(
+        base,
+        dataset=replace(
+            base.dataset,
+            arrival_window_start_s=0,
+            arrival_window_end_s=1,
+        ),
+        simulation=replace(
+            base.simulation,
+            start_time_s=0,
+            end_time_s=61,
+            step_size_s=61,
+        ),
+        parcel=replace(
+            base.parcel,
+            pickup_deadline_min_s=60,
+            pickup_deadline_max_s=60,
+        ),
+    )
+    environment = _build_synthetic_baseline_environment(config)
+    try:
+        observations = environment.reset(seed=19)
+        assert environment.pickup_progress_snapshot.waiting == (
+            environment.pickup_progress_snapshot.total
+        )
+        result = environment.step(_actions_for(observations, ParcelAction.WAIT))
+        snapshot = environment.pickup_progress_snapshot
+        assert result.done is True
+        assert snapshot.terminal is True
+        assert snapshot.waiting == 0
+        assert snapshot.cross_pool == 0
+        assert snapshot.future == 0
+        assert snapshot.matched + snapshot.expired == snapshot.total
+        losses = [
+            event
+            for platform_result in result.platform_results.values()
+            for event in platform_result.rl_loss_events
+            if event.event_type is RLLossEventType.UNSERVED_FARE_LOSS
+        ]
+        assert len(losses) == snapshot.total
+        assert len({event.parcel_id for event in losses}) == snapshot.total
+    finally:
+        environment.close()
 
 
 def test_flta_runtime_accepts_local_matcher_override(tmp_path) -> None:

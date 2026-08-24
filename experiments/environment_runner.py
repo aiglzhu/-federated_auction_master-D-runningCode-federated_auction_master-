@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from math import fsum
+from math import ceil, fsum
 from pathlib import Path
+from time import monotonic
 from types import MappingProxyType
-from typing import Any, Mapping
 
 from baseline import BaselineMethod, build_baseline_components
 from baseline.Greedy import build_neutral_greedy_context
@@ -18,13 +19,12 @@ from config import (
 from env.Domain import (
     DecisionOutcomeCode,
     LocalMatcher,
-    PlatformLocalActionView,
 )
 from env.Environment import Environment, PreparedEnvironmentSplits
 from performance import PerformanceProfiler
 from training.Experiment import (
-    CheckpointLoadMode,
     CheckpointCompatibilityError,
+    CheckpointLoadMode,
     ExperimentMethod,
     _build_environment_services,
     _build_runtime_randomness,
@@ -32,7 +32,11 @@ from training.Experiment import (
 )
 
 from .metrics import AlgorithmResult, PlatformMetricSample
-from .specs import ExperimentPoint
+from .specs import (
+    FORMAL_PICKUP_DEADLINE_S,
+    ExperimentPoint,
+)
+from .utility import BatchProgressEvent
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,14 +111,29 @@ class ChengduPointRunner:
             raise ValueError("algorithm seed differs from prepared point seed")
         if method == "flta":
             progress("loading selected FLTA weights")
-            return self._run_flta(prepared, seed)
+            return self._run_flta(prepared, seed, point=point, progress=progress)
         progress("running shared environment")
-        return self._run_baseline(method, prepared, seed)
+        return self._run_baseline(
+            method,
+            prepared,
+            seed,
+            point=point,
+            progress=progress,
+        )
+
+    @staticmethod
+    def _max_batches(config: ExperimentConfig) -> int:
+        """Return the inclusive simulation horizon in physical Batches."""
+
+        return ceil(
+            (config.simulation.end_time_s - config.simulation.start_time_s)
+            / config.simulation.step_size_s
+        )
 
     def _config_for_point(self, point: ExperimentPoint) -> ExperimentConfig:
         base = self.base_config
         pickup_deadline_s = (
-            12 * 60
+            FORMAL_PICKUP_DEADLINE_S
             if point.preset in {"formal_cd", "formal"}
             else base.parcel.pickup_deadline_max_s
         )
@@ -216,6 +235,9 @@ class ChengduPointRunner:
         method: str,
         prepared_point: PreparedExperimentPoint,
         seed: int,
+        *,
+        point: ExperimentPoint | None = None,
+        progress=None,
     ) -> AlgorithmResult:
         config = prepared_point.config
         prepared = prepared_point.splits.by_split[self.dataset_split]
@@ -250,7 +272,11 @@ class ChengduPointRunner:
             **components.environment_kwargs(),
         )
         try:
+            if point is not None and point.preset == "formal_cd":
+                environment.enable_pickup_terminal_stop()
             observations = environment.reset(seed)
+            started = monotonic()
+            max_batches = self._max_batches(config)
             series, matched, matched_parcel_ids = _empty_episode_accumulators(
                 config
             )
@@ -287,6 +313,21 @@ class ChengduPointRunner:
                         for platform_id in config.platform_ids
                     },
                 )
+                _emit_batch_progress(
+                    progress,
+                    point=point,
+                    method=method,
+                    environment=environment,
+                    series=series,
+                    step_index=step_index,
+                    max_batches=max_batches,
+                    bpt_by_platform={
+                        platform_id: bpt[platform_id]
+                        for platform_id in config.platform_ids
+                        if nonempty[platform_id]
+                    },
+                    wall_runtime_s=monotonic() - started,
+                )
                 observations = result.next_platform_observations
                 step_index += 1
         finally:
@@ -303,6 +344,9 @@ class ChengduPointRunner:
         self,
         prepared_point: PreparedExperimentPoint,
         seed: int,
+        *,
+        point: ExperimentPoint | None = None,
+        progress=None,
     ) -> AlgorithmResult:
         if self.checkpoint_path is None:
             return _unavailable_result(
@@ -365,7 +409,11 @@ class ChengduPointRunner:
             config
         )
         step_index = 0
+        started = monotonic()
+        max_batches = self._max_batches(config)
         try:
+            if point is not None and point.preset == "formal_cd":
+                runtime.environment.enable_pickup_terminal_stop()
             observations = trainer.start_episode(
                 seed=seed,
                 explore=False,
@@ -416,6 +464,35 @@ class ChengduPointRunner:
                         for platform_id in config.platform_ids
                     },
                 )
+                _emit_batch_progress(
+                    progress,
+                    point=point,
+                    method="flta",
+                    environment=runtime.environment,
+                    series=series,
+                    step_index=step_index,
+                    max_batches=max_batches,
+                    bpt_by_platform={
+                        platform_id: (
+                            max(
+                                0.0,
+                                after.get(
+                                    f"local_decision:{platform_id}",
+                                    0.0,
+                                )
+                                - before.get(
+                                    f"local_decision:{platform_id}",
+                                    0.0,
+                                ),
+                            )
+                            / 1000.0
+                            + timed_matchers[platform_id].last_elapsed_s
+                        )
+                        for platform_id in config.platform_ids
+                        if nonempty[platform_id]
+                    },
+                    wall_runtime_s=monotonic() - started,
+                )
                 observations = result.next_platform_observations
                 step_index += 1
             trainer.finish_episode()
@@ -437,6 +514,60 @@ def _profile_timings_ms(profiler: PerformanceProfiler) -> Mapping[str, float]:
             profiler.snapshot().get("timings_ms", {})
         ).items()
     }
+
+
+def _emit_batch_progress(
+    progress,
+    *,
+    point: ExperimentPoint | None,
+    method: str,
+    environment: Environment,
+    series: Mapping[str, list[PlatformMetricSample]],
+    step_index: int,
+    max_batches: int,
+    bpt_by_platform: Mapping[str, float],
+    wall_runtime_s: float,
+) -> None:
+    """Emit one immutable structured event after a physical Environment step."""
+
+    if progress is None:
+        return
+    snapshot = environment.pickup_progress_snapshot
+    batch_number = step_index + 1
+    percentage = min(100.0, 100.0 * batch_number / max_batches)
+    op = fsum(
+        sample.local_profit
+        + sample.origin_cross_profit
+        + sample.serving_cross_profit
+        for samples in series.values()
+        for sample in (samples[-1:] if samples else ())
+    )
+    total = snapshot.total
+    progress(
+        BatchProgressEvent(
+            simulated_time_s=environment.current_time_s,
+            batch_number=batch_number,
+            max_batches=max_batches,
+            percentage=percentage,
+            matched=snapshot.assigned,
+            expired=snapshot.expired,
+            total=total,
+            local_waiting=snapshot.waiting,
+            cross_pool=snapshot.cross_pool,
+            cumulative_failed_cross_attempts=(
+                environment.cumulative_failed_cross_attempts
+            ),
+            op=op,
+            ar=(snapshot.assigned / total if total else 0.0),
+            bpt_by_platform=MappingProxyType(
+                {
+                    platform_id: float(value)
+                    for platform_id, value in bpt_by_platform.items()
+                }
+            ),
+            wall_runtime_s=max(0.0, float(wall_runtime_s)),
+        )
+    )
 
 
 def _empty_episode_accumulators(config: ExperimentConfig):

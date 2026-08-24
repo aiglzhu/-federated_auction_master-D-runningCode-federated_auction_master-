@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import csv
 import json
+from collections import deque
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from math import fsum
+from math import fsum, isfinite
 from pathlib import Path
 from sys import stderr
 from threading import Lock
 from time import monotonic
-from typing import Any, Mapping, Sequence, TextIO
+from types import MappingProxyType
+from typing import Any, TextIO
 
 from .metrics import AggregatedAlgorithmResult
+
+
+_MAX_BATCH_EVENTS = 512
 
 
 @dataclass(frozen=True, slots=True)
@@ -20,6 +26,102 @@ class ProgressEvent:
     completed: int
     total: int
     detail: str = ""
+    batch: BatchProgressEvent | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BatchProgressEvent:
+    """Structured snapshot emitted once after each simulation Batch."""
+
+    simulated_time_s: float
+    batch_number: int
+    max_batches: int
+    percentage: float
+    matched: int
+    expired: int
+    total: int
+    local_waiting: int
+    cross_pool: int
+    cumulative_failed_cross_attempts: int
+    op: float
+    ar: float
+    bpt_by_platform: Mapping[str, float]
+    wall_runtime_s: float
+    point_id: str | None = None
+    method: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isfinite(float(self.simulated_time_s)):
+            raise ValueError("simulated_time_s must be finite")
+        if type(self.batch_number) is not int or self.batch_number <= 0:
+            raise ValueError("batch_number must be positive")
+        if type(self.max_batches) is not int or self.max_batches <= 0:
+            raise ValueError("max_batches must be positive")
+        if not isfinite(float(self.percentage)):
+            raise ValueError("percentage must be finite")
+        if not 0.0 <= float(self.percentage) <= 100.0:
+            raise ValueError("percentage must be between 0 and 100")
+        for name in (
+            "matched",
+            "expired",
+            "total",
+            "local_waiting",
+            "cross_pool",
+            "cumulative_failed_cross_attempts",
+        ):
+            value = getattr(self, name)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
+        if self.matched + self.expired > self.total:
+            raise ValueError("matched plus expired cannot exceed total")
+        for name in ("op", "ar", "wall_runtime_s"):
+            value = float(getattr(self, name))
+            if not isfinite(value):
+                raise ValueError(f"{name} must be finite")
+            if name != "op" and value < 0:
+                raise ValueError(f"{name} must be non-negative")
+        if not 0.0 <= float(self.ar) <= 1.0:
+            raise ValueError("ar must be between 0 and 1")
+        values = {
+            str(platform_id): float(value)
+            for platform_id, value in dict(self.bpt_by_platform).items()
+        }
+        if any(not isfinite(value) or value < 0 for value in values.values()):
+            raise ValueError("bpt values must be finite and non-negative")
+        object.__setattr__(self, "bpt_by_platform", MappingProxyType(values))
+
+    @property
+    def bpt(self) -> Mapping[str, float]:
+        return self.bpt_by_platform
+
+    @property
+    def failed_cross_attempts(self) -> int:
+        return self.cumulative_failed_cross_attempts
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "simulated_time_s": float(self.simulated_time_s),
+            "batch_number": self.batch_number,
+            "max_batches": self.max_batches,
+            "percentage": float(self.percentage),
+            "matched": self.matched,
+            "expired": self.expired,
+            "total": self.total,
+            "local_waiting": self.local_waiting,
+            "cross_pool": self.cross_pool,
+            "cumulative_failed_cross_attempts": (
+                self.cumulative_failed_cross_attempts
+            ),
+            "OP": float(self.op),
+            "AR": float(self.ar),
+            "BPT": dict(self.bpt_by_platform),
+            "op": float(self.op),
+            "ar": float(self.ar),
+            "bpt_by_platform": dict(self.bpt_by_platform),
+            "wall_runtime_s": float(self.wall_runtime_s),
+            "point_id": self.point_id,
+            "method": self.method,
+        }
 
 
 class ProgressReporter:
@@ -48,10 +150,21 @@ class ProgressReporter:
         self._lock = Lock()
         self._rich_progress = None
         self._rich_task_id = None
+        self._rich_live = None
+        self._batch_events: deque[BatchProgressEvent] = deque(
+            maxlen=_MAX_BATCH_EVENTS
+        )
+        self._latest_batches: dict[tuple[str, str], BatchProgressEvent] = {}
+
+    @property
+    def batch_events(self) -> tuple[BatchProgressEvent, ...]:
+        with self._lock:
+            return tuple(self._batch_events)
 
     def __enter__(self) -> ProgressReporter:
         if self.enabled:
             try:
+                from rich.live import Live
                 from rich.progress import (
                     BarColumn,
                     Progress,
@@ -71,13 +184,20 @@ class ProgressReporter:
                     refresh_per_second=10,
                     transient=False,
                 )
-                self._rich_progress.start()
                 self._rich_task_id = self._rich_progress.add_task(
                     self.description,
                     total=self.total,
                 )
+                self._rich_live = Live(
+                    self._render_live(),
+                    refresh_per_second=10,
+                    auto_refresh=True,
+                    transient=False,
+                )
+                self._rich_live.start()
             except (ImportError, RuntimeError, OSError):
                 self._rich_progress = None
+                self._rich_live = None
         return self
 
     def advance(self, detail: str = "", amount: int = 1) -> ProgressEvent:
@@ -98,6 +218,8 @@ class ProgressReporter:
                         else self.description
                     ),
                 )
+                if self._rich_live is not None:
+                    self._rich_live.update(self._render_live())
                 return event
             now = monotonic()
             if (
@@ -112,15 +234,104 @@ class ProgressReporter:
                 self.stream.flush()
             return event
 
+    def emit_batch(self, event: BatchProgressEvent) -> ProgressEvent:
+        """Record/render a Batch snapshot without advancing suite completion."""
+
+        if not isinstance(event, BatchProgressEvent):
+            raise TypeError("batch progress requires BatchProgressEvent")
+        with self._lock:
+            self._batch_events.append(event)
+            key = (event.point_id or "", event.method or "")
+            self._latest_batches[key] = event
+            if self.enabled and self._rich_live is not None:
+                self._rich_live.update(self._render_live())
+                return ProgressEvent(self._completed, self.total, batch=event)
+            if self.enabled and self._rich_progress is None:
+                now = monotonic()
+                if now - self._last_print >= self.min_interval_s:
+                    self._last_print = now
+                    self.stream.write(
+                        f"[{self.description}] "
+                        f"{event.point_id or '-'} / {event.method or '-'} "
+                        f"batch {event.batch_number}/{event.max_batches} "
+                        f"{event.percentage:.1f}% "
+                        f"matched+expired={event.matched}+{event.expired}/"
+                        f"{event.total}\n"
+                    )
+                    self.stream.flush()
+            return ProgressEvent(self._completed, self.total, batch=event)
+
     @property
     def completed(self) -> int:
         with self._lock:
             return self._completed
 
+    def _render_live(self):
+        from rich.console import Group
+        from rich.panel import Panel
+        from rich.table import Table
+
+        table = Table.grid(expand=True)
+        table.add_column(style="cyan", no_wrap=True)
+        table.add_column(justify="right", overflow="fold")
+        table.add_row("overall", f"{self._completed}/{self.total}")
+        latest = next(reversed(self._latest_batches.values()), None)
+        if latest is not None:
+            table.add_row(
+                "run",
+                f"{latest.point_id or '-'} / {latest.method or '-'}",
+            )
+            table.add_row(
+                "batch",
+                f"{latest.batch_number}/{latest.max_batches} "
+                f"({latest.percentage:.1f}%)",
+            )
+            table.add_row(
+                "pickups",
+                f"{latest.matched}+{latest.expired}/{latest.total} "
+                f"waiting={latest.local_waiting} cross={latest.cross_pool}",
+            )
+            table.add_row(
+                "metrics",
+                f"OP={latest.op:.3f} AR={latest.ar:.3f} "
+                f"BPT={_format_bpt(latest.bpt_by_platform)}",
+            )
+            table.add_row(
+                "runtime",
+                f"sim={latest.simulated_time_s:.0f}s "
+                f"wall={latest.wall_runtime_s:.2f}s "
+                f"failed={latest.cumulative_failed_cross_attempts}",
+            )
+        return Panel(
+            Group(self._rich_progress, Panel(table, title="latest Batch")),
+            title=self.description,
+        )
+
     def __exit__(self, exc_type, exc_value, traceback) -> None:
-        if self._rich_progress is not None:
-            self._rich_progress.stop()
-            self._rich_progress = None
+        if self._rich_live is not None:
+            self._rich_live.stop()
+            self._rich_live = None
+        self._rich_progress = None
+
+
+def _format_bpt(bpt_by_platform: Mapping[str, float]) -> str:
+    """Render per-platform BPT in stable, compact milliseconds."""
+
+    values = tuple(
+        (str(platform_id), float(seconds) * 1000.0)
+        for platform_id, seconds in sorted(
+            bpt_by_platform.items(),
+            key=lambda item: str(item[0]),
+        )
+    )
+    if not values:
+        return "-"
+    details = ", ".join(
+        f"{platform_id}={milliseconds:.1f}ms"
+        for platform_id, milliseconds in values
+    )
+    mean = fsum(milliseconds for _, milliseconds in values) / len(values)
+    return f"{details} (mean={mean:.1f}ms)"
 
 
 def _token(value: object) -> str:

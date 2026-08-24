@@ -52,6 +52,10 @@ _AXIS_VALUES: Mapping[str, Mapping[str, tuple[int | float, ...]]] = {
     ),
 }
 
+FORMAL_WINDOW_START_S = 8 * 60 * 60
+FORMAL_WINDOW_END_S = 9 * 60 * 60
+FORMAL_PICKUP_DEADLINE_S = 12 * 60
+
 
 @dataclass(frozen=True, slots=True)
 class PresetSpec:
@@ -109,8 +113,8 @@ PRESETS: Mapping[str, PresetSpec] = MappingProxyType(
                 "platform_num": 4,
                 "serving_range": 5,
             },
-            window_start_s=8 * 60 * 60,
-            window_end_s=22 * 60 * 60,
+            window_start_s=FORMAL_WINDOW_START_S,
+            window_end_s=FORMAL_WINDOW_END_S,
         ),
     }
 )

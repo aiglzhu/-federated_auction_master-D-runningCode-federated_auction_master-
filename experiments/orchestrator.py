@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import csv
 import json
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import Lock
-from typing import Any, Callable, Mapping, Protocol, Sequence
+from typing import Any, Protocol
 
 from .metrics import (
     AggregatedAlgorithmResult,
@@ -16,20 +17,20 @@ from .metrics import (
     aggregate_algorithm_result,
     aggregate_algorithm_results,
 )
-from .utility import (
-    plot_sweep_comparison,
-    write_algorithm_artifacts,
-)
-from .utility import ProgressReporter
 from .specs import (
     ALGORITHM_METHODS,
     DEFAULT_COMPARISON_AXIS,
     ExperimentPoint,
     build_sweep_points,
 )
+from .utility import (
+    BatchProgressEvent,
+    ProgressReporter,
+    plot_sweep_comparison,
+    write_algorithm_artifacts,
+)
 
-
-ProgressCallback = Callable[[str], None]
+ProgressCallback = Callable[[str | BatchProgressEvent], None]
 PrepareCallback = Callable[[ExperimentPoint], Any]
 AlgorithmCallback = Callable[
     [str, ExperimentPoint, Any, int, ProgressCallback],
@@ -217,8 +218,29 @@ class ExperimentOrchestrator:
         prepared = self.point_runner.prepare(point)
         normalized: dict[str, AggregatedAlgorithmResult] = {}
         for method in self.methods:
-            def emit(detail: str = "") -> None:
-                reporter.advance(detail=f"{point.point_id}/{method}: {detail}" if detail else f"{point.point_id}/{method}", amount=0)
+            def emit(
+                detail: str | BatchProgressEvent = "",
+                *,
+                _point=point,
+                _method=method,
+            ) -> None:
+                if isinstance(detail, BatchProgressEvent):
+                    reporter.emit_batch(
+                        replace(
+                            detail,
+                            point_id=_point.point_id,
+                            method=_method,
+                        )
+                    )
+                    return
+                reporter.advance(
+                    detail=(
+                        f"{_point.point_id}/{_method}: {detail}"
+                        if detail
+                        else f"{_point.point_id}/{_method}"
+                    ),
+                    amount=0,
+                )
 
             if method == "flta" and flta_lock is not None:
                 with flta_lock:

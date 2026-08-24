@@ -116,6 +116,14 @@ def test_local_and_cross_commits_emit_authoritative_rl_loss_events(
     local_assignment = local.assignments[0]
     cross_assignment = cross.assignments[0]
 
+    assert len(cross.decision_outcomes) == 1
+    assert cross.decision_outcomes[0].parcel_id == "pickup-cross"
+    assert cross.decision_outcomes[0].origin_platform_id == "P1"
+    assert cross.decision_outcomes[0].outcome_code is (
+        DecisionOutcomeCode.CROSS_COMMITTED
+    )
+    assert cross.decision_outcomes[0].done is True
+
     # The economic ledger keeps the original settlement contract.
     assert local.ledger.entries[0].local_utility_amount == pytest.approx(
         local_net_utility(10.0, 1.0, 1.0)
@@ -129,6 +137,13 @@ def test_local_and_cross_commits_emit_authoritative_rl_loss_events(
     assert ledger_by_platform["P2"].serving_cross_utility_amount == pytest.approx(
         cross_serving_utility(terms)
     )
+    assert sum(
+        entry.local_utility_amount
+        + entry.origin_cross_utility_amount
+        + entry.serving_cross_utility_amount
+        for ledger in (local.ledger, cross.ledger)
+        for entry in ledger.entries
+    ) == pytest.approx(18.0)
     assert _attribution(local.item_economic_attributions) == (
         local_assignment.assignment_id,
         "pickup-local",

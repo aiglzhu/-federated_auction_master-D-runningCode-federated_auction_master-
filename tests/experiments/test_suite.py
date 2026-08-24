@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, replace
+from math import ceil
 from pathlib import Path
 
 import pytest
@@ -73,7 +74,7 @@ def test_formal_cd_axes_default_and_alias_are_canonical() -> None:
     assert canonical.platform_num == 4
     assert canonical.serving_range_km == 5
     assert canonical.window_start_s == 8 * 60 * 60
-    assert canonical.window_end_s == 22 * 60 * 60
+    assert canonical.window_end_s == 9 * 60 * 60
 
 
 def test_runner_deadline_is_formal_fixed_and_small_inherits_base(
@@ -124,6 +125,9 @@ def test_runner_deadline_is_formal_fixed_and_small_inherits_base(
         assert formal.parcel.pickup_deadline_min_s == 720
         assert formal.parcel.pickup_deadline_max_s == 720
         assert formal.simulation.end_time_s == formal_point.window_end_s + 720
+        assert runner._max_batches(formal) == ceil(
+            4320 / formal.simulation.step_size_s
+        )
 
     small_point = build_sweep_points(
         preset="small", axis="default", master_seed=12

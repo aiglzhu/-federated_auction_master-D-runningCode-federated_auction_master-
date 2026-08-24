@@ -822,6 +822,15 @@ class SettlementEngine:
                     event_time_s=world.frame.current_time_s,
                 ),
             ),
+            decision_outcomes=(
+                DecisionOutcome(
+                    parcel_id=parcel.parcel_id,
+                    origin_platform_id=parcel.origin_platform_id,
+                    action=ParcelAction.RELEASE,
+                    outcome_code=DecisionOutcomeCode.CROSS_COMMITTED,
+                    done=True,
+                ),
+            ),
             ledger=_ledger(world.frame, ledger_by_platform),
             item_economic_attributions=(
                 ItemEconomicAttribution(

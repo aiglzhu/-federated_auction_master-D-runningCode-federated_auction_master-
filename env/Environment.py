@@ -126,6 +126,35 @@ _LEDGER_FIELDS = (
     "terminal_unserved_penalty_amount",
 )
 
+_PICKUP_ASSIGNED_STATUSES = frozenset(
+    {
+        ParcelStatus.LOCAL_ASSIGNED,
+        ParcelStatus.CROSS_ASSIGNED,
+        ParcelStatus.COLLECTED,
+        ParcelStatus.UNLOADED,
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PickupProgressSnapshot:
+    """Read-only pickup lifecycle counts exposed to formal experiment runners."""
+
+    total: int
+    future: int
+    waiting: int
+    cross_pool: int
+    assigned: int
+    expired: int
+
+    @property
+    def matched(self) -> int:
+        return self.assigned
+
+    @property
+    def terminal(self) -> bool:
+        return self.future == 0 and self.assigned + self.expired == self.total
+
 
 def _is_generated_environment_id(value: object) -> bool:
     if not isinstance(value, str):
@@ -854,10 +883,13 @@ class Environment:
         "_clock",
         "_config",
         "_cross_completed_by_platform",
+        "_cross_failed_attempts",
         "_cross_intent_executor",
         "_cross_bidders",
         "_current_observations",
         "_done",
+        "_pickup_terminal_stop_enabled",
+        "_pickup_terminal_stop",
         "_dynamics",
         "_environment_id",
         "_generated_environment_identity",
@@ -1060,6 +1092,8 @@ class Environment:
         self._episode_id = ""
         self._frame_sequence = 0
         self._done = False
+        self._pickup_terminal_stop_enabled = False
+        self._pickup_terminal_stop = False
         self._arrival_stream = ArrivalStream(())
         self._inventory = StationInventory()
         self._runtime_by_vehicle_id: dict[str, VehicleRuntimeState] = {}
@@ -1068,6 +1102,7 @@ class Environment:
         self._cross_completed_by_platform = {
             platform_id: 0 for platform_id in self._platform_ids
         }
+        self._cross_failed_attempts = 0
         self._world: SettlementWorldState | None = None
         self._current_observations: Mapping[
             str,
@@ -1273,6 +1308,76 @@ class Environment:
         return self._done
 
     @property
+    def pickup_progress_snapshot(self) -> PickupProgressSnapshot:
+        """Return lifecycle counts for every pickup in the episode."""
+
+        return self._pickup_progress_snapshot_for_world(self._require_world())
+
+    def _pickup_progress_snapshot_for_world(
+        self,
+        world: SettlementWorldState,
+    ) -> PickupProgressSnapshot:
+        counts = {
+            "total": 0,
+            "future": 0,
+            "waiting": 0,
+            "cross_pool": 0,
+            "assigned": 0,
+            "expired": 0,
+        }
+        for parcel in self._parcels:
+            if parcel.parcel_type is not ParcelType.PICKUP:
+                continue
+            counts["total"] += 1
+            status = world.lifecycles_by_parcel_id[parcel.parcel_id].status
+            if status is ParcelStatus.FUTURE:
+                counts["future"] += 1
+            elif status in {
+                ParcelStatus.WAITING,
+                ParcelStatus.PUBLIC_THIS_STEP,
+            }:
+                counts["waiting"] += 1
+            elif status is ParcelStatus.CROSS_POOL:
+                counts["cross_pool"] += 1
+            elif status in _PICKUP_ASSIGNED_STATUSES:
+                counts["assigned"] += 1
+            elif status is ParcelStatus.EXPIRED:
+                counts["expired"] += 1
+            else:
+                raise RuntimeError(
+                    f"unknown pickup lifecycle status: {status!r}"
+                )
+        return PickupProgressSnapshot(**counts)
+
+    @property
+    def pickup_progress(self) -> PickupProgressSnapshot:
+        """Compatibility alias for the formal runner's progress snapshot."""
+
+        return self.pickup_progress_snapshot
+
+    @property
+    def cumulative_failed_cross_attempts(self) -> int:
+        return self._cross_failed_attempts
+
+    @property
+    def failed_cross_attempts(self) -> int:
+        return self._cross_failed_attempts
+
+    @property
+    def pickup_terminal_stop(self) -> bool:
+        return self._pickup_terminal_stop
+
+    def enable_pickup_terminal_stop(self) -> None:
+        """Opt into terminalizing a formal episode after pickup matching.
+
+        Training keeps the historical clock-only terminal semantics by
+        default.  Formal evaluation runners explicitly enable this mode
+        before resetting/starting an episode.
+        """
+
+        self._pickup_terminal_stop_enabled = True
+
+    @property
     def metrics(self) -> MetricSnapshot:
         return self._metric_aggregator.snapshot()
 
@@ -1361,6 +1466,8 @@ class Environment:
         self._frame_sequence = 0
         self._clock.reset()
         self._done = False
+        self._pickup_terminal_stop = False
+        self._cross_failed_attempts = 0
         self._arrival_stream = ArrivalStream(self._parcels)
         self._inventory = StationInventory()
         self._runtime_by_vehicle_id = dict(
@@ -1683,6 +1790,11 @@ class Environment:
                 serving_quality=self._serving_quality,
             )
             if not verification.verified_server_intents:
+                if candidate_bundles_for_lot:
+                    # One selected/verified lot with no feasible intent is a
+                    # single failed attempt.  An empty candidate set is a
+                    # no-attempt and is intentionally not counted.
+                    self._cross_failed_attempts += 1
                 continue
 
             descriptor = descriptor_by_token[parcel_token]
@@ -1711,6 +1823,16 @@ class Environment:
                 awards=awards,
             )
             working_world = cross_result.world
+            if cross_result.assignments:
+                committed_parcel_id = cross_result.assignments[0].parcel_id
+                origin_platform_id = (
+                    cross_result.assignments[0].origin_platform_id
+                )
+                outcomes_by_platform[origin_platform_id] = [
+                    outcome
+                    for outcome in outcomes_by_platform[origin_platform_id]
+                    if outcome.parcel_id != committed_parcel_id
+                ]
             self._accumulate_settlement_result(
                 result=cross_result,
                 outcomes_by_platform=outcomes_by_platform,
@@ -1832,6 +1954,23 @@ class Environment:
             ].append(resolution)
         for entry in boundary_ledger:
             ledger_book.add_entry(entry)
+
+        if (
+            self._pickup_terminal_stop_enabled
+            and not terminal
+            and self._pickup_progress_snapshot_for_world(
+                working_world
+            ).terminal
+        ):
+            terminal = True
+            self._pickup_terminal_stop = True
+            for resolution in self._terminal_cross_assignment_resolutions(
+                world=working_world,
+                current_time_s=target_time_s,
+            ):
+                release_resolutions_by_platform[
+                    resolution.origin_platform_id
+                ].append(resolution)
 
         platform_results = {
             platform_id: PlatformStepResult(
@@ -2662,6 +2801,7 @@ class Environment:
             self._expire_waiting_pickups(
                 world=world,
                 current_time_s=current_time_s,
+                terminal=terminal,
             )
         )
         world, cross_expiry_events, cross_expiry_resolutions, cross_losses = (
@@ -2674,27 +2814,6 @@ class Environment:
         rl_loss_events = [*expiry_losses, *cross_losses]
         release_resolutions = list(cross_expiry_resolutions)
         if terminal:
-            for parcel in sorted(
-                (
-                    world.parcels_by_id[parcel_id]
-                    for parcel_id, lifecycle
-                    in world.lifecycles_by_parcel_id.items()
-                    if (
-                        lifecycle.parcel_type is ParcelType.PICKUP
-                        and lifecycle.status is ParcelStatus.WAITING
-                    )
-                ),
-                key=_parcel_truth_priority,
-            ):
-                rl_loss_events.append(
-                    OriginRLLossEvent(
-                        parcel_id=parcel.parcel_id,
-                        origin_platform_id=parcel.origin_platform_id,
-                        event_type=RLLossEventType.UNSERVED_FARE_LOSS,
-                        raw_amount=-float(parcel.fare_amount),
-                        resolved_time_s=current_time_s,
-                    )
-                )
             release_resolutions.extend(
                 self._terminal_cross_assignment_resolutions(
                     world=world,
@@ -2798,6 +2917,7 @@ class Environment:
         *,
         world: SettlementWorldState,
         current_time_s: int,
+        terminal: bool,
     ) -> tuple[
         SettlementWorldState,
         tuple[ParcelLifecycleEvent, ...],
@@ -2812,10 +2932,11 @@ class Environment:
                     if (
                         lifecycle.parcel_type is ParcelType.PICKUP
                         and lifecycle.status is ParcelStatus.WAITING
-                        and world.parcels_by_id[
-                            parcel_id
-                        ].deadline_s
-                        < current_time_s
+                        and (
+                            terminal
+                            or world.parcels_by_id[parcel_id].deadline_s
+                            <= current_time_s
+                        )
                     )
                 ),
                 key=_parcel_truth_priority,
@@ -2895,7 +3016,7 @@ class Environment:
                         and (
                             terminal
                             or world.parcels_by_id[parcel_id].deadline_s
-                            < current_time_s
+                            <= current_time_s
                         )
                     )
                 ),
@@ -3278,17 +3399,29 @@ class Environment:
         decisions_by_parcel: Mapping[str, object],
         outcomes_by_platform: Mapping[str, list[DecisionOutcome]],
     ) -> None:
-        outcome_ids = tuple(
-            outcome.parcel_id
-            for outcomes in outcomes_by_platform.values()
-            for outcome in outcomes
+        outcomes = tuple(
+            outcome
+            for platform_outcomes in outcomes_by_platform.values()
+            for outcome in platform_outcomes
         )
-        if (
-            len(set(outcome_ids)) != len(outcome_ids)
-            or set(outcome_ids) != set(decisions_by_parcel)
-        ):
+        outcome_ids = tuple(outcome.parcel_id for outcome in outcomes)
+        if len(set(outcome_ids)) != len(outcome_ids):
+            raise RuntimeError(
+                "each parcel must produce at most one immediate outcome"
+            )
+        missing = set(decisions_by_parcel) - set(outcome_ids)
+        if missing:
             raise RuntimeError(
                 "each decision must produce exactly one immediate outcome"
+            )
+        extra = set(outcome_ids) - set(decisions_by_parcel)
+        if any(
+            outcome.parcel_id in extra
+            and outcome.outcome_code is not DecisionOutcomeCode.CROSS_COMMITTED
+            for outcome in outcomes
+        ):
+            raise RuntimeError(
+                "only committed cross retries may emit an extra outcome"
             )
 
     def _new_frame(

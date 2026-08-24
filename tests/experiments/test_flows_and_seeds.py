@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from threading import Lock
 from time import sleep
@@ -15,7 +16,11 @@ from experiments.orchestrator import (
 from experiments.run_suite import main as run_suite_main
 from experiments.specs import build_sweep_points
 import experiments.utility as utility
-from experiments.utility import ProgressReporter
+from experiments.utility import (
+    BatchProgressEvent,
+    ProgressReporter,
+    _format_bpt,
+)
 
 
 def _result(method: str, point) -> AlgorithmResult:
@@ -267,12 +272,43 @@ def test_point_summary_and_rich_reporter_have_runtime_safe_defaults() -> None:
     summary = PointSummary(point=point, algorithms={})
     assert summary.artifacts == {}
 
+    batch = BatchProgressEvent(
+        simulated_time_s=30,
+        batch_number=1,
+        max_batches=10,
+        percentage=10.0,
+        matched=1,
+        expired=0,
+        total=2,
+        local_waiting=1,
+        cross_pool=0,
+        cumulative_failed_cross_attempts=0,
+        op=3.0,
+        ar=0.5,
+        bpt_by_platform={"P1": 0.001},
+        wall_runtime_s=0.1,
+        point_id="small-default-default",
+        method="localsum",
+    )
+    assert _format_bpt({"P2": 0.002, "P1": 0.001}) == (
+        "P1=1.0ms, P2=2.0ms (mean=1.5ms)"
+    )
     reporter = ProgressReporter(1, enabled=True)
     with reporter:
+        reporter.emit_batch(batch)
+        assert len(reporter.batch_events) == 1
+        assert reporter.batch_events[0].percentage == 10.0
         if reporter._rich_progress is not None:
             assert reporter._rich_progress.live.auto_refresh is True
+            assert reporter._rich_live is not None
         reporter.advance()
     assert reporter.completed == 1
+
+    bounded = ProgressReporter(0, enabled=False)
+    for batch_number in range(1, 514):
+        bounded.emit_batch(replace(batch, batch_number=batch_number))
+    assert len(bounded.batch_events) == 512
+    assert bounded.batch_events[0].batch_number == 2
 
 
 def _multi_platform_result(method: str = "localsum"):
