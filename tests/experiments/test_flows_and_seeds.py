@@ -6,8 +6,14 @@ from pathlib import Path
 from threading import Lock
 from time import sleep
 
+import pytest
+
 from experiments.flows import EXPERIMENTS, run_all, run_experiment
-from experiments.metrics import AlgorithmResult, aggregate_algorithm_result
+from experiments.metrics import (
+    AlgorithmResult,
+    aggregate_algorithm_result,
+    aggregate_algorithm_results,
+)
 from experiments.orchestrator import (
     ExperimentOrchestrator,
     PointSummary,
@@ -198,6 +204,9 @@ def test_multi_seed_writes_raw_csv_and_cross_seed_aggregate(
     ] == 2
     compact_algorithm = payload["points"][0]["algorithms"]["localsum"]
     assert "platform_series" not in compact_algorithm
+    assert compact_algorithm["metadata"]["confidence_intervals"][
+        "overall_profit"
+    ]["lower"] == pytest.approx(compact_algorithm["overall_profit"])
     assert "platform_series" in result.points[0].algorithms["localsum"].to_dict()
     for metrics_path in output_dir.rglob("metrics.json"):
         assert "platform_series" not in json.loads(metrics_path.read_text())
@@ -325,9 +334,9 @@ def _multi_platform_result(method: str = "localsum"):
                 "serving_cross_profit": float(index),
                 "total_profit": float(index + 2 * step),
                 "matched_orders": step,
-                "total_orders": 12,
+                "total_orders": 18,
             }
-            for step in range(12)
+            for step in range(18)
         ]
     return aggregate_algorithm_result(
         AlgorithmResult(
@@ -337,6 +346,58 @@ def _multi_platform_result(method: str = "localsum"):
             total_orders=40,
         )
     )
+
+
+def test_cumulative_matched_orders_must_not_decrease() -> None:
+    with pytest.raises(ValueError, match="non-decreasing"):
+        AlgorithmResult(
+            method="localsum",
+            platform_series={
+                "P1": [
+                    {
+                        "timestamp_s": 1,
+                        "step_index": 0,
+                        "matched_orders": 2,
+                        "total_orders": 3,
+                    },
+                    {
+                        "timestamp_s": 2,
+                        "step_index": 1,
+                        "matched_orders": 1,
+                        "total_orders": 3,
+                    },
+                ]
+            },
+        )
+
+
+def test_multi_seed_aggregate_rejects_matched_orders_above_total() -> None:
+    def make_result(*, matched_orders=None, total_orders=None):
+        return aggregate_algorithm_result(
+            AlgorithmResult(
+                method="localsum",
+                platform_series={
+                    "P1": [
+                        {
+                            "timestamp_s": 1,
+                            "step_index": 0,
+                            "local_profit": 1,
+                            "total_profit": 1,
+                            "matched_orders": matched_orders,
+                            "total_orders": total_orders,
+                        }
+                    ]
+                },
+            )
+        )
+
+    with pytest.raises(ValueError, match="cannot exceed"):
+        aggregate_algorithm_results(
+            [
+                make_result(matched_orders=3),
+                make_result(total_orders=2),
+            ]
+        )
 
 
 def test_platform_plots_use_two_minute_profit_and_same_window_average(
@@ -392,8 +453,15 @@ def test_platform_plots_use_two_minute_profit_and_same_window_average(
     assert average_line.get_xdata().tolist() == [
         start + 120,
         start + 240,
+        start + 360,
     ]
-    assert average_line.get_ydata().tolist() == [12.5, 12.0]
+    assert average_line.get_ydata().tolist() == [12.5, 12.0, 12.0]
+    p1_lines = [line for line in total_axis.get_lines() if line.get_label() == "P1"]
+    assert len(p1_lines) == 2
+    assert any(
+        line.get_marker() == "o" and line.get_alpha() == pytest.approx(0.35)
+        for line in p1_lines
+    )
     formatter = axis.xaxis.get_major_formatter()
     assert formatter(8 * 60 * 60, 0) == "08:00"
     assert axis.get_xlabel() == "time (HH:MM)"
@@ -437,3 +505,75 @@ def test_sweep_comparison_writes_three_independent_figures(tmp_path: Path) -> No
         tmp_path / "default.png",
         axis_name="default",
     ) == {}
+
+
+def test_sweep_comparison_draws_ci_only_when_metadata_has_multiple_seeds(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg", force=True)
+    from matplotlib import pyplot as real_pyplot
+
+    captured_figures = []
+
+    class _PyplotProxy:
+        def __getattr__(self, name):
+            return getattr(real_pyplot, name)
+
+        def close(self, figure):
+            captured_figures.append(figure)
+            real_pyplot.close(figure)
+
+    monkeypatch.setattr(utility, "_matplotlib", lambda: _PyplotProxy())
+    points = build_sweep_points(preset="small", axis="capacity", master_seed=5)
+    summaries = []
+    single_summaries = []
+    for index, point in enumerate(points):
+        seed_results = []
+        for seed in (11, 13):
+            seed_result = aggregate_algorithm_result(
+                AlgorithmResult(
+                    method="localsum",
+                    platform_series={
+                        "P1": [
+                            {
+                                "timestamp_s": 1,
+                                "step_index": 0,
+                                "local_profit": float(index + seed),
+                                "total_profit": float(index + seed),
+                                "matched_orders": 1,
+                                "total_orders": 2,
+                            }
+                        ]
+                    },
+                    matched_orders=1,
+                    total_orders=2,
+                )
+            )
+            seed_results.append(seed_result)
+        single_summaries.append(
+            PointSummary(point=point, algorithms={"localsum": seed_results[0]})
+        )
+        aggregate = aggregate_algorithm_results(seed_results)
+        summaries.append(
+            PointSummary(point=point, algorithms={"localsum": aggregate})
+        )
+
+    utility.plot_sweep_comparison(summaries, tmp_path, axis_name="capacity")
+    assert any(axis.collections for figure in captured_figures for axis in figure.axes)
+
+    single_result = single_summaries[0].algorithms["localsum"]
+    assert "confidence_intervals" not in single_result.metadata
+    figure_count = len(captured_figures)
+    utility.plot_sweep_comparison(
+        single_summaries,
+        tmp_path / "single",
+        axis_name="capacity",
+    )
+    assert all(
+        not axis.collections
+        for figure in captured_figures[figure_count:]
+        for axis in figure.axes
+    )

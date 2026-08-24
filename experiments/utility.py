@@ -444,6 +444,47 @@ def _set_clock_x_axis(axis: Any) -> None:
     axis.set_xlabel("time (HH:MM)")
 
 
+def _display_curve(
+    x_values: Sequence[float],
+    y_values: Sequence[float],
+) -> tuple[list[float], list[float]]:
+    """Return a display-only shape-preserving interpolation when possible.
+
+    The input lists are the raw values used by the plot and are never mutated.
+    PCHIP is intentionally optional: missing SciPy, duplicate/non-ordered x
+    values, or fewer than three distinct points all fall back to the raw line.
+    """
+
+    x = [float(value) for value in x_values]
+    y = [float(value) for value in y_values]
+    if len(x) < 3 or len(x) != len(y):
+        return x, y
+    if any(not isfinite(value) for value in (*x, *y)):
+        return x, y
+    if any(right <= left for left, right in zip(x, x[1:])):
+        return x, y
+    if len(set(x)) < 3:
+        return x, y
+    try:
+        from scipy.interpolate import PchipInterpolator
+    except (ImportError, RuntimeError, ValueError):
+        return x, y
+    try:
+        sample_count = max(100, len(x) * 20)
+        step = (x[-1] - x[0]) / (sample_count - 1)
+        dense_x = [x[0] + index * step for index in range(sample_count)]
+        dense_x[0] = x[0]
+        dense_x[-1] = x[-1]
+        interpolator = PchipInterpolator(x, y)
+        dense_y = [float(value) for value in interpolator(dense_x)]
+    except (ImportError, RuntimeError, ValueError, TypeError):
+        return x, y
+    # Make endpoint preservation exact even if the backend rounds its result.
+    dense_y[0] = y[0]
+    dense_y[-1] = y[-1]
+    return dense_x, dense_y
+
+
 def _platform_field_series(
     result: AggregatedAlgorithmResult,
     field: str,
@@ -517,15 +558,47 @@ def plot_platform_series(
     )
     figure, axis = plt.subplots(figsize=(10, 5.5))
     for platform_id, (timestamps, values) in platform_curves.items():
-        axis.plot(timestamps, values, label=platform_id)
-    if average_timestamps:
+        raw_line = axis.plot(
+            timestamps,
+            values,
+            label=platform_id,
+            marker="o",
+            linewidth=1.0,
+            alpha=0.35,
+        )[0]
+        display_timestamps, display_values = _display_curve(timestamps, values)
         axis.plot(
+            display_timestamps,
+            display_values,
+            label=platform_id,
+            color=raw_line.get_color(),
+            linewidth=2.0,
+            alpha=0.95,
+        )
+    if average_timestamps:
+        average_raw = axis.plot(
             average_timestamps,
             average_values,
             label="average",
             color="black",
+            marker="o",
+            linestyle="--",
+            linewidth=1.0,
+            alpha=0.35,
+            zorder=10,
+        )[0]
+        display_timestamps, display_values = _display_curve(
+            average_timestamps,
+            average_values,
+        )
+        axis.plot(
+            display_timestamps,
+            display_values,
+            label="average",
+            color=average_raw.get_color(),
             linestyle="--",
             linewidth=2.2,
+            alpha=0.95,
             zorder=10,
         )
     axis.set_title(
@@ -536,9 +609,15 @@ def plot_platform_series(
     axis.grid(True, alpha=0.25)
     handles, _labels = axis.get_legend_handles_labels()
     if handles:
-        axis.legend(loc="best")
+        labels = axis.get_legend_handles_labels()[1]
+        unique = {
+            label: handle
+            for handle, label in zip(handles, labels)
+            if label not in {"_nolegend_"}
+        }
+        axis.legend(unique.values(), unique.keys(), loc="best")
     figure.tight_layout()
-    figure.savefig(output_path, dpi=150)
+    figure.savefig(output_path, dpi=180)
     plt.close(figure)
     return output_path
 
@@ -582,10 +661,8 @@ def plot_sweep_comparison(
         }
         if statuses == {"available"}:
             available_methods.append(method)
-        elif "available" in statuses and "unavailable" in statuses:
-            raise ValueError(
-                f"cannot plot mixed available/unavailable results for {method}"
-            )
+        # A method with any unavailable point is omitted from numeric curves;
+        # its status/reason remains available in summary and CSV artifacts.
     methods = tuple(available_methods)
     if not methods:
         return {}
@@ -611,14 +688,57 @@ def plot_sweep_comparison(
                 getattr(point.algorithms[method], field)
                 for point in point_summaries
             ]
-            axis.plot(x_values, values, marker="o", label=method)
+            raw_line = axis.plot(
+                x_values,
+                values,
+                marker="o",
+                linewidth=1.0,
+                alpha=0.35,
+                label=method,
+            )[0]
+            display_x, display_values = _display_curve(x_values, values)
+            axis.plot(
+                display_x,
+                display_values,
+                color=raw_line.get_color(),
+                linewidth=2.0,
+                alpha=0.95,
+                label=f"_{method} PCHIP",
+            )
+            interval_values = []
+            for point in point_summaries:
+                interval = point.algorithms[method].metadata.get(
+                    "confidence_intervals",
+                    {},
+                )
+                interval_values.append(interval.get(field, {}))
+            if (
+                len(interval_values) == len(point_summaries)
+                and len(point_summaries) >= 2
+                and all(
+                    isinstance(interval, Mapping)
+                    and interval.get("n", 0) >= 2
+                    and "lower" in interval
+                    and "upper" in interval
+                    for interval in interval_values
+                )
+            ):
+                axis.fill_between(
+                    x_values,
+                    [float(interval["lower"]) for interval in interval_values],
+                    [float(interval["upper"]) for interval in interval_values],
+                    color=raw_line.get_color(),
+                    alpha=0.16,
+                    linewidth=0,
+                    label=f"_{method} 95% CI",
+                )
         axis.set_title(title)
         axis.set_xlabel(axis_name)
         axis.grid(True, alpha=0.25)
         if methods:
             axis.legend(loc="best")
         figure.tight_layout()
-        figure.savefig(path, dpi=150)
+        figure.savefig(path, dpi=180)
         plt.close(figure)
         paths[filename_token] = path
     return paths

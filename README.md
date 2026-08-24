@@ -314,31 +314,31 @@ conda run -n flta tensorboard --logdir output/formal-2000/tensorboard
 
 ## 9. Baseline 对比实验
 
-对比套件实现于 `baseline/Methods.py` 和 `experiments/`，支持以下方法：
+对比套件实现于 `baseline/Methods.py` 和 `experiments/`。六个方法共享同一个
+`Environment` 的时钟、Batch、路线规划、生命周期和经济账本：
 
 | 方法 | 本地阶段 | 跨平台阶段 |
 |---|---|---|
-| `localsum` | batch 内一次贪心匹配 | 同 Region 中可用 EV 最多的平台承接 |
-| `rl-capa` | 非 RL CAPA 动态阈值划分 local/release 池 | 复用现有隐私竞价，不启用 FL |
-| `mra` | MRA round-based 匹配 | 与 LocalSum 相同 |
-| `impgta` | 使用带权重和噪声的未来真实订单作为预测 | 与 LocalSum 相同 |
-| `fed-ltd` | 稀疏 KM/Hungarian，本地匹配后处理残差二分图 | 同 Region 候选 EV 中随机选择一次 |
-| `flta` | 当前 FLTA 策略和本地匹配 | 当前隐私竞价与联邦机制 |
+| `localsum` | deadline 顺序的贪心插入；失败订单留在本地 `WAIT` 队列 | 无；LocalSum 永不进入 Cross Pool |
+| `impgta` | 未来真实订单按 accuracy 采样、加有界零均值噪声，再按容量/费用门控贪心匹配 | 全 federation 同 Region、非原平台的 opaque EV 中均匀随机一次 |
+| `mra` | reference 多轮最小报价匹配 | 与 ImpGTA 相同的 global same-Region random |
+| `rl-capa` | CAPA Eq.6 容量/绕行效用与动态阈值；不使用 RL | 非联邦 EV 报价/拍卖 |
+| `fed-ltd` | Batch 内 KM/Hungarian；未分配订单与残余 EV 组成 residual pool | residual same-Region EV 中均匀随机一次 |
+| `flta` | 仅使用显式 checkpoint 的在线 weights-only 推理；无训练、探索或隐式模型 | 保留 FLTA 的现有竞价流程 |
 
-baseline 只能替换 parcel 决策、本地匹配和跨平台选择机制。环境时钟、batch 推进、
-路径规划、车辆状态、任务生命周期、结算和收益账本仍由同一个 `Environment` 执行。
-每个点位只准备一次数据；所有方法使用相同的 point seed、订单划分和准备结果指纹，
-然后分别在全新的等价环境实例上运行。没有竞价的算法统一使用
-`sharing_rate * fare` 作为跨平台 payment。
+每个跨平台订单每个 Batch 最多尝试一个 EV。失败后订单只留在 Cross Pool，下一
+Batch 按该方法重新抽样/竞价；同一 Batch 不换 EV、不 fallback，也不返回本地阶段。
+随机方法的 payment 固定为 `sharing_rate * fare`（默认 `0.3 * fare`）。
 
-### 9.1 实验点位
+### 9.1 实验点位与时间
 
-`small` 用于快速门禁，窗口为 `[08:00, 09:00)`；`formal_cd` 使用
-`[08:00, 22:00)` 和固定 720 秒 pickup deadline。`formal` 仍是兼容别名，解析后
-统一记录为 `formal_cd`。`parcel_num` 表示全平台 pickup 总数，drop-off 总数按
-pickup 的 `3/7` 确定性生成。
+`small` 与 `formal_cd` 都使用 demand window `[08:00, 09:00)`；`formal` 是兼容
+别名，解析后统一记录为 `formal_cd`。formal_cd 每个 pickup 的 deadline 固定为
+`720 s`，因此仿真最多运行到 `09:12`（`window_end + deadline`），全部订单已经
+`ASSIGNED` 或 `EXPIRED` 时提前结束。最大 Batch 数为
+`ceil(4320 / batch_interval_s)`，进度百分比按该上限计算并限制在 100%。
 
-| 轴 | small | formal |
+| 轴 | small | formal_cd |
 |---|---|---|
 | `parcel_num` | 100, 200, 300, 400, 500 | 5k, 20k, 50k, 100k, 200k |
 | `ev_num` | 5, 10, 15, 20, 30 | 1k, 2k, 3k, 4k, 5k |
@@ -346,60 +346,120 @@ pickup 的 `3/7` 确定性生成。
 | `platform_num` | 2, 3, 4 | 2, 4, 8, 12, 16 |
 | `serving_range` (km) | 0.5, 1.0, 1.5, 2.0, 2.5 | 1, 2, 5, 10, 20 |
 
-`default` 是额外的单点门禁流程。small default 使用 300 pickup、10 EV、容量 30、
-4 平台和 1.5 km；formal_cd default 使用 20,000 pickup、2,000 EV、容量 50、
-4 平台和 5 km。正式实验默认只跑一个 master seed；需要时可用 `--master-seeds`
-显式传入多个 seed。
+`default` 是单点门禁流程：small default 为 300 pickup、10 EV、容量 30、4 平台、
+1.5 km；formal_cd default 为 20,000 pickup、2,000 EV、容量 50、4 平台、5 km。
 
-### 9.2 运行
+### 9.2 命令
 
-先检查全部正式点位，不加载地图或模型：
+先查看真实 CLI 参数（不会启动仿真）：
 
-```powershell
-conda run -n flta python -m experiments.run_suite `
-  --preset formal_cd --experiment all `
-  --output-dir output/baseline-experiments/formal-dry-run `
+```bash
+python -m experiments.run_suite --help
+```
+
+检查全部 formal 点位并写入 `points.json`（不加载地图、checkpoint 或模型）：
+
+```bash
+python -m experiments.run_suite --preset formal_cd --experiment all \
+  --output-dir output/baseline-experiments/formal-dry-run \
   --max-workers 2 --dry-run
 ```
 
-运行 small 单点门禁：
+small/quick 门禁运行（不传 checkpoint；因此 FLTA 只会记录 unavailable）：
 
-```powershell
-conda run -n flta python -m experiments.run_suite `
-  --preset small --experiment default `
-  --output-dir output/baseline-experiments/small-default
+```bash
+python -m experiments.run_suite --preset small --experiment default \
+  --output-dir output/baseline-experiments/small-quick --no-progress
 ```
 
-运行全部正式流程：
+formal 逻辑/非 FLTA 数值运行（不需要 checkpoint）：
 
-```powershell
-conda run -n flta python -m experiments.run_suite `
-  --preset formal_cd --experiment all `
-  --output-dir output/baseline-experiments/formal `
-  --max-workers 2
+```bash
+python -m experiments.run_suite --preset formal_cd --experiment default \
+  --methods localsum rl-capa mra impgta fed-ltd \
+  --output-dir output/baseline-experiments/formal-logic --max-workers 2
 ```
 
-点位级并行限制为 `1` 或 `2` 个 worker，默认 `1`；FLTA 算法调用始终串行，避免
-同时加载多个模型造成 OOM。Rich 进度条默认以 10 Hz 自动刷新；非交互环境可使用
-`--no-progress`。仓库中的 `model/flta-episode-000350.pt` 来自 expiry-zero reward
-实验，当前 `expiry=-fare` lineage 会主动拒绝加载。新 FLTA 权重必须从包含当前 reward
-schema 的训练提交生成；评估仍通过 `torch.load(weights_only=True)` 加载纯 tensor
-artifact，不恢复训练环境、optimizer 或 replay。
+formal 六方法数值运行必须显式传入已经验证过的 weights-only checkpoint：
 
-### 9.3 指标与产物
+```bash
+python -m experiments.run_suite --preset formal_cd --experiment all \
+  --methods localsum rl-capa mra impgta fed-ltd flta \
+  --checkpoint /absolute/path/to/validated-flta.pt \
+  --output-dir output/baseline-experiments/formal-numeric --max-workers 2
+```
 
-- OP：`local(fare-cost) + origin_cross(fare-payment) + serving_cross(payment-cost)`。
-- AR：进入 `LOCAL_COMMITTED` 或 `CROSS_COMMITTED` 的唯一 pickup 数 / pickup 总数。
-- BPT：非空平台 batch 的本地决策与匹配时间；报告 mean、sum、median、p95 和 count。
+多 master seed 运行（均值与 95% CI 只在至少两个 seed 时生成）：
 
-每个流程均输出 `summary.json`、`metrics.csv`；每个算法、点位保留 `metrics.json`
-和 `platform_timeseries.csv`。五个非 default sweep 各输出 OP、AR、BPT 三张独立的
-六算法对比图，共 15 张。只有 default 输出平台收益时间图：每个算法分别输出总收益、
-本地收益、分享订单收益、承接订单收益四张图，共 24 张。每张图将 P1--P4 与
-`average` 五条曲线画在同一个坐标轴，横轴使用 `HH:MM` 真实时间；720 秒 deadline
-排空阶段可使 formal_cd 曲线延伸至 22:12。绘图不修改原始逐 step CSV，而是每
-6 个 20 秒 step 将累计收益做首尾差，得到该 2 分钟窗口内的收益；`average` 是同一
-2 分钟窗口四个平台收益之和除以 4。raw seed 目录不重复生成 PNG。
+```bash
+python -m experiments.run_suite --preset small --experiment capacity \
+  --master-seeds 20260717 20260718 20260719 \
+  --output-dir output/baseline-experiments/small-capacity-3seed \
+  --max-workers 2 --no-progress
+```
+
+可用 `--methods localsum mra` 等方式只选择需要的方法；不要把未实现的名称写入
+列表。省略 `--checkpoint` 不会搜索或选择仓库中的
+`model/flta-episode-000350.pt`：FLTA summary 只写 `status=unavailable` 和 reason。
+
+### 9.3 参数设置
+
+| 参数 | 作用与当前约束 |
+|---|---|
+| `--preset` | `small`、`formal_cd`（`formal` 仅兼容别名）；决定点位与时间契约 |
+| `--experiment` / `--axis` | named flow：`default`、`parcel_num`、`ev_num`、`capacity`、`platform_num`、`serving_range` 或 `all`；`--axis` 只兼容单 flow |
+| `--methods` | 一个或多个 `localsum rl-capa mra impgta fed-ltd flta`；默认全部六个 |
+| `--master-seed` | 单个 master seed（默认 `20260717`）；决定可复现的点 seed 与重试抽样 |
+| `--master-seeds` | 空格分隔的多个 master seed；用于独立重复运行并生成跨 seed 均值/CI |
+| `--checkpoint` | FLTA 显式 weights-only checkpoint 的绝对/相对路径；缺失、不兼容或省略都标记 unavailable |
+| `--max-workers` | 点位并行数，只允许 `1` 或 `2`，默认 `1`；FLTA 调用仍串行 |
+| `--output-dir` | 必填；写 summary、CSV、raw seed 目录、aggregate 结果和 plots |
+| `--no-progress` | 关闭 Rich Live；不改变实验数据或 BPT |
+| `--dry-run` | 仅写 `points.json`；不会加载 dataset、base config 或 checkpoint |
+| `--base-config` | 可选的已验证实验 config 路径；未传时使用 runner 默认配置 |
+| `--dataset-split` | `train`、`validation`、`test`，默认 `test`；只改变 runner 使用的数据 split |
+
+baseline 内部 `BaselineConfig` 默认值不是 CLI 独立参数：
+`utility_balance_gamma=0.5`、`omega=0.7`、`sharing_rate=0.3`、
+`future_horizon_s=300`、`future_weight=0.8`、`future_accuracy=0.8`、
+`future_noise_ratio=0.1`，以及 MRA 的 `mra_base_price=2.0`、
+`mra_sharing_rate=0.5`、`mra_alpha=0.5`、`mra_beta=0.5`。当前
+`--base-config` 能真实控制的相关 ExperimentConfig 字段包括
+`auction.sharing_rate`（以及 runner 使用的其他正式 config 字段）；它目前不会
+把 `mra_*` 或 `future_*` 这些 BaselineConfig 内部字段变成可配置项。不要把这些
+内部默认值写成不存在的 CLI 参数。
+
+### 9.4 指标、输出与图
+
+- **OP**：authoritative ledger 中 LOCAL `fare-cost`、origin CROSS
+  `fare-payment`、serving CROSS `payment-cost` 三部分之和。
+- **AR**：唯一 pickup 进入 `LOCAL_COMMITTED` 或 `CROSS_COMMITTED` 的次数除以
+  `[08:00, 09:00)` 的 pickup 总数；重试、release 和重复事件不会重复计数。
+- **BPT**：非空平台 Batch 的本地决策与最终路线匹配时间；不包含候选发布、随机
+  选择、竞价、payment、Rich 刷新或绘图时间。输出 mean、sum、median、p95、count。
+
+目录结构示例：
+
+```text
+output-dir/
+├── summary.json                  # 状态、OP/AR/BPT、CI metadata、artifact paths
+├── metrics.csv                   # 点位级汇总；unavailable 的数值列为空
+├── raw/seed-<seed>/<point>/<method>/ # 每个 seed 的原始 metrics/CSV
+├── aggregate/<point>/<method>/       # 多 seed 汇总 metrics.json 与平台 plots
+└── *.png                              # sweep OP/AR/BPT PNG
+```
+
+`metrics.csv`、`platform_timeseries.csv` 和每个 raw seed 的原始数值永不平滑或重写。
+平台收益图保留淡色 raw line/marker；有至少三个有序不同 x 点时，另画只用于展示的
+SciPy PCHIP 曲线，端点精确经过 raw 点；点数不足或 SciPy 不可用时退化为直线。
+Sweep 图同样保留 raw marker，并在多 seed metadata 提供 CI 时绘制 mean 的 95% CI
+阴影（`1.96 * sample_std / sqrt(n)`）；单 seed 不生成或伪造 CI。累计 matched/AR
+输入若下降会直接报错，绝不会通过 clamp 修复，也不要求不同 sweep 轴上的 AR 单调。
+
+FLTA unavailable 时 summary 只包含 `status`/`reason` 与方法 metadata，不写数字
+曲线；对应 CSV 数值列为空，绘图自动排除该方法。Rich Live 的 Batch 面板显示
+`simulated time`、`Batch N/max` 与百分比、`matched+expired/total`、Local Waiting、
+Cross Pool、累计失败跨平台次数、OP、AR、BPT 和 wall runtime。
 
 仓库已用真实成都 `small/default` 点位完成六算法闭环；该结果只用于实现门禁，不能替代
-formal 全点位实验，也不能据此宣称某算法在全部规模上最优。
+formal 全点位、多 seed 实验，也不能据此宣称某算法在全部规模上最优。

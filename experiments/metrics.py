@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from math import fsum, isfinite
+from math import fsum, isfinite, sqrt
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
@@ -265,6 +265,19 @@ class AlgorithmResult:
                 for left, right in zip(samples, samples[1:])
             ):
                 raise ValueError("platform samples must be ordered by step_index")
+            for field in ("matched_orders", "total_orders"):
+                cumulative_values = [
+                    getattr(sample, field)
+                    for sample in samples
+                    if getattr(sample, field) is not None
+                ]
+                if any(
+                    right < left
+                    for left, right in zip(cumulative_values, cumulative_values[1:])
+                ):
+                    raise ValueError(
+                        f"cumulative {field} must be non-decreasing"
+                    )
             normalized[platform_id] = samples
         object.__setattr__(self, "platform_series", MappingProxyType(dict(sorted(normalized.items()))))
         object.__setattr__(self, "matched_orders", _optional_nonnegative_int("matched_orders", self.matched_orders))
@@ -696,7 +709,10 @@ def aggregate_algorithm_results(
                 None if not total_values else int(round(mean(total_values)))
             )
             if matched is not None and total is not None:
-                matched = min(matched, total)
+                if matched > total:
+                    raise ValueError(
+                        "aggregated matched_orders cannot exceed total_orders"
+                    )
             bpt_values = [
                 sample.batch_processing_time_s
                 for sample in aligned
@@ -792,12 +808,43 @@ def aggregate_algorithm_results(
 
     matched = int(round(mean([result.matched_orders for result in resolved])))
     total = int(round(mean([result.total_orders for result in resolved])))
+    if matched > total:
+        raise ValueError(
+            "aggregated matched_orders cannot exceed total_orders"
+        )
     aggregate_metadata = dict(resolved[0].metadata)
     aggregate_metadata.update(
         {"seed_count": len(resolved), "aggregate": "mean"}
     )
     if metadata is not None:
         aggregate_metadata.update(metadata)
+    if len(resolved) >= 2:
+        def confidence_interval(values: Sequence[float]) -> dict[str, float | int]:
+            observations = tuple(float(value) for value in values)
+            average = mean(observations)
+            variance = fsum(
+                (value - average) ** 2 for value in observations
+            ) / (len(observations) - 1)
+            margin = 1.96 * sqrt(variance) / sqrt(len(observations))
+            return {
+                "mean": average,
+                "lower": average - margin,
+                "upper": average + margin,
+                "n": len(observations),
+                "confidence": 0.95,
+            }
+
+        aggregate_metadata["confidence_intervals"] = {
+            "overall_profit": confidence_interval(
+                [result.overall_profit for result in resolved]
+            ),
+            "answer_rate": confidence_interval(
+                [result.answer_rate for result in resolved]
+            ),
+            "batch_processing_time_mean_ms": confidence_interval(
+                [result.batch_processing_time_mean_ms for result in resolved]
+            ),
+        }
     return AggregatedAlgorithmResult(
         method=method,
         overall_profit=mean([result.overall_profit for result in resolved]),
