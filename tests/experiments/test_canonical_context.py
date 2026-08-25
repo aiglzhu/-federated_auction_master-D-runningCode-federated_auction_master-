@@ -5,6 +5,7 @@ from math import isfinite, nextafter
 
 import pytest
 
+from config import DatasetSplit, synthetic_experiment_config
 from env.Domain import (
     GeoPoint,
     ParcelType,
@@ -21,6 +22,7 @@ from experiments.canonical_context import (
     compress_seconds_of_day,
     derive_axis_seed,
     derive_point_selection,
+    build_or_load_canonical_context,
     pickup_deadline_s,
 )
 from experiments.specs import ExperimentPoint, derive_point_seed
@@ -338,3 +340,62 @@ def test_context_fingerprint_covers_order_and_vehicle_payload(
 def test_unknown_preset_is_rejected() -> None:
     with pytest.raises(ValueError, match="unknown experiment preset"):
         derive_axis_seed(17, "not-a-preset", "parcel_num")
+
+
+def test_canonical_cache_hit_force_and_corruption_rebuild(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = synthetic_experiment_config(output_root=tmp_path / "run")
+    point = _point(seed=1, pickup=2, dropoff=1, ev=2)
+    import env.Preparation as preparation
+
+    original = preparation._synthetic_pool
+    calls = 0
+
+    def counted(**kwargs):
+        nonlocal calls
+        calls += 1
+        return original(**kwargs)
+
+    monkeypatch.setattr(preparation, "_synthetic_pool", counted)
+    cache_dir = tmp_path / "canonical"
+    first = build_or_load_canonical_context(
+        config,
+        (point,),
+        DatasetSplit.TEST,
+        cache_dir,
+    )
+    assert calls > 0
+
+    calls = 0
+    second = build_or_load_canonical_context(
+        config,
+        (point,),
+        DatasetSplit.TEST,
+        cache_dir,
+    )
+    assert calls == 0
+    assert second.fingerprint == first.fingerprint
+
+    calls = 0
+    rebuilt = build_or_load_canonical_context(
+        config,
+        (point,),
+        DatasetSplit.TEST,
+        cache_dir,
+        force=True,
+    )
+    assert calls > 0
+    assert rebuilt.fingerprint == first.fingerprint
+
+    (cache_dir / "context.pkl").write_bytes(b"truncated")
+    calls = 0
+    recovered = build_or_load_canonical_context(
+        config,
+        (point,),
+        DatasetSplit.TEST,
+        cache_dir,
+    )
+    assert calls > 0
+    assert recovered.fingerprint == first.fingerprint

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from baseline.Greedy import GreedyLocalMatcher
-from config import synthetic_experiment_config
+from config import DatasetSplit, synthetic_experiment_config
 from env.Domain import (
     DecisionOutcomeCode,
     ParcelAction,
@@ -286,6 +286,26 @@ def test_flta_runtime_accepts_local_matcher_override(tmp_path) -> None:
             runtime.services.local_matchers[platform_id] is matchers[platform_id]
             for platform_id in config.platform_ids
         )
+    finally:
+        runtime.close()
+
+
+def test_flta_runtime_accepts_selected_prepared_environment(tmp_path) -> None:
+    config = synthetic_experiment_config(output_root=tmp_path / "selected")
+    prepared = Environment.prepare_environment_split(
+        config,
+        DatasetSplit.TEST,
+    )
+
+    runtime = build_experiment_runtime(
+        config=config,
+        method=ExperimentMethod.FLTA,
+        prepared_environment_override=prepared,
+        runtime_split=DatasetSplit.TEST,
+    )
+    try:
+        assert runtime.prepared is prepared
+        assert tuple(runtime.prepared_splits.by_split) == (DatasetSplit.TEST,)
     finally:
         runtime.close()
 

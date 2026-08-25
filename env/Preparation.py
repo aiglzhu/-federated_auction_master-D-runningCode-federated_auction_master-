@@ -12,6 +12,7 @@ from contextlib import nullcontext
 from hashlib import sha256
 import json
 import random
+from pathlib import Path
 from typing import Protocol
 
 import networkx as nx
@@ -38,6 +39,7 @@ from env.utils.TaskUtils import (
     CanonicalOrder,
     CanonicalOrderPool,
     TaskPartitioner,
+    load_platform_order_split,
     load_platform_order_splits,
     read_canonical_orders,
 )
@@ -54,6 +56,15 @@ class EnvironmentPreparationAdapter(Protocol):
         stage_reporter: object | None,
     ) -> PreparedEnvironmentSplits: ...
 
+    def prepare_split(
+        self,
+        config: ExperimentConfig,
+        split: DatasetSplit,
+        *,
+        road_artifact_dir: Path | None,
+        stage_reporter: object | None,
+    ) -> PreparedEnvironment: ...
+
 
 class ChengduPreparationAdapter:
     name = "chengdu"
@@ -66,14 +77,9 @@ class ChengduPreparationAdapter:
         stage_reporter: object | None,
     ) -> PreparedEnvironmentSplits:
         with _stage(stage_reporter, "graph_load"):
-            loaded = load_legacy_chengdu_road_graph(config.paths.graph_path)
-            graph = loaded.graph
-            graph_audit = asdict(loaded.audit)
-            road_network = RoadNetwork(
-                graph,
-                source_cache_size=(
-                    config.graph.shortest_path_source_cache_size
-                ),
+            road_network, graph_audit = _load_chengdu_road_network(
+                config,
+                road_artifact_dir=None,
             )
         with _stage(stage_reporter, "region_build", graph_audit=graph_audit):
             reference_orders = read_canonical_orders(
@@ -100,9 +106,7 @@ class ChengduPreparationAdapter:
                     inset_ratio=(
                         config.stations.station_bounds_inset_ratio
                     ),
-                    max_station_map_distance_m=(
-                        config.dataset.max_map_match_distance_m
-                    ),
+                    max_station_map_distance_m=None,
                 )
             )
         with _stage(stage_reporter, "station_build", grid_audit=asdict(grid_audit)):
@@ -126,6 +130,72 @@ class ChengduPreparationAdapter:
             region_index=region_index,
             station_index=station_index,
             pools=pools,
+            adapter=self,
+            stage_reporter=stage_reporter,
+        )
+
+    def prepare_split(
+        self,
+        config: ExperimentConfig,
+        split: DatasetSplit,
+        *,
+        road_artifact_dir: Path | None,
+        stage_reporter: object | None,
+    ) -> PreparedEnvironment:
+        with _stage(stage_reporter, "graph_load"):
+            road_network, graph_audit = _load_chengdu_road_network(
+                config,
+                road_artifact_dir=road_artifact_dir,
+            )
+        with _stage(stage_reporter, "region_build", graph_audit=graph_audit):
+            reference_orders = read_canonical_orders(
+                tuple(
+                    config.paths.dataset_root / source_id
+                    for source_id in config.dataset.source_files_for(split)
+                ),
+                replace(
+                    config.dataset,
+                    arrival_window_start_s=0,
+                    arrival_window_end_s=24 * 60 * 60,
+                ),
+            )
+            reference_points = tuple(
+                point
+                for order in reference_orders
+                for point in (order.pickup_location, order.dropoff_location)
+            )
+            region_index, station_index, grid_audit = (
+                build_legacy_station_grid(
+                    road_network=road_network,
+                    reference_points=reference_points,
+                    parts=config.stations.station_grid_parts,
+                    inset_ratio=config.stations.station_bounds_inset_ratio,
+                    max_station_map_distance_m=None,
+                )
+            )
+        with _stage(
+            stage_reporter,
+            "station_build",
+            grid_audit=asdict(grid_audit),
+        ):
+            _validate_index_sizes(config, region_index, station_index)
+        with _stage(stage_reporter, "dataset_parse", split=split.value):
+            _validate_chengdu_parcel_metadata(config)
+            pools = load_platform_order_split(
+                config.paths.dataset_root,
+                config.dataset,
+                split=split,
+                platform_ids=config.platform_ids,
+                region_index=region_index,
+                master_seed=config.master_seed,
+            )
+        return _prepare_one_split(
+            config=config,
+            split=split,
+            road_network=road_network,
+            region_index=region_index,
+            station_index=station_index,
+            platform_pools=pools,
             adapter=self,
             stage_reporter=stage_reporter,
         )
@@ -233,6 +303,62 @@ class SyntheticPreparationAdapter:
             stage_reporter=stage_reporter,
         )
 
+    def prepare_split(
+        self,
+        config: ExperimentConfig,
+        split: DatasetSplit,
+        *,
+        road_artifact_dir: Path | None,
+        stage_reporter: object | None,
+    ) -> PreparedEnvironment:
+        with _stage(stage_reporter, "graph_load"):
+            road_network = _synthetic_road_network(config)
+        with _stage(stage_reporter, "region_build"):
+            region_index = RegionIndex(
+                regions=(
+                    Region(
+                        region_id=f"R{index + 1}",
+                        node_ids=frozenset((f"n{index}",)),
+                    )
+                    for index in range(config.regions.region_count)
+                ),
+                graph_node_ids=road_network.node_ids,
+            )
+        with _stage(stage_reporter, "station_build"):
+            station_index = StationIndex(
+                stations=(
+                    Station(
+                        station_id=f"S{index + 1}",
+                        region_id=f"R{index + 1}",
+                        road_node_id=f"n{index}",
+                        location=road_network.location(f"n{index}"),
+                    )
+                    for index in range(config.regions.region_count)
+                ),
+                road_network=road_network,
+            )
+            _validate_index_sizes(config, region_index, station_index)
+        with _stage(stage_reporter, "dataset_parse", split=split.value):
+            pools = {
+                platform_id: _synthetic_pool(
+                    config=config,
+                    split=split,
+                    platform_id=platform_id,
+                    road_network=road_network,
+                )
+                for platform_id in config.platform_ids
+            }
+        return _prepare_one_split(
+            config=config,
+            split=split,
+            road_network=road_network,
+            region_index=region_index,
+            station_index=station_index,
+            platform_pools=pools,
+            adapter=self,
+            stage_reporter=stage_reporter,
+        )
+
 
 def preparation_adapter(
     name: str,
@@ -261,6 +387,47 @@ def prepare_environment_splits(
     )
 
 
+def prepare_environment_split(
+    config: ExperimentConfig,
+    split: DatasetSplit,
+    *,
+    road_artifact_dir: Path | None = None,
+    canonical_context_path: Path | None = None,
+    stage_reporter: object | None = None,
+) -> PreparedEnvironment:
+    """Prepare one selected split without opening the other source roles.
+
+    ``canonical_context_path`` is a trusted local context-builder directory;
+    when present, its maximum pools and fixed geometry are used and only the
+    requested point-sized prefixes are partitioned.  A regular call delegates
+    to the adapter's one-split implementation.
+    """
+
+    config.validate()
+    if not isinstance(split, DatasetSplit):
+        raise TypeError("split must be a DatasetSplit")
+    if canonical_context_path is not None:
+        return _prepare_from_canonical_context(
+            config=config,
+            split=split,
+            canonical_context_path=Path(canonical_context_path),
+            road_artifact_dir=(
+                None
+                if road_artifact_dir is None
+                else Path(road_artifact_dir)
+            ),
+            stage_reporter=stage_reporter,
+        )
+    return preparation_adapter(config.dataset.adapter).prepare_split(
+        config,
+        split,
+        road_artifact_dir=(
+            None if road_artifact_dir is None else Path(road_artifact_dir)
+        ),
+        stage_reporter=stage_reporter,
+    )
+
+
 def _prepare_pools(
     *,
     config: ExperimentConfig,
@@ -285,63 +452,246 @@ def _prepare_pools(
             raise ValueError("adapter platform pools must cover all platforms")
         if any(pool.role is not split for pool in platform_pools.values()):
             raise ValueError("adapter platform pool role differs from split")
-        pool = _combine_platform_pools(
-            split=split,
-            pools_by_platform=platform_pools,
-        )
-        partition_seed = _partition_seed_for_split(config, split)
-        with _stage(
-            stage_reporter,
-            "platform_partition",
-            split=split.value,
-        ):
-            partition = TaskPartitioner(
-                road_network=road_network,
-                region_index=region_index,
-                station_index=station_index,
-                dataset_config=config.dataset,
-                parcel_config=config.parcel,
-                master_seed=partition_seed,
-            ).partition_platform_pools(
-                platform_pools,
-                platform_ids=config.platform_ids,
-            )
-        fleet_seeds = _fleet_seeds_for_split(
+        prepared[split] = _prepare_one_split(
             config=config,
             split=split,
-        )
-        with _stage(
-            stage_reporter,
-            "fleet_init",
-            split=split.value,
-        ):
-            vehicles = _generate_initial_vehicles(
-                config=config,
-                station_index=station_index,
-                region_task_counts_by_platform={
-                    platform_id: dict(
-                        dataset.region_task_counts
-                    )
-                    for platform_id, dataset
-                    in partition.datasets.items()
-                },
-                fleet_seeds_by_platform=fleet_seeds,
-            )
-        prepared[split] = PreparedEnvironment(
-            dataset_split=split,
-            source_audit=PreparedSourceAudit.from_pool(pool),
-            partition_seed=partition_seed,
-            fleet_seeds_by_platform=fleet_seeds,
             road_network=road_network,
             region_index=region_index,
             station_index=station_index,
-            task_partition=partition,
-            initial_vehicles=vehicles,
-            adapter_name=adapter.name,
-            adapter_version=adapter.version,
-            adapter_input_fingerprint=adapter_fingerprint,
+            platform_pools=platform_pools,
+            adapter=adapter,
+            stage_reporter=stage_reporter,
+            adapter_fingerprint=adapter_fingerprint,
         )
     return PreparedEnvironmentSplits(by_split=prepared)
+
+
+def _prepare_one_split(
+    *,
+    config: ExperimentConfig,
+    split: DatasetSplit,
+    road_network: RoadNetwork,
+    region_index: RegionIndex,
+    station_index: StationIndex,
+    platform_pools: Mapping[str, CanonicalOrderPool],
+    adapter: EnvironmentPreparationAdapter,
+    stage_reporter: object | None,
+    adapter_fingerprint: str | None = None,
+) -> PreparedEnvironment:
+    if not isinstance(split, DatasetSplit):
+        raise TypeError("split must be a DatasetSplit")
+    copied_pools = dict(platform_pools)
+    if frozenset(copied_pools) != frozenset(config.platform_ids):
+        raise ValueError("adapter platform pools must cover all platforms")
+    if any(pool.role is not split for pool in copied_pools.values()):
+        raise ValueError("adapter platform pool role differs from split")
+    pool = _combine_platform_pools(
+        split=split,
+        pools_by_platform=copied_pools,
+    )
+    partition_seed = _partition_seed_for_split(config, split)
+    with _stage(
+        stage_reporter,
+        "platform_partition",
+        split=split.value,
+    ):
+        partition = TaskPartitioner(
+            road_network=road_network,
+            region_index=region_index,
+            station_index=station_index,
+            dataset_config=config.dataset,
+            parcel_config=config.parcel,
+            master_seed=partition_seed,
+        ).partition_platform_pools(
+            copied_pools,
+            platform_ids=config.platform_ids,
+        )
+    fleet_seeds = _fleet_seeds_for_split(
+        config=config,
+        split=split,
+    )
+    with _stage(
+        stage_reporter,
+        "fleet_init",
+        split=split.value,
+    ):
+        vehicles = _generate_initial_vehicles(
+            config=config,
+            station_index=station_index,
+            region_task_counts_by_platform={
+                platform_id: dict(dataset.region_task_counts)
+                for platform_id, dataset in partition.datasets.items()
+            },
+            fleet_seeds_by_platform=fleet_seeds,
+        )
+    return PreparedEnvironment(
+        dataset_split=split,
+        source_audit=PreparedSourceAudit.from_pool(pool),
+        partition_seed=partition_seed,
+        fleet_seeds_by_platform=fleet_seeds,
+        road_network=road_network,
+        region_index=region_index,
+        station_index=station_index,
+        task_partition=partition,
+        initial_vehicles=vehicles,
+        adapter_name=adapter.name,
+        adapter_version=adapter.version,
+        adapter_input_fingerprint=(
+            _adapter_input_fingerprint(config=config, adapter=adapter)
+            if adapter_fingerprint is None
+            else adapter_fingerprint
+        ),
+    )
+
+
+def _load_chengdu_road_network(
+    config: ExperimentConfig,
+    *,
+    road_artifact_dir: Path | None,
+) -> tuple[RoadNetwork, dict[str, object]]:
+    """Load a worker-local road network, preferring the trusted artifact."""
+
+    if road_artifact_dir is not None:
+        from env.utils.RoadArtifact import (
+            compile_road_artifact,
+            load_road_network_artifact,
+        )
+
+        artifact_dir = Path(road_artifact_dir)
+        try:
+            road_network = load_road_network_artifact(
+                artifact_dir,
+                source_cache_size=config.graph.shortest_path_source_cache_size,
+            )
+        except (FileNotFoundError, OSError, TypeError, ValueError):
+            compile_road_artifact(config.paths.graph_path, artifact_dir)
+            road_network = load_road_network_artifact(
+                artifact_dir,
+                source_cache_size=config.graph.shortest_path_source_cache_size,
+            )
+        manifest_path = artifact_dir / "manifest.json"
+        try:
+            graph_audit = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            graph_audit = {}
+        return road_network, dict(graph_audit)
+
+    loaded = load_legacy_chengdu_road_graph(config.paths.graph_path)
+    return (
+        RoadNetwork(
+            loaded.graph,
+            source_cache_size=config.graph.shortest_path_source_cache_size,
+        ),
+        asdict(loaded.audit),
+    )
+
+
+def _prepare_from_canonical_context(
+    *,
+    config: ExperimentConfig,
+    split: DatasetSplit,
+    canonical_context_path: Path,
+    road_artifact_dir: Path | None,
+    stage_reporter: object | None,
+) -> PreparedEnvironment:
+    """Materialize one point prefix from a trusted maximum context cache."""
+
+    from experiments.canonical_context import (
+        _typed_order_pools,
+        load_canonical_context,
+    )
+
+    context = load_canonical_context(canonical_context_path)
+    context_platforms = tuple(context.manifest.pickup_counts_by_platform)
+    if not set(config.platform_ids).issubset(context_platforms):
+        missing = sorted(set(config.platform_ids) - set(context_platforms))
+        raise ValueError(
+            f"canonical context does not cover configured platforms: {missing}"
+        )
+    if config.dataset.adapter == "chengdu":
+        road_network, _ = _load_chengdu_road_network(
+            config,
+            road_artifact_dir=road_artifact_dir,
+        )
+    else:
+        road_network = _synthetic_road_network(config)
+    region_index = RegionIndex(
+        regions=context.regions,
+        graph_node_ids=road_network.node_ids,
+        require_full_coverage=False,
+    )
+    station_index = StationIndex(
+        stations=context.stations,
+        road_network=road_network,
+    )
+    platform_pools: dict[str, CanonicalOrderPool] = {}
+    selected_vehicles: dict[str, tuple[object, ...]] = {}
+    for platform_id in config.platform_ids:
+        pickup_quota, dropoff_quota = config.dataset.quota_for_platform(
+            platform_id
+        )
+        pickup_pool, dropoff_pool = _typed_order_pools(
+            context.orders_by_platform[platform_id],
+            pickup_quota=context.manifest.pickup_counts_by_platform[platform_id],
+            dropoff_quota=context.manifest.dropoff_counts_by_platform[platform_id],
+        )
+        if len(pickup_pool) < pickup_quota:
+            raise ValueError(
+                f"canonical pickup pool is short for {split.value}/"
+                f"{platform_id}: required={pickup_quota}, "
+                f"available={len(pickup_pool)}"
+            )
+        if len(dropoff_pool) < dropoff_quota:
+            raise ValueError(
+                f"canonical dropoff pool is short for {split.value}/"
+                f"{platform_id}: required={dropoff_quota}, "
+                f"available={len(dropoff_pool)}"
+            )
+        selected_orders = tuple(
+            (*pickup_pool[:pickup_quota], *dropoff_pool[:dropoff_quota])
+        )
+        platform_pools[platform_id] = CanonicalOrderPool(
+            role=split,
+            source_ids=context.manifest.source_ids,
+            orders=selected_orders,
+        )
+        fleet = config.ev.for_platform(platform_id)
+        if len(context.vehicles_by_platform[platform_id]) < fleet.vehicles_per_platform:
+            raise ValueError(
+                f"canonical EV pool is short for {split.value}/"
+                f"{platform_id}: required={fleet.vehicles_per_platform}, "
+                f"available={len(context.vehicles_by_platform[platform_id])}"
+            )
+        selected_vehicles[platform_id] = tuple(
+            replace(
+                vehicle,
+                max_capacity=fleet.vehicle_capacity,
+                service_radius_km=fleet.service_radius_km,
+                speed_km_per_s=fleet.speed_km_per_s,
+            )
+            for vehicle in context.vehicles_by_platform[platform_id][
+                : fleet.vehicles_per_platform
+            ]
+        )
+
+    adapter = preparation_adapter(config.dataset.adapter)
+    prepared = _prepare_one_split(
+        config=config,
+        split=split,
+        road_network=road_network,
+        region_index=region_index,
+        station_index=station_index,
+        platform_pools=platform_pools,
+        adapter=adapter,
+        stage_reporter=stage_reporter,
+        adapter_fingerprint=context.fingerprint,
+    )
+    return replace(
+        prepared,
+        initial_vehicles=selected_vehicles,
+        adapter_name=f"{adapter.name}-canonical",
+        adapter_version="canonical-context-v1",
+    )
 
 
 def _synthetic_road_network(

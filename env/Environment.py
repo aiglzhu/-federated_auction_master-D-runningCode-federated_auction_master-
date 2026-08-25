@@ -18,6 +18,7 @@ import heapq
 import json
 import random
 from math import ceil, fsum, isfinite
+from pathlib import Path
 from types import MappingProxyType
 
 import numpy as np
@@ -1195,6 +1196,28 @@ class Environment:
 
         return prepare_environment_splits(
             config,
+            stage_reporter=stage_reporter,
+        )
+
+    @classmethod
+    def prepare_environment_split(
+        cls,
+        config: ExperimentConfig,
+        split: DatasetSplit,
+        *,
+        road_artifact_dir: Path | None = None,
+        canonical_context_path: Path | None = None,
+        stage_reporter: object | None = None,
+    ) -> PreparedEnvironment:
+        """Prepare only the selected split through the adapter seam."""
+
+        from env.Preparation import prepare_environment_split
+
+        return prepare_environment_split(
+            config,
+            split,
+            road_artifact_dir=road_artifact_dir,
+            canonical_context_path=canonical_context_path,
             stage_reporter=stage_reporter,
         )
 

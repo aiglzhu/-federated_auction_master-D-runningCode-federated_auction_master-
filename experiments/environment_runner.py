@@ -20,7 +20,11 @@ from env.Domain import (
     DecisionOutcomeCode,
     LocalMatcher,
 )
-from env.Environment import Environment, PreparedEnvironmentSplits
+from env.Environment import (
+    Environment,
+    PreparedEnvironment,
+    PreparedEnvironmentSplits,
+)
 from performance import PerformanceProfiler
 from training.Experiment import (
     CheckpointCompatibilityError,
@@ -35,6 +39,11 @@ from .metrics import AlgorithmResult, PlatformMetricSample
 from .specs import (
     FORMAL_PICKUP_DEADLINE_S,
     ExperimentPoint,
+    build_sweep_points,
+)
+from .canonical_context import (
+    CanonicalAxisContext,
+    build_or_load_canonical_context,
 )
 from .utility import BatchProgressEvent
 
@@ -44,7 +53,15 @@ class PreparedExperimentPoint:
     """One immutable config/input bundle shared by every method at a point."""
 
     config: ExperimentConfig
-    splits: PreparedEnvironmentSplits
+    prepared: PreparedEnvironment | None = None
+    context: CanonicalAxisContext | None = None
+    splits: PreparedEnvironmentSplits | None = None
+
+    def __post_init__(self) -> None:
+        if self.prepared is None and self.splits is None:
+            raise ValueError("prepared point requires selected prepared inputs")
+        if self.prepared is not None and self.splits is not None:
+            raise ValueError("prepared point cannot carry both selected and all splits")
 
 
 class _TimedLocalMatcher:
@@ -96,8 +113,42 @@ class ChengduPointRunner:
 
     def prepare(self, point: ExperimentPoint) -> PreparedExperimentPoint:
         config = self._config_for_point(point)
-        splits = Environment.prepare_split_bundle_from_config(config)
-        return PreparedExperimentPoint(config=config, splits=splits)
+        if point.preset in {"formal_cd", "formal"}:
+            axis_points = build_sweep_points(
+                preset=point.preset,
+                axis=point.axis_name,
+                master_seed=self.base_config.master_seed,
+            )
+            cache_dir = (
+                self.output_root
+                / ".cache"
+                / point.preset
+                / f"{point.axis_name}-{self.dataset_split.value}"
+            )
+            road_artifact_dir = self.output_root / ".cache" / "road"
+            context = build_or_load_canonical_context(
+                self.base_config,
+                axis_points,
+                self.dataset_split,
+                cache_dir,
+                road_artifact_dir=road_artifact_dir,
+            )
+            prepared = Environment.prepare_environment_split(
+                config,
+                self.dataset_split,
+                road_artifact_dir=road_artifact_dir,
+                canonical_context_path=cache_dir,
+            )
+            return PreparedExperimentPoint(
+                config=config,
+                prepared=prepared,
+                context=context,
+            )
+        prepared = Environment.prepare_environment_split(
+            config,
+            self.dataset_split,
+        )
+        return PreparedExperimentPoint(config=config, prepared=prepared)
 
     def run_algorithm(
         self,
@@ -189,16 +240,20 @@ class ChengduPointRunner:
             dropoff_count_per_platform=max(dropoff_counts),
             pickup_counts_per_platform=pickup_counts,
             dropoff_counts_per_platform=dropoff_counts,
-            max_source_records=max(
-                base.dataset.max_source_records,
-                max(
-                    pickup + dropoff
-                    for pickup, dropoff in zip(
-                        pickup_counts,
-                        dropoff_counts,
-                        strict=True,
-                    )
-                ),
+            max_source_records=(
+                base.dataset.max_source_records
+                if point.preset in {"formal_cd", "formal"}
+                else max(
+                    base.dataset.max_source_records,
+                    max(
+                        pickup + dropoff
+                        for pickup, dropoff in zip(
+                            pickup_counts,
+                            dropoff_counts,
+                            strict=True,
+                        )
+                    ),
+                )
             ),
             arrival_window_start_s=point.window_start_s,
             arrival_window_end_s=point.window_end_s,
@@ -240,7 +295,7 @@ class ChengduPointRunner:
         progress=None,
     ) -> AlgorithmResult:
         config = prepared_point.config
-        prepared = prepared_point.splits.by_split[self.dataset_split]
+        prepared = _selected_prepared(prepared_point, self.dataset_split)
         randomness = _build_runtime_randomness(config)
         common_services = _build_environment_services(
             config=config,
@@ -361,7 +416,7 @@ class ChengduPointRunner:
                 reason=f"selected FLTA checkpoint does not exist: {self.checkpoint_path}",
             )
         config = prepared_point.config
-        prepared = prepared_point.splits.by_split[self.dataset_split]
+        prepared = _selected_prepared(prepared_point, self.dataset_split)
         profiler = PerformanceProfiler(enabled=True)
         base_services = _build_environment_services(
             config=config,
@@ -383,7 +438,7 @@ class ChengduPointRunner:
                 method=ExperimentMethod.FLTA,
                 checkpoint_path=self.checkpoint_path,
                 checkpoint_load_mode=CheckpointLoadMode.WEIGHTS_ONLY,
-                prepared_splits_override=prepared_point.splits,
+                prepared_environment_override=prepared,
                 runtime_split=self.dataset_split,
                 local_matchers_override=timed_matchers,
                 performance_profiler=profiler,
@@ -514,6 +569,23 @@ def _profile_timings_ms(profiler: PerformanceProfiler) -> Mapping[str, float]:
             profiler.snapshot().get("timings_ms", {})
         ).items()
     }
+
+
+def _selected_prepared(
+    prepared_point: object,
+    split: DatasetSplit,
+) -> PreparedEnvironment:
+    selected = getattr(prepared_point, "prepared", None)
+    if isinstance(selected, PreparedEnvironment):
+        if selected.dataset_split is not split:
+            raise ValueError(
+                "selected prepared split differs from runner dataset split"
+            )
+        return selected
+    splits = getattr(prepared_point, "splits", None)
+    if isinstance(splits, PreparedEnvironmentSplits):
+        return splits.by_split[split]
+    raise TypeError("prepared point has no selected PreparedEnvironment")
 
 
 def _emit_batch_progress(

@@ -544,6 +544,7 @@ class LegacyStationGridAudit:
     region_count: int
     station_count: int
     mapped_station_max_distance_m: float
+    station_snap_distances_m: tuple[float, ...] = ()
 
     def __post_init__(self) -> None:
         for name in ("reference_point_count", "grid_parts", "region_count", "station_count"):
@@ -561,6 +562,14 @@ class LegacyStationGridAudit:
             or self.mapped_station_max_distance_m < 0
         ):
             raise ValueError("mapped_station_max_distance_m must be finite")
+        distances = tuple(float(value) for value in self.station_snap_distances_m)
+        if any(not isfinite(value) or value < 0 for value in distances):
+            raise ValueError("station_snap_distances_m must be finite and non-negative")
+        if distances and len(distances) != self.station_count:
+            raise ValueError(
+                "station_snap_distances_m must cover every Station"
+            )
+        object.__setattr__(self, "station_snap_distances_m", distances)
 
 
 def build_legacy_station_grid(
@@ -569,14 +578,17 @@ def build_legacy_station_grid(
     reference_points: Sequence[GeoPoint],
     parts: int,
     inset_ratio: float,
-    max_station_map_distance_m: float,
+    max_station_map_distance_m: float | None = None,
 ) -> tuple[RegionIndex, StationIndex, LegacyStationGridAudit]:
     """Build the old-project 10x10 order-bbox Region/Station grid.
 
     The grid is derived once from fixed reference orders.  Station centers are
     mapped to the operational undirected graph with ``nearest_node_ids_within``;
-    an out-of-range center is an asset-contract failure, never a runtime
-    fallback.
+    an out-of-range center is an asset-contract failure only when the legacy
+    optional distance bound is explicitly supplied.  Canonical formal
+    contexts pass ``None`` because a generated Station is infrastructure, not
+    an observed order location.  Every snap distance is retained in the
+    returned audit for that case.
     """
 
     if road_network.graph_is_directed:
@@ -585,7 +597,10 @@ def build_legacy_station_grid(
         raise ValueError("parts must be at least 2")
     if not isfinite(inset_ratio) or not 0 <= inset_ratio < 0.5:
         raise ValueError("inset_ratio must be in [0, 0.5)")
-    if not isfinite(max_station_map_distance_m) or max_station_map_distance_m <= 0:
+    if max_station_map_distance_m is not None and (
+        not isfinite(max_station_map_distance_m)
+        or max_station_map_distance_m <= 0
+    ):
         raise ValueError("max_station_map_distance_m must be positive")
     points = tuple(reference_points)
     if not points:
@@ -671,10 +686,13 @@ def build_legacy_station_grid(
                 longitude_deg=(min_lng + max_lng) / 2.0,
                 latitude_deg=(min_lat + max_lat) / 2.0,
             )
-            mapped_node = road_network.nearest_node_ids_within(
-                (center,),
-                max_distance_m=max_station_map_distance_m,
-            )[0]
+            if max_station_map_distance_m is None:
+                mapped_node = road_network.nearest_node_ids((center,))[0]
+            else:
+                mapped_node = road_network.nearest_node_ids_within(
+                    (center,),
+                    max_distance_m=max_station_map_distance_m,
+                )[0]
             if mapped_node is None:
                 raise ValueError(
                     "Station grid center cannot be map-matched within "
@@ -715,5 +733,6 @@ def build_legacy_station_grid(
         region_count=len(regions),
         station_count=len(stations),
         mapped_station_max_distance_m=float(max(mapped_distances_m)),
+        station_snap_distances_m=tuple(mapped_distances_m),
     )
     return region_index, station_index, audit

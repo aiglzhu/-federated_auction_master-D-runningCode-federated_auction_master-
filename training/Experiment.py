@@ -17,6 +17,7 @@ from typing import Any, Mapping, TextIO
 import torch
 
 from artifact_schema import (
+    DATA_SPLIT_MANIFEST_SCHEMA_VERSION,
     EXPERIMENT_MANIFEST_SCHEMA_VERSION,
     MECHANISM_LINEAGE,
     behavior_versions,
@@ -316,7 +317,8 @@ class ExperimentRuntime:
     def prepared(self) -> PreparedEnvironment:
         """Active train inputs until CP-203 isolates validation execution."""
 
-        return self.prepared_splits.train
+        active = getattr(self.prepared_splits, "active", None)
+        return self.prepared_splits.train if active is None else active
 
     @property
     def partition_fingerprint(self) -> str:
@@ -686,6 +688,85 @@ class _DetachedValidationRunner:
         )
 
 
+class _SelectedPreparedSplits:
+    """Compatibility view over one already-selected prepared split.
+
+    It deliberately exposes only the selected role in ``by_split``.  The
+    runtime builder can therefore retain its historical manifest/container
+    seam without preparing or loading train/validation/test siblings.
+    """
+
+    __slots__ = ("active", "active_role", "by_split")
+
+    def __init__(self, prepared: PreparedEnvironment) -> None:
+        if not isinstance(prepared, PreparedEnvironment):
+            raise TypeError("selected prepared input must be PreparedEnvironment")
+        self.active = prepared
+        self.active_role = prepared.dataset_split
+        self.by_split = MappingProxyType({prepared.dataset_split: prepared})
+
+    @property
+    def train(self) -> PreparedEnvironment:
+        return self.active
+
+    @property
+    def validation(self) -> PreparedEnvironment:
+        return self.active
+
+    @property
+    def test(self) -> PreparedEnvironment:
+        return self.active
+
+    def to_manifest_dict(
+        self,
+        *,
+        active_role: DatasetSplit | None = None,
+        include_exact_ids: bool = False,
+        partition_manifest_paths: Mapping[DatasetSplit, str] | None = None,
+    ) -> dict[str, object]:
+        role = self.active_role if active_role is None else active_role
+        partition_paths = {} if partition_manifest_paths is None else dict(
+            partition_manifest_paths
+        )
+        audit = self.active.source_audit
+        split_payload = {
+            "held_out": self.active_role is not DatasetSplit.TRAIN,
+            "source_ids": list(audit.source_ids),
+            "source_record_count": len(audit.canonical_order_ids),
+            "source_pool_fingerprint": audit.pool_fingerprint,
+            "partition_seed": self.active.partition_seed,
+            "partition_fingerprint": self.active.task_partition.manifest.fingerprint,
+            "selected_task_count": len(self.active.task_partition.manifest.entries),
+            "fleet_seeds_by_platform": dict(self.active.fleet_seeds_by_platform),
+            "fleet_fingerprint": self.active.fleet_fingerprint,
+            "prepared_fingerprint": self.active.prepared_fingerprint,
+            "adapter": {
+                "name": self.active.adapter_name,
+                "version": self.active.adapter_version,
+                "input_fingerprint": self.active.adapter_input_fingerprint,
+            },
+        }
+        if include_exact_ids:
+            split_payload["canonical_order_ids"] = list(audit.canonical_order_ids)
+            split_payload["semantic_order_ids"] = list(audit.semantic_order_ids)
+        if role is self.active_role and role in partition_paths:
+            split_payload["partition_manifest_path"] = partition_paths[role]
+        return {
+            "schema_version": DATA_SPLIT_MANIFEST_SCHEMA_VERSION,
+            "algorithm_version": "selected-prepared-v1",
+            "split_unit": "explicit_source_file",
+            "active_role": role.value,
+            "overlap_audit": {
+                "source_id_overlap_count": 0,
+                "canonical_id_overlap_count": 0,
+                "semantic_id_overlap_count": 0,
+            },
+            "splits": {self.active_role.value: split_payload},
+            "fingerprint": self.active.prepared_fingerprint,
+            "selected_only": True,
+        }
+
+
 def build_experiment_runtime(
     *,
     config: ExperimentConfig,
@@ -695,6 +776,7 @@ def build_experiment_runtime(
         CheckpointLoadMode.FULL
     ),
     prepared_splits_override: PreparedEnvironmentSplits | None = None,
+    prepared_environment_override: PreparedEnvironment | None = None,
     runtime_split: DatasetSplit = DatasetSplit.TRAIN,
     local_matchers_override: Mapping[str, LocalMatcher] | None = None,
     performance_profiler: PerformanceProfiler | None = None,
@@ -734,8 +816,20 @@ def build_experiment_runtime(
         raise ValueError("weights-only loading requires a checkpoint")
     config.prepare_output_directories()
     runtime_randomness = _build_runtime_randomness(config)
+    if prepared_splits_override is not None and prepared_environment_override is not None:
+        raise ValueError(
+            "prepared runtime overrides are mutually exclusive"
+        )
     prepared_splits = prepared_splits_override
-    if prepared_splits is None:
+    if prepared_environment_override is not None:
+        if prepared_environment_override.dataset_split is not runtime_split:
+            raise ValueError(
+                "prepared environment split differs from runtime_split"
+            )
+        prepared_splits = _SelectedPreparedSplits(
+            prepared_environment_override
+        )
+    elif prepared_splits is None:
         prepared_splits = (
             Environment.prepare_split_bundle_from_config(
                 config,
@@ -744,13 +838,17 @@ def build_experiment_runtime(
             if stage_reporter is not None
             else Environment.prepare_split_bundle_from_config(config)
         )
-    elif not isinstance(prepared_splits, PreparedEnvironmentSplits):
+    elif not isinstance(
+        prepared_splits,
+        (PreparedEnvironmentSplits, _SelectedPreparedSplits),
+    ):
         raise TypeError(
             "prepared_splits_override must be PreparedEnvironmentSplits"
         )
-    prepared_platform_ids = (
-        prepared_splits.train.task_partition.manifest.platform_ids
-    )
+    prepared_platform_ids = prepared_splits.active.task_partition.manifest.platform_ids if isinstance(
+        prepared_splits,
+        _SelectedPreparedSplits,
+    ) else prepared_splits.train.task_partition.manifest.platform_ids
     if tuple(prepared_platform_ids) != tuple(config.platform_ids):
         raise ValueError(
             "prepared split platforms differ from runtime configuration"
@@ -910,11 +1008,15 @@ def build_experiment_runtime(
         data_splits_manifest=(
             prepared_splits.to_manifest_dict()
         ),
-        validation_runner=_DetachedValidationRunner(
-            config=config,
-            prepared_splits=prepared_splits,
-            config_resolution=resolution,
-        ),
+            validation_runner=(
+                None
+                if isinstance(prepared_splits, _SelectedPreparedSplits)
+                else _DetachedValidationRunner(
+                    config=config,
+                    prepared_splits=prepared_splits,
+                    config_resolution=resolution,
+                )
+            ),
         stage_reporter=stage_reporter,
     )
     if (
