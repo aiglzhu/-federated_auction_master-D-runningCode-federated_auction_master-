@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 from math import isfinite, nextafter
 
 import pytest
 
-from config import DatasetSplit, synthetic_experiment_config
+from config import (
+    DatasetSplit,
+    PlatformSourceFiles,
+    synthetic_experiment_config,
+)
 from env.Domain import (
     GeoPoint,
     ParcelType,
@@ -15,6 +20,7 @@ from env.Domain import (
 )
 from env.utils.GraphUtils import Region
 from env.utils.TaskUtils import CanonicalOrder
+from env.Environment import Environment
 from experiments.canonical_context import (
     CanonicalAxisContext,
     CanonicalContextManifest,
@@ -347,7 +353,11 @@ def test_canonical_cache_hit_force_and_corruption_rebuild(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = synthetic_experiment_config(output_root=tmp_path / "run")
-    point = _point(seed=1, pickup=2, dropoff=1, ev=2)
+    point = replace(
+        _point(seed=1, pickup=2, dropoff=1, ev=2),
+        window_start_s=0,
+        window_end_s=60,
+    )
     import env.Preparation as preparation
 
     original = preparation._synthetic_pool
@@ -367,6 +377,16 @@ def test_canonical_cache_hit_force_and_corruption_rebuild(
         cache_dir,
     )
     assert calls > 0
+    assert first.manifest.source_ids_by_platform == {
+        "P1": ("synthetic-test-p1",),
+        "P2": ("synthetic-test-p2",),
+    }
+    manifest_payload = json.loads(
+        (cache_dir / "manifest.json").read_text(encoding="utf-8")
+    )
+    grid_audit = manifest_payload["grid_audit"]
+    assert grid_audit["station_snap_distances_m"]
+    assert len(grid_audit["station_snap_distances_m"]) == len(first.stations)
 
     calls = 0
     second = build_or_load_canonical_context(
@@ -399,3 +419,235 @@ def test_canonical_cache_hit_force_and_corruption_rebuild(
     )
     assert calls > 0
     assert recovered.fingerprint == first.fingerprint
+
+    changed_timezone = replace(
+        config,
+        dataset=replace(config.dataset, timezone="UTC"),
+    )
+    calls = 0
+    rebuilt_for_timezone = build_or_load_canonical_context(
+        changed_timezone,
+        (point,),
+        DatasetSplit.TEST,
+        cache_dir,
+    )
+    assert calls > 0
+    assert rebuilt_for_timezone.fingerprint == first.fingerprint
+
+
+def test_canonical_prepare_materializes_integer_time_and_fixed_deadline(
+    tmp_path,
+) -> None:
+    config = synthetic_experiment_config(output_root=tmp_path / "run")
+    config = replace(
+        config,
+        dataset=replace(
+            config.dataset,
+            dropoff_count_per_platform=1,
+            dropoff_counts_per_platform=(1, 1),
+        ),
+    )
+    point = replace(
+        _point(seed=1, pickup=2, dropoff=1, ev=2),
+        window_start_s=0,
+        window_end_s=60,
+    )
+    cache_dir = tmp_path / "canonical"
+    context = build_or_load_canonical_context(
+        config,
+        (point,),
+        DatasetSplit.TEST,
+        cache_dir,
+    )
+    prepared = Environment.prepare_environment_split(
+        config,
+        DatasetSplit.TEST,
+        canonical_context_path=cache_dir,
+    )
+
+    assert context.manifest.time_mapping["pickup_deadline_s"] == 720.0
+    for dataset in prepared.task_partition.datasets.values():
+        for parcel in (*dataset.pickup_parcels, *dataset.dropoff_parcels):
+            assert type(parcel.arrival_time_s) is int
+            assert 0 <= parcel.arrival_time_s < 60
+            if parcel.parcel_type is ParcelType.PICKUP:
+                assert parcel.deadline_s - parcel.arrival_time_s == 720
+    source_selections = {
+        selection.platform_id: selection.source_ids
+        for selection in prepared.task_partition.manifest.source_selections
+    }
+    assert source_selections == {
+        "P1": ("synthetic-test-p1",),
+        "P2": ("synthetic-test-p2",),
+    }
+
+
+def test_formal_canonical_context_rejects_non_10_by_10_grid(tmp_path) -> None:
+    config = synthetic_experiment_config(output_root=tmp_path / "run")
+    config = replace(
+        config,
+        stations=replace(config.stations, station_grid_parts=4),
+    )
+    point = ExperimentPoint(
+        preset="formal_cd",
+        axis_name="parcel_num",
+        axis_value=5_000,
+        seed=1,
+        parcel_num=2,
+        ev_num=2,
+        platform_num=2,
+        pickup_counts_by_platform={"P1": 1, "P2": 1},
+        dropoff_counts_by_platform={"P1": 1, "P2": 1},
+        ev_counts_by_platform={"P1": 1, "P2": 1},
+        capacity=20,
+        serving_range_km=1.0,
+        window_start_s=8 * 60 * 60,
+        window_end_s=9 * 60 * 60,
+    )
+    with pytest.raises(ValueError, match="station_grid_parts=11"):
+        build_or_load_canonical_context(
+            config,
+            (point,),
+            DatasetSplit.TEST,
+            tmp_path / "canonical",
+        )
+
+
+def test_tiny_chengdu_canonical_materialize_uses_real_sources_and_road(
+    tmp_path,
+) -> None:
+    graph_path = tmp_path / "tiny.osm"
+    graph_path.write_text(
+        """<osm>
+  <node id="n1" lon="104.000" lat="30.000" />
+  <node id="n2" lon="104.010" lat="30.000" />
+  <node id="n3" lon="104.010" lat="30.010" />
+  <node id="n4" lon="104.000" lat="30.010" />
+  <way id="w1"><nd ref="n1" /><nd ref="n2" /><nd ref="n3" />
+    <tag k="highway" v="residential" /></way>
+  <way id="w2"><nd ref="n3" /><nd ref="n4" /><nd ref="n1" />
+    <tag k="highway" v="residential" /></way>
+</osm>
+""",
+        encoding="utf-8",
+    )
+    for platform_id in ("P1", "P2"):
+        source = tmp_path / f"test-{platform_id}.csv"
+        pickup_lng = "104.004" if platform_id == "P1" else "104.006"
+        pickup_lat = "30.004" if platform_id == "P1" else "30.006"
+        source.write_text(
+            "\n".join(
+                (
+                    f"{platform_id}-pickup,1700000000,1700000000,"
+                    f"{pickup_lng},{pickup_lat},104.005,30.005,0,10.0,2",
+                    f"{platform_id}-dropoff,1700000001,1700000001,"
+                    f"{pickup_lng},{pickup_lat},104.005,30.005,1,0.0,2",
+                    f"{platform_id}-padding,1700000002,1700000002,"
+                    "104.008,30.008,104.008,30.008,0,10.0,2",
+                )
+            ),
+            encoding="utf-8",
+        )
+
+    base = synthetic_experiment_config(output_root=tmp_path / "run")
+    source_mapping = tuple(
+        PlatformSourceFiles(
+            platform_id=platform_id,
+            train_source_files=(f"train-{platform_id}",),
+            validation_source_files=(f"validation-{platform_id}",),
+            test_source_files=(f"test-{platform_id}.csv",),
+        )
+        for platform_id in ("P1", "P2")
+    )
+    config = replace(
+        base,
+        paths=replace(
+            base.paths,
+            dataset_root=tmp_path,
+            graph_path=graph_path,
+        ),
+        regions=replace(base.regions, region_count=100),
+        stations=replace(
+            base.stations,
+            station_grid_parts=11,
+            station_bounds_inset_ratio=0.0,
+            station_count=100,
+        ),
+        privacy=replace(base.privacy, location_landmark_count=100),
+        dataset=replace(
+            base.dataset,
+            name="tiny-chengdu",
+            adapter="chengdu",
+            schema_name="didi_chengdu_parcel_v2",
+            train_source_files=("train-P1", "train-P2"),
+            validation_source_files=("validation-P1", "validation-P2"),
+            test_source_files=("test-P1.csv", "test-P2.csv"),
+            platform_source_files=source_mapping,
+            max_source_records=100,
+            pickup_count_per_platform=1,
+            dropoff_count_per_platform=1,
+            pickup_counts_per_platform=(1, 1),
+            dropoff_counts_per_platform=(1, 1),
+            arrival_window_start_s=0,
+            arrival_window_end_s=60,
+        ),
+        simulation=replace(
+            base.simulation,
+            platform_num=2,
+            start_time_s=0,
+            end_time_s=2_000,
+        ),
+        ev=replace(base.ev, vehicles_per_platform=1),
+        federated=replace(
+            base.federated,
+            participant_platform_ids=("P1", "P2"),
+        ),
+    )
+    config.validate()
+    point = ExperimentPoint(
+        preset="small",
+        axis_name="parcel_num",
+        axis_value=100,
+        seed=1,
+        parcel_num=2,
+        ev_num=2,
+        platform_num=2,
+        capacity=10,
+        serving_range_km=1.0,
+        window_start_s=0,
+        window_end_s=60,
+        pickup_counts_by_platform={"P1": 1, "P2": 1},
+        dropoff_counts_by_platform={"P1": 1, "P2": 1},
+        ev_counts_by_platform={"P1": 1, "P2": 1},
+    )
+    cache_dir = tmp_path / "canonical"
+    road_artifact_dir = tmp_path / "road-artifact"
+    context = build_or_load_canonical_context(
+        config,
+        (point,),
+        DatasetSplit.TEST,
+        cache_dir,
+        road_artifact_dir=road_artifact_dir,
+    )
+    prepared = Environment.prepare_environment_split(
+        config,
+        DatasetSplit.TEST,
+        road_artifact_dir=road_artifact_dir,
+        canonical_context_path=cache_dir,
+    )
+
+    assert context.manifest.source_ids_by_platform == {
+        "P1": ("test-P1.csv",),
+        "P2": ("test-P2.csv",),
+    }
+    assert len(prepared.task_partition.manifest.entries) == 4
+    assert all(
+        type(parcel.arrival_time_s) is int
+        for dataset in prepared.task_partition.datasets.values()
+        for parcel in (*dataset.pickup_parcels, *dataset.dropoff_parcels)
+    )
+    assert all(
+        parcel.deadline_s - parcel.arrival_time_s == 720
+        for dataset in prepared.task_partition.datasets.values()
+        for parcel in dataset.pickup_parcels
+    )

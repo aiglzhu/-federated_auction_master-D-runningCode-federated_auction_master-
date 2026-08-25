@@ -1,13 +1,22 @@
 from __future__ import annotations
 
 import networkx as nx
+import pytest
 
 from dataclasses import replace
 
-from config import DatasetSplit, synthetic_experiment_config
+from config import (
+    DatasetSplit,
+    PlatformSourceFiles,
+    synthetic_experiment_config,
+)
 from env.Domain import GeoPoint, ParcelType
 from env.utils.GraphUtils import RoadNetwork, build_legacy_station_grid
-from env.utils.TaskUtils import CanonicalOrder, load_platform_order_split
+from env.utils.TaskUtils import (
+    CanonicalOrder,
+    load_platform_order_split,
+    scan_platform_order_split_bounds,
+)
 
 
 def test_station_grid_can_record_unbounded_snap_distance() -> None:
@@ -31,6 +40,23 @@ def test_station_grid_can_record_unbounded_snap_distance() -> None:
     assert len(stations.stations) == 1
     assert audit.station_snap_distances_m
     assert audit.station_snap_distances_m[0] > 1_000.0
+
+
+def test_legacy_grid_default_retains_the_order_mapmatch_cap() -> None:
+    graph = nx.Graph()
+    graph.add_node("far", x=104.02, y=30.02)
+    road = RoadNetwork(graph, source_cache_size=4)
+
+    with pytest.raises(ValueError, match="within 1000.0m"):
+        build_legacy_station_grid(
+            road_network=road,
+            reference_points=(
+                GeoPoint(longitude_deg=104.0, latitude_deg=30.0),
+                GeoPoint(longitude_deg=104.001, latitude_deg=30.001),
+            ),
+            parts=2,
+            inset_ratio=0.0,
+        )
 
 
 def test_selected_loader_does_not_open_other_split_sources(
@@ -92,3 +118,94 @@ def test_selected_loader_does_not_open_other_split_sources(
         master_seed=17,
     )
     assert frozenset(pools) == frozenset(config.platform_ids)
+
+
+def test_full_scan_bounds_allows_post_grid_reservoir_to_fill_quota(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    config = synthetic_experiment_config(output_root=tmp_path / "run")
+    dataset = replace(
+        config.dataset,
+        test_source_files=("shared-test",),
+        train_source_files=("P1-train", "P2-train"),
+        validation_source_files=("P1-validation", "P2-validation"),
+        platform_source_files=tuple(
+            PlatformSourceFiles(
+                platform_id=platform_id,
+                train_source_files=(f"{platform_id}-train",),
+                validation_source_files=(f"{platform_id}-validation",),
+                test_source_files=("shared-test",),
+            )
+            for platform_id in config.platform_ids
+        ),
+        pickup_count_per_platform=1,
+        dropoff_count_per_platform=1,
+        pickup_counts_per_platform=(1, 1),
+        dropoff_counts_per_platform=(1, 1),
+        arrival_window_start_s=0,
+        arrival_window_end_s=86_400,
+    )
+    source_ids = tuple(dataset.source_files_for(DatasetSplit.TEST))
+    for source_id in source_ids:
+        (tmp_path / source_id).write_text("placeholder\n", encoding="utf-8")
+
+    def order(order_id: str, longitude: float, latitude: float, kind: ParcelType) -> CanonicalOrder:
+        return CanonicalOrder(
+            canonical_order_id=order_id,
+            semantic_order_id=order_id,
+            source_partition=source_ids[0],
+            raw_order_id=order_id,
+            start_epoch_s=0,
+            arrival_time_s=1,
+            pickup_location=GeoPoint(longitude_deg=longitude, latitude_deg=latitude),
+            dropoff_location=GeoPoint(longitude_deg=longitude, latitude_deg=latitude),
+            parcel_type=kind,
+            fare_amount=10.0 if kind is ParcelType.PICKUP else 0.0,
+            capacity_units=2,
+        )
+
+    all_orders = (
+        order("outside-pickup", 104.0, 30.0, ParcelType.PICKUP),
+        order("inside-pickup-1", 104.004, 30.004, ParcelType.PICKUP),
+        order("inside-pickup-2", 104.006, 30.006, ParcelType.PICKUP),
+        order("outside-dropoff", 104.01, 30.01, ParcelType.DROPOFF),
+        order("inside-dropoff-1", 104.004, 30.004, ParcelType.DROPOFF),
+        order("inside-dropoff-2", 104.006, 30.006, ParcelType.DROPOFF),
+    )
+
+    monkeypatch.setattr(
+        "env.utils.TaskUtils._iter_canonical_orders",
+        lambda _paths, _dataset: iter(all_orders),
+    )
+    scan = scan_platform_order_split_bounds(
+        tmp_path,
+        dataset,
+        split=DatasetSplit.TEST,
+        platform_ids=config.platform_ids,
+    )
+    graph = nx.Graph()
+    graph.add_node("center", x=104.005, y=30.005)
+    road = RoadNetwork(graph, source_cache_size=4)
+    region_index, station_index, _ = build_legacy_station_grid(
+        road_network=road,
+        reference_bounds=scan.reference_bounds,
+        parts=3,
+        inset_ratio=0.2,
+        max_station_map_distance_m=None,
+    )
+    pools = load_platform_order_split(
+        tmp_path,
+        dataset,
+        split=DatasetSplit.TEST,
+        platform_ids=config.platform_ids,
+        region_index=region_index,
+        master_seed=17,
+    )
+
+    assert scan.reference_bounds.reference_point_count == 12
+    assert all(
+        order.canonical_order_id.startswith("inside-")
+        for pool in pools.values()
+        for order in pool.orders
+    )

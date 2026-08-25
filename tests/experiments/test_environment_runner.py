@@ -300,12 +300,15 @@ def test_flta_runtime_accepts_selected_prepared_environment(tmp_path) -> None:
     runtime = build_experiment_runtime(
         config=config,
         method=ExperimentMethod.FLTA,
-        prepared_environment_override=prepared,
+        prepared_split_override=prepared,
         runtime_split=DatasetSplit.TEST,
     )
     try:
         assert runtime.prepared is prepared
         assert tuple(runtime.prepared_splits.by_split) == (DatasetSplit.TEST,)
+        assert not hasattr(runtime.prepared_splits, "train")
+        assert not hasattr(runtime.prepared_splits, "validation")
+        assert not hasattr(runtime.prepared_splits, "test")
     finally:
         runtime.close()
 

@@ -7,12 +7,12 @@ here and remains available to algorithm-specific randomness.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass, field, fields, is_dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from enum import Enum
 from hashlib import blake2b, sha256
 import json
-from math import isfinite, nextafter
+from math import floor, isfinite, nextafter
 from numbers import Real
 from pathlib import Path
 import os
@@ -30,7 +30,9 @@ from experiments.specs import ExperimentPoint, get_preset
 _SECONDS_PER_DAY = 86_400.0
 _MAX_SEED = 2**63
 _FORMAL_PICKUP_DEADLINE_S = 720.0
-_CANONICAL_CACHE_SCHEMA = "canonical-context-v1"
+_CANONICAL_CACHE_SCHEMA = "canonical-context-v2"
+_CANONICAL_CONTEXT_SCHEMA_VERSION = "canonical-order-v2"
+_CANONICAL_ADAPTER_VERSION = "canonical-adapter-v2"
 _CANONICAL_PAYLOAD_FILENAME = "context.pkl"
 _CANONICAL_MANIFEST_FILENAME = "manifest.json"
 _CANONICAL_MARKER = "trusted-local-canonical-context"
@@ -114,6 +116,32 @@ def compress_seconds_of_day(
     if not start <= mapped < end:
         raise ValueError("mapped time is outside the requested half-open window")
     return mapped
+
+
+def materialize_canonical_arrival_s(
+    mapped_time_s: float,
+    *,
+    window_start_s: int,
+    window_end_s: int,
+) -> int:
+    """Convert the pure-float mapping at the integer parcel boundary."""
+
+    if isinstance(mapped_time_s, bool) or not isinstance(mapped_time_s, Real):
+        raise TypeError("mapped_time_s must be a real number")
+    if not isfinite(float(mapped_time_s)):
+        raise ValueError("mapped_time_s must be finite")
+    if type(window_start_s) is not int or type(window_end_s) is not int:
+        raise TypeError("window bounds must be integers")
+    if (
+        window_start_s < 0
+        or window_end_s <= window_start_s
+        or window_end_s > int(_SECONDS_PER_DAY)
+    ):
+        raise ValueError("window must be a positive half-open interval")
+    if not window_start_s <= float(mapped_time_s) < window_end_s:
+        raise ValueError("mapped_time_s must lie in the target half-open window")
+    value = int(floor(float(mapped_time_s)))
+    return max(window_start_s, min(value, window_end_s - 1))
 
 
 def pickup_deadline_s(
@@ -200,6 +228,7 @@ def _manifest_payload(
     ev_counts_by_platform: Mapping[str, int],
     time_mapping: Mapping[str, float | str],
     source_identities: Mapping[str, Mapping[str, int | str]] | None = None,
+    source_ids_by_platform: Mapping[str, Sequence[str]] | None = None,
     schema_version: str = "canonical-order-v1",
     parser_version: str = "task-parser-v1",
     adapter_version: str = "canonical-adapter-v1",
@@ -228,6 +257,12 @@ def _manifest_payload(
         "source_identities": {
             key: dict(sorted(value.items()))
             for key, value in sorted((source_identities or {}).items())
+        },
+        "source_ids_by_platform": {
+            key: list(value)
+            for key, value in sorted(
+                (source_ids_by_platform or {}).items()
+            )
         },
         "schema_version": schema_version,
         "parser_version": parser_version,
@@ -299,6 +334,7 @@ def canonical_manifest_fingerprint(
     ev_counts_by_platform: Mapping[str, int],
     time_mapping: Mapping[str, float | str],
     source_identities: Mapping[str, Mapping[str, int | str]] | None = None,
+    source_ids_by_platform: Mapping[str, Sequence[str]] | None = None,
     schema_version: str = "canonical-order-v1",
     parser_version: str = "task-parser-v1",
     adapter_version: str = "canonical-adapter-v1",
@@ -321,6 +357,7 @@ def canonical_manifest_fingerprint(
         ev_counts_by_platform=ev_counts_by_platform,
         time_mapping=time_mapping,
         source_identities=source_identities,
+        source_ids_by_platform=source_ids_by_platform,
         schema_version=schema_version,
         parser_version=parser_version,
         adapter_version=adapter_version,
@@ -348,6 +385,9 @@ class CanonicalContextManifest:
     ev_counts_by_platform: Mapping[str, int]
     time_mapping: Mapping[str, float | str]
     source_identities: Mapping[str, Mapping[str, int | str]] = field(
+        default_factory=dict
+    )
+    source_ids_by_platform: Mapping[str, tuple[str, ...]] = field(
         default_factory=dict
     )
     schema_version: str = "canonical-order-v1"
@@ -408,6 +448,34 @@ class CanonicalContextManifest:
             for size in identity.values()
         ):
             raise TypeError("manifest source identities must be JSON-safe")
+        if not isinstance(self.source_ids_by_platform, Mapping):
+            raise TypeError("manifest source_ids_by_platform must be a mapping")
+        source_ids_by_platform = {
+            str(platform_id): tuple(sorted(tuple(source_ids)))
+            for platform_id, source_ids in self.source_ids_by_platform.items()
+        }
+        if any(
+            not platform_id
+            or not source_ids
+            or len(source_ids) != len(set(source_ids))
+            or any(
+                type(source_id) is not str or not source_id
+                for source_id in source_ids
+            )
+            for platform_id, source_ids in source_ids_by_platform.items()
+        ):
+            raise ValueError("manifest platform source mappings are invalid")
+        if source_ids_by_platform and (
+            tuple(sorted(source_ids_by_platform)) != platform_ids
+            or any(
+                source_id not in source_ids
+                for source_ids in source_ids_by_platform.values()
+                for source_id in source_ids
+            )
+        ):
+            raise ValueError(
+                "manifest platform source mappings must cover source IDs"
+            )
         if not self.schema_version or not self.parser_version or not self.adapter_version:
             raise ValueError("manifest version fields must be non-empty")
         if (
@@ -430,6 +498,16 @@ class CanonicalContextManifest:
             (key, _FrozenDict(value))
             for key, value in sorted(source_identities.items())
         ))
+        object.__setattr__(
+            self,
+            "source_ids_by_platform",
+            _FrozenDict(
+                (platform_id, tuple(source_ids))
+                for platform_id, source_ids in sorted(
+                    source_ids_by_platform.items()
+                )
+            ),
+        )
 
         expected = canonical_manifest_fingerprint(
             preset=preset,
@@ -444,6 +522,7 @@ class CanonicalContextManifest:
             ev_counts_by_platform=ev_counts,
             time_mapping=time_mapping,
             source_identities=source_identities,
+            source_ids_by_platform=source_ids_by_platform,
             schema_version=self.schema_version,
             parser_version=self.parser_version,
             adapter_version=self.adapter_version,
@@ -471,6 +550,10 @@ class CanonicalContextManifest:
             "source_identities": {
                 key: dict(value)
                 for key, value in self.source_identities.items()
+            },
+            "source_ids_by_platform": {
+                platform_id: list(source_ids)
+                for platform_id, source_ids in self.source_ids_by_platform.items()
             },
             "schema_version": self.schema_version,
             "parser_version": self.parser_version,
@@ -824,8 +907,8 @@ def _canonical_cache_directory(path: Path) -> Path:
 def _source_file_identities(
     config: Any,
     split: Any,
+    source_ids: Sequence[str],
 ) -> dict[str, dict[str, int | str]]:
-    source_ids = tuple(config.dataset.source_files_for(split))
     identities: dict[str, dict[str, int | str]] = {}
     for source_id in source_ids:
         path = (config.paths.dataset_root / source_id).resolve()
@@ -847,6 +930,24 @@ def _source_file_identities(
             "mtime_ns": int(stat.st_mtime_ns),
         }
     return identities
+
+
+def _source_ids_by_platform(
+    config: Any,
+    split: Any,
+    platform_ids: Sequence[str],
+) -> dict[str, tuple[str, ...]]:
+    return {
+        platform_id: tuple(
+            sorted(
+                config.dataset.source_files_for_platform(
+                    platform_id,
+                    split,
+                )
+            )
+        )
+        for platform_id in sorted(platform_ids, key=_stable_identifier_key)
+    }
 
 
 def _road_identity(config: Any) -> tuple[str, str]:
@@ -910,6 +1011,7 @@ def _canonical_cache_identity(
     points: tuple[ExperimentPoint, ...],
     canonical_seed: int,
     source_identities: Mapping[str, Mapping[str, int | str]],
+    source_ids_by_platform: Mapping[str, Sequence[str]],
     road_fingerprint: str,
     parser_version: str,
     pickup_counts: Mapping[str, int],
@@ -928,7 +1030,12 @@ def _canonical_cache_identity(
             key: dict(value)
             for key, value in sorted(source_identities.items())
         },
+        "source_ids_by_platform": {
+            key: list(value)
+            for key, value in sorted(source_ids_by_platform.items())
+        },
         "source_schema": config.dataset.schema_name,
+        "timezone": config.dataset.timezone,
         "adapter": config.dataset.adapter,
         "parser_version": parser_version,
         "road_fingerprint": road_fingerprint,
@@ -997,6 +1104,13 @@ def load_canonical_context(path: Path) -> CanonicalAxisContext:
     manifest_payload = manifest.get("context_manifest")
     if manifest_payload != context.manifest.to_dict():
         raise ValueError("canonical cache manifest differs from payload")
+    if context.manifest.schema_version != _CANONICAL_CONTEXT_SCHEMA_VERSION:
+        raise ValueError("canonical cache context schema is stale")
+    grid_audit = manifest.get("grid_audit")
+    if not isinstance(grid_audit, Mapping) or not grid_audit.get(
+        "station_snap_distances_m"
+    ):
+        raise ValueError("canonical cache grid audit is missing station distances")
     return context
 
 
@@ -1027,6 +1141,7 @@ def build_or_load_canonical_context(
     from env.utils.TaskUtils import (
         TaskPartitioner,
         load_platform_order_split,
+        scan_platform_order_split_bounds,
     )
 
     if not isinstance(split, DatasetSplit):
@@ -1045,6 +1160,13 @@ def build_or_load_canonical_context(
         for point in normalised_points
     ):
         raise ValueError("canonical points must share one preset and axis")
+    if (
+        _canonical_preset_name(first.preset) == "formal_cd"
+        and base_config.stations.station_grid_parts != 11
+    ):
+        raise ValueError(
+            "formal canonical context requires station_grid_parts=11"
+        )
     if first.axis_name == "default":
         axis_name = "default"
     else:
@@ -1057,7 +1179,25 @@ def build_or_load_canonical_context(
     pickup_counts, dropoff_counts, ev_counts, platform_ids = _axis_maxima(
         normalised_points
     )
-    source_identities = _source_file_identities(base_config, split)
+    source_ids_by_platform = _source_ids_by_platform(
+        base_config,
+        split,
+        platform_ids,
+    )
+    source_ids = tuple(
+        sorted(
+            {
+                source_id
+                for values in source_ids_by_platform.values()
+                for source_id in values
+            }
+        )
+    )
+    source_identities = _source_file_identities(
+        base_config,
+        split,
+        source_ids,
+    )
     road_fingerprint, parser_version = _road_identity(base_config)
     cache_fingerprint, cache_identity = _canonical_cache_identity(
         config=base_config,
@@ -1065,6 +1205,7 @@ def build_or_load_canonical_context(
         points=normalised_points,
         canonical_seed=canonical_seed,
         source_identities=source_identities,
+        source_ids_by_platform=source_ids_by_platform,
         road_fingerprint=road_fingerprint,
         parser_version=parser_version,
         pickup_counts=pickup_counts,
@@ -1085,6 +1226,9 @@ def build_or_load_canonical_context(
             ValueError,
             pickle.PickleError,
             json.JSONDecodeError,
+            UnicodeError,
+            AttributeError,
+            ImportError,
         ):
             # Corrupt, truncated, or stale caches are safely rebuilt below.
             pass
@@ -1131,6 +1275,12 @@ def build_or_load_canonical_context(
             platform_num=len(platform_ids),
         ),
         ev=replace(base_config.ev, platform_overrides=ev_overrides),
+        parcel=replace(
+            base_config.parcel,
+            pickup_deadline_policy="fixed",
+            pickup_deadline_min_s=int(_FORMAL_PICKUP_DEADLINE_S),
+            pickup_deadline_max_s=int(_FORMAL_PICKUP_DEADLINE_S),
+        ),
     )
     if base_config.dataset.adapter == "chengdu":
         if road_artifact_dir is not None:
@@ -1162,10 +1312,21 @@ def build_or_load_canonical_context(
 
         road_network = _synthetic_road_network(canonical_config)
 
-    with _stage_context(stage_reporter, "dataset_parse", split=split.value):
-        if base_config.dataset.adapter == "synthetic":
-            from env.Preparation import _synthetic_pool
+    scan = None
+    if base_config.dataset.adapter != "synthetic":
+        with _stage_context(stage_reporter, "dataset_scan", split=split.value):
+            scan = scan_platform_order_split_bounds(
+                base_config.paths.dataset_root,
+                full_day_dataset,
+                split=split,
+                platform_ids=platform_ids,
+            )
+    if base_config.dataset.adapter == "synthetic":
+        from env.Preparation import _synthetic_pool
+        from env.Domain import Station
+        from env.utils.GraphUtils import Region
 
+        with _stage_context(stage_reporter, "dataset_parse", split=split.value):
             raw_pools = {
                 platform_id: _synthetic_pool(
                     config=canonical_config,
@@ -1175,26 +1336,6 @@ def build_or_load_canonical_context(
                 )
                 for platform_id in platform_ids
             }
-        else:
-            raw_pools = load_platform_order_split(
-                base_config.paths.dataset_root,
-                full_day_dataset,
-                split=split,
-                platform_ids=platform_ids,
-                region_index=None,
-                master_seed=canonical_seed,
-            )
-    reference_points = tuple(
-        point
-        for pool in raw_pools.values()
-        for order in pool.orders
-        for point in (order.pickup_location, order.dropoff_location)
-    )
-    if not reference_points:
-        raise ValueError(f"{split.value} canonical source pool is empty")
-    if base_config.dataset.adapter == "synthetic":
-        from env.Domain import Station
-        from env.utils.GraphUtils import Region
 
         region_index = RegionIndex(
             regions=(
@@ -1218,15 +1359,32 @@ def build_or_load_canonical_context(
             ),
             road_network=road_network,
         )
-        grid_audit = {}
+        grid_audit = {
+            "adapter": "synthetic",
+            "reference_point_count": sum(
+                len(pool.orders) * 2 for pool in raw_pools.values()
+            ),
+            "station_count": len(station_index.stations),
+            "station_snap_distances_m": [0.0] * len(station_index.stations),
+        }
     else:
+        assert scan is not None
         region_index, station_index, grid_audit = build_legacy_station_grid(
             road_network=road_network,
-            reference_points=reference_points,
+            reference_bounds=scan.reference_bounds,
             parts=base_config.stations.station_grid_parts,
             inset_ratio=base_config.stations.station_bounds_inset_ratio,
             max_station_map_distance_m=None,
         )
+        with _stage_context(stage_reporter, "dataset_parse", split=split.value):
+            raw_pools = load_platform_order_split(
+                base_config.paths.dataset_root,
+                full_day_dataset,
+                split=split,
+                platform_ids=platform_ids,
+                region_index=region_index,
+                master_seed=canonical_seed,
+            )
     partition_seed = canonical_seed
     try:
         partition = TaskPartitioner(
@@ -1241,13 +1399,32 @@ def build_or_load_canonical_context(
             platform_ids=platform_ids,
         )
     except ValueError as error:
-        details = ", ".join(
-            f"{platform_id}/pickup required={pickup_counts[platform_id]}"
-            f", {platform_id}/dropoff required={dropoff_counts[platform_id]}"
+        available = {
+            platform_id: {
+                ParcelType.PICKUP: sum(
+                    order.parcel_type in (None, ParcelType.PICKUP)
+                    for order in raw_pools[platform_id].orders
+                ),
+                ParcelType.DROPOFF: sum(
+                    order.parcel_type in (None, ParcelType.DROPOFF)
+                    for order in raw_pools[platform_id].orders
+                ),
+            }
             for platform_id in platform_ids
+        }
+        details = "; ".join(
+            f"{split.value}/{platform_id}/{parcel_type.value} "
+            f"required={(
+                pickup_counts[platform_id]
+                if parcel_type is ParcelType.PICKUP
+                else dropoff_counts[platform_id]
+            )}, available={available[platform_id][parcel_type]}"
+            for platform_id in platform_ids
+            for parcel_type in ParcelType
         )
         raise ValueError(
-            f"canonical {split.value} maximum pool is insufficient: {details}"
+            f"canonical {split.value} maximum pool is insufficient: {details}; "
+            f"source_error={error}"
         ) from error
 
     original_by_id = {
@@ -1277,8 +1454,12 @@ def build_or_load_canonical_context(
         orders_by_platform[entry.origin_platform_id].append(
             replace(
                 original,
-                arrival_time_s=compress_seconds_of_day(
-                    original.arrival_time_s,
+                arrival_time_s=materialize_canonical_arrival_s(
+                    compress_seconds_of_day(
+                        original.arrival_time_s,
+                        window_start_s=first.window_start_s,
+                        window_end_s=first.window_end_s,
+                    ),
                     window_start_s=first.window_start_s,
                     window_end_s=first.window_end_s,
                 ),
@@ -1324,7 +1505,8 @@ def build_or_load_canonical_context(
         "canonical_seed": canonical_seed,
         "road_fingerprint": road_fingerprint,
         "region_station_fingerprint": region_station_fingerprint,
-        "source_ids": tuple(sorted(source_identities)),
+        "source_ids": source_ids,
+        "source_ids_by_platform": source_ids_by_platform,
         "pickup_counts_by_platform": pickup_counts,
         "dropoff_counts_by_platform": dropoff_counts,
         "ev_counts_by_platform": ev_counts,
@@ -1335,9 +1517,9 @@ def build_or_load_canonical_context(
             "pickup_deadline_s": _FORMAL_PICKUP_DEADLINE_S,
         },
         "source_identities": source_identities,
-        "schema_version": full_day_dataset.schema_name,
+        "schema_version": _CANONICAL_CONTEXT_SCHEMA_VERSION,
         "parser_version": parser_version,
-        "adapter_version": "canonical-adapter-v1",
+        "adapter_version": _CANONICAL_ADAPTER_VERSION,
         "map_match_distance_m": full_day_dataset.max_map_match_distance_m,
         "grid_parts": base_config.stations.station_grid_parts,
         "grid_inset_ratio": base_config.stations.station_bounds_inset_ratio,
@@ -1395,7 +1577,9 @@ def _write_canonical_cache(
             "context_fingerprint": context.fingerprint,
             "context_manifest": context.manifest.to_dict(),
             "grid_audit": (
-                dict(grid_audit)
+                asdict(grid_audit)
+                if is_dataclass(grid_audit)
+                else dict(grid_audit)
                 if isinstance(grid_audit, Mapping)
                 else {}
             ),
@@ -1466,5 +1650,6 @@ __all__ = (
     "derive_pickup_deadline",
     "derive_point_selection",
     "load_canonical_context",
+    "materialize_canonical_arrival_s",
     "pickup_deadline_s",
 )

@@ -22,7 +22,12 @@ import numpy as np
 
 from config import DatasetConfig, DatasetSplit, ParcelConfig, SeedDomain
 from env.Domain import GeoPoint, Parcel, ParcelType
-from env.utils.GraphUtils import RegionIndex, RoadNetwork, StationIndex
+from env.utils.GraphUtils import (
+    LegacyGridReferenceBounds,
+    RegionIndex,
+    RoadNetwork,
+    StationIndex,
+)
 
 
 _MANIFEST_SCHEMA_VERSION = 3
@@ -161,6 +166,47 @@ class CanonicalOrderPool:
             "semantic_order_ids": list(self.semantic_order_ids),
             "fingerprint": self.fingerprint,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class PlatformOrderSplitScan:
+    """Streaming full-day source summary used before grid construction."""
+
+    source_ids_by_platform: Mapping[str, tuple[str, ...]]
+    reference_bounds: LegacyGridReferenceBounds
+    order_count_by_type: Mapping[ParcelType, int]
+
+    def __post_init__(self) -> None:
+        source_ids = {
+            str(platform_id): tuple(values)
+            for platform_id, values in self.source_ids_by_platform.items()
+        }
+        if not source_ids:
+            raise ValueError("source_ids_by_platform must be non-empty")
+        if any(
+            not values or len(values) != len(set(values))
+            for values in source_ids.values()
+        ):
+            raise ValueError("platform source mappings must be non-empty")
+        counts = {
+            parcel_type: int(count)
+            for parcel_type, count in self.order_count_by_type.items()
+        }
+        if set(counts) != set(ParcelType) or any(count < 0 for count in counts.values()):
+            raise ValueError("order_count_by_type must cover ParcelType")
+        object.__setattr__(
+            self,
+            "source_ids_by_platform",
+            MappingProxyType({
+                platform_id: tuple(values)
+                for platform_id, values in sorted(source_ids.items())
+            }),
+        )
+        object.__setattr__(
+            self,
+            "order_count_by_type",
+            MappingProxyType(counts),
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -843,23 +889,31 @@ def load_platform_order_splits(
                         reservoir[replacement_index] = order
 
             if not seen_semantic_ids:
+                shortage = "; ".join(
+                    f"{split.value}/{platform_id}/{parcel_type.value} "
+                    f"required={quotas_by_platform[platform_id][0 if parcel_type is ParcelType.PICKUP else 1]}, "
+                    "available=0"
+                    for platform_id in group_platforms
+                    for parcel_type in ParcelType
+                )
                 raise ValueError(
-                    f"{split.value}/{','.join(group_platforms)} contains no "
-                    "eligible source orders"
+                    f"{split.value} source shortage: {shortage}"
                 )
             for parcel_type in ParcelType:
                 required = required_by_type[parcel_type]
                 available = seen_by_type[parcel_type]
                 if available < required:
-                    per_platform_requirements = ", ".join(
-                        f"{platform_id}={quotas_by_platform[platform_id][0 if parcel_type is ParcelType.PICKUP else 1]}"
+                    per_platform_requirements = "; ".join(
+                        f"{split.value}/{platform_id}/{parcel_type.value} "
+                        f"required={quotas_by_platform[platform_id][0 if parcel_type is ParcelType.PICKUP else 1]}, "
+                        f"available={available}"
                         for platform_id in group_platforms
                     )
                     raise ValueError(
-                        f"insufficient {parcel_type.value} supply for "
-                        f"{split.value}/{','.join(group_platforms)}: "
-                        f"available={available}, required={required} after "
-                        f"region-bounds filtering (per-platform: {per_platform_requirements})"
+                        f"insufficient {parcel_type.value} supply after "
+                        "region-bounds filtering: "
+                        f"{per_platform_requirements}; "
+                        f"group_available={available}, group_required={required}"
                     )
                 rng.shuffle(reservoirs[parcel_type])
 
@@ -915,6 +969,159 @@ def load_platform_order_splits(
     return MappingProxyType(pools)
 
 
+def _resolve_platform_source_groups(
+    dataset_root: Path,
+    dataset_config: DatasetConfig,
+    *,
+    split: DatasetSplit,
+    platform_ids: Sequence[str],
+) -> tuple[
+    Mapping[str, tuple[str, ...]],
+    Mapping[tuple[str, ...], tuple[str, ...]],
+    Mapping[str, Path],
+]:
+    """Resolve one split's platform ownership without opening source data."""
+
+    root = Path(dataset_root)
+    if not root.is_dir():
+        raise FileNotFoundError(f"dataset root is not a directory: {root}")
+    ordered_platform_ids = tuple(
+        sorted(set(platform_ids), key=_identifier_key)
+    )
+    if (
+        not ordered_platform_ids
+        or len(ordered_platform_ids) != len(platform_ids)
+    ):
+        raise ValueError(
+            "platform source mappings must match requested platform IDs"
+        )
+    resolved_root = root.resolve()
+    source_ids_by_platform: dict[str, tuple[str, ...]] = {}
+    source_paths_by_id: dict[str, Path] = {}
+    groups: dict[tuple[str, ...], list[str]] = {}
+    source_group_by_id: dict[str, tuple[str, ...]] = {}
+    for platform_id in ordered_platform_ids:
+        try:
+            source_ids = tuple(
+                sorted(
+                    dataset_config.source_files_for_platform(
+                        platform_id,
+                        split,
+                    )
+                )
+            )
+        except KeyError as error:
+            raise ValueError(
+                f"platform {platform_id} has no {split.value} source mapping"
+            ) from error
+        if not source_ids:
+            raise ValueError(
+                f"{split.value}/{platform_id} requires at least one source file"
+            )
+        source_ids_by_platform[platform_id] = source_ids
+        groups.setdefault(source_ids, []).append(platform_id)
+        for source_id in source_ids:
+            source_path = root / source_id
+            resolved_path = source_path.resolve()
+            if resolved_path.parent != resolved_root:
+                raise ValueError(
+                    f"{split.value} source escapes dataset root: {source_id}"
+                )
+            previous = source_paths_by_id.get(source_id)
+            if previous is not None and previous.resolve() != resolved_path:
+                raise ValueError(
+                    f"source ID resolves to multiple paths: {source_id}"
+                )
+            previous_group = source_group_by_id.get(source_id)
+            if previous_group is not None and previous_group != source_ids:
+                raise ValueError(
+                    "partially overlapping source mappings are ambiguous: "
+                    f"{source_id} ({previous_group}, {source_ids})"
+                )
+            if not source_path.is_file():
+                raise FileNotFoundError(
+                    f"{split.value}/{platform_id} source file does not exist: "
+                    f"{source_id}"
+                )
+            source_paths_by_id[source_id] = source_path
+            source_group_by_id[source_id] = source_ids
+    return (
+        MappingProxyType(source_ids_by_platform),
+        MappingProxyType({
+            source_ids: tuple(group_platforms)
+            for source_ids, group_platforms in sorted(groups.items())
+        }),
+        MappingProxyType(source_paths_by_id),
+    )
+
+
+def scan_platform_order_split_bounds(
+    dataset_root: Path,
+    dataset_config: DatasetConfig,
+    *,
+    split: DatasetSplit,
+    platform_ids: Sequence[str],
+) -> PlatformOrderSplitScan:
+    """Stream one full-day split to find the grid bbox before reservoirs.
+
+    The scan retains only deduplication IDs and numeric bounds.  Source group
+    ownership matches :func:`load_platform_order_split`, while no quota-sized
+    candidate reservoir is created until the second pass has a RegionIndex.
+    """
+
+    if not isinstance(split, DatasetSplit):
+        raise TypeError("split must be a DatasetSplit")
+    dataset_config.validate()
+    source_ids_by_platform, groups, source_paths_by_id = (
+        _resolve_platform_source_groups(
+            dataset_root,
+            dataset_config,
+            split=split,
+            platform_ids=platform_ids,
+        )
+    )
+    seen_semantic_ids: set[str] = set()
+    seen_canonical_ids: set[str] = set()
+    counts = {parcel_type: 0 for parcel_type in ParcelType}
+    reference_point_count = 0
+    min_lng = float("inf")
+    min_lat = float("inf")
+    max_lng = float("-inf")
+    max_lat = float("-inf")
+    for source_ids in groups:
+        paths = tuple(source_paths_by_id[source_id] for source_id in source_ids)
+        for order in _iter_canonical_orders(paths, dataset_config):
+            if order.semantic_order_id in seen_semantic_ids:
+                continue
+            seen_semantic_ids.add(order.semantic_order_id)
+            if order.canonical_order_id in seen_canonical_ids:
+                continue
+            seen_canonical_ids.add(order.canonical_order_id)
+            if order.parcel_type is None:
+                counts[ParcelType.PICKUP] += 1
+                counts[ParcelType.DROPOFF] += 1
+            else:
+                counts[order.parcel_type] += 1
+            for point in (order.pickup_location, order.dropoff_location):
+                reference_point_count += 1
+                min_lng = min(min_lng, point.longitude_deg)
+                min_lat = min(min_lat, point.latitude_deg)
+                max_lng = max(max_lng, point.longitude_deg)
+                max_lat = max(max_lat, point.latitude_deg)
+    if reference_point_count == 0:
+        raise ValueError(
+            f"{split.value} split contains no eligible full-day source orders"
+        )
+    return PlatformOrderSplitScan(
+        source_ids_by_platform=source_ids_by_platform,
+        reference_bounds=LegacyGridReferenceBounds(
+            reference_point_count=reference_point_count,
+            source_bounds=(min_lng, min_lat, max_lng, max_lat),
+        ),
+        order_count_by_type=counts,
+    )
+
+
 def load_platform_order_split(
     dataset_root: Path,
     dataset_config: DatasetConfig,
@@ -939,71 +1146,19 @@ def load_platform_order_split(
     dataset_config.validate()
     if type(master_seed) is not int or not 0 <= master_seed < 2**63:
         raise ValueError("master_seed must fit an unsigned 63-bit integer")
-    root = Path(dataset_root)
-    if not root.is_dir():
-        raise FileNotFoundError(f"dataset root is not a directory: {root}")
-    ordered_platform_ids = tuple(
-        sorted(set(platform_ids), key=_identifier_key)
+    (
+        source_ids_by_platform,
+        groups,
+        source_paths_by_id,
+    ) = _resolve_platform_source_groups(
+        dataset_root,
+        dataset_config,
+        split=split,
+        platform_ids=platform_ids,
     )
-    if not ordered_platform_ids or len(ordered_platform_ids) != len(platform_ids):
-        raise ValueError(
-            "platform source mappings must match requested platform IDs"
-        )
-
-    resolved_root = root.resolve()
-    source_ids_by_platform: dict[str, tuple[str, ...]] = {}
-    source_paths_by_id: dict[str, Path] = {}
-    for platform_id in ordered_platform_ids:
-        try:
-            source_ids = tuple(
-                sorted(
-                    dataset_config.source_files_for_platform(
-                        platform_id,
-                        split,
-                    )
-                )
-            )
-        except KeyError as error:
-            raise ValueError(
-                f"platform {platform_id} has no {split.value} source mapping"
-            ) from error
-        if not source_ids:
-            raise ValueError(
-                f"{split.value}/{platform_id} requires at least one source file"
-            )
-        source_ids_by_platform[platform_id] = source_ids
-        for source_id in source_ids:
-            source_path = root / source_id
-            resolved_path = source_path.resolve()
-            if resolved_path.parent != resolved_root:
-                raise ValueError(
-                    f"{split.value} source escapes dataset root: {source_id}"
-                )
-            previous = source_paths_by_id.get(source_id)
-            if previous is not None and previous.resolve() != resolved_path:
-                raise ValueError(
-                    f"source ID resolves to multiple paths: {source_id}"
-                )
-            if not source_path.is_file():
-                raise FileNotFoundError(
-                    f"{split.value}/{platform_id} source file does not exist: "
-                    f"{source_id}"
-                )
-            source_paths_by_id[source_id] = source_path
-
-    groups: dict[tuple[str, ...], list[str]] = {}
-    source_group_by_id: dict[str, tuple[str, ...]] = {}
-    for platform_id in ordered_platform_ids:
-        source_ids = source_ids_by_platform[platform_id]
-        groups.setdefault(source_ids, []).append(platform_id)
-        for source_id in source_ids:
-            previous_group = source_group_by_id.get(source_id)
-            if previous_group is not None and previous_group != source_ids:
-                raise ValueError(
-                    "partially overlapping source mappings are ambiguous: "
-                    f"{source_id} ({previous_group}, {source_ids})"
-                )
-            source_group_by_id[source_id] = source_ids
+    ordered_platform_ids = tuple(
+        sorted(source_ids_by_platform, key=_identifier_key)
+    )
 
     platform_pools: dict[str, CanonicalOrderPool] = {}
     split_semantic_ids: set[str] = set()
@@ -1075,25 +1230,31 @@ def load_platform_order_split(
                     reservoir[replacement_index] = order
 
         if not seen_semantic_ids:
+            shortage = "; ".join(
+                f"{split.value}/{platform_id}/{parcel_type.value} "
+                f"required={quotas_by_platform[platform_id][0 if parcel_type is ParcelType.PICKUP else 1]}, "
+                "available=0"
+                for platform_id in group_platforms
+                for parcel_type in ParcelType
+            )
             raise ValueError(
-                f"{split.value}/{','.join(group_platforms)} contains no "
-                "eligible source orders"
+                f"{split.value} source shortage: {shortage}"
             )
         for parcel_type in ParcelType:
             required = required_by_type[parcel_type]
             available = seen_by_type[parcel_type]
             if available < required:
-                per_platform_requirements = ", ".join(
-                    f"{platform_id}="
-                    f"{quotas_by_platform[platform_id][0 if parcel_type is ParcelType.PICKUP else 1]}"
+                per_platform_requirements = "; ".join(
+                    f"{split.value}/{platform_id}/{parcel_type.value} "
+                    f"required={quotas_by_platform[platform_id][0 if parcel_type is ParcelType.PICKUP else 1]}, "
+                    f"available={available}"
                     for platform_id in group_platforms
                 )
                 raise ValueError(
-                    f"insufficient {parcel_type.value} supply for "
-                    f"{split.value}/{','.join(group_platforms)}: "
-                    f"available={available}, required={required} after "
-                    "region-bounds filtering (per-platform: "
-                    f"{per_platform_requirements})"
+                    f"insufficient {parcel_type.value} supply after "
+                    "region-bounds filtering: "
+                    f"{per_platform_requirements}; "
+                    f"group_available={available}, group_required={required}"
                 )
             rng.shuffle(reservoirs[parcel_type])
 

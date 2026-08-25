@@ -106,7 +106,9 @@ class ChengduPreparationAdapter:
                     inset_ratio=(
                         config.stations.station_bounds_inset_ratio
                     ),
-                    max_station_map_distance_m=None,
+                    max_station_map_distance_m=(
+                        config.dataset.max_map_match_distance_m
+                    ),
                 )
             )
         with _stage(stage_reporter, "station_build", grid_audit=asdict(grid_audit)):
@@ -170,7 +172,9 @@ class ChengduPreparationAdapter:
                     reference_points=reference_points,
                     parts=config.stations.station_grid_parts,
                     inset_ratio=config.stations.station_bounds_inset_ratio,
-                    max_station_map_distance_m=None,
+                    max_station_map_distance_m=(
+                        config.dataset.max_map_match_distance_m
+                    ),
                 )
             )
         with _stage(
@@ -477,6 +481,7 @@ def _prepare_one_split(
     adapter: EnvironmentPreparationAdapter,
     stage_reporter: object | None,
     adapter_fingerprint: str | None = None,
+    initial_vehicles_override: Mapping[str, tuple[object, ...]] | None = None,
 ) -> PreparedEnvironment:
     if not isinstance(split, DatasetSplit):
         raise TypeError("split must be a DatasetSplit")
@@ -510,19 +515,19 @@ def _prepare_one_split(
         config=config,
         split=split,
     )
-    with _stage(
-        stage_reporter,
-        "fleet_init",
-        split=split.value,
-    ):
-        vehicles = _generate_initial_vehicles(
-            config=config,
-            station_index=station_index,
-            region_task_counts_by_platform={
-                platform_id: dict(dataset.region_task_counts)
-                for platform_id, dataset in partition.datasets.items()
-            },
-            fleet_seeds_by_platform=fleet_seeds,
+    with _stage(stage_reporter, "fleet_init", split=split.value):
+        vehicles = (
+            _generate_initial_vehicles(
+                config=config,
+                station_index=station_index,
+                region_task_counts_by_platform={
+                    platform_id: dict(dataset.region_task_counts)
+                    for platform_id, dataset in partition.datasets.items()
+                },
+                fleet_seeds_by_platform=fleet_seeds,
+            )
+            if initial_vehicles_override is None
+            else dict(initial_vehicles_override)
         )
     return PreparedEnvironment(
         dataset_split=split,
@@ -602,6 +607,13 @@ def _prepare_from_canonical_context(
     )
 
     context = load_canonical_context(canonical_context_path)
+    if (
+        context.manifest.preset == "formal_cd"
+        and config.stations.station_grid_parts != 11
+    ):
+        raise ValueError(
+            "formal canonical context requires station_grid_parts=11"
+        )
     context_platforms = tuple(context.manifest.pickup_counts_by_platform)
     if not set(config.platform_ids).issubset(context_platforms):
         missing = sorted(set(config.platform_ids) - set(context_platforms))
@@ -650,9 +662,15 @@ def _prepare_from_canonical_context(
         selected_orders = tuple(
             (*pickup_pool[:pickup_quota], *dropoff_pool[:dropoff_quota])
         )
+        source_ids = context.manifest.source_ids_by_platform.get(platform_id)
+        if not source_ids:
+            raise ValueError(
+                "canonical context is missing source mapping for "
+                f"{split.value}/{platform_id}"
+            )
         platform_pools[platform_id] = CanonicalOrderPool(
             role=split,
-            source_ids=context.manifest.source_ids,
+            source_ids=source_ids,
             orders=selected_orders,
         )
         fleet = config.ev.for_platform(platform_id)
@@ -675,8 +693,17 @@ def _prepare_from_canonical_context(
         )
 
     adapter = preparation_adapter(config.dataset.adapter)
+    canonical_materialize_config = replace(
+        config,
+        parcel=replace(
+            config.parcel,
+            pickup_deadline_policy="fixed",
+            pickup_deadline_min_s=720,
+            pickup_deadline_max_s=720,
+        ),
+    )
     prepared = _prepare_one_split(
-        config=config,
+        config=canonical_materialize_config,
         split=split,
         road_network=road_network,
         region_index=region_index,
@@ -685,12 +712,12 @@ def _prepare_from_canonical_context(
         adapter=adapter,
         stage_reporter=stage_reporter,
         adapter_fingerprint=context.fingerprint,
+        initial_vehicles_override=selected_vehicles,
     )
     return replace(
         prepared,
-        initial_vehicles=selected_vehicles,
         adapter_name=f"{adapter.name}-canonical",
-        adapter_version="canonical-context-v1",
+        adapter_version="canonical-context-v2",
     )
 
 

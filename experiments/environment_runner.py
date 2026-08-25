@@ -438,7 +438,7 @@ class ChengduPointRunner:
                 method=ExperimentMethod.FLTA,
                 checkpoint_path=self.checkpoint_path,
                 checkpoint_load_mode=CheckpointLoadMode.WEIGHTS_ONLY,
-                prepared_environment_override=prepared,
+                prepared_split_override=prepared,
                 runtime_split=self.dataset_split,
                 local_matchers_override=timed_matchers,
                 performance_profiler=profiler,

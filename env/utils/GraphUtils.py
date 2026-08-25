@@ -534,6 +534,27 @@ def _identifier_key(identifier: str) -> tuple[str, int, str]:
     )
 
 @dataclass(frozen=True, slots=True)
+class LegacyGridReferenceBounds:
+    """Streaming summary sufficient to construct the legacy grid."""
+
+    reference_point_count: int
+    source_bounds: tuple[float, float, float, float]
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.reference_point_count) is not int
+            or self.reference_point_count <= 0
+        ):
+            raise ValueError("reference_point_count must be positive")
+        bounds = tuple(float(value) for value in self.source_bounds)
+        if len(bounds) != 4 or any(not isfinite(value) for value in bounds):
+            raise ValueError("source_bounds must contain four finite values")
+        if bounds[0] >= bounds[2] or bounds[1] >= bounds[3]:
+            raise ValueError("source_bounds must span longitude and latitude")
+        object.__setattr__(self, "source_bounds", bounds)
+
+
+@dataclass(frozen=True, slots=True)
 class LegacyStationGridAudit:
     """Public audit for one deterministic legacy order-bbox Station grid."""
 
@@ -575,20 +596,20 @@ class LegacyStationGridAudit:
 def build_legacy_station_grid(
     *,
     road_network: RoadNetwork,
-    reference_points: Sequence[GeoPoint],
+    reference_points: Sequence[GeoPoint] | None = None,
+    reference_bounds: LegacyGridReferenceBounds | None = None,
     parts: int,
     inset_ratio: float,
-    max_station_map_distance_m: float | None = None,
+    max_station_map_distance_m: float | None = 1_000.0,
 ) -> tuple[RegionIndex, StationIndex, LegacyStationGridAudit]:
     """Build the old-project 10x10 order-bbox Region/Station grid.
 
     The grid is derived once from fixed reference orders.  Station centers are
     mapped to the operational undirected graph with ``nearest_node_ids_within``;
-    an out-of-range center is an asset-contract failure only when the legacy
-    optional distance bound is explicitly supplied.  Canonical formal
-    contexts pass ``None`` because a generated Station is infrastructure, not
-    an observed order location.  Every snap distance is retained in the
-    returned audit for that case.
+    An out-of-range center is an asset-contract failure under the legacy
+    1000m default.  Canonical formal contexts pass ``None`` explicitly because
+    a generated Station is infrastructure, not an observed order location.
+    Every snap distance is retained in the returned audit for that case.
     """
 
     if road_network.graph_is_directed:
@@ -602,18 +623,28 @@ def build_legacy_station_grid(
         or max_station_map_distance_m <= 0
     ):
         raise ValueError("max_station_map_distance_m must be positive")
-    points = tuple(reference_points)
-    if not points:
-        raise ValueError("reference_points must be non-empty")
-
-    longitudes = [point.longitude_deg for point in points]
-    latitudes = [point.latitude_deg for point in points]
-    source_bounds = (
-        float(min(longitudes)),
-        float(min(latitudes)),
-        float(max(longitudes)),
-        float(max(latitudes)),
-    )
+    if (reference_points is None) == (reference_bounds is None):
+        raise ValueError(
+            "provide exactly one of reference_points or reference_bounds"
+        )
+    if reference_bounds is not None:
+        if not isinstance(reference_bounds, LegacyGridReferenceBounds):
+            raise TypeError("reference_bounds must be LegacyGridReferenceBounds")
+        reference_point_count = reference_bounds.reference_point_count
+        source_bounds = reference_bounds.source_bounds
+    else:
+        points = tuple(reference_points or ())
+        if not points:
+            raise ValueError("reference_points must be non-empty")
+        longitudes = [point.longitude_deg for point in points]
+        latitudes = [point.latitude_deg for point in points]
+        reference_point_count = len(points)
+        source_bounds = (
+            float(min(longitudes)),
+            float(min(latitudes)),
+            float(max(longitudes)),
+            float(max(latitudes)),
+        )
     longitude_span = source_bounds[2] - source_bounds[0]
     latitude_span = source_bounds[3] - source_bounds[1]
     if longitude_span <= 0 or latitude_span <= 0:
@@ -726,7 +757,7 @@ def build_legacy_station_grid(
         road_network=road_network,
     )
     audit = LegacyStationGridAudit(
-        reference_point_count=len(points),
+        reference_point_count=reference_point_count,
         source_bounds=source_bounds,
         service_bounds=service_bounds,
         grid_parts=parts,

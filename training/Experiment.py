@@ -688,8 +688,8 @@ class _DetachedValidationRunner:
         )
 
 
-class _SelectedPreparedSplits:
-    """Compatibility view over one already-selected prepared split.
+class _PreparedEnvironmentSelection:
+    """Manifest/runtime view over one already-selected prepared split.
 
     It deliberately exposes only the selected role in ``by_split``.  The
     runtime builder can therefore retain its historical manifest/container
@@ -704,18 +704,6 @@ class _SelectedPreparedSplits:
         self.active = prepared
         self.active_role = prepared.dataset_split
         self.by_split = MappingProxyType({prepared.dataset_split: prepared})
-
-    @property
-    def train(self) -> PreparedEnvironment:
-        return self.active
-
-    @property
-    def validation(self) -> PreparedEnvironment:
-        return self.active
-
-    @property
-    def test(self) -> PreparedEnvironment:
-        return self.active
 
     def to_manifest_dict(
         self,
@@ -776,7 +764,7 @@ def build_experiment_runtime(
         CheckpointLoadMode.FULL
     ),
     prepared_splits_override: PreparedEnvironmentSplits | None = None,
-    prepared_environment_override: PreparedEnvironment | None = None,
+    prepared_split_override: PreparedEnvironment | None = None,
     runtime_split: DatasetSplit = DatasetSplit.TRAIN,
     local_matchers_override: Mapping[str, LocalMatcher] | None = None,
     performance_profiler: PerformanceProfiler | None = None,
@@ -816,18 +804,18 @@ def build_experiment_runtime(
         raise ValueError("weights-only loading requires a checkpoint")
     config.prepare_output_directories()
     runtime_randomness = _build_runtime_randomness(config)
-    if prepared_splits_override is not None and prepared_environment_override is not None:
+    if prepared_splits_override is not None and prepared_split_override is not None:
         raise ValueError(
             "prepared runtime overrides are mutually exclusive"
         )
     prepared_splits = prepared_splits_override
-    if prepared_environment_override is not None:
-        if prepared_environment_override.dataset_split is not runtime_split:
+    if prepared_split_override is not None:
+        if prepared_split_override.dataset_split is not runtime_split:
             raise ValueError(
                 "prepared environment split differs from runtime_split"
             )
-        prepared_splits = _SelectedPreparedSplits(
-            prepared_environment_override
+        prepared_splits = _PreparedEnvironmentSelection(
+            prepared_split_override
         )
     elif prepared_splits is None:
         prepared_splits = (
@@ -840,14 +828,14 @@ def build_experiment_runtime(
         )
     elif not isinstance(
         prepared_splits,
-        (PreparedEnvironmentSplits, _SelectedPreparedSplits),
+        (PreparedEnvironmentSplits, _PreparedEnvironmentSelection),
     ):
         raise TypeError(
             "prepared_splits_override must be PreparedEnvironmentSplits"
         )
     prepared_platform_ids = prepared_splits.active.task_partition.manifest.platform_ids if isinstance(
         prepared_splits,
-        _SelectedPreparedSplits,
+        _PreparedEnvironmentSelection,
     ) else prepared_splits.train.task_partition.manifest.platform_ids
     if tuple(prepared_platform_ids) != tuple(config.platform_ids):
         raise ValueError(
@@ -1010,7 +998,7 @@ def build_experiment_runtime(
         ),
             validation_runner=(
                 None
-                if isinstance(prepared_splits, _SelectedPreparedSplits)
+                if isinstance(prepared_splits, _PreparedEnvironmentSelection)
                 else _DetachedValidationRunner(
                     config=config,
                     prepared_splits=prepared_splits,
