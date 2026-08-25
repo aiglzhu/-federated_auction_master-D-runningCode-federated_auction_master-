@@ -99,6 +99,9 @@ class RouteProjector:
         route_stops: tuple[RouteStop, ...],
         current_time_s: int,
     ) -> RouteProjection | None:
+        profiler = self._road_network.profiler
+        if profiler is not None and profiler.enabled:
+            profiler.count("route_projection_calls")
         if (
             not isinstance(current_time_s, int)
             or isinstance(current_time_s, bool)
@@ -187,6 +190,9 @@ class FeasibilityChecker:
         proposed_projection: RouteProjection | None = None,
         base_projection: RouteProjection | None = None,
     ) -> bool:
+        profiler = self._projector._road_network.profiler
+        if profiler is not None and profiler.enabled:
+            profiler.count("feasibility_checker_calls")
         if (
             not isinstance(current_time_s, int)
             or isinstance(current_time_s, bool)

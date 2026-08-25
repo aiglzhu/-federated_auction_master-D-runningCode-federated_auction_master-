@@ -16,6 +16,7 @@ from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 
 from env.Domain import GeoPoint
+from performance import PerformanceProfiler
 
 
 RoadGraph = nx.MultiDiGraph | nx.DiGraph | nx.Graph | nx.MultiGraph
@@ -62,12 +63,19 @@ class RoadNetwork:
         "_node_id_set",
         "_node_ids",
         "_node_positions",
+        "_profiler",
         "_reverse_csr",
         "_source_cache",
         "_source_cache_size",
     )
 
-    def __init__(self, graph: RoadGraph, source_cache_size: int) -> None:
+    def __init__(
+        self,
+        graph: RoadGraph,
+        source_cache_size: int,
+        *,
+        profiler: PerformanceProfiler | None = None,
+    ) -> None:
         # Directed fixtures and the undirected Chengdu operational graph are
         # both supported; routing simply follows the graph's own semantics.
         graph_is_directed = graph.is_directed()
@@ -155,6 +163,9 @@ class RoadNetwork:
         self._node_ids = node_ids
         self._node_id_set = frozenset(node_ids)
         self._node_positions = MappingProxyType(node_positions)
+        if profiler is not None and not isinstance(profiler, PerformanceProfiler):
+            raise TypeError("profiler must be a PerformanceProfiler or None")
+        self._profiler = profiler
         coordinates.setflags(write=False)
         self._coordinates = coordinates
         longitude_scale = cos(radians(float(np.mean(coordinates[:, 1]))))
@@ -185,6 +196,12 @@ class RoadNetwork:
     def graph_is_directed(self) -> bool:
         return self._graph_is_directed
 
+    @property
+    def profiler(self) -> PerformanceProfiler | None:
+        """Return the explicit opt-in profiler bound to this network."""
+
+        return self._profiler
+
     def cache_info(self) -> ShortestPathCacheInfo:
         with self._cache_lock:
             return ShortestPathCacheInfo(
@@ -208,6 +225,9 @@ class RoadNetwork:
         source_node_id: str,
         target_node_id: str,
     ) -> float:
+        profiler = self._profiler
+        if profiler is not None and profiler.enabled:
+            profiler.count("shortest_distance_api_calls")
         target_position = self._node_position(target_node_id)
         return float(
             self._source_tree(source_node_id).distances_m[target_position]
@@ -353,6 +373,9 @@ class RoadNetwork:
                 in_flight = _InFlightSourceTree(ready=Event())
                 self._inflight_source_trees[source_position] = in_flight
                 self._cache_misses += 1
+                profiler = self._profiler
+                if profiler is not None and profiler.enabled:
+                    profiler.count("source_tree_cache_misses")
                 is_owner = True
             else:
                 in_flight.waiters += 1
