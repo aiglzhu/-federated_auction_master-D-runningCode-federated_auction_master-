@@ -8,7 +8,8 @@ here and remains available to algorithm-specific randomness.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
+from enum import Enum
 from hashlib import blake2b, sha256
 from math import isfinite
 from numbers import Real
@@ -52,12 +53,7 @@ class _FrozenDict(dict):
 def _canonical_preset_name(preset: str) -> str:
     if type(preset) is not str or not preset:
         raise ValueError("preset must be a non-empty string")
-    try:
-        return get_preset(preset).name
-    except ValueError:
-        # Contexts can be built for test-only or downstream presets that are
-        # not registered in the sweep table.  They still need a stable seed.
-        return preset
+    return get_preset(preset).name
 
 
 def derive_axis_seed(master_seed: int, preset: str, axis_name: str) -> int:
@@ -216,6 +212,47 @@ def _canonical_json(value: object) -> str:
     import json
 
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _canonical_value(value: object) -> object:
+    """Encode domain values without relying on repr or mapping iteration."""
+
+    if isinstance(value, Enum):
+        return {
+            "__enum__": f"{type(value).__module__}.{type(value).__qualname__}",
+            "value": _canonical_value(value.value),
+        }
+    if is_dataclass(value) and not isinstance(value, type):
+        return {
+            "__dataclass__": f"{type(value).__module__}.{type(value).__qualname__}",
+            "fields": {
+                item.name: _canonical_value(getattr(value, item.name))
+                for item in fields(value)
+            },
+        }
+    if isinstance(value, Mapping):
+        entries = [
+            (_canonical_value(key), _canonical_value(item))
+            for key, item in value.items()
+        ]
+        entries.sort(key=lambda item: _canonical_json(item[0]))
+        return {"__mapping__": entries}
+    if isinstance(value, (tuple, list)):
+        return {
+            "__sequence__": type(value).__name__,
+            "items": [_canonical_value(item) for item in value],
+        }
+    if isinstance(value, (set, frozenset)):
+        items = [_canonical_value(item) for item in value]
+        items.sort(key=_canonical_json)
+        return {"__set__": items}
+    if isinstance(value, bool) or value is None or isinstance(value, (str, int)):
+        return value
+    if isinstance(value, float):
+        if not isfinite(value):
+            raise ValueError("fingerprint payload contains a non-finite float")
+        return {"__float__": value.hex()}
+    raise TypeError(f"unsupported fingerprint payload type: {type(value)!r}")
 
 
 def canonical_manifest_fingerprint(
@@ -516,20 +553,22 @@ class CanonicalAxisContext:
     def fingerprint(self) -> str:
         """Return a SHA-256 identity for the immutable context payload."""
 
-        payload = {
-            "manifest": self.manifest.fingerprint,
-            "orders": {
-                platform_id: [order.canonical_order_id for order in orders]
-                for platform_id, orders in self.orders_by_platform.items()
-            },
-            "vehicles": {
-                platform_id: [vehicle.vehicle_id for vehicle in vehicles]
-                for platform_id, vehicles in self.vehicles_by_platform.items()
-            },
-            "regions": [region.region_id for region in self.regions],
-            "stations": [station.station_id for station in self.stations],
-        }
-        return sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
+        payload = _canonical_value(
+            {
+                "manifest": self.manifest,
+                "orders": {
+                    platform_id: orders
+                    for platform_id, orders in self.orders_by_platform.items()
+                },
+                "vehicles": {
+                    platform_id: vehicles
+                    for platform_id, vehicles in self.vehicles_by_platform.items()
+                },
+                "regions": self.regions,
+                "stations": self.stations,
+            }
+        )
+        return sha256(_canonical_json(payload).encode()).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -610,14 +649,32 @@ def derive_point_selection(
     vehicles_selected: dict[str, tuple[VehicleSnapshot, ...]] = {}
     selected_ids: set[str] = set()
     for platform_id in point_platforms:
-        pickup_pool, dropoff_pool = _typed_order_pools(
-            context.orders_by_platform[platform_id],
-            pickup_quota=context.manifest.pickup_counts_by_platform[platform_id],
-            dropoff_quota=context.manifest.dropoff_counts_by_platform[platform_id],
-        )
         pickup_quota = point.pickup_counts_by_platform[platform_id]
         dropoff_quota = point.dropoff_counts_by_platform[platform_id]
         ev_quota = point.ev_counts_by_platform[platform_id]
+        maximum_pickup = context.manifest.pickup_counts_by_platform[platform_id]
+        maximum_dropoff = context.manifest.dropoff_counts_by_platform[platform_id]
+        maximum_ev = context.manifest.ev_counts_by_platform[platform_id]
+        if pickup_quota > maximum_pickup:
+            raise ValueError(
+                f"pickup quota {pickup_quota} exceeds manifest maximum "
+                f"{maximum_pickup} for {platform_id}"
+            )
+        if dropoff_quota > maximum_dropoff:
+            raise ValueError(
+                f"dropoff quota {dropoff_quota} exceeds manifest maximum "
+                f"{maximum_dropoff} for {platform_id}"
+            )
+        if ev_quota > maximum_ev:
+            raise ValueError(
+                f"EV quota {ev_quota} exceeds manifest maximum "
+                f"{maximum_ev} for {platform_id}"
+            )
+        pickup_pool, dropoff_pool = _typed_order_pools(
+            context.orders_by_platform[platform_id],
+            pickup_quota=maximum_pickup,
+            dropoff_quota=maximum_dropoff,
+        )
         if len(pickup_pool) < pickup_quota:
             raise ValueError(
                 f"pickup maximum pool is short for {platform_id}: "

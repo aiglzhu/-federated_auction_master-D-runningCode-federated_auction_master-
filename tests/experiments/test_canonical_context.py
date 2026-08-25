@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from math import isfinite
 
 import pytest
@@ -257,3 +258,74 @@ def test_context_rejects_duplicate_ids_and_short_maximum_pool() -> None:
             context,
             _point(seed=1, pickup=7, dropoff=1, ev=2),
         )
+
+
+@pytest.mark.parametrize(
+    ("pickup", "dropoff", "ev", "message"),
+    (
+        (5, 2, 3, "pickup"),
+        (4, 3, 3, "dropoff"),
+        (4, 2, 4, "EV"),
+    ),
+)
+def test_selection_rejects_quotas_above_manifest_maximum(
+    pickup: int,
+    dropoff: int,
+    ev: int,
+    message: str,
+) -> None:
+    # The raw context has 6 pickups, 4 drop-offs and 5 EVs per platform,
+    # while the manifest maximum is 4/2/3.  A point may not silently expand
+    # beyond that canonical maximum just because raw supply is available.
+    with pytest.raises(ValueError, match=message):
+        derive_point_selection(
+            _context(),
+            _point(seed=1, pickup=pickup, dropoff=dropoff, ev=ev),
+        )
+
+
+@pytest.mark.parametrize("mutation", ("arrival", "location", "fare", "vehicle"))
+def test_context_fingerprint_covers_order_and_vehicle_payload(
+    mutation: str,
+) -> None:
+    context = _context()
+    orders = {
+        platform_id: tuple(values)
+        for platform_id, values in context.orders_by_platform.items()
+    }
+    vehicles = {
+        platform_id: tuple(values)
+        for platform_id, values in context.vehicles_by_platform.items()
+    }
+    first_platform = "P1"
+    if mutation == "vehicle":
+        vehicle = vehicles[first_platform][0]
+        vehicles[first_platform] = (replace(vehicle, route_version=1),) + vehicles[first_platform][1:]
+    else:
+        order = orders[first_platform][0]
+        if mutation == "arrival":
+            changed = replace(order, arrival_time_s=order.arrival_time_s + 1)
+        elif mutation == "location":
+            changed = replace(
+                order,
+                pickup_location=replace(
+                    order.pickup_location,
+                    longitude_deg=order.pickup_location.longitude_deg + 0.001,
+                ),
+            )
+        else:
+            changed = replace(order, fare_amount=(order.fare_amount or 0.0) + 1.0)
+        orders[first_platform] = (changed,) + orders[first_platform][1:]
+    changed_context = CanonicalAxisContext(
+        manifest=context.manifest,
+        orders_by_platform=orders,
+        vehicles_by_platform=vehicles,
+        regions=context.regions,
+        stations=context.stations,
+    )
+    assert changed_context.fingerprint != context.fingerprint
+
+
+def test_unknown_preset_is_rejected() -> None:
+    with pytest.raises(ValueError, match="unknown experiment preset"):
+        derive_axis_seed(17, "not-a-preset", "parcel_num")
