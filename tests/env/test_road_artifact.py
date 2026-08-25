@@ -1,0 +1,124 @@
+"""Contracts for the immutable Chengdu road artifact boundary."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from env.Domain import GeoPoint
+from env.utils import GraphUtils
+from env.utils.GraphUtils import RoadNetwork, load_legacy_chengdu_road_graph
+from env.utils.RoadArtifact import (
+    compile_road_artifact,
+    load_road_network_artifact,
+    road_artifact_fingerprint,
+)
+
+
+def _tiny_map() -> str:
+    return """<?xml version="1.0" encoding="UTF-8"?>
+<osm>
+  <node id="a" lat="30.0000" lon="104.0000"/>
+  <node id="b" lat="30.0000" lon="104.0010"/>
+  <node id="c" lat="30.0010" lon="104.0010"/>
+  <way id="w1">
+    <nd ref="a"/><nd ref="b"/><nd ref="c"/>
+    <tag k="highway" v="residential"/>
+  </way>
+</osm>
+"""
+
+
+def _write_map(tmp_path: Path) -> Path:
+    path = tmp_path / "map_ChengDu"
+    path.write_text(_tiny_map(), encoding="utf-8")
+    return path
+
+
+def test_compiled_artifact_matches_graph_constructor(tmp_path: Path) -> None:
+    source_path = _write_map(tmp_path)
+    artifact_dir = tmp_path / "road-artifact"
+
+    source_graph = load_legacy_chengdu_road_graph(source_path)
+    expected = RoadNetwork(source_graph.graph, source_cache_size=8)
+    manifest = compile_road_artifact(source_path, artifact_dir)
+    actual = load_road_network_artifact(artifact_dir, source_cache_size=8)
+
+    assert manifest.node_count == len(expected.node_ids)
+    assert manifest.edge_count == expected._directed_csr.nnz
+    assert actual.node_ids == expected.node_ids
+    assert actual.graph_is_directed == expected.graph_is_directed
+    np.testing.assert_array_equal(actual._coordinates, expected._coordinates)
+    np.testing.assert_array_equal(
+        actual._directed_csr.data,
+        expected._directed_csr.data,
+    )
+    np.testing.assert_array_equal(
+        actual._directed_csr.indices,
+        expected._directed_csr.indices,
+    )
+    np.testing.assert_array_equal(
+        actual._directed_csr.indptr,
+        expected._directed_csr.indptr,
+    )
+    point = GeoPoint(longitude_deg=104.0009, latitude_deg=30.0001)
+    assert actual.nearest_node_ids((point,)) == expected.nearest_node_ids((point,))
+    for source, target in (("a", "c"), ("c", "a")):
+        assert actual.shortest_distance_m(source, target) == pytest.approx(
+            expected.shortest_distance_m(source, target),
+        )
+
+
+def test_artifact_fingerprint_changes_when_source_identity_changes(
+    tmp_path: Path,
+) -> None:
+    source_path = _write_map(tmp_path)
+    parser_version = "test-parser-v1"
+    first = road_artifact_fingerprint(source_path, parser_version)
+    os.utime(
+        source_path,
+        ns=(source_path.stat().st_atime_ns, source_path.stat().st_mtime_ns + 1),
+    )
+    second = road_artifact_fingerprint(source_path, parser_version)
+
+    assert first != second
+
+
+def test_valid_artifact_cache_hit_skips_xml_parser(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source_path = _write_map(tmp_path)
+    artifact_dir = tmp_path / "road-artifact"
+    first = compile_road_artifact(source_path, artifact_dir)
+
+    def parser_must_not_run(path: Path):
+        raise AssertionError(f"cache hit reparsed {path}")
+
+    monkeypatch.setattr(
+        GraphUtils,
+        "load_legacy_chengdu_road_graph",
+        parser_must_not_run,
+    )
+    second = compile_road_artifact(source_path, artifact_dir)
+
+    assert second == first
+
+
+def test_loaded_artifact_arrays_are_read_only(tmp_path: Path) -> None:
+    source_path = _write_map(tmp_path)
+    artifact_dir = tmp_path / "road-artifact"
+    compile_road_artifact(source_path, artifact_dir)
+    road = load_road_network_artifact(artifact_dir, source_cache_size=2)
+
+    with pytest.raises(ValueError):
+        road._coordinates[0, 0] = 0.0
+    with pytest.raises(ValueError):
+        road._directed_csr.data[0] = 0.0
+    with pytest.raises(ValueError):
+        road._directed_csr.indices[0] = 0
+    with pytest.raises(ValueError):
+        road._directed_csr.indptr[0] = 0

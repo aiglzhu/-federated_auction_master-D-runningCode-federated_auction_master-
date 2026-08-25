@@ -42,6 +42,9 @@ _EXCLUDED_LEGACY_HIGHWAY_VALUES = frozenset(
     }
 )
 _EARTH_RADIUS_M = 6_371_008.8
+# Bump this when the authoritative parser or graph-normalization semantics
+# change; road artifacts include it in their cache fingerprint.
+LEGACY_CHENGDU_PARSER_VERSION = "legacy-chengdu-v1"
 
 
 @dataclass(frozen=True, slots=True)

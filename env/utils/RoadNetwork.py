@@ -197,29 +197,195 @@ class RoadNetwork:
         )
         directed_csr.sort_indices()
 
-        self._node_ids = node_ids
-        self._node_id_set = frozenset(node_ids)
-        self._node_positions = MappingProxyType(node_positions)
+        self._initialize_from_arrays(
+            node_ids=np.asarray(node_ids, dtype=np.str_),
+            coordinates=coordinates,
+            csr_data=directed_csr.data,
+            csr_indices=directed_csr.indices,
+            csr_indptr=directed_csr.indptr,
+            directed=graph_is_directed,
+            source_cache_size=source_cache_size,
+            profiler=profiler,
+            distance_pair_cache_size=distance_pair_cache_size,
+        )
+
+    @classmethod
+    def from_arrays(
+        cls,
+        node_ids: Sequence[str] | np.ndarray,
+        coordinates: np.ndarray,
+        csr_data: np.ndarray,
+        csr_indices: np.ndarray,
+        csr_indptr: np.ndarray,
+        *,
+        directed: bool,
+        source_cache_size: int,
+        profiler: PerformanceProfiler | None = None,
+        distance_pair_cache_size: int | None = None,
+    ) -> RoadNetwork:
+        """Construct a worker-local network from immutable routing arrays.
+
+        The arrays describe a complete CSR adjacency matrix.  They are kept
+        read-only by the returned instance; mutable KD-tree, lock, and cache
+        state is always created locally in this process.
+        """
+        road_network = cls.__new__(cls)
+        road_network._initialize_from_arrays(
+            node_ids=node_ids,
+            coordinates=coordinates,
+            csr_data=csr_data,
+            csr_indices=csr_indices,
+            csr_indptr=csr_indptr,
+            directed=directed,
+            source_cache_size=source_cache_size,
+            profiler=profiler,
+            distance_pair_cache_size=distance_pair_cache_size,
+        )
+        return road_network
+
+    def _initialize_from_arrays(
+        self,
+        *,
+        node_ids: Sequence[str] | np.ndarray,
+        coordinates: np.ndarray,
+        csr_data: np.ndarray,
+        csr_indices: np.ndarray,
+        csr_indptr: np.ndarray,
+        directed: bool,
+        source_cache_size: int,
+        profiler: PerformanceProfiler | None,
+        distance_pair_cache_size: int | None,
+    ) -> None:
+        """Validate the immutable boundary and create local runtime state."""
+        if source_cache_size <= 0:
+            raise ValueError("source_cache_size must be positive")
+        if (
+            distance_pair_cache_size is not None
+            and (
+                type(distance_pair_cache_size) is not int
+                or distance_pair_cache_size < 0
+            )
+        ):
+            raise ValueError(
+                "distance_pair_cache_size must be None or a non-negative integer"
+            )
+        if type(directed) is not bool:
+            raise TypeError("directed must be a bool")
+
+        node_id_array = np.asarray(node_ids)
+        if node_id_array.ndim != 1 or node_id_array.dtype.kind not in "SU":
+            raise ValueError("node_ids must be a one-dimensional string array")
+        normalized_node_ids = tuple(str(node_id) for node_id in node_id_array)
+        if not normalized_node_ids:
+            raise ValueError("RoadNetwork requires at least one road node")
+        if any(not node_id for node_id in normalized_node_ids):
+            raise ValueError("road node IDs must be non-empty strings")
+        if len(set(normalized_node_ids)) != len(normalized_node_ids):
+            raise ValueError("road node IDs must be unique")
+
+        coordinates = np.asarray(coordinates)
+        if coordinates.ndim != 2 or coordinates.shape != (
+            len(normalized_node_ids),
+            2,
+        ):
+            raise ValueError("coordinates must have shape (node_count, 2)")
+        if coordinates.dtype != np.float64:
+            if not np.issubdtype(coordinates.dtype, np.floating):
+                raise ValueError("coordinates must use a floating-point dtype")
+            coordinates = coordinates.astype(np.float64, copy=True)
+        if not np.isfinite(coordinates).all():
+            raise ValueError("road coordinates must be finite")
+
+        csr_data = np.asarray(csr_data)
+        csr_indices = np.asarray(csr_indices)
+        csr_indptr = np.asarray(csr_indptr)
+        if (
+            csr_data.ndim != 1
+            or csr_indices.ndim != 1
+            or csr_indptr.ndim != 1
+        ):
+            raise ValueError("CSR arrays must be one-dimensional")
+        if csr_data.dtype != np.float64:
+            if not np.issubdtype(csr_data.dtype, np.floating):
+                raise ValueError("CSR data must use a floating-point dtype")
+            csr_data = csr_data.astype(np.float64, copy=True)
+        if not np.issubdtype(csr_indices.dtype, np.integer):
+            raise ValueError("CSR indices must use an integer dtype")
+        if not np.issubdtype(csr_indptr.dtype, np.integer):
+            raise ValueError("CSR indptr must use an integer dtype")
+        if len(csr_data) != len(csr_indices):
+            raise ValueError("CSR data and indices must have equal lengths")
+        if len(csr_indptr) != len(normalized_node_ids) + 1:
+            raise ValueError("CSR indptr length must be node_count + 1")
+        if int(csr_indptr[0]) != 0 or int(csr_indptr[-1]) != len(csr_data):
+            raise ValueError("CSR indptr bounds are inconsistent with data")
+        if np.any(np.diff(csr_indptr) < 0):
+            raise ValueError("CSR indptr must be non-decreasing")
+        if len(csr_indices) and (
+            int(np.min(csr_indices)) < 0
+            or int(np.max(csr_indices)) >= len(normalized_node_ids)
+        ):
+            raise ValueError("CSR indices must reference existing nodes")
+        if (
+            len(csr_data)
+            and (
+                not np.isfinite(csr_data).all()
+                or np.any(csr_data <= 0.0)
+            )
+        ):
+            raise ValueError("CSR edge lengths must be finite and positive")
+
+        coordinates.setflags(write=False)
+        csr_data.setflags(write=False)
+        csr_indices.setflags(write=False)
+        csr_indptr.setflags(write=False)
+        directed_csr = csr_matrix(
+            (csr_data, csr_indices, csr_indptr),
+            shape=(len(normalized_node_ids), len(normalized_node_ids)),
+            dtype=np.float64,
+            copy=False,
+        )
+        directed_csr.data.setflags(write=False)
+        directed_csr.indices.setflags(write=False)
+        directed_csr.indptr.setflags(write=False)
+
+        self._node_ids = normalized_node_ids
+        self._node_id_set = frozenset(normalized_node_ids)
+        self._node_positions = MappingProxyType(
+            {
+                node_id: index
+                for index, node_id in enumerate(normalized_node_ids)
+            }
+        )
         if profiler is not None and not isinstance(profiler, PerformanceProfiler):
             raise TypeError("profiler must be a PerformanceProfiler or None")
         self._profiler = profiler
-        coordinates.setflags(write=False)
         self._coordinates = coordinates
         longitude_scale = cos(radians(float(np.mean(coordinates[:, 1]))))
         self._longitude_scale = longitude_scale
         spatial_coordinates = coordinates.copy()
         spatial_coordinates[:, 0] *= longitude_scale
         self._coordinate_tree = cKDTree(spatial_coordinates)
+        self._graph_is_directed = directed
         self._directed_csr = directed_csr
         self._reverse_csr = (
-            directed_csr.transpose().tocsr() if graph_is_directed else None
+            directed_csr.transpose().tocsr() if directed else None
         )
+        if self._reverse_csr is not None:
+            self._reverse_csr.data.setflags(write=False)
+            self._reverse_csr.indices.setflags(write=False)
+            self._reverse_csr.indptr.setflags(write=False)
         self._source_cache_size = source_cache_size
         self._source_cache: OrderedDict[int, _SourceShortestTree] = OrderedDict()
         self._cache_lock = Lock()
         self._inflight_source_trees: dict[int, _InFlightSourceTree] = {}
         self._cache_hits = 0
         self._cache_misses = 0
+        if distance_pair_cache_size is None:
+            distance_pair_cache_size = min(
+                _MAX_DISTANCE_PAIR_CACHE_SIZE,
+                max(16, source_cache_size * 8),
+            )
         self._pair_distance_cache_size = distance_pair_cache_size
         self._pair_distance_cache: OrderedDict[tuple[int, int], float] = (
             OrderedDict()
