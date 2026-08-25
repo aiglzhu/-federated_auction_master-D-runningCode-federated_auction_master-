@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from math import isfinite
+from math import isfinite, nextafter
 
 import pytest
 
@@ -174,6 +174,15 @@ def test_formal_time_mapping_rejects_invalid_seconds(value: object) -> None:
             window_start_s=8 * 60 * 60,
             window_end_s=9 * 60 * 60,
         )
+
+
+def test_formal_time_mapping_accepts_largest_representable_day_second() -> None:
+    mapped = compress_seconds_of_day(
+        nextafter(86_400.0, 0.0),
+        window_start_s=8 * 60 * 60,
+        window_end_s=9 * 60 * 60,
+    )
+    assert 8 * 60 * 60 <= mapped < 9 * 60 * 60
 
 
 def test_axis_seed_and_deadline_are_independent_and_stable() -> None:

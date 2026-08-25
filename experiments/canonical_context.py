@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass
 from enum import Enum
 from hashlib import blake2b, sha256
-from math import isfinite
+from math import isfinite, nextafter
 from numbers import Real
 from random import Random
 from typing import Any
@@ -97,8 +97,11 @@ def compress_seconds_of_day(
         raise ValueError("window must satisfy 0 <= start < end <= 86400")
 
     mapped = start + seconds * (end - start) / _SECONDS_PER_DAY
-    if not isfinite(mapped) or not start <= mapped < end:
-        # This is an invariant failure, not an input to hide by clamping.
+    if not isfinite(mapped) or mapped < start:
+        raise ValueError("mapped time is outside the requested half-open window")
+    if mapped >= end:
+        mapped = nextafter(float(end), float(start))
+    if not start <= mapped < end:
         raise ValueError("mapped time is outside the requested half-open window")
     return mapped
 
