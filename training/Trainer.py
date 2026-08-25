@@ -4577,33 +4577,48 @@ class MultiPlatformTrainer:
                     origin_economic,
                 )
             )
-            local_fare = fsum(
-                event.fare_amount
-                for event in events
-                if event.event_type is RLLossEventType.LOCAL_EXECUTION_COST
+            # Build the endowment from non-LOCAL contributions directly.
+            # A RELEASE's origin attribution (f - p) plus its CROSS_PAYMENT
+            # event (p) is its fare; expiry contributes its UNSERVED fare.
+            # Active SERVING costs are absorbed, while dropped ones never
+            # reach the reward and therefore stay out of the endowment.
+            release_attributed = fsum(
+                attribution.raw_item_economic_reward_amount
+                for attribution
+                in platform_result.item_economic_attributions
+                if attribution.action is ParcelAction.RELEASE
             )
-            # Serving costs that found no active interval never reach the
-            # reward, so they are excluded from the fare endowment to keep
-            # ``origin = F + G`` exact.
-            dropped_serving_cost = (
+            cross_payment = fsum(
+                -event.raw_amount
+                for event in events
+                if event.event_type is RLLossEventType.CROSS_PAYMENT
+            )
+            lost_fare = fsum(
+                -event.raw_amount
+                for event in events
+                if event.event_type is RLLossEventType.UNSERVED_FARE_LOSS
+            )
+            absorbed_serving_cost = (
                 fsum(
                     -event.raw_amount
                     for event in events
                     if event.event_type is RLLossEventType.SERVING_COST
                 )
-                if current is None
+                if current is not None
                 else 0.0
             )
-            # Fare endowment = fare of parcels resolved non-locally (matched
-            # or expired) plus absorbed serving costs. LOCAL keeps its fare
-            # inside the reward, so its fare is excluded here.
+            fare_endowment_increment = fsum(
+                (
+                    release_attributed,
+                    cross_payment,
+                    lost_fare,
+                    absorbed_serving_cost,
+                )
+            )
             self._episode_fare_endowment_totals[platform_id] = fsum(
                 (
                     self._episode_fare_endowment_totals[platform_id],
-                    attributed,
-                    *(-event.raw_amount for event in events),
-                    -local_fare,
-                    -dropped_serving_cost,
+                    fare_endowment_increment,
                 )
             )
             if current is not None and not decisions:

@@ -4,14 +4,26 @@ from __future__ import annotations
 
 from math import isfinite
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from config import synthetic_experiment_config
-from env.Domain import OriginRLLossEvent, ParcelAction, RLLossEventType
+from env.Domain import (
+    DecisionFrameRef,
+    OriginRLLossEvent,
+    ParcelAction,
+    ParcelDecision,
+    PlatformActionBatch,
+    PlatformLedgerDelta,
+    RLLossEventType,
+    SettlementLedger,
+)
 from flta.DDQN import DDQNDecisionItem, EncodedDecisionState
 from training.Experiment import ExperimentMethod, build_experiment_runtime
 from training.Trainer import _PendingDDQNBatch
+from training.utils.MetricPlotUtils import PlatformMetricValues
+from utility import platform_profit_breakdown
 
 
 def test_synthetic_episode_reconciles_value_and_economic_profit(
@@ -68,6 +80,152 @@ def test_synthetic_episode_reconciles_value_and_economic_profit(
             assert result.platform_reconciliation_errors[
                 platform_id
             ] == pytest.approx(0.0, abs=1e-9)
+    finally:
+        runtime.close()
+
+
+def test_local_fare_endowment_does_not_fail_on_float_cancellation(
+    tmp_path: Path,
+) -> None:
+    """A LOCAL event's zero endowment survives the real episode seam."""
+
+    config = synthetic_experiment_config(output_root=tmp_path / "run")
+    runtime = build_experiment_runtime(
+        config=config,
+        method=ExperimentMethod.FLTA,
+    )
+    try:
+        trainer = runtime.trainer
+        assert trainer is not None
+        trainer.start_episode(
+            seed=config.master_seed,
+            explore=False,
+            learning=False,
+        )
+        frame = DecisionFrameRef(
+            environment_id="env",
+            episode_id="episode-000000",
+            decision_frame_id="frame-1",
+            current_time_s=0,
+        )
+        state = EncodedDecisionState(
+            platform_id="P1",
+            local_observation=(0.0,) * 6,
+            own_release_history=(),
+            federated_embedding=(0.0,),
+            action_mask=(True, True, True),
+            environment_time_s=0,
+            decision_frame_id="frame-1",
+            behavior_federated_round_id=0,
+            behavior_federated_model_version=0,
+        )
+        action_batches = {
+            platform_id: PlatformActionBatch(
+                frame=frame,
+                platform_id=platform_id,
+                decisions=(
+                    ()
+                    if platform_id != "P1"
+                    else (
+                        ParcelDecision(
+                            parcel_id="p-local",
+                            action=ParcelAction.LOCAL,
+                        ),
+                    )
+                ),
+            )
+            for platform_id in config.platform_ids
+        }
+        event = OriginRLLossEvent(
+            parcel_id="p-local",
+            origin_platform_id="P1",
+            event_type=RLLossEventType.LOCAL_EXECUTION_COST,
+            raw_amount=-0.7,
+            resolved_time_s=0,
+            fare_amount=0.1,
+        )
+        attribution = SimpleNamespace(
+            action=ParcelAction.LOCAL,
+            raw_item_economic_reward_amount=0.1 - 0.7,
+        )
+        ledgers = {
+            platform_id: PlatformLedgerDelta(
+                platform_id=platform_id,
+                local_utility_amount=(0.1 - 0.7 if platform_id == "P1" else 0.0),
+            )
+            for platform_id in config.platform_ids
+        }
+        platform_results = {
+            platform_id: SimpleNamespace(
+                ledger_delta=ledgers[platform_id],
+                rl_loss_events=((event,) if platform_id == "P1" else ()),
+                item_economic_attributions=(
+                    (attribution,) if platform_id == "P1" else ()
+                ),
+                decision_outcomes=(
+                    (
+                        SimpleNamespace(
+                            parcel_id="p-local",
+                            action=ParcelAction.LOCAL,
+                        ),
+                    )
+                    if platform_id == "P1"
+                    else ()
+                ),
+            )
+            for platform_id in config.platform_ids
+        }
+        states = {
+            platform_id: ({"p-local": state} if platform_id == "P1" else {})
+            for platform_id in config.platform_ids
+        }
+        replay = trainer._advance_ddqn_batches_v2(
+            action_batches=action_batches,
+            current_states=states,
+            joint_result=SimpleNamespace(
+                done=True,
+                platform_results=platform_results,
+            ),
+            completed={platform_id: () for platform_id in config.platform_ids},
+        )
+        trainer._episode_rl_opportunity_loss_totals["P1"] = replay[
+            "P1"
+        ][0].reward_amount
+        trainer._episode_profit_breakdowns["P1"] = platform_profit_breakdown(
+            ledgers["P1"]
+        )
+        trainer._episode_finalized_own_action_credit_totals["P1"] = 0.1 - 0.7
+        trainer._episode_step_count = 1
+        trainer._evaluation_step_metrics.append(
+            {
+                platform_id: PlatformMetricValues.zero()
+                for platform_id in config.platform_ids
+            }
+        )
+        runtime.environment._metric_aggregator.consume(
+            dynamics_events=(),
+            lifecycle_events=(),
+            assignments=(),
+            ledger=SettlementLedger(
+                frame=frame,
+                entries=tuple(
+                    ledgers[platform_id] for platform_id in config.platform_ids
+                ),
+            ),
+        )
+        runtime.environment._done = True
+
+        result = trainer.finish_episode()
+
+        assert result.fare_endowment_totals["P1"] == 0.0
+        assert result.origin_reconciliation_errors["P1"] == pytest.approx(
+            0.0,
+            abs=1e-9,
+        )
+        assert result.platform_reconciliation_errors["P1"] == pytest.approx(
+            0.0,
+            abs=1e-9,
+        )
     finally:
         runtime.close()
 
