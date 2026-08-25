@@ -6,9 +6,10 @@ import argparse
 import json
 import random
 import sys
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
-from math import ceil
+from math import ceil, isfinite
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -34,6 +35,35 @@ _PAIR_CACHE_STATUSES = {
     "baseline": "disabled",
     "optimized": "bounded-exact-default",
 }
+_REQUIRED_COUNTERS = frozenset(
+    {
+        "shortest_distance_api_calls",
+        "source_tree_cache_hits",
+        "source_tree_cache_misses",
+        "pair_cache_hits",
+        "pair_cache_misses",
+        "pair_cache_evictions",
+        "route_projection_calls",
+        "feasibility_checker_calls",
+    }
+)
+_FORBIDDEN_PLANNING_FIELDS = frozenset(
+    {"lifecycle_facts", "ledger_components", "OP", "AR"}
+)
+_TIMING_SCOPE = "two-worker synthetic wall envelope"
+_TIMING_SCOPE_INCLUDES = (
+    "executor",
+    "fixture",
+    "serialization",
+    "fingerprint",
+    "counter assembly",
+)
+_TIMING_SCOPE_EXCLUDES = (
+    "formal BPT",
+    "authoritative environment timing",
+)
+_API_CALL_REDUCTION_TARGET_PERCENT = 30.0
+_MEDIAN_RUNTIME_IMPROVEMENT_TARGET_PERCENT = 20.0
 
 
 def _workload_options(
@@ -374,6 +404,147 @@ def _p90(values: list[float]) -> float:
     return float(ordered[index])
 
 
+def _improvement_percent(baseline: float, optimized: float) -> float:
+    """Return positive improvement when optimized is lower than baseline."""
+
+    return ((baseline - optimized) / baseline * 100.0) if baseline else 0.0
+
+
+def validate_benchmark_report(report: Mapping[str, Any]) -> None:
+    """Validate the non-authoritative synthetic benchmark report contract."""
+
+    if not isinstance(report, Mapping):
+        raise TypeError("benchmark report must be a mapping")
+    if report.get("schema_version") != 1:
+        raise ValueError("unsupported benchmark report schema")
+    if report.get("workload") != WORKLOAD_NAME:
+        raise ValueError("benchmark workload identity changed")
+    seed = report.get("seed")
+    if type(seed) is not int or report.get("seed_set") != [seed]:
+        raise ValueError("benchmark seed set must contain the recorded seed")
+    if report.get("max_workers") != MAX_WORKERS:
+        raise ValueError("benchmark requires max_workers=2")
+    if type(report.get("rounds")) is not int or report["rounds"] <= 0:
+        raise ValueError("benchmark rounds must be positive")
+    if report.get("warmup_rounds") != 1:
+        raise ValueError("benchmark requires one warm-up round")
+    if report.get("options") != _workload_options():
+        raise ValueError("benchmark workload options changed")
+    expected_timing_scope = {
+        "name": _TIMING_SCOPE,
+        "includes": list(_TIMING_SCOPE_INCLUDES),
+        "excludes": list(_TIMING_SCOPE_EXCLUDES),
+    }
+    if report.get("timing_scope") != expected_timing_scope:
+        raise ValueError("benchmark timing scope is missing or inaccurate")
+
+    variants = report.get("variants")
+    if not isinstance(variants, Mapping) or set(variants) != {"baseline", "optimized"}:
+        raise ValueError("benchmark must contain baseline and optimized variants")
+    fingerprints: set[str] = set()
+    for label in ("baseline", "optimized"):
+        variant = variants[label]
+        if not isinstance(variant, Mapping) or variant.get("label") != label:
+            raise ValueError(f"invalid {label} variant label")
+        expected_options = _workload_options(
+            pair_cache=_PAIR_CACHE_STATUSES[label],
+            planner_checker_reuse=(
+                "same-frame-evidence" if label == "optimized" else "disabled"
+            ),
+        )
+        if variant.get("options") != expected_options:
+            raise ValueError(f"{label} variant options changed")
+        if variant.get("coverage") != "synthetic-planning-only":
+            raise ValueError("benchmark must declare synthetic-planning-only coverage")
+        if variant.get("authoritative_environment_metrics") is not False:
+            raise ValueError("synthetic benchmark cannot claim authoritative metrics")
+        expected_status = (
+            "combined-exact-baseline"
+            if label == "baseline"
+            else "combined-exact-optimization"
+        )
+        if variant.get("implementation_status") != expected_status:
+            raise ValueError(f"{label} implementation label is not honest")
+        fingerprint = variant.get("semantic_fingerprint")
+        if not isinstance(fingerprint, str) or not fingerprint:
+            raise ValueError(f"{label} semantic fingerprint is missing")
+        fingerprints.add(fingerprint)
+        planning_semantics = variant.get("planning_semantics")
+        if not isinstance(planning_semantics, Mapping) or (
+            _FORBIDDEN_PLANNING_FIELDS & set(planning_semantics)
+        ):
+            raise ValueError("synthetic benchmark must not fabricate lifecycle or ledger facts")
+        counters = variant.get("work_counters")
+        if not isinstance(counters, Mapping):
+            raise TypeError(f"{label} work counters are missing")
+        for name in _REQUIRED_COUNTERS:
+            value = counters.get(name)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{label} counter {name} is invalid")
+        if variant.get("worker_count") != MAX_WORKERS:
+            raise ValueError(f"{label} worker count changed")
+        timing = variant.get("timing")
+        if not isinstance(timing, Mapping):
+            raise TypeError(f"{label} timing fields are missing")
+        if timing.get("scope") != _TIMING_SCOPE:
+            raise ValueError(f"{label} timing scope is inaccurate")
+        for name in ("median_ms", "p90_ms"):
+            value = timing.get(name)
+            if type(value) not in (int, float) or not isfinite(float(value)) or value < 0:
+                raise ValueError(f"{label} timing field {name} is invalid")
+
+    if len(fingerprints) != 1 or report.get("semantic_equal") is not True:
+        raise ValueError("baseline and optimized semantic fingerprints differ")
+    peak_rss = report.get("process_peak_rss_kb")
+    if peak_rss is not None and (type(peak_rss) is not int or peak_rss < 0):
+        raise ValueError("peak RSS must be a non-negative integer or null")
+    baseline = variants["baseline"]
+    optimized = variants["optimized"]
+    baseline_api_calls = baseline["work_counters"]["shortest_distance_api_calls"]
+    optimized_api_calls = optimized["work_counters"]["shortest_distance_api_calls"]
+    api_reduction = _improvement_percent(
+        float(baseline_api_calls), float(optimized_api_calls)
+    )
+    median_improvement = _improvement_percent(
+        float(baseline["timing"]["median_ms"]),
+        float(optimized["timing"]["median_ms"]),
+    )
+    expected_acceptance = {
+        "shortest_distance_api_reduction_percent": api_reduction,
+        "shortest_distance_api_reduction_target_percent": (
+            _API_CALL_REDUCTION_TARGET_PERCENT
+        ),
+        "shortest_distance_api_reduction_passed": (
+            api_reduction >= _API_CALL_REDUCTION_TARGET_PERCENT
+        ),
+        "median_runtime_improvement_percent": median_improvement,
+        "median_runtime_improvement_target_percent": (
+            _MEDIAN_RUNTIME_IMPROVEMENT_TARGET_PERCENT
+        ),
+        "median_runtime_improvement_passed": (
+            median_improvement >= _MEDIAN_RUNTIME_IMPROVEMENT_TARGET_PERCENT
+        ),
+        "overall_passed": (
+            api_reduction >= _API_CALL_REDUCTION_TARGET_PERCENT
+            and median_improvement >= _MEDIAN_RUNTIME_IMPROVEMENT_TARGET_PERCENT
+        ),
+    }
+    acceptance = report.get("acceptance")
+    if not isinstance(acceptance, Mapping):
+        raise TypeError("benchmark acceptance fields are missing")
+    for name, expected in expected_acceptance.items():
+        actual = acceptance.get(name)
+        if isinstance(expected, float):
+            if (
+                type(actual) not in (int, float)
+                or not isfinite(float(actual))
+                or abs(float(actual) - expected) > 1e-12
+            ):
+                raise ValueError(f"acceptance field {name} is inconsistent")
+        elif actual != expected:
+            raise ValueError(f"acceptance field {name} is inconsistent")
+
+
 def build_benchmark_report(
     *,
     rounds: int = DEFAULT_ROUNDS,
@@ -452,6 +623,7 @@ def build_benchmark_report(
             "worker_cache_states": list(runs[0][4]),
             "work_counters": runs[0][2],
             "timing": {
+                "scope": _TIMING_SCOPE,
                 "median_ms": float(sorted(timings)[len(timings) // 2])
                 if len(timings) % 2
                 else float(
@@ -481,11 +653,44 @@ def build_benchmark_report(
             optimized_timing["p90_ms"], baseline_timing["p90_ms"]
         ),
     }
+    baseline_api_calls = variant_reports["baseline"]["work_counters"][
+        "shortest_distance_api_calls"
+    ]
+    optimized_api_calls = variant_reports["optimized"]["work_counters"][
+        "shortest_distance_api_calls"
+    ]
+    api_reduction = _improvement_percent(
+        float(baseline_api_calls), float(optimized_api_calls)
+    )
+    median_improvement = _improvement_percent(
+        baseline_timing["median_ms"], optimized_timing["median_ms"]
+    )
+    acceptance = {
+        "shortest_distance_api_reduction_percent": api_reduction,
+        "shortest_distance_api_reduction_target_percent": (
+            _API_CALL_REDUCTION_TARGET_PERCENT
+        ),
+        "shortest_distance_api_reduction_passed": (
+            api_reduction >= _API_CALL_REDUCTION_TARGET_PERCENT
+        ),
+        "median_runtime_improvement_percent": median_improvement,
+        "median_runtime_improvement_target_percent": (
+            _MEDIAN_RUNTIME_IMPROVEMENT_TARGET_PERCENT
+        ),
+        "median_runtime_improvement_passed": (
+            median_improvement >= _MEDIAN_RUNTIME_IMPROVEMENT_TARGET_PERCENT
+        ),
+        "overall_passed": (
+            api_reduction >= _API_CALL_REDUCTION_TARGET_PERCENT
+            and median_improvement >= _MEDIAN_RUNTIME_IMPROVEMENT_TARGET_PERCENT
+        ),
+    }
 
     report = {
         "schema_version": 1,
         "workload": WORKLOAD_NAME,
         "seed": seed,
+        "seed_set": [seed],
         "options": {
             **_workload_options(
                 pair_cache="per-variant",
@@ -507,19 +712,28 @@ def build_benchmark_report(
         "rss_scope": "whole-process",
         "rss_platform": sys.platform,
         "process_peak_rss_kb": max(measured_rss) if measured_rss else None,
+        "timing_scope": {
+            "name": _TIMING_SCOPE,
+            "includes": list(_TIMING_SCOPE_INCLUDES),
+            "excludes": list(_TIMING_SCOPE_EXCLUDES),
+        },
         "variants": variant_reports,
         "timing_delta_optimized_vs_baseline": timing_delta,
+        "acceptance": acceptance,
         "semantic_equal": len(semantic_fingerprints) == 1,
         "notes": [
             "baseline disables both bounded pair-distance caching and planner/checker evidence reuse",
             "optimized enables both bounded pair-distance caching and planner/checker evidence reuse",
-            "runtime acceptance belongs to the later Task 4 benchmark gate",
+            "acceptance records the exact-call and median-runtime gate results from these measured rounds",
+            "median_runtime_improvement_percent is positive when optimized is faster",
+            "timing is a two-worker synthetic wall envelope, not formal BPT or authoritative environment timing",
             "timing deltas and RSS are observations, not pytest assertions",
             "authoritative Environment OP/AR remain covered by existing experiment tests",
             "work counters are sums across two independent same-variant workers",
             "RSS is a whole-process observation and is not attributed to a variant",
         ],
     }
+    validate_benchmark_report(report)
     if output is not None:
         output_path = Path(output)
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -552,4 +766,5 @@ __all__ = [
     "build_benchmark_report",
     "main",
     "run_synthetic_workload",
+    "validate_benchmark_report",
 ]

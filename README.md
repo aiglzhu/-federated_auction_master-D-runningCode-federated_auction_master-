@@ -463,3 +463,31 @@ Cross Pool、累计失败跨平台次数、OP、AR、BPT 和 wall runtime。
 
 仓库已用真实成都 `small/default` 点位完成六算法闭环；该结果只用于实现门禁，不能替代
 formal 全点位、多 seed 实验，也不能据此宣称某算法在全部规模上最优。
+
+### 9.5 Lossless exact-work performance benchmark
+
+运行固定的 synthetic route-planning workload（seed `17`、固定图/订单/车辆/options，
+`max_workers=2`）：
+
+```bash
+python -m benchmarks.lossless_experiment_performance \
+  --rounds 5 --output output/lossless-performance/report.json
+```
+
+命令先 warm-up 1 轮，再对 baseline 和 optimized 各测 5 轮；报告使用 nearest-rank
+median/p90，并分别记录 `shortest_distance` API calls、source-tree misses、pair-cache
+hits/misses、route projections、checker calls 和进程 peak RSS。两种变体必须保持相同
+workload/options/seed 和语义 fingerprint；报告范围明确为
+`synthetic-planning-only`，不伪造 lifecycle、ledger、OP 或 AR。
+
+报告中的 `timing` 是 `two-worker synthetic wall envelope`，包含 executor、fixture、
+serialization、fingerprint 和 counter assembly；它不是 formal BPT，也不是
+authoritative environment timing。`acceptance` 会用实际 aggregate counters 与 median
+计算两项 gate：exact API calls 至少减少 30%，median runtime 至少改善 20%，并分别给出
+实际百分比、target、`passed` 和 `overall_passed`。
+
+性能门禁是至少减少 30% exact `shortest_distance` API calls，以及小 workload median
+runtime 至少改善 20%。runtime 只属于 benchmark 报告，绝不作为 pytest timing 断言；
+未达门禁时先检查 counters、profile 和内存，再在完全同语义的范围内重跑。禁止通过
+修改 workload、seed、deadline、worker 数、精确性、Top-K/region approximation 或
+incremental projection 追门槛。

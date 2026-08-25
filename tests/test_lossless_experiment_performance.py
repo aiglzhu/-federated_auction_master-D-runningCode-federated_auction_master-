@@ -73,6 +73,7 @@ def test_benchmark_report_schema_and_artifact_are_json_safe(tmp_path) -> None:
 
     assert report["workload"] == "synthetic-route-planning-v1"
     assert report["seed"] == 17
+    assert report["seed_set"] == [17]
     assert report["options"]["max_workers"] == 2
     assert report["max_workers"] == 2
     assert report["rounds"] == 5
@@ -117,6 +118,7 @@ def test_benchmark_report_schema_and_artifact_are_json_safe(tmp_path) -> None:
         assert isinstance(pair_state["current_size"], int)
         assert isinstance(pair_state["max_size"], int)
         assert isinstance(pair_state["enabled"], bool)
+        assert variant["timing"]["scope"] == "two-worker synthetic wall envelope"
         assert "median_ms" in variant["timing"]
         assert "p90_ms" in variant["timing"]
         assert variant["semantic_fingerprint"]
@@ -144,6 +146,35 @@ def test_benchmark_report_schema_and_artifact_are_json_safe(tmp_path) -> None:
         "p90_ms",
         "p90_percent",
     }
+    assert report["timing_scope"] == {
+        "name": "two-worker synthetic wall envelope",
+        "includes": [
+            "executor",
+            "fixture",
+            "serialization",
+            "fingerprint",
+            "counter assembly",
+        ],
+        "excludes": ["formal BPT", "authoritative environment timing"],
+    }
+    acceptance = report["acceptance"]
+    assert set(acceptance) == {
+        "shortest_distance_api_reduction_percent",
+        "shortest_distance_api_reduction_target_percent",
+        "shortest_distance_api_reduction_passed",
+        "median_runtime_improvement_percent",
+        "median_runtime_improvement_target_percent",
+        "median_runtime_improvement_passed",
+        "overall_passed",
+    }
+    assert acceptance["shortest_distance_api_reduction_target_percent"] == 30
+    assert acceptance["shortest_distance_api_reduction_passed"] is True
+    assert acceptance["median_runtime_improvement_target_percent"] == 20
+    assert isinstance(acceptance["median_runtime_improvement_passed"], bool)
+    assert acceptance["overall_passed"] is (
+        acceptance["shortest_distance_api_reduction_passed"]
+        and acceptance["median_runtime_improvement_passed"]
+    )
     assert output.exists()
     assert json.loads(output.read_text(encoding="utf-8")) == report
 
