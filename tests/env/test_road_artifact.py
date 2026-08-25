@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 from pathlib import Path
 
@@ -16,6 +17,30 @@ from env.utils.RoadArtifact import (
     load_road_network_artifact,
     road_artifact_fingerprint,
 )
+
+
+def test_unsigned_decreasing_indptr_is_rejected_before_csr_construction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    road_network_module = importlib.import_module("env.utils.RoadNetwork")
+
+    def csr_must_not_run(*args: object, **kwargs: object) -> None:
+        raise AssertionError("malformed CSR reached scipy construction")
+
+    monkeypatch.setattr(road_network_module, "csr_matrix", csr_must_not_run)
+    with pytest.raises(ValueError, match="non-decreasing"):
+        RoadNetwork.from_arrays(
+            node_ids=np.array(("a", "b"), dtype=np.str_),
+            coordinates=np.array(
+                ((104.0, 30.0), (104.001, 30.0)),
+                dtype=np.float64,
+            ),
+            csr_data=np.array((1.0,), dtype=np.float64),
+            csr_indices=np.array((1,), dtype=np.uint64),
+            csr_indptr=np.array((0, 2, 1), dtype=np.uint64),
+            directed=True,
+            source_cache_size=1,
+        )
 
 
 def _tiny_map() -> str:

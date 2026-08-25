@@ -319,7 +319,7 @@ class RoadNetwork:
             raise ValueError("CSR indptr length must be node_count + 1")
         if int(csr_indptr[0]) != 0 or int(csr_indptr[-1]) != len(csr_data):
             raise ValueError("CSR indptr bounds are inconsistent with data")
-        if np.any(np.diff(csr_indptr) < 0):
+        if np.any(csr_indptr[1:] < csr_indptr[:-1]):
             raise ValueError("CSR indptr must be non-decreasing")
         if len(csr_indices) and (
             int(np.min(csr_indices)) < 0

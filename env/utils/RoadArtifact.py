@@ -418,7 +418,7 @@ def _validate_artifact(
         raise ValueError("road artifact CSR indptr shape is invalid")
     if int(csr_indptr[0]) != 0 or int(csr_indptr[-1]) != manifest.edge_count:
         raise ValueError("road artifact CSR indptr bounds are invalid")
-    if np.any(np.diff(csr_indptr) < 0):
+    if np.any(csr_indptr[1:] < csr_indptr[:-1]):
         raise ValueError("road artifact CSR indptr must be non-decreasing")
     if len(csr_indices) and (
         int(np.min(csr_indices)) < 0
