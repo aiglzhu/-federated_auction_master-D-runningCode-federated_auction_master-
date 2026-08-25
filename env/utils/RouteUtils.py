@@ -16,7 +16,6 @@ from env.Domain import (
 )
 from env.utils.GraphUtils import RoadNetwork
 
-
 _NUMERIC_TOLERANCE = 1e-12
 
 
@@ -190,6 +189,55 @@ class FeasibilityChecker:
         proposed_projection: RouteProjection | None = None,
         base_projection: RouteProjection | None = None,
     ) -> bool:
+        """Recompute service distance before accepting external evidence."""
+
+        return self._is_feasible(
+            vehicle=vehicle,
+            parcel=parcel,
+            option=option,
+            service_distance_km=service_distance_km,
+            current_time_s=current_time_s,
+            proposed_projection=proposed_projection,
+            base_projection=base_projection,
+            recompute_service_distance=True,
+        )
+
+    def _is_feasible_with_planner_evidence(
+        self,
+        *,
+        vehicle: VehicleSnapshot,
+        parcel: PickupPlanningRequest,
+        option: RouteInsertionOption,
+        service_distance_km: float,
+        current_time_s: int,
+        proposed_projection: RouteProjection,
+        base_projection: RouteProjection | None,
+    ) -> bool:
+        """Validate exact facts just computed by this module's planner."""
+
+        return self._is_feasible(
+            vehicle=vehicle,
+            parcel=parcel,
+            option=option,
+            service_distance_km=service_distance_km,
+            current_time_s=current_time_s,
+            proposed_projection=proposed_projection,
+            base_projection=base_projection,
+            recompute_service_distance=False,
+        )
+
+    def _is_feasible(
+        self,
+        *,
+        vehicle: VehicleSnapshot,
+        parcel: PickupPlanningRequest,
+        option: RouteInsertionOption,
+        service_distance_km: float,
+        current_time_s: int,
+        proposed_projection: RouteProjection | None = None,
+        base_projection: RouteProjection | None = None,
+        recompute_service_distance: bool,
+    ) -> bool:
         profiler = self._projector._road_network.profiler
         if profiler is not None and profiler.enabled:
             profiler.count("feasibility_checker_calls")
@@ -205,12 +253,14 @@ class FeasibilityChecker:
             return False
         if not isfinite(service_distance_km) or service_distance_km < 0:
             return False
-        recomputed_service_distance_km = (
-            self._projector.current_to_node_distance_km(
-                vehicle=vehicle,
-                target_node_id=parcel.road_node_id,
+        recomputed_service_distance_km = service_distance_km
+        if recompute_service_distance:
+            recomputed_service_distance_km = (
+                self._projector.current_to_node_distance_km(
+                    vehicle=vehicle,
+                    target_node_id=parcel.road_node_id,
+                )
             )
-        )
         if (
             recomputed_service_distance_km is None
             or recomputed_service_distance_km
@@ -390,9 +440,11 @@ class InsertionPlanner:
 
     __slots__ = (
         "_base_projection_by_key",
+        "_base_projection_time_s",
         "_checker",
         "_insertion_candidate_limit",
         "_projector",
+        "_reuse_checker_service_distance",
     )
 
     def __init__(
@@ -400,6 +452,7 @@ class InsertionPlanner:
         road_network: RoadNetwork,
         *,
         insertion_candidate_limit: int | None = None,
+        _reuse_checker_service_distance: bool = True,
     ) -> None:
         if (
             insertion_candidate_limit is not None
@@ -412,13 +465,21 @@ class InsertionPlanner:
             raise ValueError(
                 "insertion candidate limit must be a positive integer"
             )
+        if type(_reuse_checker_service_distance) is not bool:
+            raise ValueError(
+                "_reuse_checker_service_distance must be a bool"
+            )
         self._projector = RouteProjector(road_network)
         self._checker = FeasibilityChecker(road_network)
         self._insertion_candidate_limit = insertion_candidate_limit
+        # Internal benchmark seam: choose between two complete validation
+        # paths; callers never provide or inject service-distance evidence.
+        self._reuse_checker_service_distance = _reuse_checker_service_distance
         self._base_projection_by_key: dict[
-            tuple[str, int, int],
+            str,
             tuple[VehicleSnapshot, RouteProjection | None],
         ] = {}
+        self._base_projection_time_s: int | None = None
 
     def enumerate_feasible(
         self,
@@ -433,6 +494,9 @@ class InsertionPlanner:
             or current_time_s < 0
         ):
             raise ValueError("current_time_s must be a non-negative integer")
+        if self._base_projection_time_s != current_time_s:
+            self._base_projection_by_key.clear()
+            self._base_projection_time_s = current_time_s
         if (
             vehicle.status is VehicleStatus.RETURNING
             or parcel.arrival_time_s > current_time_s
@@ -484,6 +548,11 @@ class InsertionPlanner:
             load_delta=parcel.capacity_units,
         )
         feasible: list[RouteInsertionOption] = []
+        checker = (
+            self._checker._is_feasible_with_planner_evidence
+            if self._reuse_checker_service_distance
+            else self._checker.is_feasible
+        )
         for insertion_index in range(
             first_insertion_index,
             final_insertion_index + 1,
@@ -520,7 +589,7 @@ class InsertionPlanner:
                 projected_load_counts=projection.load_counts,
                 planning_time_s=current_time_s,
             )
-            if self._checker.is_feasible(
+            if checker(
                 vehicle=vehicle,
                 parcel=parcel,
                 option=option,
@@ -544,11 +613,7 @@ class InsertionPlanner:
         vehicle: VehicleSnapshot,
         current_time_s: int,
     ) -> RouteProjection | None:
-        key = (
-            vehicle.vehicle_id,
-            vehicle.route_version,
-            current_time_s,
-        )
+        key = vehicle.vehicle_id
         cached = self._base_projection_by_key.get(key)
         if cached is not None and cached[0] == vehicle:
             return cached[1]

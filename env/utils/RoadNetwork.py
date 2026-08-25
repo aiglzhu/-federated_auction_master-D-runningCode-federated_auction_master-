@@ -18,9 +18,9 @@ from scipy.spatial import cKDTree
 from env.Domain import GeoPoint
 from performance import PerformanceProfiler
 
-
 RoadGraph = nx.MultiDiGraph | nx.DiGraph | nx.Graph | nx.MultiGraph
 _METERS_PER_LATITUDE_DEGREE = 111_195.0
+_MAX_DISTANCE_PAIR_CACHE_SIZE = 4_096
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +29,21 @@ class ShortestPathCacheInfo:
     misses: int
     current_size: int
     max_size: int
+
+
+@dataclass(frozen=True, slots=True)
+class PairDistanceCacheInfo:
+    """Statistics for the optional exact source/target distance LRU."""
+
+    hits: int
+    misses: int
+    evictions: int
+    current_size: int
+    max_size: int
+
+    @property
+    def enabled(self) -> bool:
+        return self.max_size > 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,8 +69,8 @@ class RoadNetwork:
         "_cache_hits",
         "_cache_lock",
         "_cache_misses",
-        "_coordinates",
         "_coordinate_tree",
+        "_coordinates",
         "_directed_csr",
         "_graph_is_directed",
         "_inflight_source_trees",
@@ -63,6 +78,12 @@ class RoadNetwork:
         "_node_id_set",
         "_node_ids",
         "_node_positions",
+        "_pair_cache_evictions",
+        "_pair_cache_hits",
+        "_pair_cache_lock",
+        "_pair_cache_misses",
+        "_pair_distance_cache",
+        "_pair_distance_cache_size",
         "_profiler",
         "_reverse_csr",
         "_source_cache",
@@ -75,12 +96,28 @@ class RoadNetwork:
         source_cache_size: int,
         *,
         profiler: PerformanceProfiler | None = None,
+        distance_pair_cache_size: int | None = None,
     ) -> None:
         # Directed fixtures and the undirected Chengdu operational graph are
         # both supported; routing simply follows the graph's own semantics.
         graph_is_directed = graph.is_directed()
         if source_cache_size <= 0:
             raise ValueError("source_cache_size must be positive")
+        if (
+            distance_pair_cache_size is not None
+            and (
+                type(distance_pair_cache_size) is not int
+                or distance_pair_cache_size < 0
+            )
+        ):
+            raise ValueError(
+                "distance_pair_cache_size must be None or a non-negative integer"
+            )
+        if distance_pair_cache_size is None:
+            distance_pair_cache_size = min(
+                _MAX_DISTANCE_PAIR_CACHE_SIZE,
+                max(16, source_cache_size * 8),
+            )
         node_ids = tuple(sorted(graph.nodes))
         self._graph_is_directed = graph_is_directed
         if not node_ids:
@@ -183,6 +220,14 @@ class RoadNetwork:
         self._inflight_source_trees: dict[int, _InFlightSourceTree] = {}
         self._cache_hits = 0
         self._cache_misses = 0
+        self._pair_distance_cache_size = distance_pair_cache_size
+        self._pair_distance_cache: OrderedDict[tuple[int, int], float] = (
+            OrderedDict()
+        )
+        self._pair_cache_lock = Lock()
+        self._pair_cache_hits = 0
+        self._pair_cache_misses = 0
+        self._pair_cache_evictions = 0
 
     @property
     def node_ids(self) -> tuple[str, ...]:
@@ -211,6 +256,18 @@ class RoadNetwork:
                 max_size=self._source_cache_size,
             )
 
+    def pair_cache_info(self) -> PairDistanceCacheInfo:
+        """Return exact pair-cache stats from this RoadNetwork instance."""
+
+        with self._pair_cache_lock:
+            return PairDistanceCacheInfo(
+                hits=self._pair_cache_hits,
+                misses=self._pair_cache_misses,
+                evictions=self._pair_cache_evictions,
+                current_size=len(self._pair_distance_cache),
+                max_size=self._pair_distance_cache_size,
+            )
+
     def location(self, node_id: str) -> GeoPoint:
         """Return the normalized graph coordinate for a road node."""
         position = self._node_position(node_id)
@@ -228,10 +285,46 @@ class RoadNetwork:
         profiler = self._profiler
         if profiler is not None and profiler.enabled:
             profiler.count("shortest_distance_api_calls")
+        source_position = self._node_position(source_node_id)
         target_position = self._node_position(target_node_id)
-        return float(
+        if self._pair_distance_cache_size == 0:
+            return float(
+                self._source_tree(source_node_id).distances_m[target_position]
+            )
+
+        pair_key = (source_position, target_position)
+        with self._pair_cache_lock:
+            if pair_key in self._pair_distance_cache:
+                distance_m = self._pair_distance_cache.pop(pair_key)
+                self._pair_distance_cache[pair_key] = distance_m
+                self._pair_cache_hits += 1
+                pair_hit = True
+            else:
+                self._pair_cache_misses += 1
+                pair_hit = False
+        if pair_hit:
+            if profiler is not None and profiler.enabled:
+                profiler.count("pair_cache_hits")
+            return distance_m
+        if profiler is not None and profiler.enabled:
+            profiler.count("pair_cache_misses")
+
+        # Exact source-tree work intentionally happens without the pair lock.
+        distance_m = float(
             self._source_tree(source_node_id).distances_m[target_position]
         )
+        evicted = False
+        with self._pair_cache_lock:
+            if pair_key in self._pair_distance_cache:
+                self._pair_distance_cache.pop(pair_key)
+            elif len(self._pair_distance_cache) >= self._pair_distance_cache_size:
+                self._pair_distance_cache.popitem(last=False)
+                self._pair_cache_evictions += 1
+                evicted = True
+            self._pair_distance_cache[pair_key] = distance_m
+        if profiler is not None and profiler.enabled and evicted:
+            profiler.count("pair_cache_evictions")
+        return distance_m
 
     def shortest_path(
         self,

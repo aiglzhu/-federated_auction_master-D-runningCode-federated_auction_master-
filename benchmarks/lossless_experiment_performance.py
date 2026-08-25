@@ -1,9 +1,4 @@
-"""Deterministic exact-work profile for the small route-planning path.
-
-Task 1 deliberately measures the existing exact planner only.  The
-``optimized`` variant is an explicit seam for Task 2 and therefore currently
-uses the same exact path as ``baseline``; the report does not claim a speedup.
-"""
+"""Deterministic exact-work profile for the small route-planning path."""
 
 from __future__ import annotations
 
@@ -35,10 +30,17 @@ DEFAULT_SEED = 17
 DEFAULT_ROUNDS = 5
 MAX_WORKERS = 2
 _PERCENTILE_METHOD = "nearest-rank"
-_PAIR_CACHE_STATUS = "placeholder-task1"
+_PAIR_CACHE_STATUSES = {
+    "baseline": "disabled",
+    "optimized": "bounded-exact-default",
+}
 
 
-def _workload_options() -> dict[str, Any]:
+def _workload_options(
+    *,
+    pair_cache: str = "per-variant",
+    planner_checker_reuse: str = "per-variant",
+) -> dict[str, Any]:
     """Return the fixed options shared by both benchmark variants."""
 
     return {
@@ -47,7 +49,8 @@ def _workload_options() -> dict[str, Any]:
         "vehicle_ids": ["P1-EV1", "P1-EV2"],
         "source_cache_size": 8,
         "insertion_candidate_limit": None,
-        "pair_cache": _PAIR_CACHE_STATUS,
+        "pair_cache": pair_cache,
+        "planner_checker_reuse": planner_checker_reuse,
         "max_workers": MAX_WORKERS,
     }
 
@@ -176,12 +179,7 @@ def run_synthetic_workload(
     seed: int = DEFAULT_SEED,
     variant: str = "baseline",
 ) -> dict[str, Any]:
-    """Run the fixed exact planner and return JSON-safe semantic facts.
-
-    ``variant`` is intentionally a label until Task 2 supplies a bounded
-    reuse implementation.  Both accepted variants therefore execute exactly
-    the same authoritative route planner today.
-    """
+    """Run the fixed exact planner and return JSON-safe semantic facts."""
 
     if type(seed) is not int:
         raise TypeError("seed must be an integer")
@@ -193,6 +191,7 @@ def run_synthetic_workload(
         _build_graph(),
         source_cache_size=8,
         profiler=profiler,
+        distance_pair_cache_size=0 if variant == "baseline" else None,
     )
     rng = random.Random(seed)
     request_specs = [
@@ -205,7 +204,11 @@ def run_synthetic_workload(
     rng.shuffle(vehicle_specs)
     requests = _build_requests(road, request_specs)
     vehicles = _build_vehicles(road, vehicle_specs)
-    planner = InsertionPlanner(road, insertion_candidate_limit=None)
+    planner = InsertionPlanner(
+        road,
+        insertion_candidate_limit=None,
+        _reuse_checker_service_distance=variant == "optimized",
+    )
 
     options_by_parcel: dict[str, list[dict[str, Any]]] = {}
     selected_by_parcel: dict[str, dict[str, Any] | None] = {}
@@ -273,6 +276,7 @@ def run_synthetic_workload(
     ).hexdigest()
     profiler_snapshot = profiler.snapshot()
     cache_info = road.cache_info()
+    pair_cache_info = road.pair_cache_info()
     counts = {
         name: int(value)
         for name, value in dict(profiler_snapshot["counts"]).items()
@@ -281,8 +285,9 @@ def run_synthetic_workload(
         {
             "source_tree_cache_hits": int(cache_info.hits),
             "source_tree_cache_misses": int(cache_info.misses),
-            "pair_cache_hits": 0,
-            "pair_cache_misses": 0,
+            "pair_cache_hits": int(pair_cache_info.hits),
+            "pair_cache_misses": int(pair_cache_info.misses),
+            "pair_cache_evictions": int(pair_cache_info.evictions),
         }
     )
     for name in (
@@ -296,8 +301,22 @@ def run_synthetic_workload(
         "workload": WORKLOAD_NAME,
         "seed": seed,
         "variant": variant,
-        "options": _workload_options(),
+        "options": _workload_options(
+            pair_cache=_PAIR_CACHE_STATUSES[variant],
+            planner_checker_reuse=(
+                "same-frame-evidence"
+                if variant == "optimized"
+                else "disabled"
+            ),
+        ),
         "work_counters": dict(sorted(counts.items())),
+        "cache_state": {
+            "pair_cache": {
+                "current_size": int(pair_cache_info.current_size),
+                "max_size": int(pair_cache_info.max_size),
+                "enabled": bool(pair_cache_info.enabled),
+            }
+        },
         "semantic_fingerprint": fingerprint,
         "planning_semantics": planning_semantics,
         "authoritative_environment_metrics": False,
@@ -313,6 +332,7 @@ def _measure_variant(
     dict[str, Any],
     dict[str, int],
     tuple[str, ...],
+    tuple[dict[str, Any], ...],
     int | None,
 ]:
     started = perf_counter()
@@ -329,6 +349,9 @@ def _measure_variant(
     )
     if len(set(fingerprints)) != 1:
         raise RuntimeError("same-variant worker fingerprints differ")
+    cache_states = tuple(result["cache_state"] for result in worker_results)
+    if len({_canonical_json(state) for state in cache_states}) != 1:
+        raise RuntimeError("same-variant worker cache states differ")
     counter_names = worker_results[0]["work_counters"]
     aggregate_counters = {
         name: sum(int(result["work_counters"][name]) for result in worker_results)
@@ -340,6 +363,7 @@ def _measure_variant(
         worker_results[0],
         aggregate_counters,
         fingerprints,
+        cache_states,
         _rss_kb(),
     )
 
@@ -366,8 +390,8 @@ def build_benchmark_report(
     warmup_rss: list[int] = []
     for variant in variants:
         warmup = _measure_variant(seed, variant)
-        if warmup[4] is not None:
-            warmup_rss.append(warmup[4])
+        if warmup[5] is not None:
+            warmup_rss.append(warmup[5])
     measured: dict[
         str,
         list[
@@ -376,6 +400,7 @@ def build_benchmark_report(
                 dict[str, Any],
                 dict[str, int],
                 tuple[str, ...],
+                tuple[dict[str, Any], ...],
                 int | None,
             ]
         ],
@@ -397,25 +422,34 @@ def build_benchmark_report(
     for variant in variants:
         runs = measured[variant]
         reference = runs[0][1]
-        for _, run, counters, _, rss in runs:
+        for _, run, counters, _, cache_states, rss in runs:
             if run["semantic_fingerprint"] != reference["semantic_fingerprint"]:
                 raise RuntimeError("synthetic semantic fingerprint changed between rounds")
             if counters != runs[0][2]:
                 raise RuntimeError("synthetic work counters changed between rounds")
+            if cache_states != runs[0][4]:
+                raise RuntimeError("synthetic cache states changed between rounds")
             if rss is not None:
                 measured_rss.append(rss)
         semantic_fingerprints.add(reference["semantic_fingerprint"])
-        timings = [elapsed_ms for elapsed_ms, _, _, _, _ in runs]
+        timings = [elapsed_ms for elapsed_ms, _, _, _, _, _ in runs]
         variant_reports[variant] = {
             "label": variant,
-            "implementation_status": "exact-path-placeholder",
-            "speed_claim": False,
+            "implementation_status": (
+                "combined-exact-baseline"
+                if variant == "baseline"
+                else "combined-exact-optimization"
+            ),
+            "speed_claim": "observed-only",
+            "options": reference["options"],
             "semantic_fingerprint": reference["semantic_fingerprint"],
             "planning_semantics": reference["planning_semantics"],
             "authoritative_environment_metrics": False,
             "coverage": "synthetic-planning-only",
             "worker_count": max_workers,
             "worker_fingerprints": list(runs[0][3]),
+            "cache_state": runs[0][1]["cache_state"],
+            "worker_cache_states": list(runs[0][4]),
             "work_counters": runs[0][2],
             "timing": {
                 "median_ms": float(sorted(timings)[len(timings) // 2])
@@ -429,12 +463,34 @@ def build_benchmark_report(
             },
         }
 
+    baseline_timing = variant_reports["baseline"]["timing"]
+    optimized_timing = variant_reports["optimized"]["timing"]
+
+    def _relative_delta(optimized: float, baseline: float) -> float:
+        return ((optimized - baseline) / baseline * 100.0) if baseline else 0.0
+
+    timing_delta = {
+        "median_ms": float(
+            optimized_timing["median_ms"] - baseline_timing["median_ms"]
+        ),
+        "median_percent": _relative_delta(
+            optimized_timing["median_ms"], baseline_timing["median_ms"]
+        ),
+        "p90_ms": float(optimized_timing["p90_ms"] - baseline_timing["p90_ms"]),
+        "p90_percent": _relative_delta(
+            optimized_timing["p90_ms"], baseline_timing["p90_ms"]
+        ),
+    }
+
     report = {
         "schema_version": 1,
         "workload": WORKLOAD_NAME,
         "seed": seed,
         "options": {
-            **_workload_options(),
+            **_workload_options(
+                pair_cache="per-variant",
+                planner_checker_reuse="per-variant",
+            ),
             "max_workers": max_workers,
         },
         "max_workers": max_workers,
@@ -452,11 +508,13 @@ def build_benchmark_report(
         "rss_platform": sys.platform,
         "process_peak_rss_kb": max(measured_rss) if measured_rss else None,
         "variants": variant_reports,
+        "timing_delta_optimized_vs_baseline": timing_delta,
         "semantic_equal": len(semantic_fingerprints) == 1,
         "notes": [
-            "optimized currently uses the same exact path as baseline",
-            "pair-cache statistics are Task 1 placeholders",
-            "timings and RSS are benchmark observations, not pytest assertions",
+            "baseline disables both bounded pair-distance caching and planner/checker evidence reuse",
+            "optimized enables both bounded pair-distance caching and planner/checker evidence reuse",
+            "runtime acceptance belongs to the later Task 4 benchmark gate",
+            "timing deltas and RSS are observations, not pytest assertions",
             "authoritative Environment OP/AR remain covered by existing experiment tests",
             "work counters are sums across two independent same-variant workers",
             "RSS is a whole-process observation and is not attributed to a variant",
