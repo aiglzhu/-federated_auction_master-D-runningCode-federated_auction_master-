@@ -382,6 +382,10 @@ def test_mra_single_feasible_pair_uses_singleton_bid_and_commits() -> None:
 
     assert batch.decisions[0].action is ParcelAction.LOCAL
     assert len(edges) == 1
+    assert [
+        (edge.parcel_id, edge.option.vehicle_id)
+        for edge in edges
+    ] == [("only", "P1-EV1")]
     assert edges[0].bid == pytest.approx(
         algorithm.config.mra_base_price
         + algorithm.config.mra_sharing_rate * 10.0
@@ -498,6 +502,10 @@ def test_fed_ltd_plans_each_request_once_with_sparse_assignment() -> None:
     proposals = algorithm._fed_ltd(requests, state, planning)
 
     assert len(proposals) == 2
+    assert [(item.parcel_id, item.vehicle_id) for item in proposals] == [
+        ("p1", "P1-EV1"),
+        ("p2", "P1-EV2"),
+    ]
     assert planning.calls == ["p1", "p2"]
 
 

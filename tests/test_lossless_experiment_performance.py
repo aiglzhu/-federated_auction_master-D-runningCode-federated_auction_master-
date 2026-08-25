@@ -8,13 +8,20 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
 import networkx as nx
+import pytest
 
 from benchmarks.lossless_experiment_performance import (
     build_benchmark_report,
     run_synthetic_workload,
 )
+from env.Domain import RouteStop, StopType, VehicleStatus
 from env.utils.RoadNetwork import RoadNetwork
-from env.utils.RouteUtils import FeasibilityChecker, InsertionPlanner
+from env.utils.RouteUtils import (
+    FeasibilityChecker,
+    InsertionPlanner,
+    RouteProjector,
+)
+from performance import PerformanceProfiler
 
 _COUNTER_NAMES = (
     "shortest_distance_api_calls",
@@ -304,3 +311,217 @@ def test_public_checker_rejects_forged_service_distance() -> None:
         service_distance_km=0.0,
         current_time_s=0,
     )
+
+
+def test_planner_short_circuits_only_proof_backed_impossible_candidates() -> None:
+    from benchmarks.lossless_experiment_performance import (
+        _build_graph,
+        _build_requests,
+        _build_vehicles,
+    )
+
+    profiler = PerformanceProfiler(enabled=True)
+    road = RoadNetwork(_build_graph(), source_cache_size=4, profiler=profiler)
+    request = _build_requests(road, [("p1", "n1", 600)])[0]
+    vehicle = _build_vehicles(road, [("P1-EV1", "n0")])[0]
+
+    returning_vehicle = replace(
+        vehicle,
+        status=VehicleStatus.RETURNING,
+        route_stops=(
+            RouteStop(
+                stop_id="return:P1-EV1",
+                stop_type=StopType.STATION_RETURN,
+                road_node_id="n0",
+                parcel_id=None,
+                station_id="station",
+                deadline_s=None,
+                load_delta=0,
+            ),
+        ),
+    )
+    duplicate_vehicle = replace(
+        vehicle,
+        route_stops=(
+            RouteStop(
+                stop_id="pickup:p1:existing",
+                stop_type=StopType.PICKUP,
+                road_node_id="n1",
+                parcel_id="p1",
+                station_id=None,
+                deadline_s=600,
+                load_delta=1,
+            ),
+        ),
+    )
+    cases = (
+        (replace(request, parcel_id="returning"), returning_vehicle, 0),
+        (replace(request, arrival_time_s=1), vehicle, 0),
+        (request, duplicate_vehicle, 0),
+        (replace(request, capacity_units=vehicle.max_capacity + 1), vehicle, 1),
+        (replace(request, road_node_id="n3", deadline_s=100), vehicle, 1),
+    )
+
+    for candidate, candidate_vehicle, expected_projections in cases:
+        profiler.reset()
+        planner = InsertionPlanner(road)
+        assert planner.enumerate_feasible(
+            parcel=candidate,
+            vehicle=candidate_vehicle,
+            current_time_s=0,
+        ) == ()
+        counts = profiler.snapshot()["counts"]
+        assert counts.get("route_projection_calls", 0) == expected_projections
+        assert counts.get("feasibility_checker_calls", 0) == 0
+
+    profiler.reset()
+    options = InsertionPlanner(road).enumerate_feasible(
+        parcel=request,
+        vehicle=vehicle,
+        current_time_s=0,
+    )
+    assert options
+    counts = profiler.snapshot()["counts"]
+    assert counts["route_projection_calls"] > 0
+    assert counts["feasibility_checker_calls"] > 0
+
+    unknown_request = replace(request, road_node_id="missing-node")
+    with pytest.raises(KeyError, match="unknown road node"):
+        InsertionPlanner(road).enumerate_feasible(
+            parcel=unknown_request,
+            vehicle=vehicle,
+            current_time_s=0,
+        )
+
+    unknown_route_vehicle = replace(
+        vehicle,
+        route_stops=(
+            RouteStop(
+                stop_id="pickup:on-route",
+                stop_type=StopType.PICKUP,
+                road_node_id="missing-route-node",
+                parcel_id="on-route",
+                station_id=None,
+                deadline_s=600,
+                load_delta=1,
+            ),
+        ),
+    )
+    with pytest.raises(KeyError, match="unknown road node"):
+        InsertionPlanner(road).enumerate_feasible(
+            parcel=replace(request, road_node_id="n3", deadline_s=100),
+            vehicle=unknown_route_vehicle,
+            current_time_s=0,
+        )
+
+    oversized_request = replace(
+        request,
+        road_node_id="missing-oversized-pickup",
+        capacity_units=vehicle.max_capacity + 1,
+    )
+    with pytest.raises(KeyError, match="unknown road node"):
+        InsertionPlanner(road).enumerate_feasible(
+            parcel=oversized_request,
+            vehicle=vehicle,
+            current_time_s=0,
+        )
+
+    oversized_route_vehicle = replace(
+        vehicle,
+        route_stops=(
+            RouteStop(
+                stop_id="pickup:oversized-on-route",
+                stop_type=StopType.PICKUP,
+                road_node_id="missing-oversized-route-node",
+                parcel_id="oversized-on-route",
+                station_id=None,
+                deadline_s=600,
+                load_delta=1,
+            ),
+        ),
+    )
+    with pytest.raises(KeyError, match="unknown road node"):
+        InsertionPlanner(road).enumerate_feasible(
+            parcel=replace(
+                request,
+                capacity_units=vehicle.max_capacity + 1,
+            ),
+            vehicle=oversized_route_vehicle,
+            current_time_s=0,
+        )
+
+
+def test_active_leg_earliest_arrival_matches_projection_order() -> None:
+    from benchmarks.lossless_experiment_performance import (
+        _build_graph,
+        _build_vehicles,
+    )
+
+    road = RoadNetwork(_build_graph(), source_cache_size=4)
+    vehicle = _build_vehicles(road, [("P1-EV1", "n0")])[0]
+    active_remaining_km = 1.742525540994428
+    speed_km_per_s = 4.477683978870836e-12
+    active_vehicle = replace(
+        vehicle,
+        status=VehicleStatus.EN_ROUTE,
+        speed_km_per_s=speed_km_per_s,
+        route_stops=(
+            RouteStop(
+                stop_id="locked-stop",
+                stop_type=StopType.PICKUP,
+                road_node_id="n1",
+                parcel_id="locked-parcel",
+                station_id=None,
+                deadline_s=10**15,
+                load_delta=1,
+            ),
+        ),
+        active_leg_target_stop_id="locked-stop",
+        active_leg_remaining_distance_km=active_remaining_km,
+    )
+    projector = RouteProjector(road)
+
+    distance_km, earliest_arrival_s = projector._current_to_node_facts(
+        vehicle=active_vehicle,
+        target_node_id="n0",
+        current_time_s=1,
+    )
+
+    expected_distance_km = active_remaining_km + 3.0
+    expected_arrival_s = (
+        1
+        + active_remaining_km / speed_km_per_s
+        + 3.0 / speed_km_per_s
+    )
+    combined_arrival_s = 1 + expected_distance_km / speed_km_per_s
+    assert distance_km == expected_distance_km
+    assert earliest_arrival_s == expected_arrival_s
+    assert earliest_arrival_s != combined_arrival_s
+    assert projector.current_to_node_distance_km(
+        vehicle=active_vehicle,
+        target_node_id="n0",
+    ) == expected_distance_km
+
+
+def test_deadline_prefilter_matches_checker_tolerance_at_boundary() -> None:
+    from benchmarks.lossless_experiment_performance import (
+        _build_graph,
+        _build_requests,
+        _build_vehicles,
+    )
+
+    road = RoadNetwork(_build_graph(), source_cache_size=4)
+    request = _build_requests(road, [("p1", "n1", 50)])[0]
+    vehicle = _build_vehicles(road, [("P1-EV1", "n0")])[0]
+    boundary_vehicle = replace(
+        vehicle,
+        speed_km_per_s=1.0 / (50.0 + 5e-13),
+    )
+
+    options = InsertionPlanner(road).enumerate_feasible(
+        parcel=request,
+        vehicle=boundary_vehicle,
+        current_time_s=0,
+    )
+
+    assert options

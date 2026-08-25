@@ -476,36 +476,6 @@ class _LocalAlgorithm:
             fare_by_parcel=self._fare_by_parcel,
         )
 
-    def _all_edges(
-        self,
-        requests: Sequence[PickupPlanningRequest],
-        state: PlatformPlanningSnapshot,
-        planning: RoutePlanningService,
-    ) -> tuple[_Edge, ...]:
-        edges: list[_Edge] = []
-        for request in requests:
-            options = self._available_options(request, state, planning)
-            for option in options:
-                vehicle = next(
-                    (item for item in state.vehicles if item.vehicle_id == option.vehicle_id),
-                    None,
-                )
-                if vehicle is None:
-                    continue
-                edges.append(
-                    _Edge(
-                        parcel_id=request.parcel_id,
-                        request=request,
-                        option=option,
-                        score=local_net_utility(
-                            self._fare(request),
-                            option.extra_distance_km,
-                            self.config.travel_cost_per_km,
-                        ),
-                    )
-                )
-        return tuple(edges)
-
     def _available_options(
         self,
         request: PickupPlanningRequest,
@@ -823,13 +793,13 @@ class _LocalAlgorithm:
         planning: RoutePlanningService,
     ) -> tuple[_Edge, ...]:
         edges: list[_Edge] = []
+        remaining_by_vehicle = {
+            vehicle.vehicle_id: max(1, vehicle.max_capacity - vehicle.load_count)
+            for vehicle in state.vehicles
+        }
         for request in requests:
             options = self._available_options(request, state, planning)
             feasible_count = len(options)
-            remaining_by_vehicle = {
-                vehicle.vehicle_id: max(1, vehicle.max_capacity - vehicle.load_count)
-                for vehicle in state.vehicles
-            }
             for option in options:
                 remaining_capacity = remaining_by_vehicle.get(option.vehicle_id, 1)
                 capacity_term = 1.0 - request.capacity_units / remaining_capacity
@@ -1010,9 +980,15 @@ class _LocalAlgorithm:
                     method=self.method,
                 )
             )
-        selected.sort(key=lambda proposal: _pickup_priority(next(
-            request for request in requests if request.parcel_id == proposal.parcel_id
-        )))
+        request_by_id = {
+            request.parcel_id: request
+            for request in requests
+        }
+        selected.sort(
+            key=lambda proposal: _pickup_priority(
+                request_by_id[proposal.parcel_id]
+            )
+        )
         return tuple(selected)
 
 

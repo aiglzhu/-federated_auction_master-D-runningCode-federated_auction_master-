@@ -74,10 +74,30 @@ class RouteProjector:
         vehicle: VehicleSnapshot,
         target_node_id: str,
     ) -> float | None:
+        distance_km, _ = self._current_to_node_facts(
+            vehicle=vehicle,
+            target_node_id=target_node_id,
+            current_time_s=0,
+        )
+        return distance_km
+
+    def _current_to_node_facts(
+        self,
+        *,
+        vehicle: VehicleSnapshot,
+        target_node_id: str,
+        current_time_s: int,
+    ) -> tuple[float | None, float | None]:
         if vehicle.active_leg_target_stop_id is None:
-            return self._distance_km(
+            distance_km = self._distance_km(
                 vehicle.current_road_node_id,
                 target_node_id,
+            )
+            if distance_km is None:
+                return None, None
+            return (
+                distance_km,
+                float(current_time_s) + distance_km / vehicle.speed_km_per_s,
             )
         locked_stop = vehicle.route_stops[0]
         suffix_distance_km = self._distance_km(
@@ -85,10 +105,16 @@ class RouteProjector:
             target_node_id,
         )
         if suffix_distance_km is None:
-            return None
-        return (
+            return None, None
+        earliest_arrival_s = float(current_time_s)
+        earliest_arrival_s += (
             vehicle.active_leg_remaining_distance_km
-            + suffix_distance_km
+            / vehicle.speed_km_per_s
+        )
+        earliest_arrival_s += suffix_distance_km / vehicle.speed_km_per_s
+        return (
+            vehicle.active_leg_remaining_distance_km + suffix_distance_km,
+            earliest_arrival_s,
         )
 
     def project(
@@ -173,9 +199,10 @@ class RouteProjector:
 class FeasibilityChecker:
     """Validate one exact insertion option without rebuilding it."""
 
-    __slots__ = ("_projector",)
+    __slots__ = ("_profiler", "_projector")
 
     def __init__(self, road_network: RoadNetwork) -> None:
+        self._profiler = road_network.profiler
         self._projector = RouteProjector(road_network)
 
     def is_feasible(
@@ -238,7 +265,7 @@ class FeasibilityChecker:
         base_projection: RouteProjection | None = None,
         recompute_service_distance: bool,
     ) -> bool:
-        profiler = self._projector._road_network.profiler
+        profiler = self._profiler
         if profiler is not None and profiler.enabled:
             profiler.count("feasibility_checker_calls")
         if (
@@ -512,16 +539,24 @@ class InsertionPlanner:
         )
         if base_projection is None:
             raise ValueError("canonical vehicle route is unreachable")
-        service_distance_km = (
-            self._projector.current_to_node_distance_km(
+        service_distance_km, earliest_pickup_time_s = (
+            self._projector._current_to_node_facts(
                 vehicle=vehicle,
                 target_node_id=parcel.road_node_id,
+                current_time_s=current_time_s,
             )
         )
         if (
-            service_distance_km is None
+            parcel.capacity_units > vehicle.max_capacity
+            or service_distance_km is None
+            or earliest_pickup_time_s is None
             or service_distance_km
             > vehicle.service_radius_km + _NUMERIC_TOLERANCE
+        ):
+            return ()
+        if (
+            earliest_pickup_time_s
+            > parcel.deadline_s + _NUMERIC_TOLERANCE
         ):
             return ()
 
