@@ -288,7 +288,7 @@ def _try_load_valid_manifest(
         ):
             return None
         _validate_artifact(artifact_dir, manifest)
-    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+    except (EOFError, OSError, TypeError, ValueError, json.JSONDecodeError):
         return None
     return manifest
 

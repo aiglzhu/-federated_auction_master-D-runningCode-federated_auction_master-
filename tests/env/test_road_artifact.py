@@ -133,6 +133,19 @@ def test_valid_artifact_cache_hit_skips_xml_parser(
     assert second == first
 
 
+def test_truncated_array_cache_is_rebuilt_without_force(tmp_path: Path) -> None:
+    source_path = _write_map(tmp_path)
+    artifact_dir = tmp_path / "road-artifact"
+    first = compile_road_artifact(source_path, artifact_dir)
+    (artifact_dir / "coordinates.npy").write_bytes(b"")
+
+    rebuilt = compile_road_artifact(source_path, artifact_dir)
+    road = load_road_network_artifact(artifact_dir, source_cache_size=2)
+
+    assert rebuilt == first
+    assert road.node_ids == ("a", "c")
+
+
 def test_loaded_artifact_arrays_are_read_only(tmp_path: Path) -> None:
     source_path = _write_map(tmp_path)
     artifact_dir = tmp_path / "road-artifact"
