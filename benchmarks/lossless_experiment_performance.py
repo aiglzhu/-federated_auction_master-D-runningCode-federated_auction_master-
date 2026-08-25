@@ -237,7 +237,7 @@ def run_synthetic_workload(
     planner = InsertionPlanner(
         road,
         insertion_candidate_limit=None,
-        _reuse_checker_service_distance=variant == "optimized",
+        _reuse_checker_evidence=variant == "optimized",
     )
 
     options_by_parcel: dict[str, list[dict[str, Any]]] = {}
@@ -334,7 +334,7 @@ def run_synthetic_workload(
         "options": _workload_options(
             pair_cache=_PAIR_CACHE_STATUSES[variant],
             planner_checker_reuse=(
-                "same-frame-evidence"
+                "same-frame-planner-checker-exact-evidence"
                 if variant == "optimized"
                 else "disabled"
             ),
@@ -449,7 +449,9 @@ def validate_benchmark_report(report: Mapping[str, Any]) -> None:
         expected_options = _workload_options(
             pair_cache=_PAIR_CACHE_STATUSES[label],
             planner_checker_reuse=(
-                "same-frame-evidence" if label == "optimized" else "disabled"
+                "same-frame-planner-checker-exact-evidence"
+                if label == "optimized"
+                else "disabled"
             ),
         )
         if variant.get("options") != expected_options:
@@ -500,6 +502,17 @@ def validate_benchmark_report(report: Mapping[str, Any]) -> None:
         raise ValueError("peak RSS must be a non-negative integer or null")
     baseline = variants["baseline"]
     optimized = variants["optimized"]
+    baseline_projection_calls = baseline["work_counters"][
+        "route_projection_calls"
+    ]
+    optimized_projection_calls = optimized["work_counters"][
+        "route_projection_calls"
+    ]
+    if optimized_projection_calls >= baseline_projection_calls:
+        raise ValueError(
+            "optimized planner/checker evidence reuse did not reduce "
+            "route projection calls"
+        )
     baseline_api_calls = baseline["work_counters"]["shortest_distance_api_calls"]
     optimized_api_calls = optimized["work_counters"]["shortest_distance_api_calls"]
     api_reduction = _improvement_percent(
@@ -722,8 +735,8 @@ def build_benchmark_report(
         "acceptance": acceptance,
         "semantic_equal": len(semantic_fingerprints) == 1,
         "notes": [
-            "baseline disables both bounded pair-distance caching and planner/checker evidence reuse",
-            "optimized enables both bounded pair-distance caching and planner/checker evidence reuse",
+            "baseline disables bounded pair-distance caching and uses public full planner/checker recomputation",
+            "optimized enables bounded pair-distance caching and same-frame planner/checker exact evidence reuse",
             "acceptance records the exact-call and median-runtime gate results from these measured rounds",
             "median_runtime_improvement_percent is positive when optimized is faster",
             "timing is a two-worker synthetic wall envelope, not formal BPT or authoritative environment timing",

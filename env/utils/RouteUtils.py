@@ -197,7 +197,7 @@ class RouteProjector:
 
 
 class FeasibilityChecker:
-    """Validate one exact insertion option without rebuilding it."""
+    """Validate one exact insertion option with explicit evidence ownership."""
 
     __slots__ = ("_profiler", "_projector")
 
@@ -216,7 +216,7 @@ class FeasibilityChecker:
         proposed_projection: RouteProjection | None = None,
         base_projection: RouteProjection | None = None,
     ) -> bool:
-        """Recompute service distance before accepting external evidence."""
+        """Recompute all route evidence before accepting external input."""
 
         return self._is_feasible(
             vehicle=vehicle,
@@ -227,6 +227,7 @@ class FeasibilityChecker:
             proposed_projection=proposed_projection,
             base_projection=base_projection,
             recompute_service_distance=True,
+            recompute_route_projections=True,
         )
 
     def _is_feasible_with_planner_evidence(
@@ -251,6 +252,7 @@ class FeasibilityChecker:
             proposed_projection=proposed_projection,
             base_projection=base_projection,
             recompute_service_distance=False,
+            recompute_route_projections=False,
         )
 
     def _is_feasible(
@@ -264,6 +266,7 @@ class FeasibilityChecker:
         proposed_projection: RouteProjection | None = None,
         base_projection: RouteProjection | None = None,
         recompute_service_distance: bool,
+        recompute_route_projections: bool,
     ) -> bool:
         profiler = self._profiler
         if profiler is not None and profiler.enabled:
@@ -300,23 +303,26 @@ class FeasibilityChecker:
             )
         ):
             return False
-        projection = proposed_projection
-        if projection is None or (
-            projection.route_stops != option.proposed_route_stops
-        ):
+        if recompute_route_projections:
             projection = self._projector.project(
                 vehicle=vehicle,
                 route_stops=option.proposed_route_stops,
                 current_time_s=current_time_s,
             )
-        if base_projection is None or (
-            base_projection.route_stops != vehicle.route_stops
-        ):
             base_projection = self._projector.project(
                 vehicle=vehicle,
                 route_stops=vehicle.route_stops,
                 current_time_s=current_time_s,
             )
+        else:
+            projection = proposed_projection
+            if (
+                projection is None
+                or base_projection is None
+                or projection.route_stops != option.proposed_route_stops
+                or base_projection.route_stops != vehicle.route_stops
+            ):
+                return False
         if projection is None or base_projection is None:
             return False
         expected_extra_distance_km = max(
@@ -471,7 +477,7 @@ class InsertionPlanner:
         "_checker",
         "_insertion_candidate_limit",
         "_projector",
-        "_reuse_checker_service_distance",
+        "_reuse_checker_evidence",
     )
 
     def __init__(
@@ -479,7 +485,7 @@ class InsertionPlanner:
         road_network: RoadNetwork,
         *,
         insertion_candidate_limit: int | None = None,
-        _reuse_checker_service_distance: bool = True,
+        _reuse_checker_evidence: bool = True,
     ) -> None:
         if (
             insertion_candidate_limit is not None
@@ -492,16 +498,14 @@ class InsertionPlanner:
             raise ValueError(
                 "insertion candidate limit must be a positive integer"
             )
-        if type(_reuse_checker_service_distance) is not bool:
-            raise ValueError(
-                "_reuse_checker_service_distance must be a bool"
-            )
+        if type(_reuse_checker_evidence) is not bool:
+            raise ValueError("_reuse_checker_evidence must be a bool")
         self._projector = RouteProjector(road_network)
         self._checker = FeasibilityChecker(road_network)
         self._insertion_candidate_limit = insertion_candidate_limit
-        # Internal benchmark seam: choose between two complete validation
-        # paths; callers never provide or inject service-distance evidence.
-        self._reuse_checker_service_distance = _reuse_checker_service_distance
+        # Internal benchmark seam: choose between public full recomputation
+        # and same-frame planner evidence; callers cannot inject evidence.
+        self._reuse_checker_evidence = _reuse_checker_evidence
         self._base_projection_by_key: dict[
             str,
             tuple[VehicleSnapshot, RouteProjection | None],
@@ -585,7 +589,7 @@ class InsertionPlanner:
         feasible: list[RouteInsertionOption] = []
         checker = (
             self._checker._is_feasible_with_planner_evidence
-            if self._reuse_checker_service_distance
+            if self._reuse_checker_evidence
             else self._checker.is_feasible
         )
         for insertion_index in range(

@@ -125,6 +125,11 @@ def test_benchmark_report_schema_and_artifact_are_json_safe(tmp_path) -> None:
     assert report["variants"]["baseline"]["semantic_fingerprint"] == report[
         "variants"
     ]["optimized"]["semantic_fingerprint"]
+    assert report["variants"]["optimized"]["work_counters"][
+        "route_projection_calls"
+    ] < report["variants"]["baseline"]["work_counters"][
+        "route_projection_calls"
+    ]
     assert report["variants"]["baseline"]["options"]["pair_cache"] == "disabled"
     assert (
         report["variants"]["baseline"]["options"]["planner_checker_reuse"]
@@ -136,7 +141,7 @@ def test_benchmark_report_schema_and_artifact_are_json_safe(tmp_path) -> None:
     )
     assert (
         report["variants"]["optimized"]["options"]["planner_checker_reuse"]
-        == "same-frame-evidence"
+        == "same-frame-planner-checker-exact-evidence"
     )
     assert report["variants"]["baseline"]["cache_state"]["pair_cache"]["enabled"] is False
     assert report["variants"]["optimized"]["cache_state"]["pair_cache"]["enabled"] is True
@@ -309,6 +314,9 @@ def test_optimized_reuses_exact_work_without_changing_planning_semantics() -> No
     assert optimized["work_counters"]["shortest_distance_api_calls"] < baseline[
         "work_counters"
     ]["shortest_distance_api_calls"]
+    assert optimized["work_counters"]["route_projection_calls"] < baseline[
+        "work_counters"
+    ]["route_projection_calls"]
     assert optimized["work_counters"]["pair_cache_hits"] > 0
     assert optimized["work_counters"]["pair_cache_misses"] > 0
 
@@ -341,6 +349,48 @@ def test_public_checker_rejects_forged_service_distance() -> None:
         option=option,
         service_distance_km=0.0,
         current_time_s=0,
+    )
+
+
+def test_public_checker_recomputes_route_evidence_for_current_vehicle() -> None:
+    from benchmarks.lossless_experiment_performance import (
+        _build_graph,
+        _build_requests,
+        _build_vehicles,
+    )
+
+    road = RoadNetwork(_build_graph(), source_cache_size=4)
+    request = _build_requests(road, [("p1", "n1", 600)])[0]
+    vehicle = _build_vehicles(road, [("P1-EV1", "n0")])[0]
+    option = InsertionPlanner(road).enumerate_feasible(
+        parcel=request,
+        vehicle=vehicle,
+        current_time_s=0,
+    )[0]
+    projector = RouteProjector(road)
+    proposed_projection = projector.project(
+        vehicle=vehicle,
+        route_stops=option.proposed_route_stops,
+        current_time_s=0,
+    )
+    base_projection = projector.project(
+        vehicle=vehicle,
+        route_stops=vehicle.route_stops,
+        current_time_s=0,
+    )
+    assert proposed_projection is not None
+    assert base_projection is not None
+
+    slow_vehicle = replace(vehicle, speed_km_per_s=0.001)
+
+    assert not FeasibilityChecker(road).is_feasible(
+        vehicle=slow_vehicle,
+        parcel=request,
+        option=option,
+        service_distance_km=1.0,
+        current_time_s=0,
+        proposed_projection=proposed_projection,
+        base_projection=base_projection,
     )
 
 
