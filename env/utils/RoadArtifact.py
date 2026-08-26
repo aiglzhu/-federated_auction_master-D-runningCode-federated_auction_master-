@@ -21,6 +21,7 @@ from uuid import uuid4
 import numpy as np
 
 from env.utils import GraphUtils
+from env.utils.BuildLock import ExclusiveBuildLock
 from env.utils.RoadNetwork import RoadNetwork
 
 _MANIFEST_FILENAME = "manifest.json"
@@ -181,6 +182,21 @@ def compile_road_artifact(
     *,
     force: bool = False,
 ) -> RoadArtifactManifest:
+    """Compile or reuse an artifact under an exclusive cross-process lock."""
+    with ExclusiveBuildLock(Path(artifact_dir)):
+        return _compile_road_artifact_unlocked(
+            source_path,
+            artifact_dir,
+            force=force,
+        )
+
+
+def _compile_road_artifact_unlocked(
+    source_path: Path,
+    artifact_dir: Path,
+    *,
+    force: bool = False,
+) -> RoadArtifactManifest:
     """Compile the authoritative Chengdu graph into an immutable directory."""
     source_path = Path(source_path).resolve()
     artifact_dir = Path(artifact_dir)
@@ -206,6 +222,7 @@ def compile_road_artifact(
             dir=str(artifact_dir.parent.resolve()),
         )
     )
+    network: RoadNetwork | None = None
     try:
         loaded = GraphUtils.load_legacy_chengdu_road_graph(source_path)
         network = RoadNetwork(loaded.graph, source_cache_size=1)
@@ -234,6 +251,8 @@ def compile_road_artifact(
         temporary_dir = None  # type: ignore[assignment]
         return manifest
     finally:
+        if network is not None:
+            network.close()
         if temporary_dir is not None and temporary_dir.exists():
             shutil.rmtree(temporary_dir)
 

@@ -245,6 +245,7 @@ class ExperimentRuntime:
     federated_clients: Mapping[str, FederatedClient]
     config_resolution: ResolvedExperimentConfig
     randomness_audit: RuntimeRandomnessAudit
+    owns_prepared: bool = False
 
     def __post_init__(self) -> None:
         self.config_resolution.validate()
@@ -346,6 +347,13 @@ class ExperimentRuntime:
             self.trainer.close()
         else:
             self.environment.close()
+        if self.owns_prepared:
+            networks = {
+                id(prepared.road_network): prepared.road_network
+                for prepared in self.prepared_splits.by_split.values()
+            }
+            for network in networks.values():
+                network.close()
 
 
 def _zero_profit_breakdowns(
@@ -809,6 +817,10 @@ def build_experiment_runtime(
             "prepared runtime overrides are mutually exclusive"
         )
     prepared_splits = prepared_splits_override
+    owns_prepared = (
+        prepared_splits_override is None
+        and prepared_split_override is None
+    )
     if prepared_split_override is not None:
         if prepared_split_override.dataset_split is not runtime_split:
             raise ValueError(
@@ -888,6 +900,7 @@ def build_experiment_runtime(
             federated_clients={},
             config_resolution=resolution,
             randomness_audit=runtime_randomness.audit,
+            owns_prepared=owns_prepared,
         )
 
     agents = {
@@ -1031,6 +1044,7 @@ def build_experiment_runtime(
         federated_clients=clients,
         config_resolution=resolution,
         randomness_audit=runtime_randomness.audit,
+        owns_prepared=owns_prepared,
     )
 
 

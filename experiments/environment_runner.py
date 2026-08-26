@@ -41,10 +41,7 @@ from .specs import (
     ExperimentPoint,
     build_sweep_points,
 )
-from .canonical_context import (
-    CanonicalAxisContext,
-    build_or_load_canonical_context,
-)
+from .canonical_context import build_or_load_canonical_context
 from .utility import BatchProgressEvent
 
 
@@ -54,8 +51,9 @@ class PreparedExperimentPoint:
 
     config: ExperimentConfig
     prepared: PreparedEnvironment | None = None
-    context: CanonicalAxisContext | None = None
     splits: PreparedEnvironmentSplits | None = None
+    context_fingerprint: str | None = None
+    context_manifest: Mapping[str, object] | None = None
     _released: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -143,23 +141,27 @@ class ChengduPointRunner:
                 / f"{point.axis_name}-{self.dataset_split.value}"
             )
             road_artifact_dir = self.output_root / ".cache" / "road"
+            cache_root = self.output_root / ".cache"
             context = build_or_load_canonical_context(
                 self.base_config,
                 axis_points,
                 self.dataset_split,
                 cache_dir,
                 road_artifact_dir=road_artifact_dir,
+                trusted_root=cache_root,
             )
             prepared = Environment.prepare_environment_split(
                 config,
                 self.dataset_split,
                 road_artifact_dir=road_artifact_dir,
-                canonical_context_path=cache_dir,
+                canonical_context=context,
+                canonical_context_root=cache_root,
             )
             return PreparedExperimentPoint(
                 config=config,
                 prepared=prepared,
-                context=context,
+                context_fingerprint=context.fingerprint,
+                context_manifest=context.manifest.to_dict(),
             )
         prepared = Environment.prepare_environment_split(
             config,

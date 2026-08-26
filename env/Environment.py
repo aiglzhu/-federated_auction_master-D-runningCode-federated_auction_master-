@@ -1207,6 +1207,8 @@ class Environment:
         *,
         road_artifact_dir: Path | None = None,
         canonical_context_path: Path | None = None,
+        canonical_context: object | None = None,
+        canonical_context_root: Path | None = None,
         stage_reporter: object | None = None,
     ) -> PreparedEnvironment:
         """Prepare only the selected split through the adapter seam."""
@@ -1218,6 +1220,8 @@ class Environment:
             split,
             road_artifact_dir=road_artifact_dir,
             canonical_context_path=canonical_context_path,
+            canonical_context=canonical_context,
+            canonical_context_root=canonical_context_root,
             stage_reporter=stage_reporter,
         )
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+from concurrent.futures import ThreadPoolExecutor
 from math import isfinite, nextafter
 
 import pytest
@@ -397,6 +398,7 @@ def test_canonical_cache_hit_force_and_corruption_rebuild(
         (point,),
         DatasetSplit.TEST,
         cache_dir,
+        trusted_root=tmp_path,
     )
     assert calls > 0
     assert first.manifest.source_ids_by_platform == {
@@ -416,6 +418,7 @@ def test_canonical_cache_hit_force_and_corruption_rebuild(
         (point,),
         DatasetSplit.TEST,
         cache_dir,
+        trusted_root=tmp_path,
     )
     assert calls == 0
     assert second.fingerprint == first.fingerprint
@@ -427,6 +430,7 @@ def test_canonical_cache_hit_force_and_corruption_rebuild(
         DatasetSplit.TEST,
         cache_dir,
         force=True,
+        trusted_root=tmp_path,
     )
     assert calls > 0
     assert rebuilt.fingerprint == first.fingerprint
@@ -438,6 +442,7 @@ def test_canonical_cache_hit_force_and_corruption_rebuild(
         (point,),
         DatasetSplit.TEST,
         cache_dir,
+        trusted_root=tmp_path,
     )
     assert calls > 0
     assert recovered.fingerprint == first.fingerprint
@@ -452,6 +457,7 @@ def test_canonical_cache_hit_force_and_corruption_rebuild(
         (point,),
         DatasetSplit.TEST,
         cache_dir,
+        trusted_root=tmp_path,
     )
     assert calls > 0
     assert rebuilt_for_timezone.fingerprint == first.fingerprint
@@ -465,7 +471,13 @@ def test_canonical_cache_rejects_payload_symlink_and_tamper(tmp_path) -> None:
         window_end_s=60,
     )
     cache_dir = tmp_path / "canonical"
-    build_or_load_canonical_context(config, (point,), DatasetSplit.TEST, cache_dir)
+    build_or_load_canonical_context(
+        config,
+        (point,),
+        DatasetSplit.TEST,
+        cache_dir,
+        trusted_root=tmp_path,
+    )
     manifest_path = cache_dir / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["payload_sha256"]
@@ -473,12 +485,64 @@ def test_canonical_cache_rejects_payload_symlink_and_tamper(tmp_path) -> None:
     payload_path = cache_dir / "context.pkl"
     payload_path.write_bytes(payload_path.read_bytes() + b"tamper")
     with pytest.raises(ValueError, match="payload digest"):
-        canonical_context_module.load_canonical_context(cache_dir)
+        canonical_context_module.load_canonical_context(
+            cache_dir,
+            trusted_root=tmp_path,
+        )
 
     payload_path.unlink()
     payload_path.symlink_to(tmp_path / "missing.pkl")
     with pytest.raises(ValueError, match="regular file"):
+        canonical_context_module.load_canonical_context(
+            cache_dir,
+            trusted_root=tmp_path,
+        )
+
+
+def test_canonical_cache_requires_trusted_root(tmp_path) -> None:
+    config = synthetic_experiment_config(output_root=tmp_path / "run")
+    point = replace(_point(seed=1, pickup=2, dropoff=1, ev=2), window_start_s=0, window_end_s=60)
+    cache_dir = tmp_path / "canonical"
+    build_or_load_canonical_context(config, (point,), DatasetSplit.TEST, cache_dir, trusted_root=tmp_path)
+    with pytest.raises(TypeError, match="trusted_root"):
         canonical_context_module.load_canonical_context(cache_dir)
+    with pytest.raises(ValueError, match="trusted root"):
+        canonical_context_module.load_canonical_context(cache_dir, trusted_root=tmp_path / "other")
+
+
+def test_canonical_cold_build_is_serialized_across_threads(tmp_path, monkeypatch) -> None:
+    config = synthetic_experiment_config(output_root=tmp_path / "run")
+    point = replace(_point(seed=1, pickup=2, dropoff=1, ev=2), window_start_s=0, window_end_s=60)
+    cache_dir = tmp_path / "canonical"
+    import env.Preparation as preparation
+
+    original = preparation._synthetic_pool
+    calls = 0
+
+    def counted(**kwargs):
+        nonlocal calls
+        calls += 1
+        import time
+        time.sleep(0.03)
+        return original(**kwargs)
+
+    monkeypatch.setattr(preparation, "_synthetic_pool", counted)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(
+                build_or_load_canonical_context,
+                config,
+                (point,),
+                DatasetSplit.TEST,
+                cache_dir,
+                False,
+                trusted_root=tmp_path,
+            )
+            for _ in range(2)
+        ]
+        contexts = [future.result() for future in futures]
+    assert calls == len(config.platform_ids)
+    assert contexts[0].fingerprint == contexts[1].fingerprint
 
 
 def test_canonical_cache_publish_restore_error_keeps_uuid_backup(
@@ -534,11 +598,13 @@ def test_canonical_prepare_materializes_integer_time_and_fixed_deadline(
         (point,),
         DatasetSplit.TEST,
         cache_dir,
+        trusted_root=tmp_path,
     )
     prepared = Environment.prepare_environment_split(
         config,
         DatasetSplit.TEST,
-        canonical_context_path=cache_dir,
+        canonical_context=context,
+        canonical_context_root=tmp_path,
     )
 
     assert context.manifest.time_mapping["pickup_deadline_s"] == 720.0
@@ -556,6 +622,27 @@ def test_canonical_prepare_materializes_integer_time_and_fixed_deadline(
         "P1": ("synthetic-test-p1",),
         "P2": ("synthetic-test-p2",),
     }
+
+
+def test_prepared_point_does_not_retain_maximum_context(tmp_path) -> None:
+    from experiments.environment_runner import PreparedExperimentPoint
+
+    config = synthetic_experiment_config(output_root=tmp_path / "run")
+    prepared = Environment.prepare_environment_split(config, DatasetSplit.TEST)
+    point = PreparedExperimentPoint(config=config, prepared=prepared)
+    assert not hasattr(point, "context")
+
+
+def test_prepared_point_release_closes_owned_road_network(tmp_path) -> None:
+    from experiments.environment_runner import PreparedExperimentPoint
+
+    config = synthetic_experiment_config(output_root=tmp_path / "run")
+    prepared = Environment.prepare_environment_split(config, DatasetSplit.TEST)
+    point = PreparedExperimentPoint(config=config, prepared=prepared)
+    point.release()
+    point.release()
+    with pytest.raises(RuntimeError, match="closed"):
+        _ = prepared.road_network.node_ids
 
 
 def test_formal_canonical_context_rejects_non_10_by_10_grid(tmp_path) -> None:
@@ -586,6 +673,7 @@ def test_formal_canonical_context_rejects_non_10_by_10_grid(tmp_path) -> None:
             (point,),
             DatasetSplit.TEST,
             tmp_path / "canonical",
+            trusted_root=tmp_path,
         )
 
 
@@ -704,12 +792,14 @@ def test_tiny_chengdu_canonical_materialize_uses_real_sources_and_road(
         DatasetSplit.TEST,
         cache_dir,
         road_artifact_dir=road_artifact_dir,
+        trusted_root=tmp_path,
     )
     prepared = Environment.prepare_environment_split(
         config,
         DatasetSplit.TEST,
         road_artifact_dir=road_artifact_dir,
         canonical_context_path=cache_dir,
+        canonical_context_root=tmp_path,
     )
 
     assert context.manifest.source_ids_by_platform == {

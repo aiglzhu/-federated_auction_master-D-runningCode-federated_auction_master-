@@ -24,6 +24,7 @@ from typing import Any
 from uuid import uuid4
 
 from env.Domain import ParcelType, Station, VehicleSnapshot
+from env.utils.BuildLock import ExclusiveBuildLock
 from env.utils.GraphUtils import Region
 from env.utils.TaskUtils import CanonicalOrder
 from experiments.specs import ExperimentPoint, get_preset
@@ -1102,7 +1103,7 @@ def _load_cache_manifest(cache_dir: Path) -> dict[str, object]:
 def load_canonical_context(
     path: Path,
     *,
-    trusted_root: Path | None = None,
+    trusted_root: Path,
 ) -> CanonicalAxisContext:
     """Load only builder-produced local cache files.
 
@@ -1111,14 +1112,15 @@ def load_canonical_context(
     payload source.  This remains a trusted-local cache boundary by design.
     """
 
+    if trusted_root is None:
+        raise TypeError("trusted_root is required for canonical cache loading")
     cache_dir = _canonical_cache_directory(Path(path))
     if not _is_regular_directory(cache_dir):
         raise ValueError("canonical cache directory must be a regular directory")
-    if trusted_root is not None:
-        root = Path(trusted_root).resolve()
-        resolved_cache = cache_dir.resolve()
-        if resolved_cache != root and root not in resolved_cache.parents:
-            raise ValueError("canonical cache path escapes trusted root")
+    root = Path(trusted_root).resolve()
+    resolved_cache = cache_dir.resolve()
+    if resolved_cache != root and root not in resolved_cache.parents:
+        raise ValueError("canonical cache path escapes trusted root")
     manifest = _load_cache_manifest(cache_dir)
     payload_path = cache_dir / _CANONICAL_PAYLOAD_FILENAME
     if not _is_regular_file(payload_path):
@@ -1159,6 +1161,38 @@ def build_or_load_canonical_context(
     *,
     road_artifact_dir: Path | None = None,
     stage_reporter: object | None = None,
+    trusted_root: Path,
+) -> CanonicalAxisContext:
+    cache_path = _canonical_cache_directory(Path(cache_dir))
+    if cache_path.is_symlink():
+        raise ValueError("canonical cache directory must not be a symlink")
+    root = Path(trusted_root).resolve()
+    resolved_cache = cache_path.resolve()
+    if resolved_cache != root and root not in resolved_cache.parents:
+        raise ValueError("canonical cache path escapes trusted root")
+    with ExclusiveBuildLock(cache_path):
+        return _build_or_load_canonical_context_unlocked(
+            base_config,
+            points,
+            split,
+            cache_path,
+            force=force,
+            road_artifact_dir=road_artifact_dir,
+            stage_reporter=stage_reporter,
+            trusted_root=trusted_root,
+        )
+
+
+def _build_or_load_canonical_context_unlocked(
+    base_config: Any,
+    points: tuple[ExperimentPoint, ...] | list[ExperimentPoint],
+    split: Any,
+    cache_dir: Path,
+    force: bool = False,
+    *,
+    road_artifact_dir: Path | None = None,
+    stage_reporter: object | None = None,
+    trusted_root: Path,
 ) -> CanonicalAxisContext:
     """Build one selected-split maximum context, or hit its local cache."""
 
@@ -1255,7 +1289,7 @@ def build_or_load_canonical_context(
             if manifest.get("cache_fingerprint") == cache_fingerprint:
                 context = load_canonical_context(
                     cache_path,
-                    trusted_root=cache_path.parent,
+                    trusted_root=trusted_root,
                 )
                 return context
         except (

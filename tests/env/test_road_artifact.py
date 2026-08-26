@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -200,3 +201,34 @@ def test_road_network_close_is_idempotent_and_context_managed(
     road.close()
     assert road.cache_info().current_size == 0
     assert road.pair_cache_info().current_size == 0
+    with pytest.raises(RuntimeError, match="closed"):
+        _ = road.node_ids
+    with pytest.raises(RuntimeError, match="closed"):
+        road.shortest_path("a", "c")
+
+
+def test_road_artifact_cold_compile_is_serialized_across_threads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source_path = _write_map(tmp_path)
+    artifact_dir = tmp_path / "road-artifact"
+    original = GraphUtils.load_legacy_chengdu_road_graph
+    calls = 0
+
+    def counted(path):
+        nonlocal calls
+        calls += 1
+        import time
+        time.sleep(0.03)
+        return original(path)
+
+    monkeypatch.setattr(GraphUtils, "load_legacy_chengdu_road_graph", counted)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(compile_road_artifact, source_path, artifact_dir)
+            for _ in range(2)
+        ]
+        manifests = [future.result() for future in futures]
+    assert calls == 1
+    assert manifests[0] == manifests[1]

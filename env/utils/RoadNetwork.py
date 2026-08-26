@@ -402,20 +402,24 @@ class RoadNetwork:
 
     @property
     def node_ids(self) -> tuple[str, ...]:
+        self._ensure_open()
         return self._node_ids
 
     @property
     def node_id_set(self) -> frozenset[str]:
+        self._ensure_open()
         return self._node_id_set
 
     @property
     def graph_is_directed(self) -> bool:
+        self._ensure_open()
         return self._graph_is_directed
 
     @property
     def profiler(self) -> PerformanceProfiler | None:
         """Return the explicit opt-in profiler bound to this network."""
 
+        self._ensure_open()
         return self._profiler
 
     def cache_info(self) -> ShortestPathCacheInfo:
@@ -509,6 +513,7 @@ class RoadNetwork:
 
     def location(self, node_id: str) -> GeoPoint:
         """Return the normalized graph coordinate for a road node."""
+        self._ensure_open()
         position = self._node_position(node_id)
         longitude, latitude = self._coordinates[position]
         return GeoPoint(
@@ -521,6 +526,7 @@ class RoadNetwork:
         source_node_id: str,
         target_node_id: str,
     ) -> float:
+        self._ensure_open()
         profiler = self._profiler
         if profiler is not None and profiler.enabled:
             profiler.count("shortest_distance_api_calls")
@@ -570,6 +576,7 @@ class RoadNetwork:
         source_node_id: str,
         target_node_id: str,
     ) -> tuple[str, ...] | None:
+        self._ensure_open()
         source_position = self._node_position(source_node_id)
         target_position = self._node_position(target_node_id)
         tree = self._source_tree(source_node_id)
@@ -603,6 +610,7 @@ class RoadNetwork:
         self,
         points: Sequence[GeoPoint],
     ) -> tuple[str, ...]:
+        self._ensure_open()
         if not points:
             return ()
         coordinates = np.empty((len(points), 2), dtype=np.float64)
@@ -621,6 +629,7 @@ class RoadNetwork:
         max_distance_m: float,
     ) -> tuple[str | None, ...]:
         """Batch map-match points, rejecting endpoints too far from the graph."""
+        self._ensure_open()
         if not isfinite(max_distance_m) or max_distance_m <= 0:
             raise ValueError("max_distance_m must be finite and positive")
         if not points:
@@ -657,6 +666,7 @@ class RoadNetwork:
         an ordinal into ``target_node_ids``; ``-1`` means no target is reachable.
         This reverse-graph batch query deliberately bypasses the source LRU.
         """
+        self._ensure_open()
         if not target_node_ids:
             raise ValueError("target_node_ids must be non-empty")
         target_positions = np.asarray(
@@ -771,8 +781,13 @@ class RoadNetwork:
             return tree
 
     def _node_position(self, node_id: str) -> int:
+        self._ensure_open()
         self._require_node(node_id)
         return self._node_positions[node_id]
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("RoadNetwork is closed")
 
     def _require_node(self, node_id: str) -> None:
         if node_id not in self._node_id_set:

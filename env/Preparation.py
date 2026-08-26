@@ -193,16 +193,20 @@ class ChengduPreparationAdapter:
                 region_index=region_index,
                 master_seed=config.master_seed,
             )
-        return _prepare_one_split(
-            config=config,
-            split=split,
-            road_network=road_network,
-            region_index=region_index,
-            station_index=station_index,
-            platform_pools=pools,
-            adapter=self,
-            stage_reporter=stage_reporter,
-        )
+        try:
+            return _prepare_one_split(
+                config=config,
+                split=split,
+                road_network=road_network,
+                region_index=region_index,
+                station_index=station_index,
+                platform_pools=pools,
+                adapter=self,
+                stage_reporter=stage_reporter,
+            )
+        except BaseException:
+            road_network.close()
+            raise
 
 
 def _validate_chengdu_parcel_metadata(config: ExperimentConfig) -> None:
@@ -352,16 +356,20 @@ class SyntheticPreparationAdapter:
                 )
                 for platform_id in config.platform_ids
             }
-        return _prepare_one_split(
-            config=config,
-            split=split,
-            road_network=road_network,
-            region_index=region_index,
-            station_index=station_index,
-            platform_pools=pools,
-            adapter=self,
-            stage_reporter=stage_reporter,
-        )
+        try:
+            return _prepare_one_split(
+                config=config,
+                split=split,
+                road_network=road_network,
+                region_index=region_index,
+                station_index=station_index,
+                platform_pools=pools,
+                adapter=self,
+                stage_reporter=stage_reporter,
+            )
+        except BaseException:
+            road_network.close()
+            raise
 
 
 def preparation_adapter(
@@ -397,6 +405,8 @@ def prepare_environment_split(
     *,
     road_artifact_dir: Path | None = None,
     canonical_context_path: Path | None = None,
+    canonical_context: object | None = None,
+    canonical_context_root: Path | None = None,
     stage_reporter: object | None = None,
 ) -> PreparedEnvironment:
     """Prepare one selected split without opening the other source roles.
@@ -410,11 +420,25 @@ def prepare_environment_split(
     config.validate()
     if not isinstance(split, DatasetSplit):
         raise TypeError("split must be a DatasetSplit")
-    if canonical_context_path is not None:
+    if canonical_context_path is not None and canonical_context is not None:
+        raise ValueError("canonical context path and object are mutually exclusive")
+    if canonical_context_path is not None or canonical_context is not None:
+        if canonical_context is None and canonical_context_root is None:
+            raise ValueError("canonical_context_root is required for cache loading")
         return _prepare_from_canonical_context(
             config=config,
             split=split,
-            canonical_context_path=Path(canonical_context_path),
+            canonical_context_path=(
+                None
+                if canonical_context_path is None
+                else Path(canonical_context_path)
+            ),
+            canonical_context=canonical_context,
+            canonical_context_root=(
+                None
+                if canonical_context_root is None
+                else Path(canonical_context_root)
+            ),
             road_artifact_dir=(
                 None
                 if road_artifact_dir is None
@@ -595,7 +619,9 @@ def _prepare_from_canonical_context(
     *,
     config: ExperimentConfig,
     split: DatasetSplit,
-    canonical_context_path: Path,
+    canonical_context_path: Path | None,
+    canonical_context: object | None,
+    canonical_context_root: Path | None,
     road_artifact_dir: Path | None,
     stage_reporter: object | None,
 ) -> PreparedEnvironment:
@@ -606,10 +632,15 @@ def _prepare_from_canonical_context(
         load_canonical_context,
     )
 
-    context = load_canonical_context(
-        canonical_context_path,
-        trusted_root=Path(canonical_context_path).resolve().parent,
-    )
+    if canonical_context is None:
+        assert canonical_context_path is not None
+        assert canonical_context_root is not None
+        context = load_canonical_context(
+            canonical_context_path,
+            trusted_root=canonical_context_root,
+        )
+    else:
+        context = canonical_context
     if (
         context.manifest.preset == "formal_cd"
         and config.stations.station_grid_parts != 11
@@ -705,18 +736,22 @@ def _prepare_from_canonical_context(
             pickup_deadline_max_s=720,
         ),
     )
-    prepared = _prepare_one_split(
-        config=canonical_materialize_config,
-        split=split,
-        road_network=road_network,
-        region_index=region_index,
-        station_index=station_index,
-        platform_pools=platform_pools,
-        adapter=adapter,
-        stage_reporter=stage_reporter,
-        adapter_fingerprint=context.fingerprint,
-        initial_vehicles_override=selected_vehicles,
-    )
+    try:
+        prepared = _prepare_one_split(
+            config=canonical_materialize_config,
+            split=split,
+            road_network=road_network,
+            region_index=region_index,
+            station_index=station_index,
+            platform_pools=platform_pools,
+            adapter=adapter,
+            stage_reporter=stage_reporter,
+            adapter_fingerprint=context.fingerprint,
+            initial_vehicles_override=selected_vehicles,
+        )
+    except BaseException:
+        road_network.close()
+        raise
     return replace(
         prepared,
         adapter_name=f"{adapter.name}-canonical",
