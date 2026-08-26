@@ -387,8 +387,9 @@ python -m experiments.run_suite --preset small --experiment default --dataset-sp
 
 已实际完成一次真实成都 `small/default` 闭环：上述 process CLI（`--no-progress`、
 `--max-workers 2`、`--flta-max-workers 1`）退出码为 0，5 个 baseline 成功，FLTA
-因未提供 checkpoint 标记 `unavailable`，summary/plots/logs/progress 均已生成。由于
-`default` 只有一个点，实际 effective workers 为 1；点位并发由 process tests 与
+因未提供 checkpoint 标记 `unavailable`，summary、logs、progress、metrics 均已生成；
+由于 `default` 只有一个点，实际 effective workers 为 1，该单点不生成 sweep PNG。
+点位并发由 process tests 与
 `parcel_num` 全量运行覆盖，需用户按需执行 `--experiment all`。
 
 formal 的 manifest-only preflight 也已在 warm cache 命中路径验证，覆盖全部 6 个
@@ -477,7 +478,7 @@ python -m experiments.run_suite --preset small --experiment capacity \
 | `--no-progress` | 关闭 Rich Live；不改变实验数据或 BPT |
 | `--dry-run` | 仅写 `points.json`；不会加载 dataset、base config 或 checkpoint |
 | `--base-config` | 可选的已验证实验 config 路径；未传时使用 runner 默认配置 |
-| `--dataset-split` | `train`、`validation`、`test`，默认 `test`；只改变 runner 使用的数据 split |
+| `--dataset-split` | built-in process 仅支持 `validation`、`test`（默认 `test`）；`train` 仅供 custom legacy runner 或 preflight 使用 |
 
 preflight 使用同样的 `--preset`、`--experiment`、`--dataset-split`、
 `--output-dir`、`--master-seed`、`--base-config` 和 `--rebuild-data-pool` 参数，
