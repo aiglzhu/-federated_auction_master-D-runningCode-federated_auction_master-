@@ -21,7 +21,12 @@ from pathlib import Path, PureWindowsPath
 from config import DatasetSplit, ExperimentConfig, load_experiment_config
 
 from .metrics import AlgorithmResult, aggregate_algorithm_result
-from .process_progress import PointProgressWriter, read_json, write_json_atomic
+from .process_progress import (
+    PointOwnerLock,
+    PointProgressWriter,
+    read_json,
+    write_json_atomic,
+)
 from .specs import ExperimentPoint
 from .utility import BatchProgressEvent
 
@@ -41,6 +46,9 @@ _REQUEST_FIELDS = frozenset(
         "output_dir",
         "flta_slot_dir",
         "flta_max_workers",
+        "trusted_root_path",
+        "canonical_context_fingerprint",
+        "road_artifact_fingerprint",
     }
 )
 _POINT_REQUIRED_FIELDS = frozenset(
@@ -109,6 +117,166 @@ def _request_path(name: str, value: object, *, optional: bool = False) -> str | 
     return value
 
 
+def _reject_symlink_components(name: str, path: Path) -> None:
+    current = path
+    while True:
+        if current.is_symlink():
+            raise ValueError(f"{name} path must not contain a symlink: {path}")
+        parent = current.parent
+        if current == parent:
+            return
+        current = parent
+
+
+def _resolve_within(name: str, path: Path, root: Path) -> Path:
+    _reject_symlink_components(name, path)
+    resolved_root = root.resolve(strict=False)
+    resolved_path = path.resolve(strict=False)
+    try:
+        resolved_path.relative_to(resolved_root)
+    except ValueError as error:
+        raise ValueError(
+            f"{name} path escapes trusted-root containment: {path}"
+        ) from error
+    return resolved_path
+
+
+def _validate_fingerprint(name: str, value: object, *, required: bool) -> str | None:
+    if value is None and not required:
+        return None
+    if type(value) is not str or not value:
+        suffix = "" if required else " or None"
+        raise TypeError(f"{name} must be a non-empty string{suffix}")
+    if "/" in value or "\\" in value or "\x00" in value:
+        raise ValueError(f"{name} contains unsafe characters")
+    return value
+
+
+def _validate_point_id(point_id: object) -> str:
+    if type(point_id) is not str or not point_id:
+        raise ValueError("point_id must be a non-empty string")
+    if (
+        point_id in {".", ".."}
+        or "/" in point_id
+        or "\\" in point_id
+        or "\x00" in point_id
+        or any(part == ".." for part in PureWindowsPath(point_id).parts)
+    ):
+        raise ValueError("point_id contains unsafe path components")
+    return point_id
+
+
+def _validate_method_name(method: object) -> str:
+    """Ensure an algorithm name is safe to use as a checkpoint filename."""
+
+    if type(method) is not str or not method:
+        raise ValueError("methods must contain non-empty strings")
+    windows_path = PureWindowsPath(method)
+    if (
+        method in {".", ".."}
+        or "/" in method
+        or "\\" in method
+        or "\x00" in method
+        or ":" in method
+        or any(part == ".." for part in windows_path.parts)
+        or windows_path.drive
+        or windows_path.root
+    ):
+        raise ValueError("algorithm method contains unsafe path components")
+    return method
+
+
+def _existing_path_kind(name: str, path: Path, *, directory: bool) -> None:
+    _reject_symlink_components(name, path)
+    if not path.exists():
+        return
+    if directory and not path.is_dir():
+        raise ValueError(f"{name} must be a regular directory: {path}")
+    if not directory and not path.is_file():
+        raise ValueError(f"{name} must be a regular file: {path}")
+
+
+def _validate_request_layout(
+    *,
+    trusted_root_path: str,
+    canonical_context_path: str,
+    road_artifact_path: str,
+    output_dir: str,
+    flta_slot_dir: str,
+    base_config_path: str | None,
+    checkpoint_path: str | None,
+) -> None:
+    root = Path(trusted_root_path)
+    _reject_symlink_components("trusted_root_path", root)
+    if not root.exists() or not root.is_dir():
+        raise ValueError(
+            f"trusted_root_path must be an existing regular directory: {root}"
+        )
+    context_path = Path(canonical_context_path)
+    context_dir = (
+        context_path.parent
+        if context_path.name in {"manifest.json", "context.pkl"}
+        else context_path
+    )
+    _resolve_within("canonical_context_path", context_dir, root)
+    _resolve_within("road_artifact_path", Path(road_artifact_path), root)
+    _resolve_within("output_dir", Path(output_dir), root)
+    _resolve_within("flta_slot_dir", Path(flta_slot_dir), root)
+    if context_path.name in {"manifest.json", "context.pkl"}:
+        _existing_path_kind("canonical_context_path", context_path, directory=False)
+        _existing_path_kind("canonical_context_path", context_dir, directory=True)
+    else:
+        _existing_path_kind("canonical_context_path", context_path, directory=True)
+    _existing_path_kind(
+        "road_artifact_path", Path(road_artifact_path), directory=True
+    )
+    _existing_path_kind("output_dir", Path(output_dir), directory=True)
+    _existing_path_kind("flta_slot_dir", Path(flta_slot_dir), directory=True)
+    if base_config_path is not None:
+        _resolve_within("base_config_path", Path(base_config_path), root)
+        _existing_path_kind("base_config_path", Path(base_config_path), directory=False)
+    if checkpoint_path is not None:
+        _resolve_within("checkpoint_path", Path(checkpoint_path), root)
+        _existing_path_kind("checkpoint_path", Path(checkpoint_path), directory=False)
+
+
+def _canonical_cache_directory(path: Path) -> Path:
+    if path.name in {"manifest.json", "context.pkl"}:
+        return path.parent
+    return path
+
+
+def _validate_runtime_inputs(
+    request: PointWorkerRequest,
+    point: ExperimentPoint,
+) -> None:
+    """Re-check resolved ownership and builder fingerprints at execution time."""
+
+    _validate_request_layout(
+        trusted_root_path=request.trusted_root_path,
+        canonical_context_path=request.canonical_context_path,
+        road_artifact_path=request.road_artifact_path,
+        output_dir=request.output_dir,
+        flta_slot_dir=request.flta_slot_dir,
+        base_config_path=request.base_config_path,
+        checkpoint_path=request.checkpoint_path,
+    )
+    if point.preset not in {"formal", "formal_cd"}:
+        return
+    context_dir = _canonical_cache_directory(Path(request.canonical_context_path))
+    road_dir = Path(request.road_artifact_path)
+    context_manifest_path = context_dir / "manifest.json"
+    road_manifest_path = road_dir / "manifest.json"
+    _existing_path_kind("canonical context manifest", context_manifest_path, directory=False)
+    _existing_path_kind("road artifact manifest", road_manifest_path, directory=False)
+    context_manifest = read_json(context_manifest_path)
+    road_manifest = read_json(road_manifest_path)
+    if context_manifest.get("context_fingerprint") != request.canonical_context_fingerprint:
+        raise ValueError("canonical context fingerprint does not match request")
+    if road_manifest.get("fingerprint") != request.road_artifact_fingerprint:
+        raise ValueError("road artifact fingerprint does not match request")
+
+
 def _point_from_mapping(value: Mapping[str, object]) -> ExperimentPoint:
     copied = _copy_json_value(value, path="point")
     if not isinstance(copied, dict):  # pragma: no cover - guarded by caller
@@ -119,11 +287,16 @@ def _point_from_mapping(value: Mapping[str, object]) -> ExperimentPoint:
     missing = _POINT_REQUIRED_FIELDS - set(copied)
     if missing:
         raise ValueError(f"point is missing fields: {sorted(missing)}")
+    axis_value = copied["axis_value"]
+    if axis_value is not None and type(axis_value) not in {int, float}:
+        raise TypeError("point.axis_value must be a finite number or None")
+    if type(axis_value) is float and not math.isfinite(axis_value):
+        raise ValueError("point.axis_value must be a finite number or None")
     try:
         point = ExperimentPoint(
             preset=copied["preset"],
             axis_name=copied["axis_name"],
-            axis_value=copied["axis_value"],
+            axis_value=axis_value,
             seed=copied["seed"],
             parcel_num=copied["parcel_num"],
             ev_num=copied["ev_num"],
@@ -138,6 +311,9 @@ def _point_from_mapping(value: Mapping[str, object]) -> ExperimentPoint:
         )
     except (TypeError, ValueError, KeyError) as error:
         raise ValueError(f"invalid point payload: {error}") from error
+    _validate_point_id(point.point_id)
+    if "point_id" in copied:
+        _validate_point_id(copied["point_id"])
     if "point_id" in copied and copied["point_id"] != point.point_id:
         raise ValueError("point.point_id does not match the point fields")
     if "pickup_total" in copied and copied["pickup_total"] != point.pickup_total:
@@ -162,6 +338,9 @@ class PointWorkerRequest:
     output_dir: str
     flta_slot_dir: str
     flta_max_workers: int
+    trusted_root_path: str
+    canonical_context_fingerprint: str | None
+    road_artifact_fingerprint: str | None
 
     def __post_init__(self) -> None:
         if (
@@ -184,8 +363,7 @@ class PointWorkerRequest:
         methods = tuple(self.methods)
         if not methods:
             raise ValueError("methods must contain at least one algorithm")
-        if any(type(method) is not str or not method for method in methods):
-            raise ValueError("methods must contain non-empty strings")
+        methods = tuple(_validate_method_name(method) for method in methods)
         if len(set(methods)) != len(methods):
             raise ValueError("methods must be unique")
         if type(self.dataset_split) is not str:
@@ -203,10 +381,30 @@ class PointWorkerRequest:
             ("road_artifact_path", self.road_artifact_path, False),
             ("output_dir", self.output_dir, False),
             ("flta_slot_dir", self.flta_slot_dir, False),
+            ("trusted_root_path", self.trusted_root_path, False),
         ):
             _request_path(name, value, optional=optional)
         if type(self.flta_max_workers) is not int or self.flta_max_workers <= 0:
             raise ValueError("flta_max_workers must be a positive integer")
+        _validate_fingerprint(
+            "canonical_context_fingerprint",
+            self.canonical_context_fingerprint,
+            required=point.get("preset") in {"formal", "formal_cd"},
+        )
+        _validate_fingerprint(
+            "road_artifact_fingerprint",
+            self.road_artifact_fingerprint,
+            required=point.get("preset") in {"formal", "formal_cd"},
+        )
+        _validate_request_layout(
+            trusted_root_path=self.trusted_root_path,
+            canonical_context_path=self.canonical_context_path,
+            road_artifact_path=self.road_artifact_path,
+            output_dir=self.output_dir,
+            flta_slot_dir=self.flta_slot_dir,
+            base_config_path=self.base_config_path,
+            checkpoint_path=self.checkpoint_path,
+        )
         object.__setattr__(self, "point", point)
         object.__setattr__(self, "methods", methods)
 
@@ -223,6 +421,9 @@ class PointWorkerRequest:
             "output_dir": self.output_dir,
             "flta_slot_dir": self.flta_slot_dir,
             "flta_max_workers": self.flta_max_workers,
+            "trusted_root_path": self.trusted_root_path,
+            "canonical_context_fingerprint": self.canonical_context_fingerprint,
+            "road_artifact_fingerprint": self.road_artifact_fingerprint,
         }
 
     @classmethod
@@ -256,6 +457,9 @@ class PointWorkerRequest:
             output_dir=copied["output_dir"],
             flta_slot_dir=copied["flta_slot_dir"],
             flta_max_workers=copied["flta_max_workers"],
+            trusted_root_path=copied["trusted_root_path"],
+            canonical_context_fingerprint=copied["canonical_context_fingerprint"],
+            road_artifact_fingerprint=copied["road_artifact_fingerprint"],
         )
 
     @classmethod
@@ -341,13 +545,12 @@ def _write_failure(
     *,
     request: PointWorkerRequest,
     point: ExperimentPoint | None,
-    error: Exception,
+    error: BaseException,
+    completed_algorithms: tuple[str, ...] = (),
 ) -> None:
-    trace = traceback.format_exc()
-    if trace == "NoneType: None\n":
-        trace = "".join(
-            traceback.format_exception(type(error), error, error.__traceback__)
-        )
+    trace = "".join(
+        traceback.format_exception(type(error), error, error.__traceback__)
+    )
     payload: dict[str, object] = {
         "version": RESULT_PROTOCOL_VERSION,
         "status": "failed",
@@ -358,6 +561,7 @@ def _write_failure(
         "message": str(error),
         "error": str(error),
         "traceback": trace,
+        "completed_algorithms": list(completed_algorithms),
     }
     write_json_atomic(Path(request.output_dir) / "error.json", payload)
     writer.update(
@@ -366,6 +570,7 @@ def _write_failure(
         error_type=type(error).__name__,
         error=str(error),
         traceback=trace,
+        completed_algorithms=list(completed_algorithms),
     )
 
 
@@ -374,19 +579,23 @@ def run_point_worker(request: PointWorkerRequest) -> int:
 
     if not isinstance(request, PointWorkerRequest):
         raise TypeError("request must be a PointWorkerRequest")
+    point = _point_from_mapping(request.point)
+    _validate_runtime_inputs(request, point)
     output_dir = Path(request.output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    _touch_logs(output_dir)
-    point: ExperimentPoint | None = None
+    writer: PointProgressWriter | None = None
+    owner_lock: PointOwnerLock | None = None
     prepared = None
     runner = None
-    writer = PointProgressWriter(output_dir)
-    failure: Exception | None = None
+    failure: BaseException | None = None
     result_payload: dict[str, object] | None = None
+    completed_algorithms: list[str] = []
     try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        owner_lock = PointOwnerLock(output_dir / ".point-owner.lock")
+        owner_lock.acquire()
+        writer = PointProgressWriter(output_dir, point_id=point.point_id)
+        _touch_logs(output_dir)
         writer.update("starting", event="started")
-        point = _point_from_mapping(request.point)
-        writer.point_id = point.point_id
         writer.update("initializing", event="initializing", point_id=point.point_id)
         base_config = _load_config(request.base_config_path)
         dataset_split = DatasetSplit(request.dataset_split)
@@ -405,7 +614,7 @@ def run_point_worker(request: PointWorkerRequest) -> int:
             dataset_split=dataset_split,
             canonical_context_path=Path(request.canonical_context_path),
             road_artifact_path=Path(request.road_artifact_path),
-            canonical_context_root=Path(request.canonical_context_path).parent,
+            canonical_context_root=Path(request.trusted_root_path),
         )
         writer.update("preparing", event="preparing", point_id=point.point_id)
         prepared = runner.prepare(point)
@@ -459,8 +668,21 @@ def run_point_worker(request: PointWorkerRequest) -> int:
                 metric_payload, dict
             ):
                 raise TypeError("algorithm result serialization must produce objects")
+            write_json_atomic(
+                output_dir / "checkpoints" / f"{method}.json",
+                {
+                    "version": RESULT_PROTOCOL_VERSION,
+                    "status": "success",
+                    "point_id": point.point_id,
+                    "algorithm": method,
+                    "point": point.to_dict(),
+                    "algorithm_result": raw_payload,
+                    "metrics": metric_payload,
+                },
+            )
             raw_algorithms[method] = raw_payload
             metric_algorithms[method] = metric_payload
+            completed_algorithms.append(method)
             writer.update(
                 "running",
                 event="algorithm_finished",
@@ -484,39 +706,62 @@ def run_point_worker(request: PointWorkerRequest) -> int:
             # audit reader that does not need to recompute aggregation.
             "metrics": metric_algorithms,
         }
-    except Exception as error:
+        write_json_atomic(output_dir / "result.json", result_payload)
+    except BaseException as error:
         failure = error
     finally:
         if prepared is not None and runner is not None:
             try:
                 runner.release(prepared)
-            except Exception as release_error:
+            except BaseException as release_error:
                 if failure is None:
                     failure = release_error
-    if failure is not None:
-        try:
-            _write_failure(
-                writer,
-                request=request,
-                point=point,
-                error=failure,
-            )
-        except Exception:
-            # The original exception is still reported to the invoking
-            # process if the output directory itself became unavailable.
+    if writer is None:
+        if failure is not None:
             traceback.print_exception(failure, file=sys.stderr)
+        if owner_lock is not None:
+            owner_lock.release()
         return 1
-
-    assert result_payload is not None
-    write_json_atomic(output_dir / "result.json", result_payload)
-    writer.update(
-        "succeeded",
-        event="succeeded",
-        point_id=point.point_id if point is not None else None,
-        completed_algorithms=len(request.methods),
-        total_algorithms=len(request.methods),
-    )
-    return 0
+    try:
+        if failure is not None:
+            try:
+                _write_failure(
+                    writer,
+                    request=request,
+                    point=point,
+                    error=failure,
+                    completed_algorithms=tuple(completed_algorithms),
+                )
+            except BaseException:
+                # The original exception is still reported to the invoking
+                # process if the output directory itself became unavailable.
+                traceback.print_exception(failure, file=sys.stderr)
+            return 1
+        assert result_payload is not None
+        try:
+            writer.update(
+                "succeeded",
+                event="succeeded",
+                point_id=point.point_id,
+                completed_algorithms=len(request.methods),
+                total_algorithms=len(request.methods),
+            )
+        except BaseException as error:
+            try:
+                _write_failure(
+                    writer,
+                    request=request,
+                    point=point,
+                    error=error,
+                    completed_algorithms=tuple(completed_algorithms),
+                )
+            except BaseException:
+                traceback.print_exception(error, file=sys.stderr)
+            return 1
+        return 0
+    finally:
+        if owner_lock is not None:
+            owner_lock.release()
 
 
 def _read_request_argument(path: str) -> PointWorkerRequest:

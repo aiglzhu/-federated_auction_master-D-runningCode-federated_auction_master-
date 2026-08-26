@@ -20,6 +20,7 @@ from pathlib import Path
 from threading import Lock
 from time import time
 from typing import Any
+from uuid import uuid4
 
 PROGRESS_PROTOCOL_VERSION = 1
 
@@ -179,6 +180,150 @@ def _utc_timestamp() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+class PointAlreadyOwnedError(RuntimeError):
+    """Raised when another live process owns a point output directory."""
+
+
+def _process_start_ticks(pid: int) -> int | None:
+    """Return Linux process-start ticks when available for PID-reuse safety."""
+
+    try:
+        fields = (Path(f"/proc/{pid}/stat").read_text(encoding="ascii")).split(
+            " ", 2
+        )
+        # The command name may contain spaces.  The suffix starts at field 3;
+        # field 22 therefore has offset 19 in the remaining fields.
+        suffix = fields[2].rsplit(") ", 1)[-1].split()
+        return int(suffix[19])
+    except (FileNotFoundError, OSError, ValueError, IndexError):
+        return None
+
+
+def _owner_is_alive(owner: Mapping[str, Any]) -> bool:
+    pid = owner.get("pid")
+    if type(pid) is not int or pid <= 0:
+        return True
+    expected_start = owner.get("process_start_ticks")
+    if type(expected_start) is int:
+        actual_start = _process_start_ticks(pid)
+        if actual_start is not None:
+            return actual_start == expected_start
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # An inaccessible process cannot safely be declared stale.
+        return True
+    except OSError:
+        return True
+    return True
+
+
+def _read_owner_lock(path: Path) -> dict[str, Any] | None:
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            value = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    return value
+
+
+class PointOwnerLock:
+    """Cross-process owner lock with conservative stale-lock recovery.
+
+    Acquisition uses ``O_EXCL`` and stale recovery first renames the old lock
+    to a unique sibling.  A release only removes the exact token it created,
+    so a late owner cannot delete a newer owner's lock.
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = _validate_file_path(Path(path))
+        self._token: str | None = None
+
+    def acquire(self) -> PointOwnerLock:
+        if self._token is not None:
+            raise RuntimeError("point owner lock is already acquired")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.is_symlink():
+            raise ValueError(f"point owner lock must not be a symlink: {self.path}")
+        token = uuid4().hex
+        owner = {
+            "pid": os.getpid(),
+            "process_start_ticks": _process_start_ticks(os.getpid()),
+            "started_at_epoch_s": float(time()),
+            "token": token,
+        }
+        encoded = json.dumps(
+            owner,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        while True:
+            try:
+                descriptor = os.open(
+                    self.path,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    0o600,
+                )
+            except FileExistsError:
+                current = _read_owner_lock(self.path)
+                if current is None or _owner_is_alive(current):
+                    raise PointAlreadyOwnedError(
+                        f"point output is already owned: {self.path}"
+                    )
+                stale_path = self.path.with_name(
+                    f".{self.path.name}.stale-{uuid4().hex}"
+                )
+                try:
+                    os.rename(self.path, stale_path)
+                except (FileNotFoundError, FileExistsError):
+                    # Another contender won the stale-recovery race.
+                    continue
+                try:
+                    stale_path.unlink()
+                except FileNotFoundError:
+                    pass
+                continue
+            try:
+                with os.fdopen(descriptor, "wb") as handle:
+                    handle.write(encoded)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            except BaseException:
+                try:
+                    self.path.unlink()
+                except FileNotFoundError:
+                    pass
+                raise
+            self._token = token
+            return self
+
+    def release(self) -> None:
+        token = self._token
+        self._token = None
+        if token is None:
+            return
+        if self.path.is_symlink():
+            return
+        current = _read_owner_lock(self.path)
+        if current is None or current.get("token") != token:
+            return
+        try:
+            self.path.unlink()
+        except FileNotFoundError:
+            pass
+
+    def __enter__(self) -> PointOwnerLock:
+        return self.acquire()
+
+    def __exit__(self, *_args: object) -> None:
+        self.release()
+
+
 class PointProgressWriter:
     """Write lifecycle and batch snapshots for one point directory."""
 
@@ -258,6 +403,8 @@ atomic_write_json = write_json_atomic
 __all__ = (
     "PROGRESS_PROTOCOL_VERSION",
     "AtomicProgressWriter",
+    "PointAlreadyOwnedError",
+    "PointOwnerLock",
     "PointProgressWriter",
     "append_event",
     "append_progress_event",

@@ -247,6 +247,33 @@ class RoadNetwork:
         )
         return road_network
 
+    def fork_runtime(
+        self,
+        *,
+        profiler: PerformanceProfiler | None = None,
+    ) -> RoadNetwork:
+        """Create a fresh cache/KD-tree wrapper over this network's arrays.
+
+        The immutable CSR/coordinate arrays may be ordinary arrays or
+        read-only memory maps.  A fork never reparses the source graph, while
+        source-tree, pair-distance, locks, and spatial-index state are local
+        to the returned algorithm runtime.
+        """
+        self._ensure_open()
+        return type(self).from_arrays(
+            node_ids=self._node_ids,
+            coordinates=self._coordinates,
+            csr_data=self._directed_csr.data,
+            csr_indices=self._directed_csr.indices,
+            csr_indptr=self._directed_csr.indptr,
+            directed=self._graph_is_directed,
+            source_cache_size=self._source_cache_size,
+            profiler=profiler,
+            distance_pair_cache_size=self._pair_distance_cache_size,
+        )
+
+    clone_runtime = fork_runtime
+
     def _initialize_from_arrays(
         self,
         *,

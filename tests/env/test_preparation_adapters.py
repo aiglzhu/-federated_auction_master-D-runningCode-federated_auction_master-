@@ -11,6 +11,7 @@ from config import (
     synthetic_experiment_config,
 )
 from env.Domain import GeoPoint, ParcelType, Station
+from env import Preparation
 from env.utils.GraphUtils import (
     Region,
     RegionIndex,
@@ -216,6 +217,33 @@ def test_full_scan_bounds_allows_post_grid_reservoir_to_fill_quota(
         for pool in pools.values()
         for order in pool.orders
     )
+
+
+def test_split_preparation_closes_road_on_post_load_validation_failure(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    config = synthetic_experiment_config(output_root=tmp_path / "run")
+    road = Preparation._synthetic_road_network(config)
+    monkeypatch.setattr(
+        Preparation,
+        "_synthetic_road_network",
+        lambda _config: road,
+    )
+
+    def fail_validation(*_args, **_kwargs):
+        raise ValueError("intentional station validation failure")
+
+    monkeypatch.setattr(Preparation, "_validate_index_sizes", fail_validation)
+    with pytest.raises(ValueError, match="intentional station validation"):
+        Preparation.SyntheticPreparationAdapter().prepare_split(
+            config,
+            DatasetSplit.TEST,
+            road_artifact_dir=None,
+            stage_reporter=None,
+        )
+    with pytest.raises(RuntimeError, match="closed"):
+        road.node_ids
 
 
 def test_canonical_platform_manifest_uses_linear_source_local_materialization(

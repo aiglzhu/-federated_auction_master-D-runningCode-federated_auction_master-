@@ -569,8 +569,155 @@ class AggregatedAlgorithmResult:
             )
         if not isinstance(payload, Mapping):
             raise TypeError("aggregated result payload must be a mapping")
+        if "overall_profit" in payload or "platform_aggregates" in payload:
+            return cls._from_compact_payload(method, payload)
         return aggregate_algorithm_result(
             AlgorithmResult.from_payload(method, payload)
+        )
+
+    @classmethod
+    def _from_compact_payload(
+        cls,
+        method: str,
+        payload: Mapping[str, Any],
+    ) -> AggregatedAlgorithmResult:
+        """Rebuild a display/aggregate payload without a raw time series."""
+
+        payload_method = payload.get("method", method)
+        if payload_method != method:
+            raise ValueError(
+                f"aggregated result method differs: {payload_method!r} != {method!r}"
+            )
+        status = _algorithm_status(payload.get("status", AlgorithmStatus.AVAILABLE))
+        metadata = payload.get("metadata", {})
+        if not isinstance(metadata, Mapping):
+            raise TypeError("aggregated result metadata must be a mapping")
+        reason = payload.get("reason")
+        if status is AlgorithmStatus.UNAVAILABLE:
+            return cls(
+                method=method,
+                overall_profit=0.0,
+                answer_rate=0.0,
+                batch_processing_time_s=0.0,
+                matched_orders=0,
+                total_orders=0,
+                platform_aggregates=MappingProxyType({}),
+                platform_series=MappingProxyType({}),
+                metadata=metadata,
+                status=status,
+                reason=reason,
+            )
+
+        required = (
+            "overall_profit",
+            "answer_rate",
+            "batch_processing_time_s",
+            "batch_processing_time_sum_ms",
+            "batch_processing_time_mean_ms",
+            "batch_processing_time_median_ms",
+            "batch_processing_time_p95_ms",
+            "batch_processing_time_count",
+            "matched_orders",
+            "total_orders",
+            "platform_aggregates",
+        )
+        missing = [name for name in required if name not in payload]
+        if missing:
+            raise ValueError(
+                f"compact aggregated result is missing fields: {missing}"
+            )
+        aggregate_payload = payload["platform_aggregates"]
+        if not isinstance(aggregate_payload, Mapping):
+            raise TypeError("platform_aggregates must be a mapping")
+        platform_aggregates: dict[str, PlatformAggregate] = {}
+        aggregate_fields = (
+            "total_profit",
+            "local_profit",
+            "origin_cross_profit",
+            "serving_cross_profit",
+            "batch_processing_time_s",
+            "batch_processing_time_sum_ms",
+            "batch_processing_time_mean_ms",
+            "batch_processing_time_median_ms",
+            "batch_processing_time_p95_ms",
+            "batch_processing_time_count",
+        )
+        for platform_id, value in aggregate_payload.items():
+            if type(platform_id) is not str or not platform_id:
+                raise ValueError("platform aggregate IDs must be non-empty strings")
+            if not isinstance(value, Mapping):
+                raise TypeError("platform aggregate values must be mappings")
+            if any(field not in value for field in aggregate_fields):
+                raise ValueError(
+                    f"platform aggregate is missing fields: {platform_id}"
+                )
+            platform_aggregates[platform_id] = PlatformAggregate(
+                platform_id=platform_id,
+                total_profit=float(value["total_profit"]),
+                local_profit=float(value["local_profit"]),
+                origin_cross_profit=float(value["origin_cross_profit"]),
+                serving_cross_profit=float(value["serving_cross_profit"]),
+                batch_processing_time_s=float(
+                    value["batch_processing_time_s"]
+                ),
+                batch_processing_time_sum_ms=float(
+                    value["batch_processing_time_sum_ms"]
+                ),
+                batch_processing_time_mean_ms=float(
+                    value["batch_processing_time_mean_ms"]
+                ),
+                batch_processing_time_median_ms=float(
+                    value["batch_processing_time_median_ms"]
+                ),
+                batch_processing_time_p95_ms=float(
+                    value["batch_processing_time_p95_ms"]
+                ),
+                batch_processing_time_count=int(
+                    value["batch_processing_time_count"]
+                ),
+            )
+
+        series_payload = payload.get("platform_series", {})
+        if not isinstance(series_payload, Mapping):
+            raise TypeError("platform_series must be a mapping")
+        platform_series = {
+            platform_id: tuple(
+                sample
+                if isinstance(sample, PlatformMetricSample)
+                else PlatformMetricSample.from_mapping(sample, step_index=index)
+                for index, sample in enumerate(samples)
+            )
+            for platform_id, samples in series_payload.items()
+        }
+        return cls(
+            method=method,
+            overall_profit=float(payload["overall_profit"]),
+            answer_rate=float(payload["answer_rate"]),
+            batch_processing_time_s=float(payload["batch_processing_time_s"]),
+            matched_orders=int(payload["matched_orders"]),
+            total_orders=int(payload["total_orders"]),
+            platform_aggregates=MappingProxyType(
+                dict(sorted(platform_aggregates.items()))
+            ),
+            platform_series=MappingProxyType(dict(sorted(platform_series.items()))),
+            metadata=metadata,
+            batch_processing_time_sum_ms=float(
+                payload["batch_processing_time_sum_ms"]
+            ),
+            batch_processing_time_mean_ms=float(
+                payload["batch_processing_time_mean_ms"]
+            ),
+            batch_processing_time_median_ms=float(
+                payload["batch_processing_time_median_ms"]
+            ),
+            batch_processing_time_p95_ms=float(
+                payload["batch_processing_time_p95_ms"]
+            ),
+            batch_processing_time_count=int(
+                payload["batch_processing_time_count"]
+            ),
+            status=status,
+            reason=reason,
         )
 
     @classmethod

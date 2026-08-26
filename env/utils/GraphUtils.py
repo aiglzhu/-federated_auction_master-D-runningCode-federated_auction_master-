@@ -498,6 +498,22 @@ class StationIndex:
         except KeyError as error:
             raise KeyError(f"Region has no Station: {region_id}") from error
 
+    def clone_for_road_network(self, road_network: RoadNetwork) -> StationIndex:
+        """Reuse immutable station facts with a fresh runtime network."""
+        if not isinstance(road_network, RoadNetwork):
+            raise TypeError("road_network must be a RoadNetwork")
+        if frozenset(station.road_node_id for station in self._stations) - road_network.node_id_set:
+            raise ValueError("station index does not match the road network")
+        cloned = type(self).__new__(type(self))
+        cloned._stations = self._stations
+        cloned._stations_by_id = self._stations_by_id
+        cloned._stations_by_region_id = self._stations_by_region_id
+        cloned._nearest_station_ordinals = self._nearest_station_ordinals
+        cloned._road_network = road_network
+        return cloned
+
+    for_road_network = clone_for_road_network
+
     def nearest_reachable_station(
         self,
         source_node_id: str,

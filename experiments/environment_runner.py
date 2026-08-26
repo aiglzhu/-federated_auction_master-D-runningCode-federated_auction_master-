@@ -25,6 +25,7 @@ from env.Environment import (
     PreparedEnvironment,
     PreparedEnvironmentSplits,
 )
+from env.utils.RoadNetwork import RoadNetwork
 from performance import PerformanceProfiler
 from training.Experiment import (
     CheckpointCompatibilityError,
@@ -184,7 +185,7 @@ class ChengduPointRunner:
                 self.dataset_split,
                 road_artifact_dir=road_artifact_dir,
                 canonical_context=context,
-                canonical_context_root=cache_root,
+                canonical_context_root=trusted_root,
             )
             return PreparedExperimentPoint(
                 config=config,
@@ -213,16 +214,49 @@ class ChengduPointRunner:
     ) -> AlgorithmResult:
         if seed != point.seed:
             raise ValueError("algorithm seed differs from prepared point seed")
-        if method == "flta":
-            progress("loading selected FLTA weights")
-            return self._run_flta(prepared, seed, point=point, progress=progress)
-        progress("running shared environment")
-        return self._run_baseline(
-            method,
-            prepared,
-            seed,
-            point=point,
-            progress=progress,
+        isolated, runtime_network = self._isolated_algorithm_point(prepared)
+        try:
+            if method == "flta":
+                progress("loading selected FLTA weights")
+                return self._run_flta(
+                    isolated,
+                    seed,
+                    point=point,
+                    progress=progress,
+                )
+            progress("running shared environment")
+            return self._run_baseline(
+                method,
+                isolated,
+                seed,
+                point=point,
+                progress=progress,
+            )
+        finally:
+            runtime_network.close()
+
+    def _isolated_algorithm_point(
+        self,
+        prepared_point: PreparedExperimentPoint,
+    ) -> tuple[PreparedExperimentPoint, RoadNetwork]:
+        """Give one algorithm a fresh mutable routing wrapper/cache."""
+        selected = _selected_prepared(prepared_point, self.dataset_split)
+        runtime_network = selected.road_network.fork_runtime()
+        runtime_selected = replace(
+            selected,
+            road_network=runtime_network,
+            station_index=selected.station_index.clone_for_road_network(
+                runtime_network
+            ),
+        )
+        return (
+            PreparedExperimentPoint(
+                config=prepared_point.config,
+                prepared=runtime_selected,
+                context_fingerprint=prepared_point.context_fingerprint,
+                context_manifest=prepared_point.context_manifest,
+            ),
+            runtime_network,
         )
 
     @staticmethod

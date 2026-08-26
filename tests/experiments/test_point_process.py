@@ -7,15 +7,27 @@ from pathlib import Path
 
 import pytest
 
-from config import synthetic_experiment_config
-from experiments.metrics import AlgorithmResult, aggregate_algorithm_result
+from config import DatasetSplit, synthetic_experiment_config
+from env.Environment import Environment
+from experiments.environment_runner import (
+    ChengduPointRunner,
+    PreparedExperimentPoint,
+)
+from experiments.metrics import (
+    AggregatedAlgorithmResult,
+    AlgorithmResult,
+    aggregate_algorithm_result,
+)
 from experiments.point_worker import (
     POINT_WORKER_PROTOCOL_VERSION,
     PointWorkerRequest,
+    run_point_worker,
     read_point_worker_request,
     write_point_worker_request,
 )
 from experiments.process_progress import (
+    PointAlreadyOwnedError,
+    PointOwnerLock,
     append_event,
     read_json,
     write_json_atomic,
@@ -70,6 +82,9 @@ def _request(
         output_dir=str(output_dir),
         flta_slot_dir=str(tmp_path / "flta-slots"),
         flta_max_workers=1,
+        trusted_root_path=str(tmp_path),
+        canonical_context_fingerprint=None,
+        road_artifact_fingerprint=None,
     )
 
 
@@ -98,6 +113,175 @@ def test_point_worker_request_round_trip_and_path_validation(tmp_path: Path) -> 
     with pytest.raises(ValueError, match="point"):
         PointWorkerRequest.from_dict(non_primitive)
 
+    unsafe_axis = request.to_dict()
+    unsafe_axis["point"]["axis_name"] = "parcel_num"
+    unsafe_axis["point"]["axis_value"] = "../escape"
+    unsafe_axis["point"]["point_id"] = "small-parcel_num-../escape"
+    with pytest.raises((TypeError, ValueError), match="axis_value"):
+        PointWorkerRequest.from_dict(unsafe_axis)
+
+    root = tmp_path / "trusted-root"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    escaped_output = request.to_dict()
+    escaped_output["trusted_root_path"] = str(root)
+    escaped_output["output_dir"] = str(outside)
+    with pytest.raises(ValueError, match="containment"):
+        PointWorkerRequest.from_dict(escaped_output)
+
+    linked_context = root / "linked-context"
+    linked_context.symlink_to(outside, target_is_directory=True)
+    symlinked = request.to_dict()
+    symlinked["trusted_root_path"] = str(root)
+    symlinked["canonical_context_path"] = str(linked_context)
+    with pytest.raises(ValueError, match="symlink"):
+        PointWorkerRequest.from_dict(symlinked)
+
+
+def test_point_owner_lock_reports_conflicts_and_recovers_dead_owner(
+    tmp_path: Path,
+) -> None:
+    lock_path = tmp_path / "point" / ".owner.lock"
+    owner = PointOwnerLock(lock_path)
+    owner.acquire()
+    contender = PointOwnerLock(lock_path)
+    with pytest.raises(PointAlreadyOwnedError, match="already owned"):
+        contender.acquire()
+    owner.release()
+
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.write_text(
+        json.dumps(
+            {
+                "pid": 2_000_000_000,
+                "started_at_epoch_s": 0.0,
+                "token": "stale",
+            }
+        ),
+        encoding="utf-8",
+    )
+    recovered = PointOwnerLock(lock_path)
+    recovered.acquire()
+    recovered.release()
+
+
+def test_algorithm_order_gets_fresh_runtime_cache_and_bpt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = synthetic_experiment_config(output_root=tmp_path / "run")
+    prepared = Environment.prepare_environment_split(config, DatasetSplit.TEST)
+    point = _tiny_point()
+    point_runner = ChengduPointRunner(base_config=config)
+    prepared_point = PreparedExperimentPoint(config=config, prepared=prepared)
+    observed: list[tuple[str, int, int]] = []
+    networks = []
+
+    def fake_baseline(method, prepared_arg, _seed, **_kwargs):
+        network = prepared_arg.prepared.road_network
+        networks.append(network)
+        before = network.cache_info()
+        observed.append((method, id(network), before.current_size))
+        network.shortest_distance_m("n0", "n1")
+        return AlgorithmResult(
+            method=method,
+            batch_processing_time_s=0.01 if before.current_size == 0 else 1.0,
+        )
+
+    monkeypatch.setattr(point_runner, "_run_baseline", fake_baseline)
+    try:
+        first_order = [
+            aggregate_algorithm_result(
+                point_runner.run_algorithm(
+                    method,
+                    point,
+                    prepared_point,
+                    point.seed,
+                    lambda _detail: None,
+                )
+            ).batch_processing_time_s
+            for method in ("localsum", "mra")
+        ]
+        second_order = [
+            aggregate_algorithm_result(
+                point_runner.run_algorithm(
+                    method,
+                    point,
+                    prepared_point,
+                    point.seed,
+                    lambda _detail: None,
+                )
+            ).batch_processing_time_s
+            for method in ("mra", "localsum")
+        ]
+    finally:
+        prepared_point.close()
+
+    assert first_order == [0.01, 0.01]
+    assert second_order == [0.01, 0.01]
+    assert [item[2] for item in observed] == [0, 0, 0, 0]
+    assert len({item[1] for item in observed}) == 4
+
+
+def test_keyboard_interrupt_writes_terminal_failure_and_releases(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request = _request(tmp_path, methods=("localsum",))
+    released: list[object] = []
+
+    class InterruptingRunner:
+        def __init__(self, **_kwargs):
+            pass
+
+        def prepare(self, _point):
+            return object()
+
+        def run_algorithm(self, *_args, **_kwargs):
+            raise KeyboardInterrupt("intentional interrupt")
+
+        def release(self, prepared):
+            released.append(prepared)
+
+    monkeypatch.setattr(
+        "experiments.environment_runner.ChengduPointRunner",
+        InterruptingRunner,
+    )
+    assert run_point_worker(request) != 0
+    output_dir = Path(request.output_dir)
+    failure = read_json(output_dir / "error.json")
+    assert failure["status"] == "failed"
+    assert "intentional interrupt" in failure["traceback"]
+    assert read_json(output_dir / "progress.json")["state"] == "failed"
+    assert len(released) == 1
+
+
+def test_compact_aggregate_payload_round_trip_preserves_metrics() -> None:
+    raw = AlgorithmResult(
+        method="localsum",
+        platform_series={
+            "P1": [
+                {
+                    "timestamp_s": 1,
+                    "step_index": 0,
+                    "total_profit": 7,
+                    "local_profit": 3,
+                    "origin_cross_profit": 2,
+                    "serving_cross_profit": 2,
+                    "matched_orders": 1,
+                    "total_orders": 2,
+                    "batch_processing_time_s": 0.01,
+                }
+            ]
+        },
+    )
+    aggregate = aggregate_algorithm_result(raw)
+    compact = aggregate.to_dict(include_platform_series=False)
+    restored = AggregatedAlgorithmResult.from_payload("localsum", compact)
+
+    assert restored.to_dict(include_platform_series=False) == compact
+
 
 def test_atomic_json_updates_are_never_published_as_temp_files(
     tmp_path: Path,
@@ -124,7 +308,7 @@ def test_two_real_point_workers_write_results_and_traceback(tmp_path: Path) -> N
     success = _request(tmp_path, output_name="success")
     failure = _request(
         tmp_path,
-        methods=("intentional-failure",),
+        methods=("localsum", "intentional-failure"),
         output_name="failure",
     )
     success_path = tmp_path / "success-request.json"
@@ -176,5 +360,8 @@ def test_two_real_point_workers_write_results_and_traceback(tmp_path: Path) -> N
     assert failure_result["status"] == "failed"
     assert "Traceback (most recent call last)" in failure_result["traceback"]
     assert "intentional-failure" in failure_result["traceback"]
+    checkpoint = failure_dir / "checkpoints" / "localsum.json"
+    assert checkpoint.is_file()
+    assert read_json(checkpoint)["algorithm"] == "localsum"
     assert read_json(success_dir / "progress.json")["state"] == "succeeded"
     assert read_json(failure_dir / "progress.json")["state"] == "failed"
