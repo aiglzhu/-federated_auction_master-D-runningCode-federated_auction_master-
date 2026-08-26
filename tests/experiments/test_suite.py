@@ -406,6 +406,25 @@ def test_cli_rejects_flta_workers_above_point_workers(tmp_path: Path) -> None:
         )
 
 
+@pytest.mark.parametrize("preset", ("small", "formal_cd", "formal"))
+def test_cli_rejects_train_for_every_builtin_process_preset(
+    tmp_path: Path,
+    preset: str,
+) -> None:
+    with pytest.raises(SystemExit):
+        run_suite_main(
+            [
+                "--preset",
+                preset,
+                "--output-dir",
+                str(tmp_path / preset),
+                "--dataset-split",
+                "train",
+                "--dry-run",
+            ]
+        )
+
+
 class _CliResult:
     def __init__(self, status: str = "succeeded") -> None:
         self.status = status
@@ -507,6 +526,8 @@ def test_cli_injected_runner_keeps_legacy_in_process_seam(
                 str(tmp_path),
                 "--max-workers",
                 "4",
+                "--dataset-split",
+                "train",
             ]
         )
         == 0

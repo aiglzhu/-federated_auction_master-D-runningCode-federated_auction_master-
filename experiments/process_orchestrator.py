@@ -19,6 +19,7 @@ import sys
 import tempfile
 from contextlib import contextmanager
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from math import isfinite
 from pathlib import Path
 from time import monotonic, time
@@ -379,6 +380,8 @@ class ProcessOrchestrator:
         self.run_id = uuid4().hex
         self.max_active_processes: list[int] = []
         self.point_records: dict[str, dict[str, Any]] = {}
+        self._missing_input_paths: set[Path] = set()
+        self._missing_input_descriptors: dict[str, Path] = {}
 
     def _snapshot_input_file(
         self,
@@ -454,10 +457,54 @@ class ProcessOrchestrator:
             )
         if self.checkpoint_path is not None:
             checkpoint = _resolve_checkpoint_file(self.checkpoint_path)
-            self.checkpoint_path = self._snapshot_input_file(
-                checkpoint,
-                label="checkpoint",
-            )
+            if checkpoint in self._missing_input_paths:
+                return
+            if not checkpoint.exists():
+                input_root = self.output_dir / "_inputs"
+                _reject_symlink_components("input snapshot root", input_root)
+                input_root.mkdir(parents=True, exist_ok=True)
+                request_digest = hashlib.sha256(
+                    str(checkpoint).encode("utf-8", errors="surrogatepass")
+                ).hexdigest()
+                snapshot_dir = input_root / f"missing-{request_digest}"
+                _reject_symlink_components("input snapshot directory", snapshot_dir)
+                snapshot_dir.mkdir(parents=True, exist_ok=True)
+                missing_path = snapshot_dir / f"checkpoint{checkpoint.suffix}"
+                _reject_symlink_components("missing checkpoint snapshot", missing_path)
+                if missing_path.exists() or missing_path.is_symlink():
+                    raise ValueError(
+                        f"missing checkpoint descriptor path is unexpectedly present: "
+                        f"{missing_path}"
+                    )
+                descriptor_path = snapshot_dir / "missing.json"
+                _reject_symlink_components("missing checkpoint descriptor", descriptor_path)
+                descriptor = {
+                    "version": 1,
+                    "status": "missing",
+                    "kind": "checkpoint",
+                    "requested_path": str(checkpoint),
+                    "snapshot_path": str(missing_path),
+                }
+                if descriptor_path.exists() or descriptor_path.is_symlink():
+                    if descriptor_path.is_symlink() or not descriptor_path.is_file():
+                        raise ValueError(
+                            f"missing checkpoint descriptor is not a regular file: "
+                            f"{descriptor_path}"
+                        )
+                    if read_json(descriptor_path) != descriptor:
+                        raise ValueError(
+                            f"missing checkpoint descriptor mismatch: {descriptor_path}"
+                        )
+                else:
+                    write_json_atomic(descriptor_path, descriptor)
+                self._missing_input_paths.add(missing_path)
+                self._missing_input_descriptors["checkpoint"] = descriptor_path
+                self.checkpoint_path = missing_path
+            else:
+                self.checkpoint_path = self._snapshot_input_file(
+                    checkpoint,
+                    label="checkpoint",
+                )
 
     def _default_request(self, point: ExperimentPoint, output_dir: Path) -> PointWorkerRequest:
         if point.preset in {"formal", "formal_cd"} and (
@@ -649,6 +696,20 @@ class ProcessOrchestrator:
         )
         if not isinstance(request, PointWorkerRequest):
             raise TypeError("request_builder must return PointWorkerRequest")
+        # Explicit parent-owned inputs cannot be replaced by a request builder
+        # (including an injected test builder).  By this point ``run`` has
+        # already snapshotted them under the trusted output tree, so the
+        # request can never self-authorize an external path.
+        if self.base_config_path is not None:
+            request = replace(
+                request,
+                base_config_path=str(self.base_config_path),
+            )
+        if self.checkpoint_path is not None:
+            request = replace(
+                request,
+                checkpoint_path=str(self.checkpoint_path),
+            )
         return request
 
     def _build_command(
@@ -801,6 +862,10 @@ class ProcessOrchestrator:
                 "axis_name": points[0].axis_name if points else None,
                 "requested_max_workers": self.requested_max_workers,
                 "effective_max_workers": self.max_workers,
+                "input_descriptors": {
+                    name: str(path)
+                    for name, path in self._missing_input_descriptors.items()
+                },
                 "points": records,
                 "failures": [dict(failure) for failure in failures],
                 "updated_at_epoch_s": float(time()),

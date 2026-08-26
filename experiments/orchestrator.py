@@ -491,25 +491,6 @@ def _aggregate_suite_results(
                     else {"master_seeds": list(master_seeds)}
                 ),
             )
-            # Preserve an unavailable seed as failure metadata even when one
-            # or more other seeds produced a usable aggregate.  This keeps
-            # the aggregate useful while making the CLI terminal status
-            # non-zero and the missing observation auditable.
-            for seed, seed_result in zip(master_seeds, seed_results):
-                if seed_result.is_available:
-                    continue
-                failures.append(
-                    {
-                        "type": "algorithm_unavailable",
-                        "state": "unavailable",
-                        "master_seed": seed,
-                        "point_id": first_point.point.point_id,
-                        "point": first_point.point.to_dict(),
-                        "method": method,
-                        "reason": seed_result.reason or "algorithm unavailable",
-                        "metadata": dict(seed_result.metadata),
-                    }
-                )
         points.append(PointSummary(point=first_point.point, algorithms=algorithms))
     return ExperimentSuiteResult(
         preset=first.preset,

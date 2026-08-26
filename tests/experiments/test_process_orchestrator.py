@@ -246,6 +246,48 @@ def test_process_rejects_symlinked_external_input(tmp_path: Path) -> None:
         orchestrator._snapshot_external_inputs()
 
 
+def test_process_missing_checkpoint_uses_safe_unavailable_descriptor(
+    tmp_path: Path,
+) -> None:
+    script = _write_fake_worker(tmp_path / "fake_worker.py")
+    missing = tmp_path / "external" / "missing.pt"
+    points = build_sweep_points(
+        preset="small", axis="default", master_seed=7
+    )
+    orchestrator = ProcessOrchestrator(
+        output_dir=tmp_path / "run",
+        methods=("localsum",),
+        checkpoint_path=missing,
+        progress_enabled=False,
+        command_builder=lambda point, request_path, output_dir: (
+            sys.executable,
+            str(script),
+            str(request_path),
+            str(output_dir),
+        ),
+    )
+
+    result = orchestrator.run(points)
+
+    request = json.loads(
+        (
+            tmp_path
+            / "run"
+            / points[0].point_id
+            / "request.json"
+        ).read_text(encoding="utf-8")
+    )
+    checkpoint_path = Path(request["checkpoint_path"])
+    assert result.status == "succeeded"
+    assert not checkpoint_path.exists()
+    assert checkpoint_path.is_relative_to(tmp_path / "run")
+    descriptor = json.loads(
+        (checkpoint_path.parent / "missing.json").read_text(encoding="utf-8")
+    )
+    assert descriptor["status"] == "missing"
+    assert descriptor["requested_path"] == str(missing)
+
+
 def test_process_worker_limit_is_bounded_by_cpu_and_point_count(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

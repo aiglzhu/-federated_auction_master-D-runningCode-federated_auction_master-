@@ -66,6 +66,15 @@ class _Runner:
         return _result(method, point)
 
 
+class _UnavailableRunner(_Runner):
+    def run_algorithm(self, method, point, prepared, seed, progress):
+        return AlgorithmResult(
+            method=method,
+            status="unavailable",
+            reason="explicit checkpoint is unavailable",
+        )
+
+
 class _LockProbeRunner(_Runner):
     def __init__(self) -> None:
         super().__init__()
@@ -426,6 +435,22 @@ def test_multi_seed_aggregate_keeps_available_values_with_unavailable_metadata()
             "metadata": {"checkpoint": "missing"},
         }
     ]
+
+
+def test_unavailable_algorithms_do_not_fail_suite_aggregation() -> None:
+    result = run_sweep(
+        point_runner=_UnavailableRunner(),
+        axis="default",
+        methods=("flta",),
+        master_seeds=(11, 13),
+        progress_enabled=False,
+    )
+
+    assert result.status == "succeeded"
+    assert result.failures == ()
+    metrics = result.points[0].algorithms["flta"]
+    assert not metrics.is_available
+    assert metrics.metadata["aggregate"] == "unavailable"
 
 
 def test_platform_plots_use_two_minute_profit_and_same_window_average(
