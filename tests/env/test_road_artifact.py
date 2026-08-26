@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import importlib
+import json
 import os
+import socket
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -18,6 +21,7 @@ from env.utils.RoadArtifact import (
     load_road_network_artifact,
     road_artifact_fingerprint,
 )
+from env.utils.BuildLock import ExclusiveBuildLock
 
 
 def test_unsigned_decreasing_indptr_is_rejected_before_csr_construction(
@@ -232,3 +236,56 @@ def test_road_artifact_cold_compile_is_serialized_across_threads(
         manifests = [future.result() for future in futures]
     assert calls == 1
     assert manifests[0] == manifests[1]
+
+
+def test_build_lock_does_not_reclaim_live_owner_with_old_mtime(tmp_path: Path) -> None:
+    target = tmp_path / "artifact"
+    holder = ExclusiveBuildLock(target, timeout_s=0.1, stale_after_s=0.05)
+    holder.acquire()
+    try:
+        old = time.time() - 10.0
+        os.utime(holder._lock_dir, (old, old))
+        os.utime(holder._lock_dir / "heartbeat", (old, old))
+        contender = ExclusiveBuildLock(
+            target,
+            timeout_s=0.1,
+            stale_after_s=0.05,
+        )
+        with pytest.raises(TimeoutError):
+            contender.acquire()
+    finally:
+        holder.release()
+
+
+def test_build_lock_reclaims_dead_owner_and_old_owner_cannot_delete_winner(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "artifact"
+    lock_dir = target.with_name(".artifact.lock")
+    lock_dir.mkdir(parents=True)
+    old_owner = ExclusiveBuildLock(target, timeout_s=0.2, stale_after_s=0.05)
+    (lock_dir / "owner.json").write_text(
+        json.dumps(
+            {
+                "pid": 999_999_999,
+                "host": socket.gethostname(),
+                "start_token": "dead",
+                "token": old_owner._owner,
+            }
+        ),
+        encoding="ascii",
+    )
+    (lock_dir / "heartbeat").touch()
+    old = time.time() - 10.0
+    os.utime(lock_dir / "heartbeat", (old, old))
+
+    winner = ExclusiveBuildLock(target, timeout_s=0.2, stale_after_s=0.05)
+    winner.acquire()
+    try:
+        assert json.loads(
+            (lock_dir / "owner.json").read_text(encoding="ascii")
+        )["token"] == winner._owner
+        old_owner.release()
+        assert lock_dir.is_dir()
+    finally:
+        winner.release()

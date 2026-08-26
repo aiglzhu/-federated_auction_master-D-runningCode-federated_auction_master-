@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import contextmanager
 import csv
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -13,8 +14,9 @@ import json
 from math import isfinite, pi, sin, sqrt
 import os
 from pathlib import Path
+import sqlite3
 import random
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from types import MappingProxyType
 from zoneinfo import ZoneInfo
 
@@ -1055,6 +1057,39 @@ def _resolve_platform_source_groups(
     )
 
 
+@contextmanager
+def _disk_seen_ids() -> Iterable[sqlite3.Connection]:
+    """Keep exact canonical/semantic deduplication off the Python heap."""
+
+    with TemporaryDirectory(prefix=".task-dedup-") as temporary_dir:
+        database_path = Path(temporary_dir) / "seen.sqlite3"
+        connection = sqlite3.connect(str(database_path), isolation_level=None)
+        try:
+            connection.execute(
+                "CREATE TABLE semantic_ids (value TEXT PRIMARY KEY)"
+            )
+            connection.execute(
+                "CREATE TABLE canonical_ids (value TEXT PRIMARY KEY)"
+            )
+            yield connection
+        finally:
+            connection.close()
+
+
+def _claim_seen_id(
+    connection: sqlite3.Connection,
+    table: str,
+    value: str,
+) -> bool:
+    if table not in {"semantic_ids", "canonical_ids"}:
+        raise ValueError("invalid deduplication table")
+    cursor = connection.execute(
+        f"INSERT OR IGNORE INTO {table} (value) VALUES (?)",
+        (value,),
+    )
+    return cursor.rowcount == 1
+
+
 def scan_platform_order_split_bounds(
     dataset_root: Path,
     dataset_config: DatasetConfig,
@@ -1080,34 +1115,37 @@ def scan_platform_order_split_bounds(
             platform_ids=platform_ids,
         )
     )
-    seen_semantic_ids: set[str] = set()
-    seen_canonical_ids: set[str] = set()
     counts = {parcel_type: 0 for parcel_type in ParcelType}
     reference_point_count = 0
     min_lng = float("inf")
     min_lat = float("inf")
     max_lng = float("-inf")
     max_lat = float("-inf")
-    for source_ids in groups:
-        paths = tuple(source_paths_by_id[source_id] for source_id in source_ids)
-        for order in _iter_canonical_orders(paths, dataset_config):
-            if order.semantic_order_id in seen_semantic_ids:
-                continue
-            seen_semantic_ids.add(order.semantic_order_id)
-            if order.canonical_order_id in seen_canonical_ids:
-                continue
-            seen_canonical_ids.add(order.canonical_order_id)
-            if order.parcel_type is None:
-                counts[ParcelType.PICKUP] += 1
-                counts[ParcelType.DROPOFF] += 1
-            else:
-                counts[order.parcel_type] += 1
-            for point in (order.pickup_location, order.dropoff_location):
-                reference_point_count += 1
-                min_lng = min(min_lng, point.longitude_deg)
-                min_lat = min(min_lat, point.latitude_deg)
-                max_lng = max(max_lng, point.longitude_deg)
-                max_lat = max(max_lat, point.latitude_deg)
+    with _disk_seen_ids() as seen_ids:
+        for source_ids in groups:
+            paths = tuple(
+                source_paths_by_id[source_id] for source_id in source_ids
+            )
+            for order in _iter_canonical_orders(paths, dataset_config):
+                if not _claim_seen_id(
+                    seen_ids, "semantic_ids", order.semantic_order_id
+                ):
+                    continue
+                if not _claim_seen_id(
+                    seen_ids, "canonical_ids", order.canonical_order_id
+                ):
+                    continue
+                if order.parcel_type is None:
+                    counts[ParcelType.PICKUP] += 1
+                    counts[ParcelType.DROPOFF] += 1
+                else:
+                    counts[order.parcel_type] += 1
+                for point in (order.pickup_location, order.dropoff_location):
+                    reference_point_count += 1
+                    min_lng = min(min_lng, point.longitude_deg)
+                    min_lat = min(min_lat, point.latitude_deg)
+                    max_lng = max(max_lng, point.longitude_deg)
+                    max_lat = max(max_lat, point.latitude_deg)
     if reference_point_count == 0:
         raise ValueError(
             f"{split.value} split contains no eligible full-day source orders"
@@ -1161,11 +1199,10 @@ def load_platform_order_split(
     )
 
     platform_pools: dict[str, CanonicalOrderPool] = {}
-    split_semantic_ids: set[str] = set()
-    split_canonical_ids: set[str] = set()
-    for source_ids, group_platforms in sorted(
-        groups.items(), key=lambda item: item[0]
-    ):
+    with _disk_seen_ids() as split_seen_ids:
+      for source_ids, group_platforms in sorted(
+          groups.items(), key=lambda item: item[0]
+      ):
         paths = tuple(source_paths_by_id[source_id] for source_id in source_ids)
         rng = random.Random(
             _stable_u64(
@@ -1192,23 +1229,17 @@ def load_platform_order_split(
             parcel_type: [] for parcel_type in ParcelType
         }
         seen_by_type = {parcel_type: 0 for parcel_type in ParcelType}
-        seen_semantic_ids: set[str] = set()
-        seen_canonical_ids: set[str] = set()
+        group_has_orders = False
         for order in _iter_canonical_orders(paths, dataset_config):
-            if (
-                order.semantic_order_id in seen_semantic_ids
-                or order.semantic_order_id in split_semantic_ids
+            if not _claim_seen_id(
+                split_seen_ids, "semantic_ids", order.semantic_order_id
             ):
                 continue
-            seen_semantic_ids.add(order.semantic_order_id)
-            split_semantic_ids.add(order.semantic_order_id)
-            if (
-                order.canonical_order_id in seen_canonical_ids
-                or order.canonical_order_id in split_canonical_ids
+            group_has_orders = True
+            if not _claim_seen_id(
+                split_seen_ids, "canonical_ids", order.canonical_order_id
             ):
                 continue
-            seen_canonical_ids.add(order.canonical_order_id)
-            split_canonical_ids.add(order.canonical_order_id)
             if not _order_in_region_bounds(order, region_index):
                 continue
             for parcel_type in ParcelType:
@@ -1229,7 +1260,7 @@ def load_platform_order_split(
                 if replacement_index < reservoir_size:
                     reservoir[replacement_index] = order
 
-        if not seen_semantic_ids:
+        if not group_has_orders:
             shortage = "; ".join(
                 f"{split.value}/{platform_id}/{parcel_type.value} "
                 f"required={quotas_by_platform[platform_id][0 if parcel_type is ParcelType.PICKUP else 1]}, "
