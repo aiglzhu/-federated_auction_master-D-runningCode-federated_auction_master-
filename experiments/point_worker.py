@@ -22,6 +22,7 @@ from config import DatasetSplit, ExperimentConfig, load_experiment_config
 
 from .metrics import AlgorithmResult, aggregate_algorithm_result
 from .process_progress import (
+    FltaSlotPool,
     PointOwnerLock,
     PointProgressWriter,
     read_json,
@@ -701,13 +702,57 @@ def run_point_worker(request: PointWorkerRequest) -> int:
                         detail=str(detail),
                     )
 
-            raw = runner.run_algorithm(
-                method,
-                point,
-                prepared,
-                point.seed,
-                progress,
-            )
+            flta_lease = None
+            if method == "flta":
+                flta_pool = FltaSlotPool(
+                    request.flta_slot_dir,
+                    max_workers=request.flta_max_workers,
+                )
+                writer.update(
+                    "waiting-flta-slot",
+                    event="waiting-flta-slot",
+                    point_id=point.point_id,
+                    algorithm=method,
+                    completed_algorithms=len(raw_algorithms),
+                    total_algorithms=len(request.methods),
+                )
+
+                def report_flta_wait(
+                    waited_s: float,
+                    *,
+                    _method: str = method,
+                ) -> None:
+                    writer.update(
+                        "waiting-flta-slot",
+                        event="waiting-flta-slot",
+                        point_id=point.point_id,
+                        algorithm=_method,
+                        waited_s=max(0.0, float(waited_s)),
+                        completed_algorithms=len(raw_algorithms),
+                        total_algorithms=len(request.methods),
+                    )
+
+                flta_lease = flta_pool.acquire(on_wait=report_flta_wait)
+                writer.update(
+                    "running",
+                    event="flta-slot-acquired",
+                    point_id=point.point_id,
+                    algorithm=method,
+                    slot=str(flta_lease.path),
+                    completed_algorithms=len(raw_algorithms),
+                    total_algorithms=len(request.methods),
+                )
+            try:
+                raw = runner.run_algorithm(
+                    method,
+                    point,
+                    prepared,
+                    point.seed,
+                    progress,
+                )
+            finally:
+                if flta_lease is not None:
+                    flta_lease.release()
             normalized = AlgorithmResult.from_payload(method, raw)
             aggregate = aggregate_algorithm_result(normalized)
             raw_payload = _json_result(normalized.to_dict())

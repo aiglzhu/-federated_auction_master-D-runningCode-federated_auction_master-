@@ -1,0 +1,951 @@
+"""Bounded subprocess orchestration for experiment points.
+
+The process boundary deliberately carries only a validated JSON request.  A
+point process owns preparation and runs its algorithms serially; this parent
+only schedules those processes, consumes small progress snapshots, and
+reconstructs the existing metric records after a point has finished.
+"""
+
+from __future__ import annotations
+
+import inspect
+import os
+import subprocess
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from math import isfinite
+from pathlib import Path
+from time import monotonic, time
+from time import sleep as _sleep
+from typing import Any, TextIO
+
+from config import DatasetSplit
+
+from .metrics import (
+    AggregatedAlgorithmResult,
+    AlgorithmResult,
+    aggregate_algorithm_result,
+)
+from .orchestrator import (
+    ExperimentSuiteResult,
+    PointSummary,
+    _validate_methods,
+    _write_metrics_csv_file,
+)
+from .point_worker import (
+    PointWorkerRequest,
+    write_point_worker_request,
+)
+from .process_progress import (
+    FltaSlotPool,
+    read_json,
+    write_json_atomic,
+)
+from .specs import ALGORITHM_METHODS, ExperimentPoint, build_sweep_points
+from .utility import (
+    ProcessProgressReporter,
+    plot_sweep_comparison,
+    write_algorithm_artifacts,
+)
+
+CommandBuilder = Callable[
+    [ExperimentPoint, Path, Path], Sequence[str]
+]
+RequestBuilder = Callable[[ExperimentPoint, Path], PointWorkerRequest]
+
+
+def _absolute(path: str | Path) -> Path:
+    return Path(path).expanduser().resolve()
+
+
+def _safe_epoch(value: object, default: float = 0.0) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if number >= 0 else default
+
+
+def _read_progress(path: Path) -> dict[str, Any]:
+    try:
+        value = read_json(path)
+    except (FileNotFoundError, OSError, TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _reclaim_owner_lock(path: Path) -> None:
+    """Reclaim a dead point lock without touching a live child owner."""
+
+    if not path.exists() or path.is_symlink():
+        return
+    try:
+        owner = read_json(path)
+    except (FileNotFoundError, OSError, TypeError, ValueError):
+        # A malformed owner is intentionally left in place.  The point worker
+        # has the same conservative behavior and will report a conflict.
+        return
+    pid = owner.get("pid")
+    if type(pid) is not int or pid <= 0:
+        return
+    expected_start = owner.get("process_start_ticks")
+    if type(expected_start) is int:
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_text(encoding="ascii").split(
+                " ", 2
+            )
+            suffix = fields[2].rsplit(") ", 1)[-1].split()
+            actual_start = int(suffix[19])
+        except (FileNotFoundError, OSError, ValueError, IndexError):
+            actual_start = None
+        if actual_start is not None:
+            alive = actual_start == expected_start
+        else:
+            alive = True
+    else:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            alive = False
+        except OSError:
+            alive = True
+        else:
+            alive = True
+    if alive:
+        return
+    stale_path = path.with_name(f".{path.name}.stale-{os.getpid()}")
+    try:
+        os.rename(path, stale_path)
+    except (FileNotFoundError, FileExistsError):
+        return
+    try:
+        stale_path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _point_failure(
+    *,
+    point: ExperimentPoint,
+    output_dir: Path,
+    pid: int | None,
+    returncode: int | None,
+    error: str,
+    traceback: str | None = None,
+    state: str = "failed",
+) -> dict[str, Any]:
+    return {
+        "point_id": point.point_id,
+        "point": point.to_dict(),
+        "output_dir": str(output_dir),
+        "pid": pid,
+        "returncode": returncode,
+        "state": state,
+        "error": error,
+        "traceback": traceback or error,
+    }
+
+
+class ProcessOrchestrator:
+    """Run points with a bounded set of independent Python interpreters."""
+
+    def __init__(
+        self,
+        *,
+        output_dir: str | Path,
+        methods: Sequence[str] = ALGORITHM_METHODS,
+        max_workers: int = 2,
+        flta_max_workers: int = 1,
+        base_config_path: str | Path | None = None,
+        checkpoint_path: str | Path | None = None,
+        dataset_split: DatasetSplit | str = DatasetSplit.TEST,
+        canonical_context_path: str | Path | None = None,
+        road_artifact_path: str | Path | None = None,
+        trusted_root_path: str | Path | None = None,
+        flta_slot_dir: str | Path | None = None,
+        canonical_context_fingerprint: str | None = None,
+        road_artifact_fingerprint: str | None = None,
+        comparison_dataset_split: DatasetSplit | str | None = None,
+        request_builder: RequestBuilder | None = None,
+        command_builder: CommandBuilder | Callable[..., Sequence[str]] | None = None,
+        popen_factory: Callable[..., Any] = subprocess.Popen,
+        cwd: str | Path | None = None,
+        poll_interval_s: float = 0.05,
+        interrupt_grace_s: float = 1.0,
+        progress_enabled: bool = True,
+        progress_stream: TextIO | None = None,
+        progress_min_interval_s: float = 0.2,
+        clock: Callable[[], float] = monotonic,
+        sleep_fn: Callable[[float], object] = _sleep,
+        master_seed: int | None = None,
+    ) -> None:
+        self.output_dir = _absolute(output_dir)
+        self.methods = _validate_methods(methods)
+        if type(max_workers) is not int or max_workers <= 0:
+            raise ValueError("max_workers must be a positive integer")
+        if type(flta_max_workers) is not int or flta_max_workers <= 0:
+            raise ValueError("flta_max_workers must be a positive integer")
+        if flta_max_workers > max_workers:
+            raise ValueError("flta_max_workers cannot exceed max_workers")
+        if not isinstance(dataset_split, DatasetSplit):
+            try:
+                dataset_split = DatasetSplit(dataset_split)
+            except ValueError as error:
+                raise ValueError("dataset_split must be a supported split") from error
+        if comparison_dataset_split is not None and not isinstance(
+            comparison_dataset_split, DatasetSplit
+        ):
+            try:
+                comparison_dataset_split = DatasetSplit(comparison_dataset_split)
+            except ValueError as error:
+                raise ValueError(
+                    "comparison_dataset_split must be a supported split"
+                ) from error
+        if comparison_dataset_split is None:
+            comparison_dataset_split = dataset_split
+        if comparison_dataset_split is not dataset_split:
+            raise ValueError(
+                "comparison_dataset_split must match dataset_split"
+            )
+        if poll_interval_s < 0 or not isfinite(float(poll_interval_s)):
+            raise ValueError("poll_interval_s must be finite and non-negative")
+        if interrupt_grace_s < 0 or not isfinite(float(interrupt_grace_s)):
+            raise ValueError(
+                "interrupt_grace_s must be finite and non-negative"
+            )
+        if not callable(popen_factory) or not callable(clock) or not callable(sleep_fn):
+            raise TypeError("popen_factory, clock, and sleep_fn must be callable")
+        if master_seed is not None and (
+            type(master_seed) is not int or master_seed < 0
+        ):
+            raise ValueError("master_seed must be a non-negative integer or None")
+        self.requested_max_workers = max_workers
+        self.max_workers = max_workers
+        self.flta_max_workers = flta_max_workers
+        self.base_config_path = (
+            None if base_config_path is None else _absolute(base_config_path)
+        )
+        self.checkpoint_path = (
+            None if checkpoint_path is None else _absolute(checkpoint_path)
+        )
+        self.dataset_split = dataset_split
+        self.comparison_dataset_split = comparison_dataset_split
+        self.canonical_context_path = (
+            None
+            if canonical_context_path is None
+            else _absolute(canonical_context_path)
+        )
+        self.road_artifact_path = (
+            None if road_artifact_path is None else _absolute(road_artifact_path)
+        )
+        self.trusted_root_path = (
+            None if trusted_root_path is None else _absolute(trusted_root_path)
+        )
+        self.flta_slot_dir = (
+            None if flta_slot_dir is None else _absolute(flta_slot_dir)
+        )
+        self.canonical_context_fingerprint = canonical_context_fingerprint
+        self.road_artifact_fingerprint = road_artifact_fingerprint
+        self.request_builder = request_builder
+        self.command_builder = command_builder
+        self.popen_factory = popen_factory
+        self.cwd = (
+            _absolute(cwd)
+            if cwd is not None
+            else Path(__file__).resolve().parents[1]
+        )
+        self.poll_interval_s = float(poll_interval_s)
+        self.interrupt_grace_s = float(interrupt_grace_s)
+        self.progress_enabled = bool(progress_enabled)
+        self.progress_stream = progress_stream
+        self.progress_min_interval_s = float(progress_min_interval_s)
+        self.clock = clock
+        self.sleep_fn = sleep_fn
+        self.master_seed = master_seed
+        self.max_active_processes: list[int] = []
+        self.point_records: dict[str, dict[str, Any]] = {}
+
+    def _default_request(self, point: ExperimentPoint, output_dir: Path) -> PointWorkerRequest:
+        cache_root = self.output_dir / ".cache"
+        context_path = self.canonical_context_path or (
+            cache_root
+            / "formal_cd"
+            / f"{point.axis_name}-{self.dataset_split.value}"
+        )
+        road_path = self.road_artifact_path or (cache_root / "road")
+        slot_path = self.flta_slot_dir or (cache_root / "flta-slots")
+        trusted_root = self.trusted_root_path or self.output_dir.parent
+        return PointWorkerRequest(
+            version=1,
+            point=point.to_dict(),
+            methods=self.methods,
+            base_config_path=(
+                None
+                if self.base_config_path is None
+                else str(self.base_config_path)
+            ),
+            checkpoint_path=(
+                None if self.checkpoint_path is None else str(self.checkpoint_path)
+            ),
+            dataset_split=self.dataset_split.value,
+            canonical_context_path=str(context_path),
+            road_artifact_path=str(road_path),
+            output_dir=str(output_dir),
+            flta_slot_dir=str(slot_path),
+            flta_max_workers=self.flta_max_workers,
+            trusted_root_path=str(trusted_root),
+            canonical_context_fingerprint=self.canonical_context_fingerprint,
+            road_artifact_fingerprint=self.road_artifact_fingerprint,
+            comparison_dataset_split=self.comparison_dataset_split.value,
+        )
+
+    def _build_request(self, point: ExperimentPoint, output_dir: Path) -> PointWorkerRequest:
+        builder = self.request_builder
+        request = (
+            self._default_request(point, output_dir)
+            if builder is None
+            else builder(point, output_dir)
+        )
+        if not isinstance(request, PointWorkerRequest):
+            raise TypeError("request_builder must return PointWorkerRequest")
+        return request
+
+    def _build_command(
+        self,
+        point: ExperimentPoint,
+        request_path: Path,
+        output_dir: Path,
+    ) -> tuple[str, ...]:
+        builder = self.command_builder
+        if builder is None:
+            return (
+                sys.executable,
+                "-m",
+                "experiments.point_worker",
+                "--request",
+                str(request_path),
+            )
+        try:
+            signature = inspect.signature(builder)
+            positional = [
+                parameter
+                for parameter in signature.parameters.values()
+                if parameter.kind
+                in {
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                }
+            ]
+            has_varargs = any(
+                parameter.kind is inspect.Parameter.VAR_POSITIONAL
+                for parameter in signature.parameters.values()
+            )
+        except (TypeError, ValueError):
+            positional = []
+            has_varargs = True
+        if has_varargs or len(positional) >= 3:
+            command = builder(point, request_path, output_dir)
+        elif len(positional) == 2:
+            command = builder(request_path, output_dir)  # type: ignore[misc]
+        else:
+            command = builder(request_path)  # type: ignore[misc]
+        return tuple(str(item) for item in command)
+
+    def _spawn(
+        self,
+        point: ExperimentPoint,
+        point_dir: Path,
+    ) -> tuple[Any, Any, Any, Path]:
+        point_dir.mkdir(parents=True, exist_ok=True)
+        _reclaim_owner_lock(point_dir / ".point-owner.lock")
+        request = self._build_request(point, point_dir)
+        request_path = point_dir / "request.json"
+        write_point_worker_request(request_path, request)
+        stdout_handle = (point_dir / "stdout.log").open("w", encoding="utf-8")
+        stderr_handle = (point_dir / "stderr.log").open("w", encoding="utf-8")
+        command = self._build_command(point, request_path, point_dir)
+        try:
+            try:
+                process = self.popen_factory(
+                    list(command),
+                    cwd=self.cwd,
+                    stdout=stdout_handle,
+                    stderr=stderr_handle,
+                    text=True,
+                )
+            except TypeError as first_error:
+                # Tiny injected fakes often model only ``Popen(command)``;
+                # production subprocesses still receive isolated log handles.
+                try:
+                    process = self.popen_factory(list(command))
+                except TypeError:
+                    raise first_error
+        except BaseException:
+            stdout_handle.close()
+            stderr_handle.close()
+            raise
+        return process, stdout_handle, stderr_handle, request_path
+
+    def _record_snapshot(
+        self,
+        point: ExperimentPoint,
+        point_dir: Path,
+        *,
+        pid: int | None,
+        state: str,
+        returncode: int | None,
+        started_at_epoch_s: float,
+        started_at_monotonic_s: float,
+        progress: Mapping[str, Any] | None = None,
+        error: str | None = None,
+        traceback: str | None = None,
+    ) -> dict[str, Any]:
+        elapsed = max(0.0, float(self.clock()) - started_at_monotonic_s)
+        record = {
+            "point_id": point.point_id,
+            "point": point.to_dict(),
+            "axis_name": point.axis_name,
+            "axis_value": point.axis_value,
+            "output_dir": str(point_dir),
+            "pid": pid,
+            "state": state,
+            "returncode": returncode,
+            "started_at_epoch_s": started_at_epoch_s,
+            "elapsed_s": elapsed,
+            "progress": dict(progress or {}),
+            "error": error,
+            "traceback": traceback,
+            "total_algorithms": len(self.methods),
+        }
+        self.point_records[point.point_id] = record
+        return record
+
+    def _write_split_status(
+        self,
+        *,
+        points: Sequence[ExperimentPoint],
+        state: str,
+        failures: Sequence[Mapping[str, Any]] = (),
+    ) -> None:
+        records = {
+            point_id: dict(record)
+            for point_id, record in self.point_records.items()
+        }
+        # Do not expose a process object or any non-JSON value in the status
+        # document; progress snapshots are already primitive protocol data.
+        write_json_atomic(
+            self.output_dir / "split_status.json",
+            {
+                "version": 1,
+                "state": state,
+                "preset": points[0].preset if points else None,
+                "axis_name": points[0].axis_name if points else None,
+                "points": records,
+                "failures": [dict(failure) for failure in failures],
+                "updated_at_epoch_s": float(time()),
+            },
+        )
+
+    @staticmethod
+    def _failure_result(
+        method: str,
+        reason: str,
+    ) -> AggregatedAlgorithmResult:
+        return aggregate_algorithm_result(
+            AlgorithmResult(
+                method=method,
+                status="unavailable",
+                reason=reason,
+            )
+        )
+
+    def _read_point_result(
+        self,
+        point: ExperimentPoint,
+        point_dir: Path,
+    ) -> tuple[PointSummary | None, str | None, str | None]:
+        result_path = point_dir / "result.json"
+        try:
+            payload = read_json(result_path)
+        except (FileNotFoundError, OSError, TypeError, ValueError) as error:
+            return None, f"point result is unavailable: {error}", None
+        if payload.get("status") != "success":
+            return None, "point result does not have success status", None
+        if payload.get("point_id") != point.point_id:
+            return None, "point result ID does not match request", None
+        raw_payload = payload.get("algorithms")
+        compact_payload = payload.get("metrics")
+        raw = raw_payload if isinstance(raw_payload, Mapping) else {}
+        compact = compact_payload if isinstance(compact_payload, Mapping) else {}
+        normalized: dict[str, AggregatedAlgorithmResult] = {}
+        try:
+            for method in self.methods:
+                method_payload = raw.get(method, compact.get(method))
+                if not isinstance(method_payload, Mapping):
+                    raise ValueError(f"point result is missing method {method!r}")
+                normalized[method] = aggregate_algorithm_result(
+                    AlgorithmResult.from_payload(method, method_payload)
+                )
+        except (TypeError, ValueError, KeyError) as error:
+            return None, f"point result metrics are invalid: {error}", None
+        return PointSummary(point=point, algorithms=normalized), None, None
+
+    def _finish_process(
+        self,
+        point: ExperimentPoint,
+        entry: dict[str, Any],
+    ) -> tuple[PointSummary | None, dict[str, Any] | None]:
+        process = entry["process"]
+        returncode = process.poll()
+        if returncode is None:
+            return None, None
+        entry["returncode"] = returncode
+        point_dir = entry["output_dir"]
+        progress = _read_progress(point_dir / "progress.json")
+        summary, error, traceback = self._read_point_result(point, point_dir)
+        if returncode == 0 and summary is not None and error is None:
+            record = self._record_snapshot(
+                point,
+                point_dir,
+                pid=entry["pid"],
+                state="succeeded",
+                returncode=returncode,
+                started_at_epoch_s=entry["started_at_epoch_s"],
+                started_at_monotonic_s=entry["started_at_monotonic_s"],
+                progress=progress,
+            )
+            entry["record"] = record
+            return summary, None
+        error_payload: Mapping[str, Any] = {}
+        try:
+            loaded_error = read_json(point_dir / "error.json")
+            if isinstance(loaded_error, Mapping):
+                error_payload = loaded_error
+        except (FileNotFoundError, OSError, TypeError, ValueError):
+            pass
+        message = str(
+            error_payload.get("error")
+            or error_payload.get("message")
+            or error
+            or f"point process exited with code {returncode}"
+        )
+        trace = error_payload.get("traceback") or traceback or message
+        record = self._record_snapshot(
+            point,
+            point_dir,
+            pid=entry["pid"],
+            state="failed",
+            returncode=returncode,
+            started_at_epoch_s=entry["started_at_epoch_s"],
+            started_at_monotonic_s=entry["started_at_monotonic_s"],
+            progress=progress,
+            error=message,
+            traceback=str(trace),
+        )
+        entry["record"] = record
+        return None, _point_failure(
+            point=point,
+            output_dir=point_dir,
+            pid=entry["pid"],
+            returncode=returncode,
+            error=message,
+            traceback=str(trace),
+        )
+
+    def _update_running_records(
+        self,
+        points_by_id: Mapping[str, ExperimentPoint],
+        running: Mapping[str, dict[str, Any]],
+    ) -> None:
+        for point_id, entry in running.items():
+            point = points_by_id[point_id]
+            progress = _read_progress(entry["output_dir"] / "progress.json")
+            state = str(progress.get("state", entry.get("state", "starting")))
+            self._record_snapshot(
+                point,
+                entry["output_dir"],
+                pid=entry["pid"],
+                state=state,
+                returncode=None,
+                started_at_epoch_s=entry["started_at_epoch_s"],
+                started_at_monotonic_s=entry["started_at_monotonic_s"],
+                progress=progress,
+            )
+
+    def _interrupt_children(
+        self,
+        points_by_id: Mapping[str, ExperimentPoint],
+        running: Mapping[str, dict[str, Any]],
+    ) -> None:
+        processes = tuple(running.values())
+        for entry in processes:
+            process = entry["process"]
+            try:
+                process.terminate()
+            except (OSError, ProcessLookupError):
+                pass
+        deadline = float(self.clock()) + self.interrupt_grace_s
+        iterations = 0
+        while processes and iterations < 64:
+            alive = []
+            for entry in processes:
+                try:
+                    if entry["process"].poll() is None:
+                        alive.append(entry)
+                except (OSError, ProcessLookupError):
+                    continue
+            if not alive:
+                break
+            if float(self.clock()) >= deadline:
+                processes = tuple(alive)
+                break
+            remaining = max(0.0, deadline - float(self.clock()))
+            try:
+                self.sleep_fn(min(self.poll_interval_s or 0.01, remaining))
+            except KeyboardInterrupt:
+                # A second Ctrl+C must not bypass the terminate/kill cleanup
+                # sequence.  Force the bounded path to kill below.
+                processes = tuple(alive)
+                break
+            processes = tuple(alive)
+            iterations += 1
+        for entry in processes:
+            process = entry["process"]
+            try:
+                if process.poll() is None:
+                    process.kill()
+            except (OSError, ProcessLookupError):
+                pass
+        for entry in running.values():
+            process = entry["process"]
+            try:
+                process.wait()
+            except (OSError, ProcessLookupError, TypeError):
+                pass
+            point = points_by_id[entry["point_id"]]
+            point_dir = entry["output_dir"]
+            progress = _read_progress(point_dir / "progress.json")
+            self._record_snapshot(
+                point,
+                point_dir,
+                pid=entry["pid"],
+                state="interrupted",
+                returncode=getattr(process, "returncode", None),
+                started_at_epoch_s=entry["started_at_epoch_s"],
+                started_at_monotonic_s=entry["started_at_monotonic_s"],
+                progress=progress,
+                error="interrupted by user",
+                traceback="interrupted by user",
+            )
+            _reclaim_owner_lock(point_dir / ".point-owner.lock")
+        slot_dir = self.flta_slot_dir or (self.output_dir / ".cache" / "flta-slots")
+        try:
+            FltaSlotPool(slot_dir, max_workers=self.flta_max_workers).reclaim_stale()
+        except (OSError, ValueError):
+            pass
+
+    def _write_outputs(
+        self,
+        result: ExperimentSuiteResult,
+    ) -> ExperimentSuiteResult:
+        point_summaries: list[PointSummary] = []
+        for point_summary in result.points:
+            artifacts: dict[str, Mapping[str, str]] = {}
+            point_dir = self.output_dir / point_summary.point.point_id
+            for method, metrics in point_summary.algorithms.items():
+                if metrics.is_available:
+                    artifacts[method] = write_algorithm_artifacts(
+                        metrics,
+                        point_dir / method,
+                        seed=point_summary.point.seed,
+                        master_seed=self.master_seed,
+                    )
+            point_summaries.append(
+                PointSummary(
+                    point=point_summary.point,
+                    algorithms=point_summary.algorithms,
+                    artifacts=artifacts,
+                )
+            )
+        written = ExperimentSuiteResult(
+            preset=result.preset,
+            axis_name=result.axis_name,
+            methods=result.methods,
+            points=tuple(point_summaries),
+            output_dir=self.output_dir,
+            effective_max_workers=self.max_workers,
+            master_seeds=result.master_seeds,
+            raw_seed_dirs=result.raw_seed_dirs,
+            failures=result.failures,
+        )
+        write_json_atomic(
+            self.output_dir / "summary.json",
+            written.to_dict(include_platform_series=False),
+        )
+        _write_metrics_csv_file(
+            written,
+            self.output_dir / "metrics.csv",
+            master_seed=self.master_seed,
+        )
+        if written.axis_name != "default":
+            try:
+                plot_sweep_comparison(written.points, self.output_dir, axis_name=written.axis_name)
+            except (ImportError, OSError, RuntimeError, ValueError):
+                # Plotting is presentation-only; point metrics remain valid.
+                pass
+        return written
+
+    def run(self, points: Sequence[ExperimentPoint]) -> ExperimentSuiteResult:
+        """Run one axis, retaining successful artifacts after point failures."""
+
+        resolved_points = tuple(points)
+        if not resolved_points:
+            raise ValueError("experiment requires at least one point")
+        if len({point.axis_name for point in resolved_points}) != 1:
+            raise ValueError("one process run may contain only one axis")
+        if len({point.preset for point in resolved_points}) != 1:
+            raise ValueError("one process run may contain only one preset")
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        points_by_id = {point.point_id: point for point in resolved_points}
+        if len(points_by_id) != len(resolved_points):
+            raise ValueError("point IDs must be unique")
+        running: dict[str, dict[str, Any]] = {}
+        failures: list[dict[str, Any]] = []
+        summaries: dict[str, PointSummary] = {}
+        next_index = 0
+        reporter = ProcessProgressReporter(
+            enabled=self.progress_enabled,
+            stream=self.progress_stream,
+            description=(
+                f"{resolved_points[0].preset}/{resolved_points[0].axis_name}"
+            ),
+            min_interval_s=self.progress_min_interval_s,
+            clock=self.clock,
+        )
+        reporter.__enter__()
+        try:
+            self._write_split_status(points=resolved_points, state="starting")
+            while next_index < len(resolved_points) or running:
+                while (
+                    next_index < len(resolved_points)
+                    and len(running) < self.max_workers
+                ):
+                    point = resolved_points[next_index]
+                    next_index += 1
+                    point_dir = self.output_dir / point.point_id
+                    started_epoch = float(time())
+                    started_mono = float(self.clock())
+                    try:
+                        process, stdout_handle, stderr_handle, _request_path = self._spawn(
+                            point, point_dir
+                        )
+                    except Exception as error:  # noqa: BLE001 - point failure is isolated
+                        message = f"could not start point process: {error}"
+                        failure = _point_failure(
+                            point=point,
+                            output_dir=point_dir,
+                            pid=None,
+                            returncode=None,
+                            error=message,
+                        )
+                        failures.append(failure)
+                        self._record_snapshot(
+                            point,
+                            point_dir,
+                            pid=None,
+                            state="failed",
+                            returncode=None,
+                            started_at_epoch_s=started_epoch,
+                            started_at_monotonic_s=started_mono,
+                            error=message,
+                        )
+                        continue
+                    entry = {
+                        "point_id": point.point_id,
+                        "point": point,
+                        "output_dir": point_dir,
+                        "process": process,
+                        "stdout_handle": stdout_handle,
+                        "stderr_handle": stderr_handle,
+                        "pid": getattr(process, "pid", None),
+                        "state": "starting",
+                        "returncode": None,
+                        "started_at_epoch_s": started_epoch,
+                        "started_at_monotonic_s": started_mono,
+                    }
+                    running[point.point_id] = entry
+                    self._record_snapshot(
+                        point,
+                        point_dir,
+                        pid=entry["pid"],
+                        state="starting",
+                        returncode=None,
+                        started_at_epoch_s=started_epoch,
+                        started_at_monotonic_s=started_mono,
+                    )
+                self.max_active_processes.append(len(running))
+                self._update_running_records(points_by_id, running)
+                reporter.update(self.point_records)
+                finished: list[str] = []
+                for point_id, entry in tuple(running.items()):
+                    summary, failure = self._finish_process(
+                        points_by_id[point_id], entry
+                    )
+                    if entry.get("returncode") is None:
+                        continue
+                    finished.append(point_id)
+                    if summary is not None:
+                        summaries[point_id] = summary
+                    if failure is not None:
+                        failures.append(failure)
+                    entry["stdout_handle"].close()
+                    entry["stderr_handle"].close()
+                for point_id in finished:
+                    running.pop(point_id, None)
+                state = "failed" if failures else "running"
+                self._write_split_status(
+                    points=resolved_points,
+                    state=state,
+                    failures=failures,
+                )
+                if running and not finished:
+                    self.sleep_fn(self.poll_interval_s)
+            final_state = "failed" if failures else "succeeded"
+            self._write_split_status(
+                points=resolved_points,
+                state=final_state,
+                failures=failures,
+            )
+        except KeyboardInterrupt:
+            self._interrupt_children(points_by_id, running)
+            self._write_split_status(
+                points=resolved_points,
+                state="interrupted",
+                failures=failures,
+            )
+            raise
+        finally:
+            for entry in running.values():
+                entry["stdout_handle"].close()
+                entry["stderr_handle"].close()
+            reporter.__exit__(None, None, None)
+
+        ordered_summaries: list[PointSummary] = []
+        failure_by_id = {failure["point_id"]: failure for failure in failures}
+        for point in resolved_points:
+            summary = summaries.get(point.point_id)
+            if summary is None:
+                reason = str(
+                    failure_by_id.get(point.point_id, {}).get(
+                        "error", "point process did not produce a result"
+                    )
+                )
+                summary = PointSummary(
+                    point=point,
+                    algorithms={
+                        method: self._failure_result(method, reason)
+                        for method in self.methods
+                    },
+                )
+            ordered_summaries.append(summary)
+        result = ExperimentSuiteResult(
+            preset=resolved_points[0].preset,
+            axis_name=resolved_points[0].axis_name,
+            methods=self.methods,
+            points=tuple(ordered_summaries),
+            output_dir=self.output_dir,
+            effective_max_workers=self.max_workers,
+            master_seeds=(() if self.master_seed is None else (self.master_seed,)),
+            failures=tuple(failures),
+        )
+        return self._write_outputs(result)
+
+    def run_all(
+        self,
+        points_by_axis: Mapping[str, Sequence[ExperimentPoint]] | None = None,
+        *,
+        preset: str = "small",
+        master_seed: int = 20260717,
+        axes: Sequence[str] | None = None,
+    ) -> dict[str, ExperimentSuiteResult]:
+        """Run axes in order, waiting for every point before the next axis."""
+
+        if points_by_axis is None:
+            selected_axes = tuple(axes or (
+                "parcel_num",
+                "ev_num",
+                "capacity",
+                "platform_num",
+                "serving_range",
+                "default",
+            ))
+            points_by_axis = {
+                axis: build_sweep_points(
+                    preset=preset,
+                    axis=axis,
+                    master_seed=master_seed,
+                )
+                for axis in selected_axes
+            }
+        results: dict[str, ExperimentSuiteResult] = {}
+        for axis, points in points_by_axis.items():
+            child = self._for_axis(axis)
+            results[axis] = child.run(tuple(points))
+        return results
+
+    def _for_axis(self, axis: str) -> ProcessOrchestrator:
+        """Clone scheduling settings while isolating each axis output tree."""
+
+        return ProcessOrchestrator(
+            output_dir=self.output_dir / axis,
+            methods=self.methods,
+            max_workers=self.max_workers,
+            flta_max_workers=self.flta_max_workers,
+            base_config_path=self.base_config_path,
+            checkpoint_path=self.checkpoint_path,
+            dataset_split=self.dataset_split,
+            canonical_context_path=self.canonical_context_path,
+            road_artifact_path=self.road_artifact_path,
+            trusted_root_path=self.trusted_root_path,
+            flta_slot_dir=self.flta_slot_dir,
+            canonical_context_fingerprint=self.canonical_context_fingerprint,
+            road_artifact_fingerprint=self.road_artifact_fingerprint,
+            comparison_dataset_split=self.comparison_dataset_split,
+            request_builder=self.request_builder,
+            command_builder=self.command_builder,
+            popen_factory=self.popen_factory,
+            cwd=self.cwd,
+            poll_interval_s=self.poll_interval_s,
+            interrupt_grace_s=self.interrupt_grace_s,
+            progress_enabled=self.progress_enabled,
+            progress_stream=self.progress_stream,
+            progress_min_interval_s=self.progress_min_interval_s,
+            clock=self.clock,
+            sleep_fn=self.sleep_fn,
+            master_seed=self.master_seed,
+        )
+
+
+def run_process_sweep(
+    points: Sequence[ExperimentPoint],
+    **kwargs: Any,
+) -> ExperimentSuiteResult:
+    """Convenience entry point for one process-backed sweep axis."""
+
+    return ProcessOrchestrator(**kwargs).run(points)
+
+
+def run_process_all(
+    points_by_axis: Mapping[str, Sequence[ExperimentPoint]],
+    **kwargs: Any,
+) -> dict[str, ExperimentSuiteResult]:
+    """Convenience entry point that preserves mapping insertion order."""
+
+    return ProcessOrchestrator(**kwargs).run_all(points_by_axis)
+
+
+__all__ = (
+    "ProcessOrchestrator",
+    "run_process_all",
+    "run_process_sweep",
+)

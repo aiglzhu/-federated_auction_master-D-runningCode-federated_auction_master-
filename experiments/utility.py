@@ -334,6 +334,407 @@ def _format_bpt(bpt_by_platform: Mapping[str, float]) -> str:
     return f"{details} (mean={mean:.1f}ms)"
 
 
+def _progress_number(value: object, default: float = 0.0) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if isfinite(number) else default
+
+
+def _progress_int(value: object, default: int = 0) -> int:
+    if type(value) is int:
+        return max(0, value)
+    try:
+        number = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return max(0, number)
+
+
+def _progress_mapping(value: object) -> Mapping[str, float]:
+    if not isinstance(value, Mapping):
+        return {}
+    return {
+        str(key): _progress_number(item)
+        for key, item in value.items()
+        if str(key)
+    }
+
+
+def _progress_point_sort_key(item: tuple[str, Mapping[str, Any]]) -> tuple[int, float, str]:
+    point_id, record = item
+    point = record.get("point")
+    point_mapping = point if isinstance(point, Mapping) else record
+    axis_value = point_mapping.get("axis_value")
+    if axis_value is None:
+        return (0, 0.0, point_id)
+    try:
+        return (1, float(axis_value), point_id)
+    except (TypeError, ValueError):
+        return (2, 0.0, point_id)
+
+
+def _normalize_process_point(
+    point_id: str,
+    record: Mapping[str, Any],
+    *,
+    now_s: float | None,
+) -> dict[str, Any]:
+    """Normalize one parent process record for rendering and aggregation."""
+
+    progress_value = record.get("progress")
+    progress = progress_value if isinstance(progress_value, Mapping) else record
+    point_value = record.get("point")
+    point = point_value if isinstance(point_value, Mapping) else {}
+    state = str(record.get("state", progress.get("state", "pending")))
+    pid = record.get("pid", progress.get("pid"))
+    if type(pid) is not int:
+        pid = None
+    algorithm = progress.get(
+        "algorithm",
+        progress.get("current_algorithm", record.get("algorithm", "-")),
+    )
+    algorithm = "-" if algorithm in {None, ""} else str(algorithm)
+    completed_value = progress.get("completed_algorithms", 0)
+    if isinstance(completed_value, (list, tuple)):
+        completed_algorithms = len(completed_value)
+    else:
+        completed_algorithms = _progress_int(completed_value)
+    total_algorithms = _progress_int(
+        progress.get("total_algorithms", record.get("total_algorithms", 0))
+    )
+    if total_algorithms == 0 and algorithm != "-":
+        total_algorithms = 1
+    batch_number = _progress_int(progress.get("batch_number", 0))
+    max_batches = _progress_int(progress.get("max_batches", 0))
+    percentage = min(
+        100.0,
+        max(0.0, _progress_number(progress.get("percentage", 0.0))),
+    )
+    matched = _progress_int(progress.get("matched", progress.get("assigned", 0)))
+    expired = _progress_int(progress.get("expired", 0))
+    total = _progress_int(progress.get("total", progress.get("total_orders", 0)))
+    cross_pool = _progress_int(progress.get("cross_pool", 0))
+    op = _progress_number(progress.get("op", progress.get("OP", 0.0)))
+    ar = min(
+        1.0,
+        max(0.0, _progress_number(progress.get("ar", progress.get("AR", 0.0)))),
+    )
+    bpt = _progress_mapping(
+        progress.get("bpt_by_platform", progress.get("BPT", progress.get("bpt", {})))
+    )
+    elapsed = _progress_number(record.get("elapsed_s"), default=-1.0)
+    if elapsed < 0.0:
+        elapsed = _progress_number(progress.get("wall_runtime_s"), default=0.0)
+    if elapsed <= 0.0 and now_s is not None:
+        started = _progress_number(record.get("started_at_epoch_s"), default=0.0)
+        if started > 0.0:
+            elapsed = max(0.0, float(now_s) - started)
+    terminal_success = state in {"succeeded", "success", "finished", "completed"}
+    if record.get("returncode") == 0:
+        terminal_success = True
+    if terminal_success:
+        completed_algorithms = max(completed_algorithms, total_algorithms)
+        percentage = 100.0 if total_algorithms else percentage
+    fractional = 0.0
+    if total_algorithms:
+        fractional = min(
+            float(total_algorithms),
+            max(0.0, float(completed_algorithms) + percentage / 100.0),
+        )
+        # A terminal snapshot with a completed algorithm has no extra active
+        # fraction.  Failed points retain only the algorithms they completed.
+        if terminal_success:
+            fractional = float(total_algorithms)
+    else:
+        fractional = float(completed_algorithms)
+    return {
+        "point_id": point_id,
+        "point": dict(point),
+        "axis_value": point.get("axis_value", record.get("axis_value")),
+        "pid": pid,
+        "state": state,
+        "algorithm": algorithm,
+        "completed_algorithms": completed_algorithms,
+        "total_algorithms": total_algorithms,
+        "batch_number": batch_number,
+        "max_batches": max_batches,
+        "percentage": percentage,
+        "matched": matched,
+        "expired": expired,
+        "total": total,
+        "cross_pool": cross_pool,
+        "op": op,
+        "ar": ar,
+        "bpt_by_platform": dict(sorted(bpt.items())),
+        "elapsed_s": elapsed,
+        "algorithm_units": fractional,
+        "terminal_success": terminal_success,
+        "returncode": record.get("returncode"),
+        "error": record.get("error"),
+    }
+
+
+def aggregate_process_progress(
+    snapshots: Mapping[str, Mapping[str, Any]] | Sequence[Mapping[str, Any]],
+    *,
+    now_s: float | None = None,
+) -> dict[str, Any]:
+    """Normalize out-of-order point snapshots into one deterministic view.
+
+    The scheduler supplies records keyed by point ID, while small adapters may
+    pass a sequence containing ``point_id`` fields.  Rendering and aggregate
+    counters are derived from the latest record for each point, never from
+    filesystem or completion order.
+    """
+
+    if isinstance(snapshots, Mapping):
+        records = {
+            str(point_id): value
+            for point_id, value in snapshots.items()
+            if isinstance(value, Mapping)
+        }
+    else:
+        records = {}
+        for index, value in enumerate(snapshots):
+            if not isinstance(value, Mapping):
+                continue
+            point_id = value.get("point_id", f"point-{index}")
+            records[str(point_id)] = value
+    normalized = {
+        point_id: _normalize_process_point(point_id, record, now_s=now_s)
+        for point_id, record in sorted(
+            records.items(),
+            key=_progress_point_sort_key,
+        )
+    }
+    completed_points = sum(
+        1 for point in normalized.values() if point["terminal_success"]
+    )
+    total_units = sum(
+        float(point["total_algorithms"])
+        for point in normalized.values()
+    )
+    completed_units = sum(
+        min(float(point["algorithm_units"]), float(point["total_algorithms"]))
+        if point["total_algorithms"]
+        else float(point["algorithm_units"])
+        for point in normalized.values()
+    )
+    return {
+        "points": normalized,
+        "completed_points": completed_points,
+        "total_points": len(normalized),
+        "completed_algorithm_units": completed_units,
+        "total_algorithm_units": total_units,
+    }
+
+
+def build_process_progress_rows(
+    snapshots: Mapping[str, Mapping[str, Any]] | Sequence[Mapping[str, Any]],
+    *,
+    now_s: float | None = None,
+) -> tuple[Mapping[str, Any], ...]:
+    """Return stable point rows for table renderers."""
+
+    return tuple(
+        aggregate_process_progress(snapshots, now_s=now_s)["points"].values()
+    )
+
+
+def render_process_progress_text(snapshot: Mapping[str, Any]) -> str:
+    """Render a concise non-TTY process table without terminal control codes."""
+
+    lines = [
+        (
+            f"points={snapshot.get('completed_points', 0)}"
+            f"/{snapshot.get('total_points', 0)} "
+            f"algorithms={float(snapshot.get('completed_algorithm_units', 0.0)):.2f}"
+            f"/{float(snapshot.get('total_algorithm_units', 0.0)):.0f}"
+        )
+    ]
+    for point in snapshot.get("points", {}).values():
+        batch = (
+            f"{point['batch_number']}/{point['max_batches']}"
+            if point["max_batches"]
+            else "-"
+        )
+        lines.append(
+            f"{point['point_id']} | pid={point['pid'] or '-'} "
+            f"| state={point['state']} | algorithm={point['algorithm']} "
+            f"| batch={batch} ({point['percentage']:.1f}%) "
+            f"| matched/expired/total={point['matched']}/"
+            f"{point['expired']}/{point['total']} "
+            f"| cross={point['cross_pool']} | OP={point['op']:.3f} "
+            f"| AR={point['ar']:.3f} | BPT={_format_bpt(point['bpt_by_platform'])} "
+            f"| elapsed={point['elapsed_s']:.2f}s"
+        )
+    return "\n".join(lines)
+
+
+def build_process_progress_panel(
+    snapshot: Mapping[str, Any],
+    *,
+    title: str = "experiment points",
+):
+    """Build the parent-owned Rich panel for normalized process progress."""
+
+    from rich.console import Group
+    from rich.panel import Panel
+    from rich.progress import BarColumn, Progress, TaskProgressColumn, TextColumn
+    from rich.table import Table
+
+    table = Table(show_header=True, header_style="bold cyan", expand=True)
+    for name in (
+        "point",
+        "pid",
+        "state",
+        "algorithm",
+        "batch",
+        "matched/expired/total",
+        "cross pool",
+        "OP",
+        "AR",
+        "BPT",
+        "elapsed",
+    ):
+        table.add_column(name, no_wrap=name not in {"BPT"})
+    for point in snapshot.get("points", {}).values():
+        batch = (
+            f"{point['batch_number']}/{point['max_batches']} "
+            f"({point['percentage']:.1f}%)"
+            if point["max_batches"]
+            else "-"
+        )
+        table.add_row(
+            str(point["point_id"]),
+            "-" if point["pid"] is None else str(point["pid"]),
+            str(point["state"]),
+            str(point["algorithm"]),
+            batch,
+            f"{point['matched']}/{point['expired']}/{point['total']}",
+            str(point["cross_pool"]),
+            f"{point['op']:.3f}",
+            f"{point['ar']:.3f}",
+            _format_bpt(point["bpt_by_platform"]),
+            f"{point['elapsed_s']:.2f}s",
+        )
+    overall = Progress(
+        TextColumn("[bold]overall"),
+        BarColumn(),
+        TaskProgressColumn(),
+        expand=True,
+    )
+    task = overall.add_task(
+        "overall",
+        total=max(1.0, float(snapshot.get("total_algorithm_units", 0.0))),
+        completed=float(snapshot.get("completed_algorithm_units", 0.0)),
+    )
+    del task
+    header = (
+        f"points {snapshot.get('completed_points', 0)}"
+        f"/{snapshot.get('total_points', 0)}"
+    )
+    return Panel(Group(header, table, overall), title=title)
+
+
+class ProcessProgressReporter:
+    """Parent-only Rich Live reporter with a readable non-TTY fallback."""
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = True,
+        stream: TextIO | None = None,
+        description: str = "experiments",
+        min_interval_s: float = 0.2,
+        clock: Any = monotonic,
+    ) -> None:
+        if min_interval_s < 0 or not isfinite(float(min_interval_s)):
+            raise ValueError("min_interval_s must be finite and non-negative")
+        if not callable(clock):
+            raise TypeError("clock must be callable")
+        self.enabled = bool(enabled)
+        self.stream = stream or stderr
+        self.description = description
+        self.min_interval_s = float(min_interval_s)
+        self.clock = clock
+        self._last_print = -float("inf")
+        self._last_snapshot: dict[str, Any] | None = None
+        self._live = None
+        self._console = None
+        self.latest: dict[str, Any] | None = None
+
+    @property
+    def live_enabled(self) -> bool:
+        return self._live is not None
+
+    def __enter__(self) -> ProcessProgressReporter:
+        if not self.enabled:
+            return self
+        is_tty = bool(getattr(self.stream, "isatty", lambda: False)())
+        if not is_tty:
+            return self
+        try:
+            from rich.console import Console
+            from rich.live import Live
+
+            self._console = Console(file=self.stream)
+            self._live = Live(
+                build_process_progress_panel(
+                    aggregate_process_progress({}),
+                    title=self.description,
+                ),
+                console=self._console,
+                refresh_per_second=10,
+                auto_refresh=False,
+                transient=False,
+            )
+            self._live.start()
+        except (ImportError, OSError, RuntimeError):
+            self._live = None
+            self._console = None
+        return self
+
+    def update(
+        self,
+        snapshots: Mapping[str, Mapping[str, Any]] | Sequence[Mapping[str, Any]],
+        *,
+        now_s: float | None = None,
+    ) -> dict[str, Any]:
+        normalized = aggregate_process_progress(snapshots, now_s=now_s)
+        self.latest = normalized
+        if not self.enabled:
+            return normalized
+        if self._live is not None:
+            self._live.update(
+                build_process_progress_panel(normalized, title=self.description),
+                refresh=True,
+            )
+            return normalized
+        now = float(self.clock())
+        changed = normalized != self._last_snapshot
+        if changed and now - self._last_print >= self.min_interval_s:
+            self.stream.write(render_process_progress_text(normalized) + "\n")
+            self.stream.flush()
+            self._last_print = now
+            self._last_snapshot = normalized
+        return normalized
+
+    def __exit__(self, *_args: object) -> None:
+        if self._live is not None:
+            self._live.stop()
+            self._live = None
+            self._console = None
+
+
+# A few descriptive aliases keep adapters independent of the renderer class
+# name while all paths continue to use the same normalized progress contract.
+render_process_progress = render_process_progress_text
+build_process_progress_renderable = build_process_progress_panel
+
+
 def _token(value: object) -> str:
     return (
         str(value)

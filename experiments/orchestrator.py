@@ -107,6 +107,19 @@ class ExperimentSuiteResult:
     effective_max_workers: int
     master_seeds: tuple[int, ...] = ()
     raw_seed_dirs: Mapping[str, str] = field(default_factory=dict)
+    failures: tuple[Mapping[str, Any], ...] = ()
+
+    @property
+    def status(self) -> str:
+        """Return the suite terminal state, including point failures."""
+
+        return "failed" if self.failures else "succeeded"
+
+    @property
+    def failed_points(self) -> tuple[Mapping[str, Any], ...]:
+        """Compatibility alias for callers that use point-oriented wording."""
+
+        return self.failures
 
     def to_dict(self, *, include_platform_series: bool = False) -> dict[str, Any]:
         return {
@@ -116,6 +129,8 @@ class ExperimentSuiteResult:
             "effective_max_workers": self.effective_max_workers,
             "master_seeds": list(self.master_seeds),
             "raw_seed_dirs": dict(self.raw_seed_dirs),
+            "status": self.status,
+            "failures": [dict(failure) for failure in self.failures],
             "points": [
                 point.to_dict(
                     include_platform_series=include_platform_series
@@ -309,6 +324,7 @@ class ExperimentOrchestrator:
             effective_max_workers=result.effective_max_workers,
             master_seeds=result.master_seeds,
             raw_seed_dirs=result.raw_seed_dirs,
+            failures=result.failures,
         )
         (self.output_dir / "summary.json").write_text(
             json.dumps(
@@ -480,6 +496,11 @@ def _aggregate_suite_results(
         effective_max_workers=max(result.effective_max_workers for result in resolved),
         master_seeds=master_seeds,
         raw_seed_dirs=raw_seed_dirs,
+        failures=tuple(
+            failure
+            for result in resolved
+            for failure in result.failures
+        ),
     )
 
 
@@ -517,6 +538,7 @@ def _write_aggregate_outputs(
         effective_max_workers=result.effective_max_workers,
         master_seeds=result.master_seeds,
         raw_seed_dirs=result.raw_seed_dirs,
+        failures=result.failures,
     )
     (output_dir / "summary.json").write_text(
         json.dumps(

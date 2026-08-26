@@ -18,7 +18,8 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
-from time import time
+from time import monotonic, time
+from time import sleep as _sleep
 from typing import Any
 from uuid import uuid4
 
@@ -56,6 +57,17 @@ def _validate_file_path(path: Path) -> Path:
     if "\x00" in str(candidate):
         raise ValueError("JSON file path cannot contain NUL")
     return candidate
+
+
+def _reject_symlink_components(name: str, path: Path) -> None:
+    current = path
+    while True:
+        if current.is_symlink():
+            raise ValueError(f"{name} must not contain a symlink: {path}")
+        parent = current.parent
+        if current == parent:
+            return
+        current = parent
 
 
 def write_json_atomic(path: str | Path, payload: Mapping[str, Any]) -> Path:
@@ -324,6 +336,213 @@ class PointOwnerLock:
         self.release()
 
 
+class FltaSlotLease:
+    """A token-bound lease on one file-backed FLTA concurrency slot."""
+
+    __slots__ = ("index", "path", "pool", "token")
+
+    def __init__(
+        self,
+        pool: FltaSlotPool,
+        path: Path,
+        index: int,
+        token: str,
+    ) -> None:
+        self.pool = pool
+        self.path = path
+        self.index = index
+        self.token = token
+
+    def release(self) -> None:
+        """Release only the exact claim made by this lease."""
+
+        self.pool._release(self)
+
+    def __enter__(self) -> FltaSlotLease:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.release()
+
+
+class FltaSlotPool:
+    """Portable, crash-recoverable file-backed FLTA slot pool.
+
+    A slot is represented by an atomically-created ``slot-N`` file.  Claims
+    contain PID/start metadata and a random token.  A claim is reclaimed only
+    when the recorded owner is confirmed dead; malformed claims remain
+    occupied so a filesystem race cannot turn into concurrent checkpoint
+    loading.
+    """
+
+    def __init__(
+        self,
+        slot_dir: str | Path,
+        *,
+        max_workers: int,
+        poll_interval_s: float = 0.05,
+        clock: Any = monotonic,
+        sleep_fn: Any = _sleep,
+    ) -> None:
+        self.slot_dir = _validate_file_path(Path(slot_dir))
+        if type(max_workers) is not int or max_workers <= 0:
+            raise ValueError("max_workers must be a positive integer")
+        if not math.isfinite(float(poll_interval_s)) or poll_interval_s < 0:
+            raise ValueError("poll_interval_s must be finite and non-negative")
+        if not callable(clock) or not callable(sleep_fn):
+            raise TypeError("clock and sleep_fn must be callable")
+        self.max_workers = max_workers
+        self.poll_interval_s = float(poll_interval_s)
+        self.clock = clock
+        self.sleep_fn = sleep_fn
+
+    def _slot_path(self, index: int) -> Path:
+        return self.slot_dir / f"slot-{index}"
+
+    def _prepare_directory(self) -> None:
+        _reject_symlink_components("flta slot directory", self.slot_dir)
+        if self.slot_dir.exists() and not self.slot_dir.is_dir():
+            raise ValueError(
+                f"flta slot directory must be a regular directory: {self.slot_dir}"
+            )
+        self.slot_dir.mkdir(parents=True, exist_ok=True)
+        if self.slot_dir.is_symlink():
+            raise ValueError(
+                f"flta slot directory must not be a symlink: {self.slot_dir}"
+            )
+
+    @staticmethod
+    def _owner_payload(token: str) -> dict[str, object]:
+        return {
+            "version": PROGRESS_PROTOCOL_VERSION,
+            "pid": os.getpid(),
+            "process_start_ticks": _process_start_ticks(os.getpid()),
+            "acquired_at_epoch_s": float(time()),
+            "token": token,
+        }
+
+    def _try_claim(self, index: int) -> FltaSlotLease | None:
+        path = self._slot_path(index)
+        if path.is_symlink():
+            raise ValueError(f"flta slot must not be a symlink: {path}")
+        token = uuid4().hex
+        payload = json.dumps(
+            self._owner_payload(token),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        try:
+            descriptor = os.open(
+                path,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                0o600,
+            )
+        except FileExistsError:
+            self._try_reclaim(path)
+            return None
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except BaseException:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            raise
+        return FltaSlotLease(self, path, index, token)
+
+    @staticmethod
+    def _try_reclaim(path: Path) -> bool:
+        """Rename and remove a confirmed-dead claim without clobbering races."""
+
+        owner = _read_owner_lock(path)
+        if owner is None or _owner_is_alive(owner):
+            return False
+        stale_path = path.with_name(f".{path.name}.stale-{uuid4().hex}")
+        try:
+            os.rename(path, stale_path)
+        except (FileNotFoundError, FileExistsError):
+            return False
+        try:
+            stale_path.unlink()
+        except FileNotFoundError:
+            pass
+        return True
+
+    def reclaim_stale(self) -> int:
+        """Reclaim dead claims and return the number of removed slot files."""
+
+        self._prepare_directory()
+        reclaimed = 0
+        for index in range(self.max_workers):
+            if self._try_reclaim(self._slot_path(index)):
+                reclaimed += 1
+        return reclaimed
+
+    def acquire(
+        self,
+        *,
+        timeout_s: float | None = None,
+        on_wait: Any = None,
+    ) -> FltaSlotLease:
+        """Wait until one slot can be claimed, optionally reporting wait time."""
+
+        if timeout_s is not None and (
+            not math.isfinite(float(timeout_s)) or timeout_s < 0
+        ):
+            raise ValueError("timeout_s must be finite and non-negative or None")
+        if on_wait is not None and not callable(on_wait):
+            raise TypeError("on_wait must be callable or None")
+        self._prepare_directory()
+        started = float(self.clock())
+        while True:
+            for index in range(self.max_workers):
+                lease = self._try_claim(index)
+                if lease is not None:
+                    return lease
+            waited_s = max(0.0, float(self.clock()) - started)
+            if timeout_s is not None and waited_s >= float(timeout_s):
+                raise TimeoutError(
+                    f"no FLTA slot became available within {float(timeout_s):.3f}s"
+                )
+            if on_wait is not None:
+                on_wait(waited_s)
+            delay = self.poll_interval_s
+            if timeout_s is not None:
+                delay = min(delay, max(0.0, float(timeout_s) - waited_s))
+            self.sleep_fn(delay)
+
+    def _release(self, lease: FltaSlotLease) -> None:
+        if lease.pool is not self or lease.path.is_symlink():
+            return
+        owner = _read_owner_lock(lease.path)
+        if owner is None or owner.get("token") != lease.token:
+            return
+        try:
+            lease.path.unlink()
+        except FileNotFoundError:
+            pass
+
+    def active_slots(self) -> tuple[Path, ...]:
+        """Return currently occupied slot paths for diagnostics/tests."""
+
+        self._prepare_directory()
+        return tuple(
+            path
+            for index in range(self.max_workers)
+            if (path := self._slot_path(index)).exists()
+        )
+
+
+# The acronym spelling is convenient for callers while the title-case name
+# remains the canonical public API.
+FLTASlotPool = FltaSlotPool
+FLTASlotLease = FltaSlotLease
+
+
 class PointProgressWriter:
     """Write lifecycle and batch snapshots for one point directory."""
 
@@ -403,6 +622,10 @@ atomic_write_json = write_json_atomic
 __all__ = (
     "PROGRESS_PROTOCOL_VERSION",
     "AtomicProgressWriter",
+    "FLTASlotLease",
+    "FLTASlotPool",
+    "FltaSlotLease",
+    "FltaSlotPool",
     "PointAlreadyOwnedError",
     "PointOwnerLock",
     "PointProgressWriter",
