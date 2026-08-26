@@ -477,7 +477,10 @@ class CanonicalContextManifest:
         ):
             raise ValueError("manifest platform source mappings are invalid")
         if source_ids_by_platform and (
-            tuple(sorted(source_ids_by_platform)) != platform_ids
+            tuple(
+                sorted(source_ids_by_platform, key=_stable_identifier_key)
+            )
+            != platform_ids
             or any(
                 source_id not in source_ids
                 for source_ids in source_ids_by_platform.values()

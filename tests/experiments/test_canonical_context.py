@@ -101,6 +101,41 @@ def _manifest(
     )
 
 
+def test_manifest_accepts_numeric_platform_source_mapping_order() -> None:
+    """P12/P16 source mappings must use numeric, not lexical, platform order."""
+
+    platforms = tuple(f"P{index}" for index in range(1, 13))
+    values = {
+        "preset": "formal_cd",
+        "axis_name": "platform_num",
+        "dataset_split": "test",
+        "canonical_seed": 17,
+        "road_fingerprint": "road-fingerprint",
+        "region_station_fingerprint": "region-station-fingerprint",
+        "source_ids": tuple(f"source-{index}" for index in range(1, 13)),
+        "source_ids_by_platform": {
+            platform: (f"source-{index}",)
+            for index, platform in enumerate(platforms, start=1)
+        },
+        "pickup_counts_by_platform": {platform: 1 for platform in platforms},
+        "dropoff_counts_by_platform": {platform: 1 for platform in platforms},
+        "ev_counts_by_platform": {platform: 1 for platform in platforms},
+        "time_mapping": {
+            "window_start_s": 8 * 60 * 60,
+            "window_end_s": 9 * 60 * 60,
+            "source_day_s": 86_400.0,
+            "pickup_deadline_s": 720.0,
+        },
+    }
+
+    manifest = CanonicalContextManifest(
+        fingerprint=canonical_manifest_fingerprint(**values),
+        **values,
+    )
+
+    assert tuple(manifest.pickup_counts_by_platform) == platforms
+
+
 def _context(*, reverse_input: bool = False) -> CanonicalAxisContext:
     manifest = _manifest(seed=derive_axis_seed(17, "small", "parcel_num"))
     orders = {}
