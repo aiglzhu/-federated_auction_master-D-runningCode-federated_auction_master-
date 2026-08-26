@@ -625,7 +625,6 @@ def run_point_worker(request: PointWorkerRequest) -> int:
     if not isinstance(request, PointWorkerRequest):
         raise TypeError("request must be a PointWorkerRequest")
     point = _point_from_mapping(request.point)
-    _validate_runtime_inputs(request, point)
     output_dir = Path(request.output_dir)
     writer: PointProgressWriter | None = None
     owner_lock: PointOwnerLock | None = None
@@ -642,6 +641,7 @@ def run_point_worker(request: PointWorkerRequest) -> int:
         _touch_logs(output_dir)
         writer.update("starting", event="started")
         writer.update("initializing", event="initializing", point_id=point.point_id)
+        _validate_runtime_inputs(request, point)
         base_config = _load_config(request.base_config_path)
         dataset_split = DatasetSplit(request.dataset_split)
         # Import lazily so request validation remains usable in tooling that

@@ -80,6 +80,7 @@ class RoadNetwork:
         "_longitude_scale",
         "_node_id_set",
         "_node_ids",
+        "_owns_arrays",
         "_node_positions",
         "_pair_cache_evictions",
         "_pair_cache_hits",
@@ -211,6 +212,7 @@ class RoadNetwork:
             source_cache_size=source_cache_size,
             profiler=profiler,
             distance_pair_cache_size=distance_pair_cache_size,
+            owns_arrays=True,
         )
 
     @classmethod
@@ -226,6 +228,7 @@ class RoadNetwork:
         source_cache_size: int,
         profiler: PerformanceProfiler | None = None,
         distance_pair_cache_size: int | None = None,
+        owns_arrays: bool = True,
     ) -> RoadNetwork:
         """Construct a worker-local network from immutable routing arrays.
 
@@ -244,6 +247,7 @@ class RoadNetwork:
             source_cache_size=source_cache_size,
             profiler=profiler,
             distance_pair_cache_size=distance_pair_cache_size,
+            owns_arrays=owns_arrays,
         )
         return road_network
 
@@ -270,6 +274,7 @@ class RoadNetwork:
             source_cache_size=self._source_cache_size,
             profiler=profiler,
             distance_pair_cache_size=self._pair_distance_cache_size,
+            owns_arrays=False,
         )
 
     clone_runtime = fork_runtime
@@ -286,6 +291,7 @@ class RoadNetwork:
         source_cache_size: int,
         profiler: PerformanceProfiler | None,
         distance_pair_cache_size: int | None,
+        owns_arrays: bool,
     ) -> None:
         """Validate the immutable boundary and create local runtime state."""
         if source_cache_size <= 0:
@@ -302,6 +308,8 @@ class RoadNetwork:
             )
         if type(directed) is not bool:
             raise TypeError("directed must be a bool")
+        if type(owns_arrays) is not bool:
+            raise TypeError("owns_arrays must be a bool")
 
         node_id_array = np.asarray(node_ids)
         if node_id_array.ndim != 1 or node_id_array.dtype.kind not in "SU":
@@ -382,6 +390,7 @@ class RoadNetwork:
 
         self._node_ids = normalized_node_ids
         self._closed = False
+        self._owns_arrays = owns_arrays
         self._node_id_set = frozenset(normalized_node_ids)
         self._node_positions = MappingProxyType(
             {
@@ -484,35 +493,39 @@ class RoadNetwork:
         with self._pair_cache_lock:
             self._pair_distance_cache.clear()
 
-        references = [
-            self._coordinates,
-            self._directed_csr.data,
-            self._directed_csr.indices,
-            self._directed_csr.indptr,
-        ]
-        if self._reverse_csr is not None:
-            references.extend(
-                (
-                    self._reverse_csr.data,
-                    self._reverse_csr.indices,
-                    self._reverse_csr.indptr,
-                )
-            )
         handles: list[mmap.mmap] = []
-        seen_handles: set[int] = set()
-        for value in references:
-            current = value
-            while current is not None:
-                if isinstance(current, np.memmap):
-                    handle = current._mmap
-                    if handle is not None and id(handle) not in seen_handles:
-                        seen_handles.add(id(handle))
-                        handles.append(handle)
-                elif isinstance(current, mmap.mmap):
-                    if id(current) not in seen_handles:
-                        seen_handles.add(id(current))
-                        handles.append(current)
-                current = getattr(current, "base", None)
+        references: list[object] = []
+        value: object | None = None
+        current: object | None = None
+        if self._owns_arrays:
+            references = [
+                self._coordinates,
+                self._directed_csr.data,
+                self._directed_csr.indices,
+                self._directed_csr.indptr,
+            ]
+            if self._reverse_csr is not None:
+                references.extend(
+                    (
+                        self._reverse_csr.data,
+                        self._reverse_csr.indices,
+                        self._reverse_csr.indptr,
+                    )
+                )
+            seen_handles: set[int] = set()
+            for value in references:
+                current = value
+                while current is not None:
+                    if isinstance(current, np.memmap):
+                        handle = current._mmap
+                        if handle is not None and id(handle) not in seen_handles:
+                            seen_handles.add(id(handle))
+                            handles.append(handle)
+                    elif isinstance(current, mmap.mmap):
+                        if id(current) not in seen_handles:
+                            seen_handles.add(id(current))
+                            handles.append(current)
+                    current = getattr(current, "base", None)
 
         self._directed_csr = None
         self._reverse_csr = None

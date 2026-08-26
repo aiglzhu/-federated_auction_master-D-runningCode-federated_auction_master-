@@ -639,6 +639,45 @@ def test_canonical_prepare_materializes_integer_time_and_fixed_deadline(
     }
 
 
+def test_canonical_build_closes_road_network_after_post_partition_interrupt(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = synthetic_experiment_config(output_root=tmp_path / "run")
+    point = replace(
+        _point(seed=1, pickup=2, dropoff=1, ev=2),
+        window_start_s=0,
+        window_end_s=60,
+    )
+    from env.utils.RoadNetwork import RoadNetwork
+
+    closed: list[RoadNetwork] = []
+    original_close = RoadNetwork.close
+
+    def tracked_close(network: RoadNetwork) -> None:
+        closed.append(network)
+        original_close(network)
+
+    def interrupting_generate(*_args, **_kwargs):
+        raise KeyboardInterrupt("interrupt after partition")
+
+    monkeypatch.setattr(RoadNetwork, "close", tracked_close)
+    monkeypatch.setattr(
+        "env.Environment._generate_initial_vehicles",
+        interrupting_generate,
+    )
+    with pytest.raises(KeyboardInterrupt, match="after partition"):
+        build_or_load_canonical_context(
+            config,
+            (point,),
+            DatasetSplit.TEST,
+            tmp_path / "canonical",
+            trusted_root=tmp_path,
+        )
+
+    assert len(closed) == 1
+
+
 def test_prepared_point_does_not_retain_maximum_context(tmp_path) -> None:
     from experiments.environment_runner import PreparedExperimentPoint
 

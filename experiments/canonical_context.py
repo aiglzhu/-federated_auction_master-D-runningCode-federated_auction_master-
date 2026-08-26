@@ -8,7 +8,7 @@ here and remains available to algorithm-specific randomness.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field, fields, is_dataclass
+from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from enum import Enum
 from hashlib import blake2b, sha256
 import json
@@ -1197,10 +1197,6 @@ def _build_or_load_canonical_context_unlocked(
     """Build one selected-split maximum context, or hit its local cache."""
 
     from config import DatasetSplit, PlatformEVConfig
-    from env.Environment import (
-        _fleet_seeds_for_split,
-        _generate_initial_vehicles,
-    )
     from env.utils.GraphUtils import (
         RegionIndex,
         StationIndex,
@@ -1305,8 +1301,6 @@ def _build_or_load_canonical_context_unlocked(
         ):
             # Corrupt, truncated, or stale caches are safely rebuilt below.
             pass
-
-    from dataclasses import replace
 
     full_day_dataset = replace(
         base_config.dataset,
@@ -1508,6 +1502,72 @@ def _build_or_load_canonical_context_unlocked(
         road_network.close()
         raise
 
+    try:
+        return _materialize_canonical_context(
+            base_config=base_config,
+            first=first,
+            split=split,
+            canonical_seed=canonical_seed,
+            pickup_counts=pickup_counts,
+            dropoff_counts=dropoff_counts,
+            ev_counts=ev_counts,
+            platform_ids=platform_ids,
+            source_ids=source_ids,
+            source_ids_by_platform=source_ids_by_platform,
+            source_identities=source_identities,
+            road_fingerprint=road_fingerprint,
+            parser_version=parser_version,
+            full_day_dataset=full_day_dataset,
+            canonical_config=canonical_config,
+            region_index=region_index,
+            station_index=station_index,
+            partition=partition,
+            raw_pools=raw_pools,
+            cache_path=cache_path,
+            cache_fingerprint=cache_fingerprint,
+            cache_identity=cache_identity,
+            grid_audit=grid_audit,
+        )
+    finally:
+        # This function owns the loaded road network until context publication
+        # finishes; the materialized context retains only immutable snapshots.
+        road_network.close()
+
+
+def _materialize_canonical_context(
+    *,
+    base_config: Any,
+    first: ExperimentPoint,
+    split: Any,
+    canonical_seed: int,
+    pickup_counts: Mapping[str, int],
+    dropoff_counts: Mapping[str, int],
+    ev_counts: Mapping[str, int],
+    platform_ids: tuple[str, ...],
+    source_ids: tuple[str, ...],
+    source_ids_by_platform: Mapping[str, Sequence[str]],
+    source_identities: Mapping[str, Mapping[str, int | str]],
+    road_fingerprint: str,
+    parser_version: str,
+    full_day_dataset: Any,
+    canonical_config: Any,
+    region_index: Any,
+    station_index: Any,
+    partition: Any,
+    raw_pools: Mapping[str, Any],
+    cache_path: Path,
+    cache_fingerprint: str,
+    cache_identity: Mapping[str, object],
+    grid_audit: object,
+) -> CanonicalAxisContext:
+    """Materialize snapshots and publish a canonical context cache.
+
+    The caller keeps ownership of the temporary RoadNetwork while this helper
+    runs.  Nothing returned here retains that network or any of its mappings.
+    """
+
+    from env.Environment import _fleet_seeds_for_split, _generate_initial_vehicles
+
     original_by_id = {
         order.canonical_order_id: order
         for pool in raw_pools.values()
@@ -1531,7 +1591,9 @@ def _build_or_load_canonical_context_unlocked(
         try:
             original = original_by_id[entry.canonical_order_id]
         except KeyError as error:
-            raise ValueError("canonical partition references unknown source order") from error
+            raise ValueError(
+                "canonical partition references unknown source order"
+            ) from error
         orders_by_platform[entry.origin_platform_id].append(
             replace(
                 original,
@@ -1549,7 +1611,10 @@ def _build_or_load_canonical_context_unlocked(
     for platform_id in platform_ids:
         pickup_count = selected_type_counts[platform_id][ParcelType.PICKUP]
         dropoff_count = selected_type_counts[platform_id][ParcelType.DROPOFF]
-        if pickup_count != pickup_counts[platform_id] or dropoff_count != dropoff_counts[platform_id]:
+        if (
+            pickup_count != pickup_counts[platform_id]
+            or dropoff_count != dropoff_counts[platform_id]
+        ):
             raise ValueError(
                 f"canonical {split.value}/{platform_id} maximum quota mismatch: "
                 f"pickup required={pickup_counts[platform_id]} available={pickup_count}, "
@@ -1619,17 +1684,14 @@ def _build_or_load_canonical_context_unlocked(
         regions=tuple(region_index.regions),
         stations=tuple(station_index.stations),
     )
-    try:
-        _write_canonical_cache(
-            cache_path,
-            context,
-            cache_fingerprint=cache_fingerprint,
-            cache_identity=cache_identity,
-            grid_audit=grid_audit,
-        )
-        return context
-    finally:
-        road_network.close()
+    _write_canonical_cache(
+        cache_path,
+        context,
+        cache_fingerprint=cache_fingerprint,
+        cache_identity=cache_identity,
+        grid_audit=grid_audit,
+    )
+    return context
 
 
 def _write_canonical_cache(

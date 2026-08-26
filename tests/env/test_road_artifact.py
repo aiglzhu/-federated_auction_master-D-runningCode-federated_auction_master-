@@ -6,6 +6,8 @@ import importlib
 import json
 import os
 import socket
+import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -209,6 +211,53 @@ def test_road_network_close_is_idempotent_and_context_managed(
         _ = road.node_ids
     with pytest.raises(RuntimeError, match="closed"):
         road.shortest_path("a", "c")
+
+
+def test_runtime_close_keeps_parent_artifact_mapped_in_isolated_process(
+    tmp_path: Path,
+) -> None:
+    source_path = _write_map(tmp_path)
+    artifact_dir = tmp_path / "road-artifact"
+    compile_road_artifact(source_path, artifact_dir)
+    script = """
+import sys
+
+import env.utils.RoadArtifact as artifact_module
+
+real_loader = artifact_module.load_road_network_artifact
+load_calls = 0
+
+def counted_loader(*args, **kwargs):
+    global load_calls
+    load_calls += 1
+    return real_loader(*args, **kwargs)
+
+artifact_module.load_road_network_artifact = counted_loader
+base = artifact_module.load_road_network_artifact(
+    sys.argv[1],
+    source_cache_size=2,
+)
+first = base.fork_runtime()
+expected = base.shortest_distance_m("a", "c")
+assert first.shortest_distance_m("a", "c") == expected
+first.close()
+assert base.shortest_distance_m("a", "c") == expected
+second = base.fork_runtime()
+assert second.shortest_distance_m("c", "a") == expected
+second.close()
+assert base.shortest_distance_m("a", "c") == expected
+assert load_calls == 1
+base.close()
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(artifact_dir)],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
 
 
 def test_road_artifact_cold_compile_is_serialized_across_threads(

@@ -173,6 +173,67 @@ def test_formal_worker_rejects_context_manifest_for_a_different_split(
         _validate_runtime_inputs(request, point)
 
 
+@pytest.mark.parametrize(
+    "failure",
+    ("context_fingerprint", "split", "road_fingerprint"),
+)
+def test_formal_runtime_validation_failure_writes_terminal_state(
+    tmp_path: Path,
+    failure: str,
+) -> None:
+    point = replace(_tiny_point(), preset="formal_cd")
+    request_payload = _request(
+        tmp_path,
+        output_name=f"point-{failure}",
+    ).to_dict()
+    request_payload["point"] = point.to_dict()
+    request_payload["canonical_context_fingerprint"] = "a" * 64
+    request_payload["road_artifact_fingerprint"] = "b" * 64
+    request = PointWorkerRequest.from_dict(request_payload)
+
+    context_dir = Path(request.canonical_context_path)
+    context_dir.mkdir()
+    (context_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "context_fingerprint": (
+                    "c" * 64
+                    if failure == "context_fingerprint"
+                    else "a" * 64
+                ),
+                "context_manifest": {
+                    "dataset_split": (
+                        "validation" if failure == "split" else "test"
+                    ),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    road_dir = Path(request.road_artifact_path)
+    road_dir.mkdir()
+    (road_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "fingerprint": (
+                    "c" * 64
+                    if failure == "road_fingerprint"
+                    else "b" * 64
+                ),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert run_point_worker(request) != 0
+    output_dir = Path(request.output_dir)
+    progress = read_json(output_dir / "progress.json")
+    error = read_json(output_dir / "error.json")
+    assert progress["state"] == "failed"
+    assert error["status"] == "failed"
+    assert error["traceback"]
+
+
 def test_point_owner_lock_reports_conflicts_and_recovers_dead_owner(
     tmp_path: Path,
 ) -> None:
