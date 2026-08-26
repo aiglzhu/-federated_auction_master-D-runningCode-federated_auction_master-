@@ -13,6 +13,7 @@ import os
 import signal
 import subprocess
 import sys
+from contextlib import contextmanager
 from collections.abc import Callable, Mapping, Sequence
 from math import isfinite
 from pathlib import Path
@@ -42,10 +43,16 @@ from .point_worker import (
 from .process_progress import (
     FltaSlotPool,
     PointOwnerLock,
+    process_creation_identity,
     read_json,
     write_json_atomic,
 )
-from .specs import ALGORITHM_METHODS, ExperimentPoint, build_sweep_points
+from .specs import (
+    ALGORITHM_METHODS,
+    ExperimentPoint,
+    build_sweep_points,
+    derive_point_seed,
+)
 from .utility import (
     ProcessProgressReporter,
     plot_sweep_comparison,
@@ -150,6 +157,32 @@ def _point_failure(
     }
 
 
+@contextmanager
+def _defer_sigint():
+    """Defer Ctrl+C until a newly-created child is registered."""
+
+    pending = False
+    previous = signal.getsignal(signal.SIGINT)
+
+    def handler(_signum: int, _frame: Any) -> None:
+        nonlocal pending
+        pending = True
+
+    try:
+        signal.signal(signal.SIGINT, handler)
+    except ValueError:
+        # ``run`` may be embedded from a worker thread; only the main thread
+        # is allowed to install process signal handlers.
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        if pending:
+            raise KeyboardInterrupt
+
+
 class ProcessOrchestrator:
     """Run points with a bounded set of independent Python interpreters."""
 
@@ -182,7 +215,7 @@ class ProcessOrchestrator:
         progress_min_interval_s: float = 0.2,
         clock: Callable[[], float] = monotonic,
         sleep_fn: Callable[[float], object] = _sleep,
-        master_seed: int | None = None,
+        master_seed: int | None = 20260717,
     ) -> None:
         self.output_dir = _absolute(output_dir)
         self.methods = _validate_methods(methods)
@@ -314,11 +347,28 @@ class ProcessOrchestrator:
             road_artifact_fingerprint=self.road_artifact_fingerprint,
             comparison_dataset_split=self.comparison_dataset_split.value,
             run_id=self.run_id,
+            master_seed=self.master_seed,
+            parent_pid=os.getpid(),
+            parent_process_start_ticks=process_creation_identity(os.getpid()),
         )
 
     def _bootstrap_axis(self, points: Sequence[ExperimentPoint]) -> None:
         """Resolve one axis' shared artifacts before writing point requests."""
 
+        if points[0].preset in {"formal", "formal_cd"}:
+            if self.master_seed is None:
+                raise ValueError("formal process runs require master_seed")
+            for point in points:
+                expected_seed = derive_point_seed(
+                    self.master_seed,
+                    preset=point.preset,
+                    axis_name=point.axis_name,
+                    axis_value=point.axis_value,
+                )
+                if point.seed != expected_seed:
+                    raise ValueError(
+                        f"point seed does not match master_seed: {point.point_id}"
+                    )
         if self.axis_bootstrap is not None:
             values = self.axis_bootstrap(points)
             if not isinstance(values, Mapping):
@@ -341,35 +391,98 @@ class ProcessOrchestrator:
             return
         if points[0].preset not in {"formal", "formal_cd"}:
             return
-        from config import ExperimentConfig, load_experiment_config
-        from .canonical_context import build_or_load_canonical_context
-
-        base_config = (
-            ExperimentConfig()
-            if self.base_config_path is None
-            else load_experiment_config(self.base_config_path).config
-        )
         cache_root = self.output_dir / ".cache"
         context_path = self.canonical_context_path or (
             cache_root / "formal_cd" / f"{points[0].axis_name}-{self.dataset_split.value}"
         )
         road_path = self.road_artifact_path or (cache_root / "road")
-        context = build_or_load_canonical_context(
-            base_config,
-            points,
-            self.dataset_split,
-            context_path,
-            road_artifact_dir=road_path,
-            trusted_root=self.trusted_root_path or self.output_dir.parent,
+        manifest_path = cache_root / f"{points[0].axis_name}-{self.dataset_split.value}-prepare.json"
+        request_path = cache_root / f"{points[0].axis_name}-{self.dataset_split.value}-prepare-request.json"
+        write_json_atomic(
+            request_path,
+            {
+                "version": 1,
+                "points": [point.to_dict() for point in points],
+                "base_config_path": (
+                    None if self.base_config_path is None else str(self.base_config_path)
+                ),
+                "dataset_split": self.dataset_split.value,
+                "master_seed": self.master_seed,
+                "canonical_context_path": str(context_path),
+                "road_artifact_path": str(road_path),
+                "trusted_root_path": str(self.trusted_root_path or self.output_dir.parent),
+                "manifest_path": str(manifest_path),
+                "parent_pid": os.getpid(),
+                "parent_process_start_ticks": process_creation_identity(os.getpid()),
+            },
         )
-        road_manifest = read_json(road_path / "manifest.json")
-        self.canonical_context_path = _absolute(context_path)
-        self.road_artifact_path = _absolute(road_path)
-        self.trusted_root_path = _absolute(self.trusted_root_path or self.output_dir.parent)
-        self.canonical_context_fingerprint = context.fingerprint
-        self.road_artifact_fingerprint = road_manifest.get("fingerprint")
-        if not isinstance(self.road_artifact_fingerprint, str):
-            raise ValueError("road artifact manifest has no fingerprint")
+        stdout_path = cache_root / "axis-prepare.stdout.log"
+        stderr_path = cache_root / "axis-prepare.stderr.log"
+        stdout_handle = stdout_path.open("w", encoding="utf-8")
+        stderr_handle = stderr_path.open("w", encoding="utf-8")
+        process = None
+        try:
+            kwargs: dict[str, Any] = {
+                "cwd": self.cwd,
+                "stdout": stdout_handle,
+                "stderr": stderr_handle,
+                "text": True,
+            }
+            if os.name == "nt":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            else:
+                kwargs["start_new_session"] = True
+            try:
+                process = self.popen_factory(
+                    [sys.executable, "-m", "experiments.axis_prepare_worker", "--request", str(request_path)],
+                    **kwargs,
+                )
+            except TypeError as first_error:
+                try:
+                    process = self.popen_factory(
+                        [sys.executable, "-m", "experiments.axis_prepare_worker", "--request", str(request_path)]
+                    )
+                except TypeError:
+                    raise first_error
+            return_code = process.wait()
+            if return_code != 0:
+                raise RuntimeError(f"axis prepare worker exited with code {return_code}")
+        except BaseException:
+            if process is not None:
+                self._signal_process_group(process, terminate=True)
+                try:
+                    process.wait(timeout=max(0.1, self.interrupt_grace_s))
+                except (BaseException):
+                    try:
+                        self._signal_process_group(process, terminate=False)
+                    except BaseException:
+                        pass
+            raise
+        finally:
+            stdout_handle.close()
+            stderr_handle.close()
+        manifest = read_json(manifest_path)
+        if (
+            manifest.get("version") != 1
+            or manifest.get("status") != "success"
+            or manifest.get("preset") != points[0].preset
+            or manifest.get("axis_name") != points[0].axis_name
+            or manifest.get("dataset_split") != self.dataset_split.value
+            or manifest.get("master_seed") != self.master_seed
+        ):
+            raise ValueError("axis prepare manifest does not match the requested axis")
+        for name in (
+            "canonical_context_path",
+            "road_artifact_path",
+            "canonical_context_fingerprint",
+            "road_artifact_fingerprint",
+        ):
+            if not isinstance(manifest.get(name), str) or not manifest[name]:
+                raise ValueError(f"axis prepare manifest has no {name}")
+        self.canonical_context_path = _absolute(manifest["canonical_context_path"])
+        self.road_artifact_path = _absolute(manifest["road_artifact_path"])
+        self.canonical_context_fingerprint = manifest["canonical_context_fingerprint"]
+        self.road_artifact_fingerprint = manifest["road_artifact_fingerprint"]
 
     def _build_request(self, point: ExperimentPoint, output_dir: Path) -> PointWorkerRequest:
         builder = self.request_builder
@@ -687,7 +800,7 @@ class ProcessOrchestrator:
             process = entry["process"]
             try:
                 self._signal_process_group(process, terminate=True)
-            except (OSError, ProcessLookupError):
+            except BaseException:
                 pass
         deadline = float(self.clock()) + self.interrupt_grace_s
         iterations = 0
@@ -697,17 +810,24 @@ class ProcessOrchestrator:
                 try:
                     if entry["process"].poll() is None:
                         alive.append(entry)
-                except (OSError, ProcessLookupError):
+                except BaseException:
                     continue
             if not alive:
                 break
-            if float(self.clock()) >= deadline:
+            try:
+                expired = float(self.clock()) >= deadline
+            except BaseException:
+                expired = True
+            if expired:
                 processes = tuple(alive)
                 break
-            remaining = max(0.0, deadline - float(self.clock()))
+            try:
+                remaining = max(0.0, deadline - float(self.clock()))
+            except BaseException:
+                remaining = 0.0
             try:
                 self.sleep_fn(min(self.poll_interval_s or 0.01, remaining))
-            except KeyboardInterrupt:
+            except BaseException:
                 # A second Ctrl+C must not bypass the terminate/kill cleanup
                 # sequence.  Force the bounded path to kill below.
                 processes = tuple(alive)
@@ -719,34 +839,40 @@ class ProcessOrchestrator:
             try:
                 if process.poll() is None:
                     self._signal_process_group(process, terminate=False)
-            except (OSError, ProcessLookupError):
+            except BaseException:
                 pass
         for entry in running.values():
             process = entry["process"]
             try:
                 process.wait()
-            except (AttributeError, OSError, ProcessLookupError, TypeError):
+            except BaseException:
                 pass
             point = points_by_id[entry["point_id"]]
             point_dir = entry["output_dir"]
             progress = _read_progress(point_dir / "progress.json")
-            self._record_snapshot(
-                point,
-                point_dir,
-                pid=entry["pid"],
-                state="interrupted",
-                returncode=getattr(process, "returncode", None),
-                started_at_epoch_s=entry["started_at_epoch_s"],
-                started_at_monotonic_s=entry["started_at_monotonic_s"],
-                progress=progress,
-                error="interrupted by user",
-                traceback="interrupted by user",
-            )
-            _reclaim_owner_lock(point_dir / ".point-owner.lock", assume_dead=True)
+            try:
+                self._record_snapshot(
+                    point,
+                    point_dir,
+                    pid=entry["pid"],
+                    state="interrupted",
+                    returncode=getattr(process, "returncode", None),
+                    started_at_epoch_s=entry["started_at_epoch_s"],
+                    started_at_monotonic_s=entry["started_at_monotonic_s"],
+                    progress=progress,
+                    error="interrupted by user",
+                    traceback="interrupted by user",
+                )
+            except BaseException:
+                pass
+            try:
+                _reclaim_owner_lock(point_dir / ".point-owner.lock", assume_dead=True)
+            except BaseException:
+                pass
         slot_dir = self.flta_slot_dir or (self.output_dir / ".cache" / "flta-slots")
         try:
             FltaSlotPool(slot_dir, max_workers=self.flta_max_workers).reclaim_stale()
-        except (OSError, ValueError):
+        except BaseException:
             pass
 
     @staticmethod
@@ -898,9 +1024,25 @@ class ProcessOrchestrator:
                     started_epoch = float(time())
                     started_mono = float(self.clock())
                     try:
-                        process, stdout_handle, stderr_handle, _request_path, request = self._spawn(
-                            point, point_dir
-                        )
+                        with _defer_sigint():
+                            process, stdout_handle, stderr_handle, _request_path, request = self._spawn(
+                                point, point_dir
+                            )
+                            entry = {
+                                "point_id": point.point_id,
+                                "point": point,
+                                "output_dir": point_dir,
+                                "process": process,
+                                "stdout_handle": stdout_handle,
+                                "stderr_handle": stderr_handle,
+                                "pid": getattr(process, "pid", None),
+                                "state": "starting",
+                                "returncode": None,
+                                "started_at_epoch_s": started_epoch,
+                                "started_at_monotonic_s": started_mono,
+                                "run_id": request.run_id,
+                            }
+                            running[point.point_id] = entry
                     except Exception as error:  # noqa: BLE001 - point failure is isolated
                         message = f"could not start point process: {error}"
                         failure = _point_failure(
@@ -922,21 +1064,6 @@ class ProcessOrchestrator:
                             error=message,
                         )
                         continue
-                    entry = {
-                        "point_id": point.point_id,
-                        "point": point,
-                        "output_dir": point_dir,
-                        "process": process,
-                        "stdout_handle": stdout_handle,
-                        "stderr_handle": stderr_handle,
-                        "pid": getattr(process, "pid", None),
-                        "state": "starting",
-                        "returncode": None,
-                        "started_at_epoch_s": started_epoch,
-                        "started_at_monotonic_s": started_mono,
-                        "run_id": request.run_id,
-                    }
-                    running[point.point_id] = entry
                     self._record_snapshot(
                         point,
                         point_dir,
@@ -992,10 +1119,33 @@ class ProcessOrchestrator:
             raise
         finally:
             for entry in running.values():
-                entry["stdout_handle"].close()
-                entry["stderr_handle"].close()
-            reporter.__exit__(None, None, None)
+                for handle_name in ("stdout_handle", "stderr_handle"):
+                    try:
+                        entry[handle_name].close()
+                    except BaseException:
+                        pass
+            try:
+                reporter.__exit__(None, None, None)
+            except BaseException:
+                # Rendering must never prevent the run lock from being
+                # released or mask a scheduler/worker failure.
+                pass
 
+        try:
+            return self._finalize_process_result(
+                resolved_points,
+                summaries,
+                failures,
+            )
+        finally:
+            run_lock.release()
+
+    def _finalize_process_result(
+        self,
+        resolved_points: Sequence[ExperimentPoint],
+        summaries: Mapping[str, PointSummary],
+        failures: Sequence[Mapping[str, Any]],
+    ) -> ExperimentSuiteResult:
         ordered_summaries: list[PointSummary] = []
         failure_by_id = {failure["point_id"]: failure for failure in failures}
         for point in resolved_points:
@@ -1022,12 +1172,9 @@ class ProcessOrchestrator:
             output_dir=self.output_dir,
             effective_max_workers=self.max_workers,
             master_seeds=(() if self.master_seed is None else (self.master_seed,)),
-            failures=tuple(failures),
+            failures=tuple(dict(failure) for failure in failures),
         )
-        try:
-            return self._write_outputs(result)
-        finally:
-            run_lock.release()
+        return self._write_outputs(result)
 
     def run_all(
         self,
@@ -1058,11 +1205,11 @@ class ProcessOrchestrator:
             }
         results: dict[str, ExperimentSuiteResult] = {}
         for axis, points in points_by_axis.items():
-            child = self._for_axis(axis)
+            child = self._for_axis(axis, master_seed=master_seed)
             results[axis] = child.run(tuple(points))
         return results
 
-    def _for_axis(self, axis: str) -> ProcessOrchestrator:
+    def _for_axis(self, axis: str, *, master_seed: int | None = None) -> ProcessOrchestrator:
         """Clone scheduling settings while isolating each axis output tree."""
 
         return ProcessOrchestrator(
@@ -1091,7 +1238,7 @@ class ProcessOrchestrator:
             progress_min_interval_s=self.progress_min_interval_s,
             clock=self.clock,
             sleep_fn=self.sleep_fn,
-            master_seed=self.master_seed,
+            master_seed=self.master_seed if master_seed is None else master_seed,
             axis_bootstrap=self.axis_bootstrap,
         )
 

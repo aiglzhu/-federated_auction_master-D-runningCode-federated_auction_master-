@@ -241,6 +241,12 @@ def _process_start_ticks(pid: int) -> int | None:
         return None
 
 
+def process_creation_identity(pid: int) -> int | None:
+    """Return a PID creation identity suitable for parent/owner checks."""
+
+    return _process_start_ticks(pid)
+
+
 def _owner_is_alive(owner: Mapping[str, Any]) -> bool:
     pid = owner.get("pid")
     if type(pid) is not int or pid <= 0:

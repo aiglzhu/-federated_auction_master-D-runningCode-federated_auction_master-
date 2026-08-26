@@ -12,7 +12,9 @@ import argparse
 import json
 import math
 import os
+import signal
 import sys
+import threading
 import traceback
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -25,10 +27,11 @@ from .process_progress import (
     FltaSlotPool,
     PointOwnerLock,
     PointProgressWriter,
+    process_creation_identity,
     read_json,
     write_json_atomic,
 )
-from .specs import ExperimentPoint
+from .specs import ExperimentPoint, derive_point_seed
 from .utility import BatchProgressEvent
 
 POINT_WORKER_PROTOCOL_VERSION = 1
@@ -52,9 +55,14 @@ _REQUEST_FIELDS = frozenset(
         "road_artifact_fingerprint",
         "comparison_dataset_split",
         "run_id",
+        "master_seed",
+        "parent_pid",
+        "parent_process_start_ticks",
     }
 )
-_OPTIONAL_REQUEST_FIELDS = frozenset({"comparison_dataset_split", "run_id"})
+_OPTIONAL_REQUEST_FIELDS = frozenset(
+    {"comparison_dataset_split", "run_id", "master_seed", "parent_pid", "parent_process_start_ticks"}
+)
 _POINT_REQUIRED_FIELDS = frozenset(
     {
         "preset",
@@ -267,6 +275,15 @@ def _validate_runtime_inputs(
     )
     if point.preset not in {"formal", "formal_cd"}:
         return
+    if request.master_seed is not None:
+        expected_seed = request.master_seed
+        if point.seed != derive_point_seed(
+            expected_seed,
+            preset=point.preset,
+            axis_name=point.axis_name,
+            axis_value=point.axis_value,
+        ):
+            raise ValueError("point seed does not match request master_seed")
     context_dir = _canonical_cache_directory(Path(request.canonical_context_path))
     road_dir = Path(request.road_artifact_path)
     context_manifest_path = context_dir / "manifest.json"
@@ -365,6 +382,9 @@ class PointWorkerRequest:
     road_artifact_fingerprint: str | None
     comparison_dataset_split: str | None = None
     run_id: str | None = None
+    master_seed: int | None = None
+    parent_pid: int | None = None
+    parent_process_start_ticks: int | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -429,6 +449,19 @@ class PointWorkerRequest:
                 or "\x00" in self.run_id
             ):
                 raise ValueError("run_id must be a safe non-empty string or None")
+        if self.master_seed is not None and (
+            type(self.master_seed) is not int or self.master_seed < 0
+        ):
+            raise ValueError("master_seed must be a non-negative integer or None")
+        if self.parent_pid is not None and (
+            type(self.parent_pid) is not int or self.parent_pid <= 0
+        ):
+            raise ValueError("parent_pid must be a positive integer or None")
+        if self.parent_process_start_ticks is not None and (
+            type(self.parent_process_start_ticks) is not int
+            or self.parent_process_start_ticks < 0
+        ):
+            raise ValueError("parent_process_start_ticks must be a non-negative integer or None")
         for name, value, optional in (
             ("base_config_path", self.base_config_path, True),
             ("checkpoint_path", self.checkpoint_path, True),
@@ -481,6 +514,9 @@ class PointWorkerRequest:
             "road_artifact_fingerprint": self.road_artifact_fingerprint,
             "comparison_dataset_split": self.comparison_dataset_split,
             "run_id": self.run_id,
+            "master_seed": self.master_seed,
+            "parent_pid": self.parent_pid,
+            "parent_process_start_ticks": self.parent_process_start_ticks,
         }
 
     @classmethod
@@ -519,6 +555,9 @@ class PointWorkerRequest:
             road_artifact_fingerprint=copied["road_artifact_fingerprint"],
             comparison_dataset_split=copied.get("comparison_dataset_split"),
             run_id=copied.get("run_id"),
+            master_seed=copied.get("master_seed"),
+            parent_pid=copied.get("parent_pid"),
+            parent_process_start_ticks=copied.get("parent_process_start_ticks"),
         )
 
     @classmethod
@@ -633,6 +672,24 @@ def _write_failure(
     )
 
 
+def _watch_parent(
+    parent_pid: int,
+    expected_identity: int | None,
+    stop: threading.Event,
+) -> None:
+    """Interrupt a point when its scheduler disappears or is replaced."""
+
+    while not stop.wait(0.2):
+        if os.getppid() != parent_pid:
+            os.kill(os.getpid(), signal.SIGINT)
+            return
+        if expected_identity is not None:
+            actual = process_creation_identity(parent_pid)
+            if actual is not None and actual != expected_identity:
+                os.kill(os.getpid(), signal.SIGINT)
+                return
+
+
 def run_point_worker(request: PointWorkerRequest) -> int:
     """Run a validated request, retaining all successful/failed point files."""
 
@@ -647,16 +704,31 @@ def run_point_worker(request: PointWorkerRequest) -> int:
     failure: BaseException | None = None
     result_payload: dict[str, object] | None = None
     completed_algorithms: list[str] = []
+    parent_watchdog_stop = threading.Event()
+    parent_watchdog: threading.Thread | None = None
     try:
         output_dir.mkdir(parents=True, exist_ok=True)
         owner_lock = PointOwnerLock(output_dir / ".point-owner.lock")
         owner_lock.acquire()
+        if request.parent_pid is not None:
+            parent_watchdog = threading.Thread(
+                target=_watch_parent,
+                args=(
+                    request.parent_pid,
+                    request.parent_process_start_ticks,
+                    parent_watchdog_stop,
+                ),
+                daemon=True,
+            )
+            parent_watchdog.start()
         writer = PointProgressWriter(output_dir, point_id=point.point_id)
         _touch_logs(output_dir)
         writer.update("starting", event="started")
         writer.update("initializing", event="initializing", point_id=point.point_id)
         _validate_runtime_inputs(request, point)
         base_config = _load_config(request.base_config_path)
+        if request.master_seed is not None and base_config.master_seed != request.master_seed:
+            raise ValueError("base config master_seed does not match request master_seed")
         dataset_split = DatasetSplit(request.dataset_split)
         # Import lazily so request validation remains usable in tooling that
         # does not have to import the simulator/baseline stack.
@@ -819,6 +891,9 @@ def run_point_worker(request: PointWorkerRequest) -> int:
     except BaseException as error:
         failure = error
     finally:
+        parent_watchdog_stop.set()
+        if parent_watchdog is not None:
+            parent_watchdog.join(timeout=1.0)
         if prepared is not None and runner is not None:
             try:
                 runner.release(prepared)
