@@ -193,6 +193,7 @@ class ProcessOrchestrator:
         methods: Sequence[str] = ALGORITHM_METHODS,
         max_workers: int = 2,
         flta_max_workers: int = 1,
+        rebuild_data_pool: bool = False,
         base_config_path: str | Path | None = None,
         checkpoint_path: str | Path | None = None,
         dataset_split: DatasetSplit | str = DatasetSplit.TEST,
@@ -225,6 +226,8 @@ class ProcessOrchestrator:
             raise ValueError("flta_max_workers must be a positive integer")
         if flta_max_workers > max_workers:
             raise ValueError("flta_max_workers cannot exceed max_workers")
+        if type(rebuild_data_pool) is not bool:
+            raise TypeError("rebuild_data_pool must be a boolean")
         if not isinstance(dataset_split, DatasetSplit):
             try:
                 dataset_split = DatasetSplit(dataset_split)
@@ -260,6 +263,7 @@ class ProcessOrchestrator:
         self.requested_max_workers = max_workers
         self.max_workers = max_workers
         self.flta_max_workers = flta_max_workers
+        self.rebuild_data_pool = rebuild_data_pool
         self.base_config_path = (
             None if base_config_path is None else _absolute(base_config_path)
         )
@@ -408,6 +412,7 @@ class ProcessOrchestrator:
                 ),
                 "dataset_split": self.dataset_split.value,
                 "master_seed": self.master_seed,
+                "rebuild_data_pool": self.rebuild_data_pool,
                 "canonical_context_path": str(context_path),
                 "road_artifact_path": str(road_path),
                 "trusted_root_path": str(self.trusted_root_path or self.output_dir.parent),
@@ -1234,6 +1239,7 @@ class ProcessOrchestrator:
             methods=self.methods,
             max_workers=self.max_workers,
             flta_max_workers=self.flta_max_workers,
+            rebuild_data_pool=self.rebuild_data_pool,
             base_config_path=self.base_config_path,
             checkpoint_path=self.checkpoint_path,
             dataset_split=self.dataset_split,

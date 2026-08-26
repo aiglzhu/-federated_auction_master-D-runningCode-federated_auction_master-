@@ -79,6 +79,9 @@ def run(request_path: Path) -> int:
     context_path = Path(request["canonical_context_path"])
     road_path = Path(request["road_artifact_path"])
     trusted_root = Path(request["trusted_root_path"])
+    rebuild_data_pool = request.get("rebuild_data_pool", False)
+    if type(rebuild_data_pool) is not bool:
+        raise ValueError("axis prepare rebuild_data_pool must be a boolean")
     stop = threading.Event()
     watchdog = threading.Thread(
         target=_watch_parent,
@@ -92,6 +95,7 @@ def run(request_path: Path) -> int:
             points,
             split,
             context_path,
+            force=rebuild_data_pool,
             road_artifact_dir=road_path,
             trusted_root=trusted_root,
         )

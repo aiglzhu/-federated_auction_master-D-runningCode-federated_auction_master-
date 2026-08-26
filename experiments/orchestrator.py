@@ -167,8 +167,8 @@ class ExperimentOrchestrator:
     ) -> None:
         self.point_runner = point_runner
         self.methods = _validate_methods(methods)
-        if type(max_workers) is not int or max_workers <= 0 or max_workers > 2:
-            raise ValueError("max_workers must be 1 or 2 for the conservative OOM profile")
+        if type(max_workers) is not int or max_workers <= 0:
+            raise ValueError("max_workers must be a positive integer")
         self.requested_max_workers = max_workers
         self.output_dir = None if output_dir is None else Path(output_dir)
         self.progress_enabled = bool(progress_enabled)

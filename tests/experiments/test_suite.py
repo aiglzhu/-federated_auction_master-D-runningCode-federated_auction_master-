@@ -7,13 +7,16 @@ from pathlib import Path
 
 import pytest
 
-from config import DatasetSplit, ExperimentConfig, PlatformSourceFiles, synthetic_experiment_config
+from config import (
+    DatasetSplit,
+    ExperimentConfig,
+    PlatformSourceFiles,
+    synthetic_experiment_config,
+)
 from experiments.environment_runner import ChengduPointRunner
 from experiments.metrics import AlgorithmResult, aggregate_algorithm_result
-from experiments.orchestrator import (
-    CallbackPointRunner,
-    ExperimentOrchestrator,
-)
+from experiments.orchestrator import ExperimentOrchestrator
+from experiments.run_suite import build_parser
 from experiments.run_suite import main as run_suite_main
 from experiments.specs import (
     ALGORITHM_METHODS,
@@ -355,3 +358,216 @@ def test_cli_dry_run_exposes_point_generation(tmp_path: Path) -> None:
     )
     payload = json.loads((tmp_path / "points.json").read_text(encoding="utf-8"))
     assert [point["ev_num"] for point in payload["points"]] == [5, 10, 15, 20, 30]
+
+
+def test_cli_parser_accepts_unrestricted_workers_and_rebuild_flag(
+    tmp_path: Path,
+) -> None:
+    args = build_parser().parse_args(
+        [
+            "--output-dir",
+            str(tmp_path),
+            "--max-workers",
+            "7",
+            "--flta-max-workers",
+            "3",
+            "--rebuild-data-pool",
+        ]
+    )
+
+    assert args.max_workers == 7
+    assert args.flta_max_workers == 3
+    assert args.rebuild_data_pool is True
+
+
+def test_cli_parser_rejects_nonpositive_worker_values(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(
+            ["--output-dir", str(tmp_path), "--max-workers", "0"]
+        )
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(
+            ["--output-dir", str(tmp_path), "--flta-max-workers", "0"]
+        )
+
+
+def test_cli_rejects_flta_workers_above_point_workers(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        run_suite_main(
+            [
+                "--output-dir",
+                str(tmp_path),
+                "--max-workers",
+                "2",
+                "--flta-max-workers",
+                "3",
+                "--dry-run",
+            ]
+        )
+
+
+class _CliResult:
+    def __init__(self, status: str = "succeeded") -> None:
+        self.status = status
+
+    def to_dict(self, *, include_platform_series: bool = False) -> dict[str, object]:
+        return {
+            "status": self.status,
+            "include_platform_series": include_platform_series,
+        }
+
+
+def test_cli_builtin_routes_to_process_runner_and_passes_runtime_controls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    def process_run(**kwargs):
+        captured.update(kwargs)
+        return _CliResult()
+
+    monkeypatch.setattr("experiments.run_suite.run_process_experiment", process_run)
+    monkeypatch.setattr(
+        "experiments.run_suite.run_process_all",
+        lambda **_kwargs: pytest.fail("single-axis CLI should not run all axes"),
+    )
+
+    checkpoint = tmp_path / "flta.pt"
+    config = tmp_path / "config.json"
+    assert (
+        run_suite_main(
+            [
+                "--preset",
+                "small",
+                "--experiment",
+                "capacity",
+                "--methods",
+                *ALGORITHM_METHODS,
+                "--master-seed",
+                "19",
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--max-workers",
+                "7",
+                "--flta-max-workers",
+                "2",
+                "--rebuild-data-pool",
+                "--checkpoint",
+                str(checkpoint),
+                "--base-config",
+                str(config),
+                "--dataset-split",
+                "validation",
+                "--no-progress",
+            ]
+        )
+        == 0
+    )
+
+    assert captured["preset"] == "small"
+    assert captured["experiment"] == "capacity"
+    assert captured["methods"] == ALGORITHM_METHODS
+    assert captured["master_seed"] == 19
+    assert captured["max_workers"] == 7
+    assert captured["flta_max_workers"] == 2
+    assert captured["rebuild_data_pool"] is True
+    assert captured["checkpoint_path"] == checkpoint
+    assert captured["base_config_path"] == config
+    assert captured["dataset_split"].value == "validation"
+    assert captured["comparison_dataset_split"].value == "validation"
+
+
+def test_cli_injected_runner_keeps_legacy_in_process_seam(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+    runner = object()
+    monkeypatch.setattr("experiments.run_suite._load_runner", lambda _spec: runner)
+    monkeypatch.setattr(
+        "experiments.run_suite.run_process_experiment",
+        lambda **_kwargs: pytest.fail("injected runner must not use processes"),
+    )
+
+    def legacy_run(**kwargs):
+        captured.update(kwargs)
+        assert kwargs["point_runner"] is runner
+        return _CliResult()
+
+    monkeypatch.setattr("experiments.run_suite.run_experiment", legacy_run)
+    assert (
+        run_suite_main(
+            [
+                "--runner-module",
+                "example:runner",
+                "--experiment",
+                "ev_num",
+                "--output-dir",
+                str(tmp_path),
+                "--max-workers",
+                "4",
+            ]
+        )
+        == 0
+    )
+    assert captured["max_workers"] == 4
+
+
+def test_cli_builtin_all_routes_to_sequential_process_flow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    def process_all(**kwargs):
+        captured.update(kwargs)
+        return {"parcel_num": _CliResult()}
+
+    monkeypatch.setattr("experiments.run_suite.run_process_all", process_all)
+    monkeypatch.setattr(
+        "experiments.run_suite.run_process_experiment",
+        lambda **_kwargs: pytest.fail("--experiment all should use run_process_all"),
+    )
+
+    assert (
+        run_suite_main(
+            [
+                "--experiment",
+                "all",
+                "--output-dir",
+                str(tmp_path),
+                "--max-workers",
+                "5",
+                "--flta-max-workers",
+                "1",
+            ]
+        )
+        == 0
+    )
+    assert captured["max_workers"] == 5
+    assert captured["flta_max_workers"] == 1
+
+
+def test_cli_returns_nonzero_after_process_point_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "experiments.run_suite.run_process_experiment",
+        lambda **_kwargs: _CliResult("failed"),
+    )
+
+    assert (
+        run_suite_main(
+            [
+                "--output-dir",
+                str(tmp_path),
+                "--experiment",
+                "default",
+                "--methods",
+                "localsum",
+            ]
+        )
+        == 1
+    )
