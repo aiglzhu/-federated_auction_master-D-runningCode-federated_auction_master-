@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
 
 import pytest
 
+from experiments.flows import run_process_experiment
 from experiments.process_orchestrator import ProcessOrchestrator
 from experiments.process_progress import FltaSlotPool, read_json
 from experiments.specs import build_sweep_points
@@ -136,6 +138,197 @@ def test_process_orchestrator_bounds_points_and_continues_after_failure(
     assert status["state"] == "failed"
     assert max(orchestrator.max_active_processes, default=0) <= 2
     assert len({point_status["pid"] for point_status in status["points"].values()}) == 3
+
+
+def test_process_run_all_uses_instance_master_seed_for_supplied_points(
+    tmp_path: Path,
+) -> None:
+    script = _write_fake_worker(tmp_path / "fake_worker.py")
+    points = build_sweep_points(
+        preset="small", axis="default", master_seed=13
+    )
+    orchestrator = ProcessOrchestrator(
+        output_dir=tmp_path / "run",
+        methods=("localsum",),
+        master_seed=13,
+        progress_enabled=False,
+        command_builder=lambda point, request_path, output_dir: (
+            sys.executable,
+            str(script),
+            str(request_path),
+            str(output_dir),
+        ),
+    )
+
+    results = orchestrator.run_all({"default": points})
+
+    request = json.loads(
+        (
+            tmp_path
+            / "run"
+            / "default"
+            / points[0].point_id
+            / "request.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert request["master_seed"] == 13
+    assert results["default"].master_seeds == (13,)
+
+
+def test_process_snapshots_external_inputs_by_digest_and_reuses_them(
+    tmp_path: Path,
+) -> None:
+    external = tmp_path / "external"
+    external.mkdir()
+    base_config = external / "config.json"
+    base_config.write_text('{"master_seed": 13}\n', encoding="utf-8")
+    checkpoint_dir = external / "checkpoints"
+    checkpoint_dir.mkdir()
+    (checkpoint_dir / "trainer-episode-2.pt").write_bytes(b"old")
+    checkpoint = checkpoint_dir / "trainer-episode-10.pt"
+    checkpoint.write_bytes(b"new")
+
+    orchestrator = ProcessOrchestrator(
+        output_dir=tmp_path / "run",
+        methods=("localsum",),
+        base_config_path=base_config,
+        checkpoint_path=checkpoint_dir,
+        progress_enabled=False,
+    )
+    orchestrator.output_dir.mkdir(parents=True)
+    orchestrator._snapshot_external_inputs()
+
+    config_digest = hashlib.sha256(base_config.read_bytes()).hexdigest()
+    checkpoint_digest = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
+    assert orchestrator.base_config_path == (
+        tmp_path / "run" / "_inputs" / config_digest / "base-config.json"
+    )
+    assert orchestrator.checkpoint_path == (
+        tmp_path / "run" / "_inputs" / checkpoint_digest / "checkpoint.pt"
+    )
+    assert orchestrator.base_config_path.read_bytes() == base_config.read_bytes()
+    assert orchestrator.checkpoint_path.read_bytes() == checkpoint.read_bytes()
+    point = build_sweep_points(
+        preset="small", axis="default", master_seed=13
+    )[0]
+    request = orchestrator._default_request(
+        point,
+        orchestrator.output_dir / point.point_id,
+    )
+    assert request.base_config_path == str(orchestrator.base_config_path)
+    assert request.checkpoint_path == str(orchestrator.checkpoint_path)
+    assert request.trusted_root_path == str(tmp_path)
+
+    first_config_snapshot = orchestrator.base_config_path
+    first_checkpoint_snapshot = orchestrator.checkpoint_path
+    orchestrator._snapshot_external_inputs()
+    assert orchestrator.base_config_path == first_config_snapshot
+    assert orchestrator.checkpoint_path == first_checkpoint_snapshot
+
+
+def test_process_rejects_symlinked_external_input(tmp_path: Path) -> None:
+    source = tmp_path / "config.json"
+    source.write_text("{}\n", encoding="utf-8")
+    link = tmp_path / "config-link.json"
+    try:
+        link.symlink_to(source)
+    except OSError:
+        pytest.skip("symlink creation is unavailable on this platform")
+    orchestrator = ProcessOrchestrator(
+        output_dir=tmp_path / "run",
+        methods=("localsum",),
+        base_config_path=link,
+        progress_enabled=False,
+    )
+    orchestrator.output_dir.mkdir(parents=True)
+
+    with pytest.raises(ValueError, match="symlink"):
+        orchestrator._snapshot_external_inputs()
+
+
+def test_process_worker_limit_is_bounded_by_cpu_and_point_count(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = _write_fake_worker(tmp_path / "fake_worker.py")
+    monkeypatch.setattr("experiments.process_orchestrator.os.cpu_count", lambda: 2)
+    points = build_sweep_points(
+        preset="small", axis="parcel_num", master_seed=7
+    )[:3]
+    orchestrator = ProcessOrchestrator(
+        output_dir=tmp_path / "run",
+        methods=("localsum",),
+        max_workers=99,
+        progress_enabled=False,
+        command_builder=lambda point, request_path, output_dir: (
+            sys.executable,
+            str(script),
+            str(request_path),
+            str(output_dir),
+        ),
+    )
+
+    result = orchestrator.run(points)
+
+    assert result.effective_max_workers == 2
+    status = read_json(tmp_path / "run" / "split_status.json")
+    assert status["requested_max_workers"] == 99
+    assert status["effective_max_workers"] == 2
+    assert max(orchestrator.max_active_processes, default=0) <= 2
+
+
+def test_process_multi_seed_raw_outputs_do_not_render_pngs(tmp_path: Path) -> None:
+    script = _write_fake_worker(tmp_path / "fake_worker.py")
+
+    result = run_process_experiment(
+        experiment="capacity",
+        methods=("localsum",),
+        master_seeds=(11, 13),
+        output_dir=tmp_path / "study",
+        progress_enabled=False,
+        command_builder=lambda point, request_path, output_dir: (
+            sys.executable,
+            str(script),
+            str(request_path),
+            str(output_dir),
+        ),
+    )
+
+    assert result.master_seeds == (11, 13)
+    assert not list((tmp_path / "study" / "raw").rglob("*.png"))
+    assert len(list((tmp_path / "study").glob("*.png"))) == 3
+
+
+def test_process_spawn_closes_streams_when_command_builder_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    points = build_sweep_points(
+        preset="small", axis="default", master_seed=7
+    )
+    opened = []
+    original_open = Path.open
+
+    def tracked_open(path: Path, *args, **kwargs):
+        handle = original_open(path, *args, **kwargs)
+        if path.name in {"stdout.log", "stderr.log"}:
+            opened.append(handle)
+        return handle
+
+    monkeypatch.setattr(Path, "open", tracked_open)
+    orchestrator = ProcessOrchestrator(
+        output_dir=tmp_path / "run",
+        methods=("localsum",),
+        progress_enabled=False,
+        command_builder=lambda *_args: (_ for _ in ()).throw(
+            RuntimeError("command construction failed")
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="command construction failed"):
+        orchestrator._spawn(points[0], tmp_path / "run" / points[0].point_id)
+
+    assert opened and all(handle.closed for handle in opened)
 
 
 def test_flta_slots_reclaim_dead_owner_and_release_exact_token(

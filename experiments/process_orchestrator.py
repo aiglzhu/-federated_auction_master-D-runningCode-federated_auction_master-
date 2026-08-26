@@ -8,11 +8,15 @@ reconstructs the existing metric records after a point has finished.
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import os
+import re
 import signal
+import shutil
 import subprocess
 import sys
+import tempfile
 from contextlib import contextmanager
 from collections.abc import Callable, Mapping, Sequence
 from math import isfinite
@@ -67,6 +71,67 @@ RequestBuilder = Callable[[ExperimentPoint, Path], PointWorkerRequest]
 
 def _absolute(path: str | Path) -> Path:
     return Path(path).expanduser().resolve()
+
+
+def _absolute_input(path: str | Path) -> Path:
+    """Make an input absolute without resolving away symlink evidence."""
+
+    return Path(path).expanduser().absolute()
+
+
+def _reject_symlink_components(name: str, path: Path) -> None:
+    """Reject symlinks in a path before using it as a trusted input."""
+
+    current = path
+    while True:
+        if current.is_symlink():
+            raise ValueError(f"{name} path must not contain a symlink: {path}")
+        parent = current.parent
+        if current == parent:
+            return
+        current = parent
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+_CHECKPOINT_SUFFIXES = frozenset({".ckpt", ".bin", ".pt", ".pth"})
+_CHECKPOINT_EPISODE = re.compile(
+    r"(?:episode|step|checkpoint)[-_]?(\d+)",
+    flags=re.IGNORECASE,
+)
+
+
+def _resolve_checkpoint_file(path: Path) -> Path:
+    """Resolve a checkpoint directory to its deterministic checkpoint file."""
+
+    _reject_symlink_components("checkpoint_path", path)
+    if not path.is_dir():
+        return path
+    candidates: list[Path] = []
+    for candidate in path.rglob("*"):
+        if candidate.is_symlink():
+            raise ValueError(
+                f"checkpoint_path directory contains a symlink: {candidate}"
+            )
+        if candidate.is_file() and candidate.suffix.lower() in _CHECKPOINT_SUFFIXES:
+            candidates.append(candidate)
+    if not candidates:
+        raise ValueError(
+            f"checkpoint_path directory has no checkpoint file: {path}"
+        )
+
+    def sort_key(candidate: Path) -> tuple[int, str]:
+        match = _CHECKPOINT_EPISODE.search(candidate.stem)
+        episode = -1 if match is None else int(match.group(1))
+        return episode, str(candidate)
+
+    return max(candidates, key=sort_key)
 
 
 def _safe_epoch(value: object, default: float = 0.0) -> float:
@@ -216,6 +281,7 @@ class ProcessOrchestrator:
         progress_min_interval_s: float = 0.2,
         clock: Callable[[], float] = monotonic,
         sleep_fn: Callable[[float], object] = _sleep,
+        write_plots: bool = True,
         master_seed: int | None = 20260717,
     ) -> None:
         self.output_dir = _absolute(output_dir)
@@ -265,10 +331,14 @@ class ProcessOrchestrator:
         self.flta_max_workers = flta_max_workers
         self.rebuild_data_pool = rebuild_data_pool
         self.base_config_path = (
-            None if base_config_path is None else _absolute(base_config_path)
+            None
+            if base_config_path is None
+            else _absolute_input(base_config_path)
         )
         self.checkpoint_path = (
-            None if checkpoint_path is None else _absolute(checkpoint_path)
+            None
+            if checkpoint_path is None
+            else _absolute_input(checkpoint_path)
         )
         self.dataset_split = dataset_split
         self.comparison_dataset_split = comparison_dataset_split
@@ -304,10 +374,90 @@ class ProcessOrchestrator:
         self.progress_min_interval_s = float(progress_min_interval_s)
         self.clock = clock
         self.sleep_fn = sleep_fn
+        self.write_plots = bool(write_plots)
         self.master_seed = master_seed
         self.run_id = uuid4().hex
         self.max_active_processes: list[int] = []
         self.point_records: dict[str, dict[str, Any]] = {}
+
+    def _snapshot_input_file(
+        self,
+        source: Path,
+        *,
+        label: str,
+    ) -> Path:
+        """Copy one explicit input into the run-owned trusted snapshot tree."""
+
+        _reject_symlink_components(f"{label}_path", source)
+        if not source.exists():
+            raise FileNotFoundError(f"{label}_path does not exist: {source}")
+        if not source.is_file():
+            raise ValueError(f"{label}_path must be a regular file: {source}")
+
+        source_digest = _sha256_file(source)
+        input_root = self.output_dir / "_inputs"
+        _reject_symlink_components("input snapshot root", input_root)
+        input_root.mkdir(parents=True, exist_ok=True)
+        snapshot_dir = input_root / source_digest
+        _reject_symlink_components("input snapshot directory", snapshot_dir)
+        snapshot_dir.mkdir(parents=True, exist_ok=True)
+        destination = snapshot_dir / f"{label}{source.suffix}"
+        _reject_symlink_components("input snapshot", destination)
+        if destination.exists() or destination.is_symlink():
+            if destination.is_symlink() or not destination.is_file():
+                raise ValueError(
+                    f"input snapshot is not a regular file: {destination}"
+                )
+            if _sha256_file(destination) != source_digest:
+                raise ValueError(
+                    f"input snapshot digest mismatch: {destination}"
+                )
+            return destination
+
+        temporary_name: str | None = None
+        try:
+            with source.open("rb") as source_handle, tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=snapshot_dir,
+                prefix=f".{label}.",
+                suffix=".tmp",
+                delete=False,
+            ) as destination_handle:
+                temporary_name = destination_handle.name
+                shutil.copyfileobj(source_handle, destination_handle)
+                destination_handle.flush()
+                os.fsync(destination_handle.fileno())
+            temporary = Path(temporary_name)
+            if _sha256_file(temporary) != source_digest:
+                raise ValueError(
+                    f"{label}_path changed while creating input snapshot: {source}"
+                )
+            os.replace(temporary, destination)
+            temporary_name = None
+        finally:
+            if temporary_name is not None:
+                try:
+                    Path(temporary_name).unlink()
+                except FileNotFoundError:
+                    pass
+        if _sha256_file(destination) != source_digest:
+            raise ValueError(f"input snapshot digest mismatch: {destination}")
+        return destination
+
+    def _snapshot_external_inputs(self) -> None:
+        """Snapshot explicit config/checkpoint files while holding the run lock."""
+
+        if self.base_config_path is not None:
+            self.base_config_path = self._snapshot_input_file(
+                self.base_config_path,
+                label="base-config",
+            )
+        if self.checkpoint_path is not None:
+            checkpoint = _resolve_checkpoint_file(self.checkpoint_path)
+            self.checkpoint_path = self._snapshot_input_file(
+                checkpoint,
+                label="checkpoint",
+            )
 
     def _default_request(self, point: ExperimentPoint, output_dir: Path) -> PointWorkerRequest:
         if point.preset in {"formal", "formal_cd"} and (
@@ -552,10 +702,15 @@ class ProcessOrchestrator:
         request = self._build_request(point, point_dir)
         request_path = point_dir / "request.json"
         write_point_worker_request(request_path, request)
-        stdout_handle = (point_dir / "stdout.log").open("w", encoding="utf-8")
-        stderr_handle = (point_dir / "stderr.log").open("w", encoding="utf-8")
-        command = self._build_command(point, request_path, point_dir)
+        stdout_handle: Any = None
+        stderr_handle: Any = None
         try:
+            stdout_handle = (point_dir / "stdout.log").open("w", encoding="utf-8")
+            stderr_handle = (point_dir / "stderr.log").open("w", encoding="utf-8")
+            # Build the command inside the same cleanup scope as Popen.  A
+            # custom command builder is user code and can fail before Popen
+            # gets a chance to own either stream.
+            command = self._build_command(point, request_path, point_dir)
             try:
                 process_kwargs: dict[str, Any] = {
                     "cwd": self.cwd,
@@ -581,8 +736,12 @@ class ProcessOrchestrator:
                 except TypeError:
                     raise first_error
         except BaseException:
-            stdout_handle.close()
-            stderr_handle.close()
+            for handle in (stdout_handle, stderr_handle):
+                if handle is not None:
+                    try:
+                        handle.close()
+                    except BaseException:
+                        pass
             raise
         return process, stdout_handle, stderr_handle, request_path, request
 
@@ -640,6 +799,8 @@ class ProcessOrchestrator:
                 "state": state,
                 "preset": points[0].preset if points else None,
                 "axis_name": points[0].axis_name if points else None,
+                "requested_max_workers": self.requested_max_workers,
+                "effective_max_workers": self.max_workers,
                 "points": records,
                 "failures": [dict(failure) for failure in failures],
                 "updated_at_epoch_s": float(time()),
@@ -916,13 +1077,12 @@ class ProcessOrchestrator:
             artifacts: dict[str, Mapping[str, str]] = {}
             point_dir = self.output_dir / point_summary.point.point_id
             for method, metrics in point_summary.algorithms.items():
-                if metrics.is_available:
-                    artifacts[method] = write_algorithm_artifacts(
-                        metrics,
-                        point_dir / method,
-                        seed=point_summary.point.seed,
-                        master_seed=self.master_seed,
-                    )
+                artifacts[method] = write_algorithm_artifacts(
+                    metrics,
+                    point_dir / method,
+                    seed=point_summary.point.seed,
+                    master_seed=self.master_seed,
+                )
             point_summaries.append(
                 PointSummary(
                     point=point_summary.point,
@@ -950,7 +1110,7 @@ class ProcessOrchestrator:
             self.output_dir / "metrics.csv",
             master_seed=self.master_seed,
         )
-        if written.axis_name != "default":
+        if self.write_plots and written.axis_name != "default":
             try:
                 plot_sweep_comparison(written.points, self.output_dir, axis_name=written.axis_name)
             except (ImportError, OSError, RuntimeError, ValueError):
@@ -968,6 +1128,15 @@ class ProcessOrchestrator:
             raise ValueError("one process run may contain only one axis")
         if len({point.preset for point in resolved_points}) != 1:
             raise ValueError("one process run may contain only one preset")
+        cpu_count = os.cpu_count() or 1
+        effective_workers = min(
+            self.requested_max_workers,
+            len(resolved_points),
+            cpu_count,
+        )
+        # Keep the requested value for diagnostics and clone construction, but
+        # schedule no more than the actual point/CPU bound for this axis.
+        self.max_workers = effective_workers
         self.output_dir.mkdir(parents=True, exist_ok=True)
         points_by_id = {point.point_id: point for point in resolved_points}
         if len(points_by_id) != len(resolved_points):
@@ -985,6 +1154,7 @@ class ProcessOrchestrator:
             # Formal CD setup is axis-scoped.  It runs once, before any point
             # request is materialized, so every child receives the same real
             # context/road fingerprints.
+            self._snapshot_external_inputs()
             self._bootstrap_axis(resolved_points)
         except BaseException:
             run_lock.release()
@@ -1203,12 +1373,19 @@ class ProcessOrchestrator:
         points_by_axis: Mapping[str, Sequence[ExperimentPoint]] | None = None,
         *,
         preset: str = "small",
-        master_seed: int = 20260717,
+        master_seed: int | None = None,
         axes: Sequence[str] | None = None,
     ) -> dict[str, ExperimentSuiteResult]:
         """Run axes in order, waiting for every point before the next axis."""
 
+        resolved_master_seed = (
+            self.master_seed if master_seed is None else master_seed
+        )
         if points_by_axis is None:
+            if resolved_master_seed is None:
+                raise ValueError(
+                    "run_all requires master_seed when points are not provided"
+                )
             selected_axes = tuple(axes or (
                 "parcel_num",
                 "ev_num",
@@ -1221,13 +1398,13 @@ class ProcessOrchestrator:
                 axis: build_sweep_points(
                     preset=preset,
                     axis=axis,
-                    master_seed=master_seed,
+                    master_seed=resolved_master_seed,
                 )
                 for axis in selected_axes
             }
         results: dict[str, ExperimentSuiteResult] = {}
         for axis, points in points_by_axis.items():
-            child = self._for_axis(axis, master_seed=master_seed)
+            child = self._for_axis(axis, master_seed=resolved_master_seed)
             results[axis] = child.run(tuple(points))
         return results
 
@@ -1237,7 +1414,7 @@ class ProcessOrchestrator:
         return ProcessOrchestrator(
             output_dir=self.output_dir / axis,
             methods=self.methods,
-            max_workers=self.max_workers,
+            max_workers=self.requested_max_workers,
             flta_max_workers=self.flta_max_workers,
             rebuild_data_pool=self.rebuild_data_pool,
             base_config_path=self.base_config_path,
@@ -1261,6 +1438,7 @@ class ProcessOrchestrator:
             progress_min_interval_s=self.progress_min_interval_s,
             clock=self.clock,
             sleep_fn=self.sleep_fn,
+            write_plots=self.write_plots,
             master_seed=self.master_seed if master_seed is None else master_seed,
             axis_bootstrap=self.axis_bootstrap,
         )

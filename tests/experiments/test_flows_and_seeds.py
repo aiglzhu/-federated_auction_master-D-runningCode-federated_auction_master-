@@ -400,6 +400,34 @@ def test_multi_seed_aggregate_rejects_matched_orders_above_total() -> None:
         )
 
 
+def test_multi_seed_aggregate_keeps_available_values_with_unavailable_metadata() -> None:
+    available = _multi_platform_result()
+    unavailable = aggregate_algorithm_result(
+        AlgorithmResult(
+            method="localsum",
+            status="unavailable",
+            reason="checkpoint was not usable",
+            metadata={"checkpoint": "missing"},
+        )
+    )
+
+    aggregate = aggregate_algorithm_results(
+        [available, unavailable],
+        metadata={"master_seeds": [11, 13]},
+    )
+
+    assert aggregate.is_available
+    assert aggregate.overall_profit == available.overall_profit
+    assert aggregate.metadata["available_seed_count"] == 1
+    assert aggregate.metadata["unavailable_seed_count"] == 1
+    assert aggregate.metadata["unavailable_results"] == [
+        {
+            "reason": "checkpoint was not usable",
+            "metadata": {"checkpoint": "missing"},
+        }
+    ]
+
+
 def test_platform_plots_use_two_minute_profit_and_same_window_average(
     monkeypatch,
     tmp_path: Path,

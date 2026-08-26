@@ -829,9 +829,39 @@ def aggregate_algorithm_results(
         raise ValueError("cannot aggregate different algorithm methods")
     statuses = {_algorithm_status(result.status) for result in resolved}
     if len(statuses) > 1:
-        raise ValueError(
-            "cannot aggregate available and unavailable results for one method"
+        # A missing optional algorithm (for example, FLTA without a usable
+        # checkpoint) must not discard successful seeds.  Aggregate the
+        # available observations and retain the unavailable observations as
+        # explicit metadata so callers can report a partial run honestly.
+        available = tuple(
+            result
+            for result in resolved
+            if _algorithm_status(result.status) is AlgorithmStatus.AVAILABLE
         )
+        unavailable = tuple(
+            result
+            for result in resolved
+            if _algorithm_status(result.status) is AlgorithmStatus.UNAVAILABLE
+        )
+        partial_metadata: dict[str, Any] = dict(available[0].metadata)
+        partial_metadata.update(
+            {
+                "seed_count": len(resolved),
+                "available_seed_count": len(available),
+                "unavailable_seed_count": len(unavailable),
+                "aggregate": "mean",
+                "unavailable_results": [
+                    {
+                        "reason": result.reason or "algorithm unavailable",
+                        "metadata": dict(result.metadata),
+                    }
+                    for result in unavailable
+                ],
+            }
+        )
+        if metadata is not None:
+            partial_metadata.update(metadata)
+        return aggregate_algorithm_results(available, metadata=partial_metadata)
     if statuses == {AlgorithmStatus.UNAVAILABLE}:
         aggregate_metadata = dict(resolved[0].metadata)
         aggregate_metadata.update(

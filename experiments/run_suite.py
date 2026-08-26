@@ -135,6 +135,15 @@ def _validate_cli_args(
             parser.error("--master-seeds must contain non-negative integers")
         if len(set(args.master_seeds)) != len(args.master_seeds):
             parser.error("--master-seeds values must be unique")
+    if (
+        not args.runner_module
+        and args.preset in {"formal_cd", "formal"}
+        and args.dataset_split == "train"
+    ):
+        parser.error(
+            "built-in formal process runs do not support "
+            "--dataset-split train; choose validation or test"
+        )
     try:
         _validate_methods(args.methods)
     except (TypeError, ValueError) as error:

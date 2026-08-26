@@ -471,21 +471,45 @@ def _aggregate_suite_results(
         raise ValueError("seed results contain different point counts")
 
     points: list[PointSummary] = []
+    failures: list[Mapping[str, Any]] = [
+        failure
+        for result in resolved
+        for failure in result.failures
+    ]
     for point_index, first_point in enumerate(first.points):
-        algorithms = {
-            method: aggregate_algorithm_results(
-                [
-                    result.points[point_index].algorithms[method]
-                    for result in resolved
-                ],
+        algorithms = {}
+        for method in first.methods:
+            seed_results = [
+                result.points[point_index].algorithms[method]
+                for result in resolved
+            ]
+            algorithms[method] = aggregate_algorithm_results(
+                seed_results,
                 metadata=(
                     None
                     if len(master_seeds) == 1
                     else {"master_seeds": list(master_seeds)}
                 ),
             )
-            for method in first.methods
-        }
+            # Preserve an unavailable seed as failure metadata even when one
+            # or more other seeds produced a usable aggregate.  This keeps
+            # the aggregate useful while making the CLI terminal status
+            # non-zero and the missing observation auditable.
+            for seed, seed_result in zip(master_seeds, seed_results):
+                if seed_result.is_available:
+                    continue
+                failures.append(
+                    {
+                        "type": "algorithm_unavailable",
+                        "state": "unavailable",
+                        "master_seed": seed,
+                        "point_id": first_point.point.point_id,
+                        "point": first_point.point.to_dict(),
+                        "method": method,
+                        "reason": seed_result.reason or "algorithm unavailable",
+                        "metadata": dict(seed_result.metadata),
+                    }
+                )
         points.append(PointSummary(point=first_point.point, algorithms=algorithms))
     return ExperimentSuiteResult(
         preset=first.preset,
@@ -496,11 +520,7 @@ def _aggregate_suite_results(
         effective_max_workers=max(result.effective_max_workers for result in resolved),
         master_seeds=master_seeds,
         raw_seed_dirs=raw_seed_dirs,
-        failures=tuple(
-            failure
-            for result in resolved
-            for failure in result.failures
-        ),
+        failures=tuple(dict(failure) for failure in failures),
     )
 
 
