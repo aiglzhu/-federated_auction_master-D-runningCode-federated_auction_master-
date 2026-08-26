@@ -16,6 +16,7 @@ tmp/
 *.ckpt
 *.log
 !model/flta-episode-000350.pt
+!model/flta-episode-000200.pt
 
 # Downloaded or raw datasets (not source code)
 dataset/Didichuxing/Chengdu/dataset/

@@ -406,14 +406,14 @@ formal 全量比较（WSL/Linux，一行；checkpoint 必须是已经验证过�
 文件）：
 
 ```bash
-python -m experiments.run_suite --preset formal_cd --experiment all --dataset-split test --output-dir output/baseline-experiments/formal-full --max-workers 4 --flta-max-workers 1 --checkpoint /absolute/path/to/checkpoints/trainer-episode-000500.pt
+python -m experiments.run_suite --preset formal_cd --experiment all --dataset-split test --output-dir output/baseline-experiments/formal-full --max-workers 4 --flta-max-workers 1 --checkpoint model/flta-episode-000200.pt
 ```
 
 Windows PowerShell 对应的一行命令：
 
 ```powershell
 conda run -n flta python -m experiments.run_suite --preset small --experiment all --dataset-split test --output-dir output/baseline-experiments/small-full --max-workers 2 --flta-max-workers 1
-conda run -n flta python -m experiments.run_suite --preset formal_cd --experiment all --dataset-split test --output-dir output/baseline-experiments/formal-full --max-workers 4 --flta-max-workers 1 --checkpoint "C:\absolute\path\to\checkpoints\trainer-episode-000500.pt"
+conda run -n flta python -m experiments.run_suite --preset formal_cd --experiment all --dataset-split test --output-dir output/baseline-experiments/formal-full --max-workers 4 --flta-max-workers 1 --checkpoint "model\flta-episode-000200.pt"
 ```
 
 检查全部 formal 点位并写入 `points.json`（不加载地图、checkpoint 或模型）：
@@ -444,7 +444,7 @@ formal 六方法数值运行必须显式传入已经验证过的 weights-only ch
 ```bash
 python -m experiments.run_suite --preset formal_cd --experiment all \
   --methods localsum rl-capa mra impgta fed-ltd flta \
-  --checkpoint /absolute/path/to/validated-flta.pt \
+  --checkpoint model/flta-episode-000200.pt \
   --output-dir output/baseline-experiments/formal-numeric --max-workers 2
 ```
 
@@ -458,8 +458,9 @@ python -m experiments.run_suite --preset small --experiment capacity \
 ```
 
 可用 `--methods localsum mra` 等方式只选择需要的方法；不要把未实现的名称写入
-列表。省略 `--checkpoint` 不会搜索或选择仓库中的
-`model/flta-episode-000350.pt`：FLTA summary 只写 `status=unavailable` 和 reason。
+列表。当前正式实验使用显式参数
+`--checkpoint model/flta-episode-000200.pt`。省略 `--checkpoint` 不会自动搜索模型：
+FLTA summary 只写 `status=unavailable` 和 reason。
 
 ### 9.3 参数设置
 
@@ -551,8 +552,8 @@ preflight 表格会列出 selected split、每个平台每种 task type 的
 运行套件的点位日志、`progress.json`、`events.jsonl` 和结果都在各 point 目录内；
 父进程只维护 `split_status.json` 和 Rich/non-TTY 汇总。缺少或不兼容的 FLTA
 checkpoint 不会中止 baseline：该方法只写 `status=unavailable`/`reason`，其余五个
-方法继续运行。若需要 FLTA 数值，显式传入用户自己的 checkpoint 示例路径
-`/absolute/path/to/checkpoints/trainer-episode-000500.pt`，并先用 preflight 确认
+方法继续运行。若需要 FLTA 数值，显式传入已验证的 checkpoint
+`model/flta-episode-000200.pt`，并先用 preflight 确认
 数据 fingerprint。
 
 ### 9.6 Lossless exact-work performance benchmark
