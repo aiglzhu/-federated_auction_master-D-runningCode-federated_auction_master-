@@ -1049,6 +1049,11 @@ def execute_experiment(
             "final test requires allow_final_test=True after "
             "configuration and checkpoint are frozen"
         )
+    if isinstance(runtime.prepared_splits, _PreparedEnvironmentSelection):
+        raise ValueError(
+            "execute_experiment requires all prepared splits; "
+            "selected runtime overrides are for internal point execution"
+        )
     config = runtime.config
     active_split = _dataset_split_for_mode(resolved_mode)
     active_prepared = runtime.prepared_splits.by_split[active_split]

@@ -10,10 +10,17 @@ from config import (
     PlatformSourceFiles,
     synthetic_experiment_config,
 )
-from env.Domain import GeoPoint, ParcelType
-from env.utils.GraphUtils import RoadNetwork, build_legacy_station_grid
+from env.Domain import GeoPoint, ParcelType, Station
+from env.utils.GraphUtils import (
+    Region,
+    RegionIndex,
+    RoadNetwork,
+    StationIndex,
+    build_legacy_station_grid,
+)
 from env.utils.TaskUtils import (
     CanonicalOrder,
+    build_platform_source_partition_manifest_linear,
     load_platform_order_split,
     scan_platform_order_split_bounds,
 )
@@ -208,4 +215,94 @@ def test_full_scan_bounds_allows_post_grid_reservoir_to_fill_quota(
         order.canonical_order_id.startswith("inside-")
         for pool in pools.values()
         for order in pool.orders
+    )
+
+
+def test_canonical_platform_manifest_uses_linear_source_local_materialization(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    config = synthetic_experiment_config(output_root=tmp_path / "run")
+    dataset = replace(
+        config.dataset,
+        pickup_count_per_platform=2,
+        dropoff_count_per_platform=1,
+        pickup_counts_per_platform=(2, 2),
+        dropoff_counts_per_platform=(1, 1),
+    )
+    graph = nx.Graph()
+    graph.add_node("n0", x=104.0, y=30.7)
+    road = RoadNetwork(graph, source_cache_size=2)
+    regions = RegionIndex(
+        regions=(Region(region_id="R1", node_ids=frozenset(("n0",))),),
+        graph_node_ids=road.node_ids,
+    )
+    stations = StationIndex(
+        stations=(
+            Station(
+                station_id="S1",
+                region_id="R1",
+                road_node_id="n0",
+                location=road.location("n0"),
+            ),
+        ),
+        road_network=road,
+    )
+
+    def order(platform: str, kind: ParcelType, index: int) -> CanonicalOrder:
+        identifier = f"{platform}-{kind.value}-{index}"
+        return CanonicalOrder(
+            canonical_order_id=identifier,
+            semantic_order_id=identifier,
+            source_partition=f"{platform}-test",
+            raw_order_id=identifier,
+            start_epoch_s=0,
+            arrival_time_s=index,
+            pickup_location=road.location("n0"),
+            dropoff_location=road.location("n0"),
+            parcel_type=kind,
+            fare_amount=10.0 if kind is ParcelType.PICKUP else 0.0,
+            capacity_units=1,
+        )
+
+    pools = {
+        platform: (
+            order(platform, ParcelType.PICKUP, 1),
+            order(platform, ParcelType.PICKUP, 2),
+            order(platform, ParcelType.DROPOFF, 1),
+        )
+        for platform in config.platform_ids
+    }
+
+    def global_matcher_must_not_run(*args, **kwargs):
+        raise AssertionError("canonical pools must not use global matching")
+
+    monkeypatch.setattr(
+        "env.utils.TaskUtils._assign_globally",
+        global_matcher_must_not_run,
+    )
+    manifest = build_platform_source_partition_manifest_linear(
+        orders_by_platform=pools,
+        source_ids_by_platform={
+            platform: (f"{platform}-test",)
+            for platform in config.platform_ids
+        },
+        platform_ids=config.platform_ids,
+        road_network=road,
+        region_index=regions,
+        station_index=stations,
+        dataset_config=dataset,
+        master_seed=17,
+    )
+
+    assert len(manifest.entries) == 6
+    assert all(
+        sum(
+            entry.origin_platform_id == platform
+            and entry.parcel_type is kind
+            for entry in manifest.entries
+        )
+        == (2 if kind is ParcelType.PICKUP else 1)
+        for platform in config.platform_ids
+        for kind in ParcelType
     )

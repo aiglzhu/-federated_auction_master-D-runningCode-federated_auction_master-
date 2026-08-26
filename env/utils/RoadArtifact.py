@@ -12,7 +12,7 @@ import os
 import shutil
 import tempfile
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
@@ -39,6 +39,8 @@ _REQUIRED_FILES = (
     _CSR_INDICES_FILENAME,
     _CSR_INDPTR_FILENAME,
 )
+_ROAD_ARTIFACT_SCHEMA_VERSION = 2
+_DIGEST_FILES = _REQUIRED_FILES[1:]
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +56,8 @@ class RoadArtifactManifest:
     node_count: int
     edge_count: int
     audit: Mapping[str, int]
+    file_sha256: Mapping[str, str] = ()
+    schema_version: int = _ROAD_ARTIFACT_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
         if not self.fingerprint:
@@ -75,6 +79,17 @@ class RoadArtifactManifest:
                 raise ValueError(f"{name} must be a non-negative integer")
         if self.node_count == 0:
             raise ValueError("road artifact must contain at least one node")
+        if self.schema_version != _ROAD_ARTIFACT_SCHEMA_VERSION:
+            raise ValueError("unsupported road artifact schema version")
+        file_sha256 = dict(self.file_sha256)
+        if file_sha256 and (
+            set(file_sha256) != set(_DIGEST_FILES)
+            or any(
+                type(value) is not str or len(value) != 64
+                for value in file_sha256.values()
+            )
+        ):
+            raise ValueError("road artifact file digests are incomplete")
         audit = dict(self.audit)
         if any(
             not isinstance(key, str)
@@ -84,10 +99,12 @@ class RoadArtifactManifest:
         ):
             raise ValueError("road artifact audit values must be non-negative integers")
         object.__setattr__(self, "audit", MappingProxyType(audit))
+        object.__setattr__(self, "file_sha256", MappingProxyType(file_sha256))
 
     def to_dict(self) -> dict[str, object]:
         """Return JSON-safe manifest data."""
         return {
+            "schema_version": self.schema_version,
             "fingerprint": self.fingerprint,
             "source_path": self.source_path,
             "source_size": self.source_size,
@@ -97,6 +114,7 @@ class RoadArtifactManifest:
             "node_count": self.node_count,
             "edge_count": self.edge_count,
             "audit": dict(self.audit),
+            "file_sha256": dict(self.file_sha256),
         }
 
     @classmethod
@@ -112,6 +130,8 @@ class RoadArtifactManifest:
             "node_count",
             "edge_count",
             "audit",
+            "file_sha256",
+            "schema_version",
         }
         if set(value) != required:
             raise ValueError("road artifact manifest fields are incomplete")
@@ -128,6 +148,8 @@ class RoadArtifactManifest:
             node_count=value["node_count"],  # type: ignore[arg-type]
             edge_count=value["edge_count"],  # type: ignore[arg-type]
             audit=audit,  # type: ignore[arg-type]
+            file_sha256=value["file_sha256"],  # type: ignore[arg-type]
+            schema_version=value["schema_version"],  # type: ignore[arg-type]
         )
 
 
@@ -198,7 +220,7 @@ def compile_road_artifact(
             edge_count=int(network._directed_csr.nnz),
             audit=asdict(loaded.audit),
         )
-        _write_artifact(
+        manifest = _write_artifact(
             temporary_dir,
             manifest,
             node_ids=np.asarray(network.node_ids, dtype=np.str_),
@@ -295,6 +317,8 @@ def _try_load_valid_manifest(
 
 def _read_manifest(artifact_dir: Path) -> RoadArtifactManifest:
     manifest_path = artifact_dir / _MANIFEST_FILENAME
+    if not _is_regular_file(manifest_path):
+        raise ValueError("road artifact manifest must be a regular file")
     with manifest_path.open("r", encoding="utf-8") as handle:
         value = json.load(handle)
     if not isinstance(value, Mapping):
@@ -320,7 +344,7 @@ def _write_artifact(
     csr_data: np.ndarray,
     csr_indices: np.ndarray,
     csr_indptr: np.ndarray,
-) -> None:
+) -> RoadArtifactManifest:
     np.save(artifact_dir / _NODE_IDS_FILENAME, node_ids, allow_pickle=False)
     np.save(
         artifact_dir / _COORDINATES_FILENAME,
@@ -346,7 +370,9 @@ def _write_artifact(
             "edge_count": manifest.edge_count,
         },
     )
+    manifest = replace(manifest, file_sha256=_artifact_file_digests(artifact_dir))
     _write_json(artifact_dir / _MANIFEST_FILENAME, manifest.to_dict())
+    return manifest
 
 
 def _write_json(path: Path, value: Mapping[str, object]) -> None:
@@ -362,10 +388,18 @@ def _validate_artifact(
     missing = [
         filename
         for filename in _REQUIRED_FILES
-        if not (artifact_dir / filename).is_file()
+        if not _is_regular_file(artifact_dir / filename)
     ]
     if missing:
         raise ValueError(f"road artifact is missing required files: {missing}")
+    actual_digests = _artifact_file_digests(artifact_dir)
+    if actual_digests != dict(manifest.file_sha256):
+        mismatched = [
+            filename
+            for filename in _DIGEST_FILES
+            if actual_digests.get(filename) != manifest.file_sha256.get(filename)
+        ]
+        raise ValueError(f"road artifact file digest mismatch: {mismatched}")
     graph_metadata = _read_graph_metadata(artifact_dir)
     if graph_metadata != {
         "directed": manifest.directed,
@@ -444,7 +478,33 @@ def _replace_directory(temporary_dir: Path, artifact_dir: Path) -> None:
     os.replace(artifact_dir, backup_dir)
     try:
         os.replace(temporary_dir, artifact_dir)
-    except BaseException:
-        os.replace(backup_dir, artifact_dir)
+    except BaseException as publish_error:
+        try:
+            os.replace(backup_dir, artifact_dir)
+        except BaseException as restore_error:
+            raise RuntimeError(
+                f"road artifact publish failed: {publish_error}; "
+                f"restore failed: {restore_error}"
+            ) from publish_error
         raise
     shutil.rmtree(backup_dir)
+
+
+def _is_regular_file(path: Path) -> bool:
+    return path.is_file() and not path.is_symlink()
+
+
+def _artifact_file_digests(artifact_dir: Path) -> dict[str, str]:
+    digests: dict[str, str] = {}
+    for filename in _DIGEST_FILES:
+        path = artifact_dir / filename
+        if not _is_regular_file(path):
+            raise ValueError(
+                f"road artifact file is not a regular file: {filename}"
+            )
+        digest = sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        digests[filename] = digest.hexdigest()
+    return digests

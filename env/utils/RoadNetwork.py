@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gc
+import mmap
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -67,6 +69,7 @@ class RoadNetwork:
 
     __slots__ = (
         "_cache_hits",
+        "_closed",
         "_cache_lock",
         "_cache_misses",
         "_coordinate_tree",
@@ -120,6 +123,7 @@ class RoadNetwork:
             )
         node_ids = tuple(sorted(graph.nodes))
         self._graph_is_directed = graph_is_directed
+        self._closed = False
         if not node_ids:
             raise ValueError("RoadNetwork requires at least one road node")
         if any(not isinstance(node_id, str) or not node_id for node_id in node_ids):
@@ -350,6 +354,7 @@ class RoadNetwork:
         directed_csr.indptr.setflags(write=False)
 
         self._node_ids = normalized_node_ids
+        self._closed = False
         self._node_id_set = frozenset(normalized_node_ids)
         self._node_positions = MappingProxyType(
             {
@@ -433,6 +438,74 @@ class RoadNetwork:
                 current_size=len(self._pair_distance_cache),
                 max_size=self._pair_distance_cache_size,
             )
+
+    def close(self) -> None:
+        """Release routing caches and any memory-mapped artifact arrays."""
+        if self._closed:
+            return
+        self._closed = True
+        with self._cache_lock:
+            self._source_cache.clear()
+            for in_flight in self._inflight_source_trees.values():
+                in_flight.error = RuntimeError("RoadNetwork is closed")
+                in_flight.ready.set()
+            self._inflight_source_trees.clear()
+        with self._pair_cache_lock:
+            self._pair_distance_cache.clear()
+
+        references = [
+            self._coordinates,
+            self._directed_csr.data,
+            self._directed_csr.indices,
+            self._directed_csr.indptr,
+        ]
+        if self._reverse_csr is not None:
+            references.extend(
+                (
+                    self._reverse_csr.data,
+                    self._reverse_csr.indices,
+                    self._reverse_csr.indptr,
+                )
+            )
+        handles: list[mmap.mmap] = []
+        seen_handles: set[int] = set()
+        for value in references:
+            current = value
+            while current is not None:
+                if isinstance(current, np.memmap):
+                    handle = current._mmap
+                    if handle is not None and id(handle) not in seen_handles:
+                        seen_handles.add(id(handle))
+                        handles.append(handle)
+                elif isinstance(current, mmap.mmap):
+                    if id(current) not in seen_handles:
+                        seen_handles.add(id(current))
+                        handles.append(current)
+                current = getattr(current, "base", None)
+
+        self._directed_csr = None
+        self._reverse_csr = None
+        self._coordinates = np.empty((0, 2), dtype=np.float64)
+        self._coordinate_tree = None
+        references.clear()
+        del references, value, current
+        gc.collect()
+        for handle in handles:
+            try:
+                handle.close()
+            except BufferError:
+                # A third-party sparse view may retain the mapping.  The
+                # arrays and routing references are still released here.
+                pass
+        handles.clear()
+
+    def __enter__(self) -> RoadNetwork:
+        if self._closed:
+            raise RuntimeError("RoadNetwork is closed")
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.close()
 
     def location(self, node_id: str) -> GeoPoint:
         """Return the normalized graph coordinate for a road node."""

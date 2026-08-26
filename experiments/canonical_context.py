@@ -21,6 +21,7 @@ from random import Random
 import shutil
 import tempfile
 from typing import Any
+from uuid import uuid4
 
 from env.Domain import ParcelType, Station, VehicleSnapshot
 from env.utils.GraphUtils import Region
@@ -277,6 +278,15 @@ def _canonical_json(value: object) -> str:
     import json
 
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _update_incremental_digest(digest, marker: str, value: object) -> None:
+    encoded_marker = marker.encode("utf-8")
+    encoded_value = _canonical_json(_canonical_value(value)).encode("utf-8")
+    digest.update(len(encoded_marker).to_bytes(8, "big"))
+    digest.update(encoded_marker)
+    digest.update(len(encoded_value).to_bytes(8, "big"))
+    digest.update(encoded_value)
 
 
 def _canonical_value(value: object) -> object:
@@ -735,23 +745,27 @@ class CanonicalAxisContext:
     @property
     def fingerprint(self) -> str:
         """Return a SHA-256 identity for the immutable context payload."""
-
-        payload = _canonical_value(
-            {
-                "manifest": self.manifest,
-                "orders": {
-                    platform_id: orders
-                    for platform_id, orders in self.orders_by_platform.items()
-                },
-                "vehicles": {
-                    platform_id: vehicles
-                    for platform_id, vehicles in self.vehicles_by_platform.items()
-                },
-                "regions": self.regions,
-                "stations": self.stations,
-            }
-        )
-        return sha256(_canonical_json(payload).encode()).hexdigest()
+        digest = sha256()
+        _update_incremental_digest(digest, "manifest", self.manifest.to_dict())
+        for platform_id in self.orders_by_platform:
+            _update_incremental_digest(digest, "orders-platform", platform_id)
+            orders = self.orders_by_platform[platform_id]
+            _update_incremental_digest(digest, "orders-count", len(orders))
+            for order in orders:
+                _update_incremental_digest(digest, "order", order)
+        for platform_id in self.vehicles_by_platform:
+            _update_incremental_digest(digest, "vehicles-platform", platform_id)
+            vehicles = self.vehicles_by_platform[platform_id]
+            _update_incremental_digest(digest, "vehicles-count", len(vehicles))
+            for vehicle in vehicles:
+                _update_incremental_digest(digest, "vehicle", vehicle)
+        _update_incremental_digest(digest, "regions-count", len(self.regions))
+        for region in self.regions:
+            _update_incremental_digest(digest, "region", region)
+        _update_incremental_digest(digest, "stations-count", len(self.stations))
+        for station in self.stations:
+            _update_incremental_digest(digest, "station", station)
+        return digest.hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1067,7 +1081,11 @@ def _canonical_cache_identity(
 
 
 def _load_cache_manifest(cache_dir: Path) -> dict[str, object]:
+    if not _is_regular_directory(cache_dir):
+        raise ValueError("canonical cache directory must be a regular directory")
     manifest_path = cache_dir / _CANONICAL_MANIFEST_FILENAME
+    if not _is_regular_file(manifest_path):
+        raise ValueError("canonical cache manifest must be a regular file")
     with manifest_path.open("r", encoding="utf-8") as handle:
         value = json.load(handle)
     if not isinstance(value, dict):
@@ -1081,7 +1099,11 @@ def _load_cache_manifest(cache_dir: Path) -> dict[str, object]:
     return value
 
 
-def load_canonical_context(path: Path) -> CanonicalAxisContext:
+def load_canonical_context(
+    path: Path,
+    *,
+    trusted_root: Path | None = None,
+) -> CanonicalAxisContext:
     """Load only builder-produced local cache files.
 
     The payload path is derived from the validated JSON manifest in the same
@@ -1090,10 +1112,24 @@ def load_canonical_context(path: Path) -> CanonicalAxisContext:
     """
 
     cache_dir = _canonical_cache_directory(Path(path))
+    if not _is_regular_directory(cache_dir):
+        raise ValueError("canonical cache directory must be a regular directory")
+    if trusted_root is not None:
+        root = Path(trusted_root).resolve()
+        resolved_cache = cache_dir.resolve()
+        if resolved_cache != root and root not in resolved_cache.parents:
+            raise ValueError("canonical cache path escapes trusted root")
     manifest = _load_cache_manifest(cache_dir)
     payload_path = cache_dir / _CANONICAL_PAYLOAD_FILENAME
-    if not payload_path.is_file():
+    if not _is_regular_file(payload_path):
+        if payload_path.exists() or payload_path.is_symlink():
+            raise ValueError("canonical cache payload must be a regular file")
         raise ValueError("canonical cache payload is missing")
+    payload_digest = manifest.get("payload_sha256")
+    if type(payload_digest) is not str:
+        raise ValueError("canonical cache payload digest is missing")
+    if _sha256_file(payload_path) != payload_digest:
+        raise ValueError("canonical cache payload digest mismatch")
     with payload_path.open("rb") as handle:
         context = pickle.load(handle)
     if not isinstance(context, CanonicalAxisContext):
@@ -1217,7 +1253,10 @@ def build_or_load_canonical_context(
         try:
             manifest = _load_cache_manifest(cache_path)
             if manifest.get("cache_fingerprint") == cache_fingerprint:
-                context = load_canonical_context(cache_path)
+                context = load_canonical_context(
+                    cache_path,
+                    trusted_root=cache_path.parent,
+                )
                 return context
         except (
             EOFError,
@@ -1538,14 +1577,17 @@ def build_or_load_canonical_context(
         regions=tuple(region_index.regions),
         stations=tuple(station_index.stations),
     )
-    _write_canonical_cache(
-        cache_path,
-        context,
-        cache_fingerprint=cache_fingerprint,
-        cache_identity=cache_identity,
-        grid_audit=grid_audit,
-    )
-    return context
+    try:
+        _write_canonical_cache(
+            cache_path,
+            context,
+            cache_fingerprint=cache_fingerprint,
+            cache_identity=cache_identity,
+            grid_audit=grid_audit,
+        )
+        return context
+    finally:
+        road_network.close()
 
 
 def _write_canonical_cache(
@@ -1575,6 +1617,7 @@ def _write_canonical_cache(
             "cache_fingerprint": cache_fingerprint,
             "cache_identity": dict(cache_identity),
             "context_fingerprint": context.fingerprint,
+            "payload_sha256": _sha256_file(payload_path),
             "context_manifest": context.manifest.to_dict(),
             "grid_audit": (
                 asdict(grid_audit)
@@ -1589,23 +1632,48 @@ def _write_canonical_cache(
         ) as handle:
             json.dump(manifest, handle, ensure_ascii=False, sort_keys=True, indent=2)
             handle.write("\n")
-        if cache_dir.exists():
-            backup = cache_dir.with_name(f".{cache_dir.name}.old-{os.getpid()}")
-            if backup.exists():
-                shutil.rmtree(backup)
-            os.replace(cache_dir, backup)
-            try:
-                os.replace(temporary_dir, cache_dir)
-            except Exception:
-                os.replace(backup, cache_dir)
-                raise
-            shutil.rmtree(backup)
-        else:
-            os.replace(temporary_dir, cache_dir)
+        _replace_cache_directory(temporary_dir, cache_dir)
         temporary_dir = None  # type: ignore[assignment]
     finally:
         if temporary_dir is not None and temporary_dir.exists():
             shutil.rmtree(temporary_dir)
+
+
+def _is_regular_file(path: Path) -> bool:
+    return path.is_file() and not path.is_symlink()
+
+
+def _is_regular_directory(path: Path) -> bool:
+    return path.is_dir() and not path.is_symlink()
+
+
+def _sha256_file(path: Path) -> str:
+    digest = sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _replace_cache_directory(temporary_dir: Path, cache_dir: Path) -> None:
+    """Atomically publish a cache and preserve a failed-restore backup."""
+    if not cache_dir.exists():
+        os.replace(temporary_dir, cache_dir)
+        return
+    backup = cache_dir.with_name(f".{cache_dir.name}.old-{uuid4().hex}")
+    os.replace(cache_dir, backup)
+    try:
+        os.replace(temporary_dir, cache_dir)
+    except BaseException as publish_error:
+        try:
+            os.replace(backup, cache_dir)
+        except BaseException as restore_error:
+            raise RuntimeError(
+                f"canonical cache publish failed: {publish_error}; "
+                f"restore failed: {restore_error}"
+            ) from publish_error
+        raise
+    shutil.rmtree(backup)
 
 
 class _stage_context:

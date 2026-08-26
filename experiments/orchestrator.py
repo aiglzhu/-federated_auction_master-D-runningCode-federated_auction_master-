@@ -216,6 +216,20 @@ class ExperimentOrchestrator:
         flta_lock: Lock | None,
     ) -> PointSummary:
         prepared = self.point_runner.prepare(point)
+        try:
+            return self._run_prepared_point(point, prepared, reporter, flta_lock)
+        finally:
+            release = getattr(self.point_runner, "release", None)
+            if callable(release):
+                release(prepared)
+
+    def _run_prepared_point(
+        self,
+        point: ExperimentPoint,
+        prepared: Any,
+        reporter: ProgressReporter,
+        flta_lock: Lock | None,
+    ) -> PointSummary:
         normalized: dict[str, AggregatedAlgorithmResult] = {}
         for method in self.methods:
             def emit(

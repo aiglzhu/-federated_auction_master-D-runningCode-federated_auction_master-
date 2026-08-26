@@ -606,7 +606,10 @@ def _prepare_from_canonical_context(
         load_canonical_context,
     )
 
-    context = load_canonical_context(canonical_context_path)
+    context = load_canonical_context(
+        canonical_context_path,
+        trusted_root=Path(canonical_context_path).resolve().parent,
+    )
     if (
         context.manifest.preset == "formal_cd"
         and config.stations.station_grid_parts != 11

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from math import ceil, fsum
 from pathlib import Path
 from time import monotonic
@@ -56,12 +56,29 @@ class PreparedExperimentPoint:
     prepared: PreparedEnvironment | None = None
     context: CanonicalAxisContext | None = None
     splits: PreparedEnvironmentSplits | None = None
+    _released: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.prepared is None and self.splits is None:
             raise ValueError("prepared point requires selected prepared inputs")
         if self.prepared is not None and self.splits is not None:
             raise ValueError("prepared point cannot carry both selected and all splits")
+
+    def close(self) -> None:
+        """Release road resources owned by this prepared point."""
+        if self._released:
+            return
+        object.__setattr__(self, "_released", True)
+        environments = (
+            (self.prepared,)
+            if self.prepared is not None
+            else tuple(self.splits.by_split.values())
+        )
+        networks = {id(item.road_network): item.road_network for item in environments}
+        for road_network in networks.values():
+            road_network.close()
+
+    release = close
 
 
 class _TimedLocalMatcher:
@@ -149,6 +166,11 @@ class ChengduPointRunner:
             self.dataset_split,
         )
         return PreparedExperimentPoint(config=config, prepared=prepared)
+
+    def release(self, prepared: PreparedExperimentPoint) -> None:
+        if not isinstance(prepared, PreparedExperimentPoint):
+            raise TypeError("prepared point must be PreparedExperimentPoint")
+        prepared.close()
 
     def run_algorithm(
         self,

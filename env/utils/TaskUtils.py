@@ -1553,7 +1553,7 @@ class TaskPartitioner:
             raise ValueError(
                 "platform pools must cover each requested platform exactly"
             )
-        manifest = build_platform_source_partition_manifest(
+        manifest = build_platform_source_partition_manifest_linear(
             orders_by_platform={
                 platform_id: pools[platform_id].orders
                 for platform_id in ordered_platform_ids
@@ -1693,7 +1693,31 @@ def build_platform_source_partition_manifest(
     dataset_config: DatasetConfig,
     master_seed: int,
 ) -> PartitionManifest:
-    """Combine independently sampled, source-isolated platform partitions."""
+    """Compatibility alias for source-local linear materialization."""
+    return build_platform_source_partition_manifest_linear(
+        orders_by_platform=orders_by_platform,
+        source_ids_by_platform=source_ids_by_platform,
+        platform_ids=platform_ids,
+        road_network=road_network,
+        region_index=region_index,
+        station_index=station_index,
+        dataset_config=dataset_config,
+        master_seed=master_seed,
+    )
+
+
+def build_platform_source_partition_manifest_linear(
+    *,
+    orders_by_platform: Mapping[str, Sequence[CanonicalOrder]],
+    source_ids_by_platform: Mapping[str, Sequence[str]],
+    platform_ids: Sequence[str],
+    road_network: RoadNetwork,
+    region_index: RegionIndex,
+    station_index: StationIndex,
+    dataset_config: DatasetConfig,
+    master_seed: int,
+) -> PartitionManifest:
+    """Materialize already isolated platform pools without augmentation."""
 
     dataset_config.validate()
     ordered_platform_ids = tuple(
@@ -1716,7 +1740,10 @@ def build_platform_source_partition_manifest(
         for platform_id in ordered_platform_ids
     )
     entries: list[ManifestEntry] = []
-    canonical_order_ids: set[str] = set()
+    pool_canonical_order_ids: set[str] = set()
+    pool_semantic_order_ids: set[str] = set()
+    selected_canonical_order_ids: set[str] = set()
+    selected_semantic_order_ids: set[str] = set()
     for platform_id in ordered_platform_ids:
         platform_orders = tuple(
             sorted(
@@ -1737,9 +1764,16 @@ def build_platform_source_partition_manifest(
         }
         if len(platform_canonical_ids) != len(platform_orders):
             raise ValueError("platform order pool contains duplicate IDs")
-        if canonical_order_ids.intersection(platform_canonical_ids):
+        if pool_canonical_order_ids.intersection(platform_canonical_ids):
             raise ValueError("platform source pools reuse canonical order IDs")
-        canonical_order_ids.update(platform_canonical_ids)
+        platform_semantic_ids = {
+            f"{order.source_partition}:{order.semantic_order_id}"
+            for order in platform_orders
+        }
+        if pool_semantic_order_ids.intersection(platform_semantic_ids):
+            raise ValueError("platform source pools reuse semantic order IDs")
+        pool_canonical_order_ids.update(platform_canonical_ids)
+        pool_semantic_order_ids.update(platform_semantic_ids)
         candidates = _locate_candidates(
             orders=platform_orders,
             road_network=road_network,
@@ -1755,17 +1789,36 @@ def build_platform_source_partition_manifest(
             )
             for parcel_type in ParcelType
         }
-        selected_by_bucket = _assign_globally(
-            platform_ids=(platform_id,),
-            candidates_by_type=candidates_by_type,
-            dataset_config=dataset_config,
-            master_seed=master_seed,
-        )
         for parcel_type in (ParcelType.PICKUP, ParcelType.DROPOFF):
-            for candidate in selected_by_bucket[(platform_id, parcel_type)]:
+            required = (
+                dataset_config.pickup_quota_for_platform(platform_id)
+                if parcel_type is ParcelType.PICKUP
+                else dataset_config.dropoff_quota_for_platform(platform_id)
+            )
+            typed_candidates = tuple(
+                candidate
+                for candidate in candidates_by_type[parcel_type]
+                if candidate.order.canonical_order_id
+                not in selected_canonical_order_ids
+            )
+            if len(typed_candidates) < required:
+                raise ValueError(
+                    f"{dataset_config.name}/{platform_id}/{parcel_type.value} "
+                    f"required={required}, available={len(typed_candidates)}"
+                )
+            for candidate in typed_candidates[:required]:
+                canonical_id = candidate.order.canonical_order_id
+                semantic_id = (
+                    f"{candidate.order.source_partition}:"
+                    f"{candidate.order.semantic_order_id}"
+                )
+                if semantic_id in selected_semantic_order_ids:
+                    raise ValueError("manifest reuses a semantic order")
+                selected_canonical_order_ids.add(canonical_id)
+                selected_semantic_order_ids.add(semantic_id)
                 entries.append(
                     ManifestEntry(
-                        canonical_order_id=candidate.order.canonical_order_id,
+                        canonical_order_id=canonical_id,
                         source_partition=candidate.order.source_partition,
                         raw_order_id=candidate.order.raw_order_id,
                         origin_platform_id=platform_id,

@@ -253,6 +253,31 @@ class _FakeRunner:
         }
 
 
+def test_orchestrator_releases_prepared_point_even_when_algorithm_fails(
+    tmp_path: Path,
+) -> None:
+    points = build_sweep_points(preset="small", axis="default", master_seed=41)
+    released: list[object] = []
+
+    class Runner(_FakeRunner):
+        def release(self, prepared) -> None:
+            released.append(prepared)
+
+        def run_algorithm(self, method, point, prepared, seed, progress):
+            raise RuntimeError("algorithm failed")
+
+    runner = Runner()
+    orchestrator = ExperimentOrchestrator(
+        point_runner=runner,
+        methods=("localsum",),
+        output_dir=tmp_path,
+        progress_enabled=False,
+    )
+    with pytest.raises(RuntimeError, match="algorithm failed"):
+        orchestrator.run(points)
+    assert released == [runner.prepared[points[0].point_id]]
+
+
 def test_orchestrator_prepares_once_and_passes_same_seed_in_method_order(
     tmp_path: Path,
 ) -> None:

@@ -31,6 +31,7 @@ from experiments.canonical_context import (
     build_or_load_canonical_context,
     pickup_deadline_s,
 )
+import experiments.canonical_context as canonical_context_module
 from experiments.specs import ExperimentPoint, derive_point_seed
 
 
@@ -343,6 +344,27 @@ def test_context_fingerprint_covers_order_and_vehicle_payload(
     assert changed_context.fingerprint != context.fingerprint
 
 
+def test_context_fingerprint_hashes_records_incrementally(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    context = _context()
+    original = canonical_context_module._canonical_value
+
+    def reject_whole_context(value):
+        if isinstance(value, dict) and {
+            "manifest",
+            "orders",
+            "vehicles",
+            "regions",
+            "stations",
+        }.issubset(value):
+            raise AssertionError("whole canonical context was materialized")
+        return original(value)
+
+    monkeypatch.setattr(canonical_context_module, "_canonical_value", reject_whole_context)
+    assert context.fingerprint
+
+
 def test_unknown_preset_is_rejected() -> None:
     with pytest.raises(ValueError, match="unknown experiment preset"):
         derive_axis_seed(17, "not-a-preset", "parcel_num")
@@ -433,6 +455,60 @@ def test_canonical_cache_hit_force_and_corruption_rebuild(
     )
     assert calls > 0
     assert rebuilt_for_timezone.fingerprint == first.fingerprint
+
+
+def test_canonical_cache_rejects_payload_symlink_and_tamper(tmp_path) -> None:
+    config = synthetic_experiment_config(output_root=tmp_path / "run")
+    point = replace(
+        _point(seed=1, pickup=2, dropoff=1, ev=2),
+        window_start_s=0,
+        window_end_s=60,
+    )
+    cache_dir = tmp_path / "canonical"
+    build_or_load_canonical_context(config, (point,), DatasetSplit.TEST, cache_dir)
+    manifest_path = cache_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["payload_sha256"]
+
+    payload_path = cache_dir / "context.pkl"
+    payload_path.write_bytes(payload_path.read_bytes() + b"tamper")
+    with pytest.raises(ValueError, match="payload digest"):
+        canonical_context_module.load_canonical_context(cache_dir)
+
+    payload_path.unlink()
+    payload_path.symlink_to(tmp_path / "missing.pkl")
+    with pytest.raises(ValueError, match="regular file"):
+        canonical_context_module.load_canonical_context(cache_dir)
+
+
+def test_canonical_cache_publish_restore_error_keeps_uuid_backup(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    (cache_dir / "old").write_text("old", encoding="utf-8")
+    temporary_dir = tmp_path / "temporary"
+    temporary_dir.mkdir()
+    (temporary_dir / "new").write_text("new", encoding="utf-8")
+    real_replace = canonical_context_module.os.replace
+    calls = 0
+
+    def replace_with_restore_failure(source, destination):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("publish failure")
+        if calls == 3:
+            raise OSError("restore failure")
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(canonical_context_module.os, "replace", replace_with_restore_failure)
+    with pytest.raises(RuntimeError, match="publish failure.*restore failure"):
+        canonical_context_module._replace_cache_directory(temporary_dir, cache_dir)
+    backups = tuple(tmp_path.glob(".cache.old-*"))
+    assert len(backups) == 1
+    assert (backups[0] / "old").read_text(encoding="utf-8") == "old"
 
 
 def test_canonical_prepare_materializes_integer_time_and_fixed_deadline(

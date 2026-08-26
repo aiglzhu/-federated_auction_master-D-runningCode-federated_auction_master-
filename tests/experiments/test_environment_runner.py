@@ -29,6 +29,7 @@ from training.Experiment import (
     _build_environment_services,
     _build_runtime_randomness,
     build_experiment_runtime,
+    execute_experiment,
 )
 
 
@@ -309,6 +310,22 @@ def test_flta_runtime_accepts_selected_prepared_environment(tmp_path) -> None:
         assert not hasattr(runtime.prepared_splits, "train")
         assert not hasattr(runtime.prepared_splits, "validation")
         assert not hasattr(runtime.prepared_splits, "test")
+    finally:
+        runtime.close()
+
+
+def test_execute_experiment_rejects_selected_runtime_before_split_lookup(tmp_path) -> None:
+    config = synthetic_experiment_config(output_root=tmp_path / "selected")
+    prepared = Environment.prepare_environment_split(config, DatasetSplit.TEST)
+    runtime = build_experiment_runtime(
+        config=config,
+        method=ExperimentMethod.GREEDY,
+        prepared_split_override=prepared,
+        runtime_split=DatasetSplit.TEST,
+    )
+    try:
+        with pytest.raises(ValueError, match="all prepared splits"):
+            execute_experiment(runtime=runtime, mode="eval")
     finally:
         runtime.close()
 

@@ -160,3 +160,43 @@ def test_loaded_artifact_arrays_are_read_only(tmp_path: Path) -> None:
         road._directed_csr.indices[0] = 0
     with pytest.raises(ValueError):
         road._directed_csr.indptr[0] = 0
+
+
+def test_artifact_digest_detects_same_shape_csr_tampering_and_rebuilds(
+    tmp_path: Path,
+) -> None:
+    source_path = _write_map(tmp_path)
+    artifact_dir = tmp_path / "road-artifact"
+    first = compile_road_artifact(source_path, artifact_dir)
+
+    data_path = artifact_dir / "csr_data.npy"
+    data = np.load(data_path, allow_pickle=False).copy()
+    data[0] = data[0] + 1.0
+    np.save(data_path, data, allow_pickle=False)
+
+    with pytest.raises(ValueError, match="digest"):
+        load_road_network_artifact(artifact_dir, source_cache_size=2)
+
+    rebuilt = compile_road_artifact(source_path, artifact_dir)
+    assert rebuilt == first
+    assert load_road_network_artifact(artifact_dir, source_cache_size=2).node_ids == (
+        "a",
+        "c",
+    )
+
+
+def test_road_network_close_is_idempotent_and_context_managed(
+    tmp_path: Path,
+) -> None:
+    source_path = _write_map(tmp_path)
+    artifact_dir = tmp_path / "road-artifact"
+    compile_road_artifact(source_path, artifact_dir)
+    road = load_road_network_artifact(artifact_dir, source_cache_size=2)
+    road.shortest_distance_m("a", "c")
+    assert road.cache_info().current_size == 1
+
+    with road:
+        pass
+    road.close()
+    assert road.cache_info().current_size == 0
+    assert road.pair_cache_info().current_size == 0
