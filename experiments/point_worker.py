@@ -17,7 +17,7 @@ import sys
 import threading
 import traceback
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PureWindowsPath
 
 from config import DatasetSplit, ExperimentConfig, load_experiment_config
@@ -609,9 +609,11 @@ def read_point_worker_request(path: str | Path) -> PointWorkerRequest:
     return PointWorkerRequest.from_dict(read_json(Path(path)))
 
 
-def _load_config(path: str | None) -> ExperimentConfig:
+def _load_config(path: str | None, *, master_seed: int | None = None) -> ExperimentConfig:
     if path is None:
         config = ExperimentConfig()
+        if master_seed is not None:
+            config = replace(config, master_seed=master_seed)
         config.validate()
         return config
     loaded = load_experiment_config(path)
@@ -726,7 +728,10 @@ def run_point_worker(request: PointWorkerRequest) -> int:
         writer.update("starting", event="started")
         writer.update("initializing", event="initializing", point_id=point.point_id)
         _validate_runtime_inputs(request, point)
-        base_config = _load_config(request.base_config_path)
+        base_config = _load_config(
+            request.base_config_path,
+            master_seed=(request.master_seed if request.base_config_path is None else None),
+        )
         if request.master_seed is not None and base_config.master_seed != request.master_seed:
             raise ValueError("base config master_seed does not match request master_seed")
         dataset_split = DatasetSplit(request.dataset_split)

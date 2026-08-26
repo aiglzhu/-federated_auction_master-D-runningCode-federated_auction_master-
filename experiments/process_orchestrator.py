@@ -432,18 +432,19 @@ class ProcessOrchestrator:
                 kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             else:
                 kwargs["start_new_session"] = True
-            try:
-                process = self.popen_factory(
-                    [sys.executable, "-m", "experiments.axis_prepare_worker", "--request", str(request_path)],
-                    **kwargs,
-                )
-            except TypeError as first_error:
+            with _defer_sigint():
                 try:
                     process = self.popen_factory(
-                        [sys.executable, "-m", "experiments.axis_prepare_worker", "--request", str(request_path)]
+                        [sys.executable, "-m", "experiments.axis_prepare_worker", "--request", str(request_path)],
+                        **kwargs,
                     )
-                except TypeError:
-                    raise first_error
+                except TypeError as first_error:
+                    try:
+                        process = self.popen_factory(
+                            [sys.executable, "-m", "experiments.axis_prepare_worker", "--request", str(request_path)]
+                        )
+                    except TypeError:
+                        raise first_error
             return_code = process.wait()
             if return_code != 0:
                 raise RuntimeError(f"axis prepare worker exited with code {return_code}")
@@ -1011,6 +1012,7 @@ class ProcessOrchestrator:
         except BaseException:
             run_lock.release()
             raise
+        cleanup_previous_sigint: Any = None
         try:
             self._write_split_status(points=resolved_points, state="starting")
             while next_index < len(resolved_points) or running:
@@ -1107,13 +1109,23 @@ class ProcessOrchestrator:
                 failures=failures,
             )
         except BaseException as error:
-            self._interrupt_children(points_by_id, running)
             try:
-                self._write_split_status(
-                    points=resolved_points,
-                    state=("interrupted" if isinstance(error, KeyboardInterrupt) else "failed"),
-                    failures=failures,
-                )
+                cleanup_previous_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
+            except (ValueError, OSError):
+                cleanup_previous_sigint = None
+            try:
+                try:
+                    self._interrupt_children(points_by_id, running)
+                except BaseException:
+                    pass
+                try:
+                    self._write_split_status(
+                        points=resolved_points,
+                        state=("interrupted" if isinstance(error, KeyboardInterrupt) else "failed"),
+                        failures=failures,
+                    )
+                except BaseException:
+                    pass
             finally:
                 run_lock.release()
             raise
@@ -1130,6 +1142,11 @@ class ProcessOrchestrator:
                 # Rendering must never prevent the run lock from being
                 # released or mask a scheduler/worker failure.
                 pass
+            if cleanup_previous_sigint is not None:
+                try:
+                    signal.signal(signal.SIGINT, cleanup_previous_sigint)
+                except (ValueError, OSError):
+                    pass
 
         try:
             return self._finalize_process_result(

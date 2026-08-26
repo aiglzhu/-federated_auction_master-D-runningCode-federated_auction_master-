@@ -13,6 +13,7 @@ import signal
 import sys
 import threading
 import traceback
+from dataclasses import replace
 from pathlib import Path
 from config import DatasetSplit, ExperimentConfig, load_experiment_config
 
@@ -68,7 +69,7 @@ def run(request_path: Path) -> int:
             raise ValueError(f"point seed does not match master_seed: {point.point_id}")
     config_path = request.get("base_config_path")
     config = (
-        ExperimentConfig()
+        replace(ExperimentConfig(), master_seed=master_seed)
         if config_path is None
         else load_experiment_config(config_path).config
     )
