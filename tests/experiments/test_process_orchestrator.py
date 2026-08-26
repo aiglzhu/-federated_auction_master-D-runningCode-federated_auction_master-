@@ -9,7 +9,7 @@ import pytest
 
 from experiments.flows import run_process_experiment
 from experiments.process_orchestrator import ProcessOrchestrator
-from experiments.process_progress import FltaSlotPool, read_json
+from experiments.process_progress import FltaSlotPool, read_json, write_json_atomic
 from experiments.specs import build_sweep_points
 from experiments.utility import (
     ProcessProgressReporter,
@@ -173,6 +173,59 @@ def test_process_run_all_uses_instance_master_seed_for_supplied_points(
     )
     assert request["master_seed"] == 13
     assert results["default"].master_seeds == (13,)
+
+
+def test_small_default_process_bootstraps_canonical_axis(tmp_path: Path) -> None:
+    points = build_sweep_points(
+        preset="small", axis="parcel_num", master_seed=7
+    )
+    prepare_calls: list[tuple[str, ...]] = []
+
+    class FakeProcess:
+        pid = 31337
+
+        def wait(self, *_args, **_kwargs) -> int:
+            return 0
+
+    def fake_popen(command: list[str], **_kwargs: object) -> FakeProcess:
+        prepare_calls.append(tuple(command))
+        request = read_json(Path(command[-1]))
+        manifest_path = Path(request["manifest_path"])
+        write_json_atomic(
+            manifest_path,
+            {
+                "version": 1,
+                "status": "success",
+                "preset": "small",
+                "axis_name": "parcel_num",
+                "dataset_split": "test",
+                "master_seed": 7,
+                "canonical_context_path": request["canonical_context_path"],
+                "road_artifact_path": request["road_artifact_path"],
+                "canonical_context_fingerprint": "a" * 64,
+                "road_artifact_fingerprint": "b" * 64,
+            },
+        )
+        return FakeProcess()
+
+    orchestrator = ProcessOrchestrator(
+        output_dir=tmp_path / "run",
+        methods=("localsum",),
+        master_seed=7,
+        progress_enabled=False,
+        popen_factory=fake_popen,
+    )
+    orchestrator.output_dir.mkdir(parents=True)
+
+    orchestrator._bootstrap_axis(points)
+
+    assert len(prepare_calls) == 1
+    assert orchestrator.canonical_context_path == (
+        tmp_path / "run" / ".cache" / "small" / "parcel_num-test"
+    )
+    assert orchestrator.road_artifact_path == tmp_path / "run" / ".cache" / "road"
+    assert orchestrator.canonical_context_fingerprint == "a" * 64
+    assert orchestrator.road_artifact_fingerprint == "b" * 64
 
 
 def test_process_snapshots_external_inputs_by_digest_and_reuses_them(

@@ -232,10 +232,17 @@ class ExperimentPoint:
             raise ValueError("ev_num must be a positive integer")
         if type(self.platform_num) is not int or self.platform_num <= 0:
             raise ValueError("platform_num must be a positive integer")
-        if not isfinite(float(self.capacity)) or float(self.capacity) <= 0:
+        try:
+            capacity = float(self.capacity)
+            serving_range_km = float(self.serving_range_km)
+        except (TypeError, ValueError) as error:
+            raise ValueError("capacity and serving_range_km must be numeric") from error
+        if not isfinite(capacity) or capacity <= 0:
             raise ValueError("capacity must be positive and finite")
-        if not isfinite(float(self.serving_range_km)) or self.serving_range_km <= 0:
+        if not isfinite(serving_range_km) or serving_range_km <= 0:
             raise ValueError("serving_range_km must be positive and finite")
+        object.__setattr__(self, "capacity", capacity)
+        object.__setattr__(self, "serving_range_km", serving_range_km)
         if self.window_start_s < 0 or self.window_end_s <= self.window_start_s:
             raise ValueError("point time window must be a positive interval")
         expected_platforms = tuple(f"P{index}" for index in range(1, self.platform_num + 1))
@@ -244,11 +251,22 @@ class ExperimentPoint:
             ("dropoff_counts_by_platform", self.dropoff_counts_by_platform),
             ("ev_counts_by_platform", self.ev_counts_by_platform),
         ):
-            if tuple(values) != expected_platforms:
+            if not isinstance(values, Mapping):
+                raise TypeError(f"{name} must be a mapping")
+            if set(values) != set(expected_platforms):
                 raise ValueError(f"{name} must cover P1..P{self.platform_num}")
             if any(type(value) is not int or value < 0 for value in values.values()):
                 raise ValueError(f"{name} must contain non-negative integers")
-            object.__setattr__(self, name, MappingProxyType(dict(values)))
+            object.__setattr__(
+                self,
+                name,
+                MappingProxyType(
+                    {
+                        platform_id: values[platform_id]
+                        for platform_id in expected_platforms
+                    }
+                ),
+            )
         if sum(self.pickup_counts_by_platform.values()) != self.parcel_num:
             raise ValueError("pickup counts must sum to parcel_num")
         if sum(self.ev_counts_by_platform.values()) != self.ev_num:

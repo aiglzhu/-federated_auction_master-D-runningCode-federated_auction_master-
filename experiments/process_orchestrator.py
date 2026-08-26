@@ -521,7 +521,7 @@ class ProcessOrchestrator:
         cache_root = self.output_dir / ".cache"
         context_path = self.canonical_context_path or (
             cache_root
-            / "formal_cd"
+            / point.preset
             / f"{point.axis_name}-{self.dataset_split.value}"
         )
         road_path = self.road_artifact_path or (cache_root / "road")
@@ -566,7 +566,7 @@ class ProcessOrchestrator:
         )
         if preset in _CANONICAL_PROCESS_PRESETS and builtin_process:
             if self.master_seed is None:
-                raise ValueError("formal process runs require master_seed")
+                raise ValueError("canonical process runs require master_seed")
             for point in points:
                 expected_seed = derive_point_seed(
                     self.master_seed,
@@ -609,10 +609,12 @@ class ProcessOrchestrator:
             return
         cache_root = self.output_dir / ".cache"
         context_path = self.canonical_context_path or (
-            cache_root / "formal_cd" / f"{points[0].axis_name}-{self.dataset_split.value}"
+            cache_root / preset / f"{points[0].axis_name}-{self.dataset_split.value}"
         )
         road_path = self.road_artifact_path or (cache_root / "road")
         manifest_path = cache_root / f"{points[0].axis_name}-{self.dataset_split.value}-prepare.json"
+        worker_tmp = cache_root / "tmp"
+        worker_tmp.mkdir(parents=True, exist_ok=True)
         request_path = cache_root / f"{points[0].axis_name}-{self.dataset_split.value}-prepare-request.json"
         write_json_atomic(
             request_path,
@@ -644,6 +646,12 @@ class ProcessOrchestrator:
                 "stdout": stdout_handle,
                 "stderr": stderr_handle,
                 "text": True,
+                "env": {
+                    **os.environ,
+                    "TMPDIR": str(worker_tmp),
+                    "TMP": str(worker_tmp),
+                    "TEMP": str(worker_tmp),
+                },
             }
             if os.name == "nt":
                 kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)

@@ -37,6 +37,8 @@ from .utility import BatchProgressEvent
 POINT_WORKER_PROTOCOL_VERSION = 1
 RESULT_PROTOCOL_VERSION = 1
 
+_CANONICAL_PROCESS_PRESETS = frozenset({"small", "formal", "formal_cd"})
+
 _REQUEST_FIELDS = frozenset(
     {
         "version",
@@ -273,7 +275,15 @@ def _validate_runtime_inputs(
         base_config_path=request.base_config_path,
         checkpoint_path=request.checkpoint_path,
     )
-    if point.preset not in {"formal", "formal_cd"}:
+    has_context_fingerprint = request.canonical_context_fingerprint is not None
+    has_road_fingerprint = request.road_artifact_fingerprint is not None
+    if has_context_fingerprint != has_road_fingerprint:
+        raise ValueError(
+            "canonical context and road artifact fingerprints must be provided together"
+        )
+    if not has_context_fingerprint:
+        return
+    if point.preset not in _CANONICAL_PROCESS_PRESETS:
         return
     if request.master_seed is not None:
         expected_seed = request.master_seed
@@ -314,6 +324,45 @@ def _validate_runtime_inputs(
         )
     if road_manifest.get("fingerprint") != request.road_artifact_fingerprint:
         raise ValueError("road artifact fingerprint does not match request")
+
+    expected_preset = "formal_cd" if point.preset == "formal" else point.preset
+    context_preset = context_payload.get("preset")
+    if context_preset is not None and context_preset != expected_preset:
+        raise ValueError(
+            "canonical context preset does not match point preset: "
+            f"context={context_preset!r}, point={expected_preset!r}"
+        )
+    context_axis = context_payload.get("axis_name")
+    if context_axis is not None and context_axis != point.axis_name:
+        raise ValueError(
+            "canonical context axis does not match point axis: "
+            f"context={context_axis!r}, point={point.axis_name!r}"
+        )
+
+    # The context is an axis maximum.  Check that this point is a member of
+    # that maximum before the child loads the heavier pickle payload.
+    for field_name, point_counts in (
+        ("pickup_counts_by_platform", point.pickup_counts_by_platform),
+        ("dropoff_counts_by_platform", point.dropoff_counts_by_platform),
+        ("ev_counts_by_platform", point.ev_counts_by_platform),
+    ):
+        maximum_counts = context_payload.get(field_name)
+        if not isinstance(maximum_counts, Mapping):
+            raise ValueError(
+                f"canonical context manifest {field_name} is missing"
+            )
+        for platform_id, requested in point_counts.items():
+            maximum = maximum_counts.get(platform_id)
+            if type(maximum) is not int or maximum < 0:
+                raise ValueError(
+                    f"canonical context manifest has invalid {field_name} "
+                    f"for {platform_id}"
+                )
+            if requested > maximum:
+                raise ValueError(
+                    f"point {field_name} quota {requested} exceeds canonical "
+                    f"maximum {maximum} for {platform_id}"
+                )
 
 
 def _point_from_mapping(value: Mapping[str, object]) -> ExperimentPoint:
@@ -751,6 +800,8 @@ def run_point_worker(request: PointWorkerRequest) -> int:
             canonical_context_path=Path(request.canonical_context_path),
             road_artifact_path=Path(request.road_artifact_path),
             canonical_context_root=Path(request.trusted_root_path),
+            canonical_context_fingerprint=request.canonical_context_fingerprint,
+            road_artifact_fingerprint=request.road_artifact_fingerprint,
             comparison_dataset_split=(
                 None
                 if request.comparison_dataset_split is None

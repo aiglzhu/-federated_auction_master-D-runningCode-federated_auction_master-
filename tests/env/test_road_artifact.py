@@ -340,6 +340,42 @@ def test_build_lock_reclaims_dead_owner_and_old_owner_cannot_delete_winner(
         winner.release()
 
 
+def test_build_lock_reclaims_confirmed_dead_owner_with_fresh_heartbeat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "artifact"
+    lock_dir = target.with_name(".artifact.lock")
+    lock_dir.mkdir(parents=True)
+    (lock_dir / "owner.json").write_text(
+        json.dumps(
+            {
+                "pid": 2_000_000_000,
+                "host": socket.gethostname(),
+                "start_token": "dead",
+                "token": "old-owner",
+            }
+        ),
+        encoding="ascii",
+    )
+    (lock_dir / "heartbeat").touch()
+
+    build_lock_module = importlib.import_module("env.utils.BuildLock")
+
+    def unexpected_wait(_seconds: float) -> None:
+        raise AssertionError("confirmed dead build owner required a stale wait")
+
+    monkeypatch.setattr(build_lock_module.time, "sleep", unexpected_wait)
+    winner = ExclusiveBuildLock(target, stale_after_s=600.0)
+    winner.acquire()
+    try:
+        assert json.loads(
+            (lock_dir / "owner.json").read_text(encoding="ascii")
+        )["token"] == winner._owner
+    finally:
+        winner.release()
+
+
 def test_build_lock_default_waiter_survives_active_owner_lease(
     tmp_path: Path,
 ) -> None:

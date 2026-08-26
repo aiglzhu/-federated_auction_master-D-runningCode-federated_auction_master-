@@ -36,7 +36,11 @@ from training.Experiment import (
     build_experiment_runtime,
 )
 
-from .canonical_context import build_or_load_canonical_context
+from .canonical_context import (
+    build_or_load_canonical_context,
+    derive_point_selection,
+    load_canonical_context,
+)
 from .metrics import AlgorithmResult, PlatformMetricSample
 from .specs import (
     FORMAL_PICKUP_DEADLINE_S,
@@ -120,6 +124,8 @@ class ChengduPointRunner:
         canonical_context_path: Path | None = None,
         road_artifact_path: Path | None = None,
         canonical_context_root: Path | None = None,
+        canonical_context_fingerprint: str | None = None,
+        road_artifact_fingerprint: str | None = None,
         comparison_dataset_split: DatasetSplit | None = None,
     ) -> None:
         self.base_config = base_config or ExperimentConfig()
@@ -146,6 +152,14 @@ class ChengduPointRunner:
             if canonical_context_root is None
             else Path(canonical_context_root)
         )
+        self.canonical_context_fingerprint = canonical_context_fingerprint
+        self.road_artifact_fingerprint = road_artifact_fingerprint
+        if (canonical_context_fingerprint is None) != (
+            road_artifact_fingerprint is None
+        ):
+            raise ValueError(
+                "canonical context and road artifact fingerprints must be provided together"
+            )
         if not isinstance(dataset_split, DatasetSplit):
             raise TypeError("dataset_split must be a DatasetSplit")
         if not isinstance(self.comparison_dataset_split, DatasetSplit):
@@ -159,7 +173,11 @@ class ChengduPointRunner:
 
     def prepare(self, point: ExperimentPoint) -> PreparedExperimentPoint:
         config = self._config_for_point(point)
-        if point.preset in {"formal_cd", "formal"}:
+        use_canonical_context = point.preset in {
+            "formal_cd",
+            "formal",
+        } or self.canonical_context_fingerprint is not None
+        if use_canonical_context:
             axis_points = build_sweep_points(
                 preset=point.preset,
                 axis=point.axis_name,
@@ -186,14 +204,40 @@ class ChengduPointRunner:
                 if self.canonical_context_root is not None
                 else cache_root
             )
-            context = build_or_load_canonical_context(
-                self.base_config,
-                axis_points,
-                self.dataset_split,
-                cache_dir,
-                road_artifact_dir=road_artifact_dir,
-                trusted_root=trusted_root,
+            if self.canonical_context_fingerprint is None:
+                context = build_or_load_canonical_context(
+                    self.base_config,
+                    axis_points,
+                    self.dataset_split,
+                    cache_dir,
+                    road_artifact_dir=road_artifact_dir,
+                    trusted_root=trusted_root,
+                )
+            else:
+                context = load_canonical_context(
+                    cache_dir,
+                    trusted_root=trusted_root,
+                )
+                if context.fingerprint != self.canonical_context_fingerprint:
+                    raise ValueError(
+                        "canonical context fingerprint does not match request"
+                    )
+            expected_preset = (
+                "formal_cd" if point.preset == "formal" else point.preset
             )
+            if context.manifest.preset != expected_preset:
+                raise ValueError(
+                    "canonical context preset does not match point preset: "
+                    f"context={context.manifest.preset!r}, point={expected_preset!r}"
+                )
+            if context.manifest.axis_name != point.axis_name:
+                raise ValueError(
+                    "canonical context axis does not match point axis: "
+                    f"context={context.manifest.axis_name!r}, point={point.axis_name!r}"
+                )
+            # This validates exact typed/platform prefixes and keeps the
+            # point tied to the selected split's one maximum context.
+            derive_point_selection(context, point)
             prepared = Environment.prepare_environment_split(
                 config,
                 self.dataset_split,

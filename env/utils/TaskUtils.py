@@ -1065,6 +1065,13 @@ def _disk_seen_ids() -> Iterable[sqlite3.Connection]:
         database_path = Path(temporary_dir) / "seen.sqlite3"
         connection = sqlite3.connect(str(database_path))
         try:
+            # This database is a disposable exact-dedup workspace, never a
+            # published artifact.  Avoid writing a rollback journal for every
+            # large full-day scan while retaining the same transactional
+            # uniqueness semantics inside the worker.
+            connection.execute("PRAGMA journal_mode=OFF")
+            connection.execute("PRAGMA synchronous=OFF")
+            connection.execute("PRAGMA cache_size=-65536")
             connection.execute(
                 "CREATE TABLE semantic_ids (value TEXT PRIMARY KEY)"
             )
@@ -1101,17 +1108,32 @@ def scan_platform_order_split_bounds(
     *,
     split: DatasetSplit,
     platform_ids: Sequence[str],
+    point_bounds: tuple[float, float, float, float] | None = None,
 ) -> PlatformOrderSplitScan:
     """Stream one full-day split to find the grid bbox before reservoirs.
 
     The scan retains only deduplication IDs and numeric bounds.  Source group
     ownership matches :func:`load_platform_order_split`, while no quota-sized
     candidate reservoir is created until the second pass has a RegionIndex.
+    ``point_bounds`` optionally limits the reference geometry to the map
+    envelope (plus the caller's matching tolerance); this keeps malformed
+    out-of-city endpoints from expanding the service grid.
     """
 
     if not isinstance(split, DatasetSplit):
         raise TypeError("split must be a DatasetSplit")
     dataset_config.validate()
+    if point_bounds is not None:
+        point_bounds = tuple(float(value) for value in point_bounds)
+        if (
+            len(point_bounds) != 4
+            or any(not isfinite(value) for value in point_bounds)
+            or point_bounds[0] >= point_bounds[2]
+            or point_bounds[1] >= point_bounds[3]
+        ):
+            raise ValueError(
+                "point_bounds must be (min_lng, min_lat, max_lng, max_lat)"
+            )
     source_ids_by_platform, groups, source_paths_by_id = (
         _resolve_platform_source_groups(
             dataset_root,
@@ -1146,6 +1168,11 @@ def scan_platform_order_split_bounds(
                 else:
                     counts[order.parcel_type] += 1
                 for point in (order.pickup_location, order.dropoff_location):
+                    if point_bounds is not None and not (
+                        point_bounds[0] <= point.longitude_deg < point_bounds[2]
+                        and point_bounds[1] <= point.latitude_deg < point_bounds[3]
+                    ):
+                        continue
                     reference_point_count += 1
                     min_lng = min(min_lng, point.longitude_deg)
                     min_lat = min(min_lat, point.latitude_deg)

@@ -20,7 +20,7 @@ import pickle
 from random import Random
 import shutil
 import tempfile
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 from env.Domain import ParcelType, Station, VehicleSnapshot
@@ -983,6 +983,30 @@ def _road_identity(config: Any) -> tuple[str, str]:
     return ("synthetic-road-v1", "synthetic-road-v1")
 
 
+def _road_reference_point_bounds(
+    road_network: Any,
+    *,
+    max_map_match_distance_m: float,
+) -> tuple[float, float, float, float]:
+    """Return a conservative map envelope for the reference geometry scan."""
+
+    coordinates = getattr(road_network, "_coordinates", None)
+    if coordinates is None or getattr(coordinates, "ndim", None) != 2:
+        raise ValueError("road network has no coordinate array")
+    if len(coordinates) == 0 or coordinates.shape[1] != 2:
+        raise ValueError("road network coordinate array is empty or malformed")
+    # One degree is roughly 100 km at Chengdu's latitude.  A slightly wider
+    # padding than the order map-match threshold keeps valid edge points while
+    # excluding the known out-of-city sentinel endpoints in parcel-v2.
+    padding = max(0.01, float(max_map_match_distance_m) / 100_000.0)
+    return (
+        float(coordinates[:, 0].min()) - padding,
+        float(coordinates[:, 1].min()) - padding,
+        float(coordinates[:, 0].max()) + padding,
+        float(coordinates[:, 1].max()) + padding,
+    )
+
+
 def _axis_maxima(
     points: tuple[ExperimentPoint, ...],
 ) -> tuple[dict[str, int], dict[str, int], dict[str, int], tuple[str, ...]]:
@@ -1165,6 +1189,7 @@ def build_or_load_canonical_context(
     road_artifact_dir: Path | None = None,
     stage_reporter: object | None = None,
     trusted_root: Path,
+    cache_status_reporter: Callable[[str], object] | None = None,
 ) -> CanonicalAxisContext:
     cache_path = _canonical_cache_directory(Path(cache_dir))
     if cache_path.is_symlink():
@@ -1183,6 +1208,7 @@ def build_or_load_canonical_context(
             road_artifact_dir=road_artifact_dir,
             stage_reporter=stage_reporter,
             trusted_root=trusted_root,
+            cache_status_reporter=cache_status_reporter,
         )
 
 
@@ -1196,6 +1222,7 @@ def _build_or_load_canonical_context_unlocked(
     road_artifact_dir: Path | None = None,
     stage_reporter: object | None = None,
     trusted_root: Path,
+    cache_status_reporter: Callable[[str], object] | None = None,
 ) -> CanonicalAxisContext:
     """Build one selected-split maximum context, or hit its local cache."""
 
@@ -1282,7 +1309,16 @@ def _build_or_load_canonical_context_unlocked(
         ev_counts=ev_counts,
     )
     cache_path = _canonical_cache_directory(Path(cache_dir))
-    if not force:
+    if cache_status_reporter is not None and not callable(cache_status_reporter):
+        raise TypeError("cache_status_reporter must be callable")
+
+    def report_cache_status(status: str) -> None:
+        if cache_status_reporter is not None:
+            cache_status_reporter(status)
+
+    if force:
+        report_cache_status("rebuild")
+    else:
         try:
             manifest = _load_cache_manifest(cache_path)
             if manifest.get("cache_fingerprint") == cache_fingerprint:
@@ -1290,6 +1326,7 @@ def _build_or_load_canonical_context_unlocked(
                     cache_path,
                     trusted_root=trusted_root,
                 )
+                report_cache_status("hit")
                 return context
         except (
             EOFError,
@@ -1304,6 +1341,7 @@ def _build_or_load_canonical_context_unlocked(
         ):
             # Corrupt, truncated, or stale caches are safely rebuilt below.
             pass
+        report_cache_status("miss")
 
     full_day_dataset = replace(
         base_config.dataset,
@@ -1385,12 +1423,19 @@ def _build_or_load_canonical_context_unlocked(
     try:
         scan = None
         if base_config.dataset.adapter != "synthetic":
+            reference_point_bounds = _road_reference_point_bounds(
+                road_network,
+                max_map_match_distance_m=(
+                    base_config.dataset.max_map_match_distance_m
+                ),
+            )
             with _stage_context(stage_reporter, "dataset_scan", split=split.value):
                 scan = scan_platform_order_split_bounds(
                     base_config.paths.dataset_root,
                     full_day_dataset,
                     split=split,
                     platform_ids=platform_ids,
+                    point_bounds=reference_point_bounds,
                 )
         if base_config.dataset.adapter == "synthetic":
             from env.Preparation import _synthetic_pool

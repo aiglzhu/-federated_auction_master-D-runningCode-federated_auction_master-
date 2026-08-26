@@ -7,13 +7,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from config import DatasetConfig, ParcelConfig
+from config import DatasetConfig, DatasetSplit, ParcelConfig, PlatformSourceFiles
 from env.Domain import GeoPoint, ParcelType
 from env.utils.TaskUtils import (
     ManifestEntry,
     PartitionManifest,
     materialize_parcels,
     read_canonical_orders,
+    scan_platform_order_split_bounds,
 )
 from env.utils import TaskUtils
 
@@ -25,6 +26,43 @@ def _v2_config() -> DatasetConfig:
         arrival_window_start_s=0,
         arrival_window_end_s=86_400,
     )
+
+
+def test_bounds_scan_can_ignore_outside_map_reference_points(tmp_path: Path) -> None:
+    source_name = "order_20161101"
+    (tmp_path / source_name).write_text(
+        "pickup,1477964800,1477964900,104.0,30.0,104.1,30.1,0,12.34,7\n"
+        "dropoff,1477965000,1477965200,104.2,30.2,140.3,50.3,1,0.00,4\n",
+        encoding="utf-8",
+    )
+    config = replace(
+        _v2_config(),
+        train_source_files=("order_train",),
+        validation_source_files=("order_validation",),
+        test_source_files=(source_name,),
+        platform_source_files=(
+            PlatformSourceFiles(
+                platform_id="P1",
+                train_source_files=("order_train",),
+                validation_source_files=("order_validation",),
+                test_source_files=(source_name,),
+            ),
+        ),
+    )
+
+    scan = scan_platform_order_split_bounds(
+        tmp_path,
+        config,
+        split=DatasetSplit.TEST,
+        platform_ids=("P1",),
+        point_bounds=(100.0, 20.0, 110.0, 40.0),
+    )
+
+    min_lng, min_lat, max_lng, max_lat = scan.reference_bounds.source_bounds
+    assert min_lng == pytest.approx(104.0, abs=0.01)
+    assert min_lat == pytest.approx(30.0, abs=0.01)
+    assert max_lng == pytest.approx(104.2, abs=0.01)
+    assert max_lat == pytest.approx(30.2, abs=0.01)
 
 
 def test_v2_reader_decodes_tag_fare_capacity_and_keeps_start_time(

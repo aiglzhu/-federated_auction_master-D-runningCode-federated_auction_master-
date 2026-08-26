@@ -51,6 +51,34 @@ def _owner_is_alive(owner: dict[str, object]) -> bool:
     return current_token == start_token
 
 
+def _owner_is_confirmed_dead(owner: dict[str, object]) -> bool:
+    """Return true only when a same-host owner is provably another process."""
+
+    try:
+        pid = owner["pid"]
+        host = owner["host"]
+        start_token = owner["start_token"]
+    except (KeyError, TypeError):
+        return False
+    if (
+        type(pid) is not int
+        or type(host) is not str
+        or host != socket.gethostname()
+        or pid <= 0
+        or type(start_token) is not str
+    ):
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        # Permission and platform errors do not prove that the owner is dead.
+        return False
+    current_token = _process_start_token(pid)
+    return current_token is not None and current_token != start_token
+
+
 class _OperationGuard:
     """Crash-recoverable short guard for lock-path transitions."""
 
@@ -217,24 +245,32 @@ class ExclusiveBuildLock:
                 return
 
     def _try_reclaim_stale(self) -> bool:
-        heartbeat_path = self._lock_dir / _HEARTBEAT_FILENAME
-        try:
-            heartbeat_age_s = time.time() - heartbeat_path.stat().st_mtime
-        except OSError:
-            try:
-                heartbeat_age_s = time.time() - self._lock_dir.stat().st_mtime
-            except OSError:
-                return True
-        if heartbeat_age_s <= self._stale_after_s:
-            return False
         try:
             owner = json.loads(
                 (self._lock_dir / _OWNER_FILENAME).read_text(encoding="ascii")
             )
         except (OSError, UnicodeError, json.JSONDecodeError):
             owner = {}
-        if isinstance(owner, dict) and _owner_is_alive(owner):
-            return False
+
+        # A crashed local process can leave a fresh heartbeat behind.  Once
+        # the operation guard is held, a matching PID incarnation check makes
+        # reclaiming that lock safe without waiting for stale_after_s.
+        confirmed_dead = (
+            isinstance(owner, dict) and _owner_is_confirmed_dead(owner)
+        )
+        heartbeat_path = self._lock_dir / _HEARTBEAT_FILENAME
+        if not confirmed_dead:
+            try:
+                heartbeat_age_s = time.time() - heartbeat_path.stat().st_mtime
+            except OSError:
+                try:
+                    heartbeat_age_s = time.time() - self._lock_dir.stat().st_mtime
+                except OSError:
+                    return True
+            if heartbeat_age_s <= self._stale_after_s:
+                return False
+            if isinstance(owner, dict) and _owner_is_alive(owner):
+                return False
         reclaimed = self._lock_dir.with_name(
             f".{self._lock_dir.name}.stale-{uuid4().hex}"
         )

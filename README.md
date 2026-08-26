@@ -338,6 +338,16 @@ Batch 按该方法重新抽样/竞价；同一 Batch 不换 EV、不 fallback，
 `ASSIGNED` 或 `EXPIRED` 时提前结束。最大 Batch 数为
 `ceil(4320 / batch_interval_s)`，进度百分比按该上限计算并限制在 100%。
 
+formal 的 canonical pool 只读取命令指定的 dataset split。每个 axis 先从该 split
+的全天订单流建立一个 maximum pool，再从同一份稳定排列取 nested prefix；因此
+`parcel_num`/`ev_num` 的小点位不会重新抽样，也不会混用 train、validation、test。
+全天秒数 `t` 压缩到一小时的公式是 `08:00 + t / 24`，pickup deadline 是压缩后的
+arrival 加 `720 s`，最终仿真上限为 `09:12`。
+
+正式 comparison split 建议每个平台固定使用该 split 的 2--3 个完整日期（当前
+成都 test 映射为每个平台 2--3 天）；比较时保持 split、source mapping、seed 和
+canonical fingerprint 不变。
+
 | 轴 | small | formal_cd |
 |---|---|---|
 | `parcel_num` | 100, 200, 300, 400, 500 | 5k, 20k, 50k, 100k, 200k |
@@ -355,6 +365,43 @@ Batch 按该方法重新抽样/竞价；同一 Batch 不换 EV、不 fallback，
 
 ```bash
 python -m experiments.run_suite --help
+```
+
+首次运行正式点位前先做 manifest-only preflight。cold cache 会在独立的 axis
+prepare worker 中解析道路、扫描所选 split、地图匹配并建立 maximum pool；父进程
+只接收小 manifest，不加载完整 context，也不运行任何 baseline。再次运行相同命令
+会显示 `cache=hit`，`--rebuild-data-pool` 可显式重建 canonical pool：
+
+```bash
+python -m experiments.preflight --preset formal_cd --experiment all --dataset-split test --output-dir output/baseline-experiments/formal_cd-preflight
+python -m experiments.preflight --preset formal_cd --experiment all --dataset-split test --output-dir output/baseline-experiments/formal_cd-preflight --rebuild-data-pool
+```
+
+small 快速闭环（WSL/Linux，一行；`default` 只跑一个门禁点；省略 checkpoint
+时 FLTA 记录 `unavailable`，其余 baseline 继续）：
+
+```bash
+python -m experiments.run_suite --preset small --experiment default --dataset-split test --output-dir output/baseline-experiments/small-quick --max-workers 2 --flta-max-workers 1
+```
+
+small 全量各轴运行使用 `--experiment all`（Windows/WSL 也使用同一参数形式）：
+
+```bash
+python -m experiments.run_suite --preset small --experiment all --dataset-split test --output-dir output/baseline-experiments/small-full --max-workers 2 --flta-max-workers 1
+```
+
+formal 全量比较（WSL/Linux，一行；checkpoint 必须是已经验证过的 weights-only
+文件）：
+
+```bash
+python -m experiments.run_suite --preset formal_cd --experiment all --dataset-split test --output-dir output/baseline-experiments/formal-full --max-workers 4 --flta-max-workers 1 --checkpoint /absolute/path/to/checkpoints/trainer-episode-000500.pt
+```
+
+Windows PowerShell 对应的一行命令：
+
+```powershell
+conda run -n flta python -m experiments.run_suite --preset small --experiment all --dataset-split test --output-dir output/baseline-experiments/small-full --max-workers 2 --flta-max-workers 1
+conda run -n flta python -m experiments.run_suite --preset formal_cd --experiment all --dataset-split test --output-dir output/baseline-experiments/formal-full --max-workers 4 --flta-max-workers 1 --checkpoint C:\absolute\path\to\checkpoints\trainer-episode-000500.pt
 ```
 
 检查全部 formal 点位并写入 `points.json`（不加载地图、checkpoint 或模型）：
@@ -411,13 +458,20 @@ python -m experiments.run_suite --preset small --experiment capacity \
 | `--methods` | 一个或多个 `localsum rl-capa mra impgta fed-ltd flta`；默认全部六个 |
 | `--master-seed` | 单个 master seed（默认 `20260717`）；决定可复现的点 seed 与重试抽样 |
 | `--master-seeds` | 空格分隔的多个 master seed；用于独立重复运行并生成跨 seed 均值/CI |
-| `--checkpoint` | FLTA 显式 weights-only checkpoint 的绝对/相对路径；缺失、不兼容或省略都标记 unavailable |
-| `--max-workers` | 点位并行数，只允许 `1` 或 `2`，默认 `1`；FLTA 调用仍串行 |
+| `--checkpoint` | FLTA 显式 weights-only checkpoint 的绝对/相对路径；缺失、不兼容或省略都标记 unavailable。当前 CLI 没有 `--checkpoint-episode` 参数；请传入解析后的 checkpoint 文件或目录路径 |
+| `--max-workers` | 同一 axis 内并行点位数，默认 `2`；每个点位只准备/加载一次环境，点内算法保持串行，并为每个算法隔离 runtime cache。64 GB 主机建议从 `4` 开始，观察单点峰值后最多提高到 `5` |
+| `--flta-max-workers` | 同时加载 FLTA checkpoint 的上限，默认 `1`；有足够 GPU/显存时可显式提高，但不能超过 `--max-workers` |
+| `--rebuild-data-pool` | 忽略有效 canonical cache，重新建立当前 selected split 的 axis maximum pool |
 | `--output-dir` | 必填；写 summary、CSV、raw seed 目录、aggregate 结果和 plots |
 | `--no-progress` | 关闭 Rich Live；不改变实验数据或 BPT |
 | `--dry-run` | 仅写 `points.json`；不会加载 dataset、base config 或 checkpoint |
 | `--base-config` | 可选的已验证实验 config 路径；未传时使用 runner 默认配置 |
 | `--dataset-split` | `train`、`validation`、`test`，默认 `test`；只改变 runner 使用的数据 split |
+
+preflight 使用同样的 `--preset`、`--experiment`、`--dataset-split`、
+`--output-dir`、`--master-seed`、`--base-config` 和 `--rebuild-data-pool` 参数，
+但没有 `--methods`、`--checkpoint` 或算法运行阶段；它只验证每个点能从
+maximum pool 取到 exact pickup/drop-off/EV prefix。
 
 baseline 内部 `BaselineConfig` 默认值不是 CLI 独立参数：
 `utility_balance_gamma=0.5`、`omega=0.7`、`sharing_rate=0.3`、
@@ -442,6 +496,11 @@ baseline 内部 `BaselineConfig` 默认值不是 CLI 独立参数：
 
 ```text
 output-dir/
+├── .cache/road/                    # immutable road arrays + manifest/fingerprint
+├── .cache/formal_cd/<axis>-<split>/# axis maximum context + manifest
+├── .cache/*-prepare.stdout.log     # axis worker stdout
+├── .cache/*-prepare.stderr.log     # axis worker errors/traceback
+├── preflight.json                  # manifest-only preflight summary (if requested)
 ├── summary.json                  # 状态、OP/AR/BPT、CI metadata、artifact paths
 ├── metrics.csv                   # 点位级汇总；unavailable 的数值列为空
 ├── raw/seed-<seed>/<point>/<method>/ # 每个 seed 的原始 metrics/CSV
@@ -455,6 +514,8 @@ SciPy PCHIP 曲线，端点精确经过 raw 点；点数不足或 SciPy 不可�
 Sweep 图同样保留 raw marker，并在多 seed metadata 提供 CI 时绘制 mean 的 95% CI
 阴影（`1.96 * sample_std / sqrt(n)`）；单 seed 不生成或伪造 CI。累计 matched/AR
 输入若下降会直接报错，绝不会通过 clamp 修复，也不要求不同 sweep 轴上的 AR 单调。
+展示用 smoothing/shape-preserving 或线性连接只作用于绘图副本；原始点值、CSV、
+summary 和 seed 标准差不被改写，也不通过平滑制造收益趋势。
 
 FLTA unavailable 时 summary 只包含 `status`/`reason` 与方法 metadata，不写数字
 曲线；对应 CSV 数值列为空，绘图自动排除该方法。Rich Live 的 Batch 面板显示
@@ -464,7 +525,25 @@ Cross Pool、累计失败跨平台次数、OP、AR、BPT 和 wall runtime。
 仓库已用真实成都 `small/default` 点位完成六算法闭环；该结果只用于实现门禁，不能替代
 formal 全点位、多 seed 实验，也不能据此宣称某算法在全部规模上最优。
 
-### 9.5 Lossless exact-work performance benchmark
+### 9.5 Preflight 与故障排查
+
+preflight 表格会列出 selected split、每个平台每种 task type 的
+`required/available`、Region/Station fingerprint、Station 最大 snap distance、
+每个点的 task/EV prefix、cache 状态以及 context/road artifact 路径。退出码为非零
+表示至少一个 axis 没有 exact quota；先查看对应的
+`.cache/*-prepare.stderr.log` 和 `preflight.json`，不要缩小点位或混用 split。
+`required > available` 时按报出的 split/platform/type 检查该平台完整的 2--3 天
+源文件、`MAX_SOURCE_RECORDS`、地图匹配距离和 canonical maximum pool；修复输入后
+重跑同一命令，必要时加 `--rebuild-data-pool`。
+
+运行套件的点位日志、`progress.json`、`events.jsonl` 和结果都在各 point 目录内；
+父进程只维护 `split_status.json` 和 Rich/non-TTY 汇总。缺少或不兼容的 FLTA
+checkpoint 不会中止 baseline：该方法只写 `status=unavailable`/`reason`，其余五个
+方法继续运行。若需要 FLTA 数值，显式传入用户自己的 checkpoint 示例路径
+`/absolute/path/to/checkpoints/trainer-episode-000500.pt`，并先用 preflight 确认
+数据 fingerprint。
+
+### 9.6 Lossless exact-work performance benchmark
 
 运行固定的 synthetic route-planning workload（seed `17`、固定图/订单/车辆/options，
 `max_workers=2`）：

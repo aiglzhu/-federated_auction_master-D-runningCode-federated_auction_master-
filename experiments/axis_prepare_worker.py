@@ -14,10 +14,13 @@ import sys
 import threading
 import traceback
 from dataclasses import replace
+from math import isfinite
 from pathlib import Path
 from config import DatasetSplit, ExperimentConfig, load_experiment_config
 
-from .canonical_context import build_or_load_canonical_context
+from env.Domain import ParcelType
+
+from .canonical_context import build_or_load_canonical_context, derive_point_selection
 from .point_worker import _point_from_mapping
 from .process_progress import process_creation_identity, read_json, write_json_atomic
 from .specs import derive_point_seed
@@ -89,6 +92,12 @@ def run(request_path: Path) -> int:
         daemon=True,
     )
     watchdog.start()
+    cache_status: str | None = None
+
+    def record_cache_status(status: str) -> None:
+        nonlocal cache_status
+        cache_status = status
+
     try:
         context = build_or_load_canonical_context(
             config,
@@ -98,11 +107,86 @@ def run(request_path: Path) -> int:
             force=rebuild_data_pool,
             road_artifact_dir=road_path,
             trusted_root=trusted_root,
+            cache_status_reporter=record_cache_status,
         )
         road_manifest = read_json(road_path / "manifest.json")
         road_fingerprint = road_manifest.get("fingerprint")
         if not isinstance(road_fingerprint, str) or not road_fingerprint:
             raise ValueError("road artifact manifest has no fingerprint")
+
+        # Keep all quota and prefix checks in this short-lived preparation
+        # process.  The scheduler receives only JSON metadata and never loads
+        # the complete canonical context.
+        required_counts = {
+            platform_id: {
+                "pickup": context.manifest.pickup_counts_by_platform[platform_id],
+                "dropoff": context.manifest.dropoff_counts_by_platform[platform_id],
+                "ev": context.manifest.ev_counts_by_platform[platform_id],
+            }
+            for platform_id in context.manifest.pickup_counts_by_platform
+        }
+        available_counts = {}
+        for platform_id, orders in context.orders_by_platform.items():
+            available_counts[platform_id] = {
+                "pickup": sum(
+                    order.parcel_type is ParcelType.PICKUP for order in orders
+                ),
+                "dropoff": sum(
+                    order.parcel_type is ParcelType.DROPOFF for order in orders
+                ),
+                "ev": len(context.vehicles_by_platform[platform_id]),
+            }
+
+        point_prefix_counts = []
+        for point in points:
+            selection = derive_point_selection(context, point)
+            prefix = {
+                "point_id": point.point_id,
+                "axis_value": point.axis_value,
+                "platform_num": point.platform_num,
+                "pickup_counts_by_platform": dict(
+                    point.pickup_counts_by_platform
+                ),
+                "dropoff_counts_by_platform": dict(
+                    point.dropoff_counts_by_platform
+                ),
+                "ev_counts_by_platform": dict(point.ev_counts_by_platform),
+                "pickup_total": sum(
+                    len(values)
+                    for values in selection.pickup_orders_by_platform.values()
+                ),
+                "dropoff_total": sum(
+                    len(values)
+                    for values in selection.dropoff_orders_by_platform.values()
+                ),
+                "ev_total": sum(
+                    len(values) for values in selection.vehicles_by_platform.values()
+                ),
+            }
+            if prefix["pickup_total"] != point.pickup_total:
+                raise ValueError(
+                    f"canonical pickup prefix mismatch for {point.point_id}"
+                )
+            if prefix["dropoff_total"] != point.dropoff_total:
+                raise ValueError(
+                    f"canonical dropoff prefix mismatch for {point.point_id}"
+                )
+            if prefix["ev_total"] != point.ev_num:
+                raise ValueError(f"canonical EV prefix mismatch for {point.point_id}")
+            point_prefix_counts.append(prefix)
+
+        context_cache_manifest = read_json(context_path / "manifest.json")
+        grid_audit = context_cache_manifest.get("grid_audit")
+        if not isinstance(grid_audit, dict):
+            raise ValueError("canonical cache grid audit is missing")
+        snap_distances = grid_audit.get("station_snap_distances_m")
+        if not isinstance(snap_distances, list) or not snap_distances:
+            raise ValueError("canonical cache grid audit has no station distances")
+        station_max_snap_distance_m = max(float(value) for value in snap_distances)
+        if not isfinite(station_max_snap_distance_m) or station_max_snap_distance_m < 0:
+            raise ValueError("station snap distances must be finite and non-negative")
+        if cache_status is None:
+            raise ValueError("canonical cache status was not reported")
         manifest = {
             "version": PROTOCOL_VERSION,
             "status": "success",
@@ -114,6 +198,16 @@ def run(request_path: Path) -> int:
             "road_artifact_path": str(road_path.resolve()),
             "canonical_context_fingerprint": context.fingerprint,
             "road_artifact_fingerprint": road_fingerprint,
+            "region_station_fingerprint": context.manifest.region_station_fingerprint,
+            "station_max_snap_distance_m": station_max_snap_distance_m,
+            "cache_status": cache_status,
+            "cache_hit": cache_status == "hit",
+            "required_counts_by_platform": required_counts,
+            "available_counts_by_platform": available_counts,
+            "point_prefix_counts": point_prefix_counts,
+            "validated_points": len(point_prefix_counts),
+            "context_manifest": context.manifest.to_dict(),
+            "grid_audit": grid_audit,
         }
         write_json_atomic(Path(request["manifest_path"]), manifest)
         return 0

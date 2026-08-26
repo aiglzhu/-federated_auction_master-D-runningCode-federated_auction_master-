@@ -173,6 +173,110 @@ def test_formal_worker_rejects_context_manifest_for_a_different_split(
         _validate_runtime_inputs(request, point)
 
 
+def test_small_worker_rejects_context_manifest_for_a_different_split(
+    tmp_path: Path,
+) -> None:
+    request_payload = _request(tmp_path).to_dict()
+    request_payload["canonical_context_fingerprint"] = "a" * 64
+    request_payload["road_artifact_fingerprint"] = "b" * 64
+    request = PointWorkerRequest.from_dict(request_payload)
+
+    context_dir = Path(request.canonical_context_path)
+    context_dir.mkdir()
+    (context_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "context_fingerprint": "a" * 64,
+                "context_manifest": {"dataset_split": "validation"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    road_dir = Path(request.road_artifact_path)
+    road_dir.mkdir()
+    (road_dir / "manifest.json").write_text(
+        json.dumps({"fingerprint": "b" * 64}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="context split"):
+        _validate_runtime_inputs(request, _tiny_point())
+
+
+def test_small_runner_materializes_point_from_canonical_context(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import experiments.environment_runner as environment_runner_module
+
+    point = _tiny_point()
+    config = synthetic_experiment_config(output_root=tmp_path / "run")
+    manifest = type(
+        "Manifest",
+        (),
+        {
+            "dataset_split": "test",
+            "preset": "small",
+            "axis_name": "default",
+            "to_dict": lambda self: {
+                "dataset_split": self.dataset_split,
+                "preset": self.preset,
+                "axis_name": self.axis_name,
+            },
+        },
+    )()
+    context = type(
+        "Context",
+        (),
+        {"fingerprint": "a" * 64, "manifest": manifest},
+    )()
+    observed: dict[str, object] = {}
+
+    def fake_load(path, *, trusted_root):
+        observed["load"] = (path, trusted_root)
+        return context
+
+    def fake_select(context_arg, point_arg):
+        observed["selection"] = (context_arg, point_arg)
+        return object()
+
+    def fake_prepare(config_arg, split_arg, **kwargs):
+        observed["prepare"] = (config_arg, split_arg, kwargs)
+        return object()
+
+    monkeypatch.setattr(
+        environment_runner_module,
+        "load_canonical_context",
+        fake_load,
+    )
+    monkeypatch.setattr(
+        environment_runner_module,
+        "derive_point_selection",
+        fake_select,
+    )
+    monkeypatch.setattr(Environment, "prepare_environment_split", fake_prepare)
+
+    runner = ChengduPointRunner(
+        base_config=config,
+        output_root=tmp_path / "run",
+        dataset_split=DatasetSplit.TEST,
+        canonical_context_path=tmp_path / "canonical",
+        road_artifact_path=tmp_path / "road",
+        canonical_context_root=tmp_path,
+        canonical_context_fingerprint="a" * 64,
+        road_artifact_fingerprint="b" * 64,
+    )
+    prepared = runner.prepare(point)
+
+    assert observed["load"] == (tmp_path / "canonical", tmp_path)
+    assert observed["selection"] == (context, point)
+    prepared_config, prepared_split, kwargs = observed["prepare"]
+    assert prepared_config.dataset.pickup_count_per_platform == 2
+    assert prepared_split is DatasetSplit.TEST
+    assert kwargs["canonical_context"] is context
+    assert kwargs["road_artifact_dir"] == tmp_path / "road"
+
+
 @pytest.mark.parametrize(
     "failure",
     ("context_fingerprint", "split", "road_fingerprint"),
