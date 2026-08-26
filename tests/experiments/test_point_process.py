@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,7 @@ from experiments.metrics import (
 from experiments.point_worker import (
     POINT_WORKER_PROTOCOL_VERSION,
     PointWorkerRequest,
+    _validate_runtime_inputs,
     run_point_worker,
     read_point_worker_request,
     write_point_worker_request,
@@ -137,6 +139,38 @@ def test_point_worker_request_round_trip_and_path_validation(tmp_path: Path) -> 
     symlinked["canonical_context_path"] = str(linked_context)
     with pytest.raises(ValueError, match="symlink"):
         PointWorkerRequest.from_dict(symlinked)
+
+
+def test_formal_worker_rejects_context_manifest_for_a_different_split(
+    tmp_path: Path,
+) -> None:
+    point = replace(_tiny_point(), preset="formal_cd")
+    request_payload = _request(tmp_path).to_dict()
+    request_payload["point"] = point.to_dict()
+    request_payload["canonical_context_fingerprint"] = "a" * 64
+    request_payload["road_artifact_fingerprint"] = "b" * 64
+    request = PointWorkerRequest.from_dict(request_payload)
+
+    context_dir = Path(request.canonical_context_path)
+    context_dir.mkdir()
+    (context_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "context_fingerprint": "a" * 64,
+                "context_manifest": {"dataset_split": "validation"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    road_dir = Path(request.road_artifact_path)
+    road_dir.mkdir()
+    (road_dir / "manifest.json").write_text(
+        json.dumps({"fingerprint": "b" * 64}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="context split"):
+        _validate_runtime_inputs(request, point)
 
 
 def test_point_owner_lock_reports_conflicts_and_recovers_dead_owner(

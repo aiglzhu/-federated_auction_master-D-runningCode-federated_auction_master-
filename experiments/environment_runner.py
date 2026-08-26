@@ -120,6 +120,7 @@ class ChengduPointRunner:
         canonical_context_path: Path | None = None,
         road_artifact_path: Path | None = None,
         canonical_context_root: Path | None = None,
+        comparison_dataset_split: DatasetSplit | None = None,
     ) -> None:
         self.base_config = base_config or ExperimentConfig()
         self.checkpoint_path = (
@@ -127,6 +128,11 @@ class ChengduPointRunner:
         )
         self.output_root = Path(output_root)
         self.dataset_split = dataset_split
+        self.comparison_dataset_split = (
+            dataset_split
+            if comparison_dataset_split is None
+            else comparison_dataset_split
+        )
         self.canonical_context_path = (
             None
             if canonical_context_path is None
@@ -142,6 +148,14 @@ class ChengduPointRunner:
         )
         if not isinstance(dataset_split, DatasetSplit):
             raise TypeError("dataset_split must be a DatasetSplit")
+        if not isinstance(self.comparison_dataset_split, DatasetSplit):
+            raise TypeError(
+                "comparison_dataset_split must be a DatasetSplit"
+            )
+        if self.comparison_dataset_split is not dataset_split:
+            raise ValueError(
+                "comparison_dataset_split must match the prepared dataset_split"
+            )
 
     def prepare(self, point: ExperimentPoint) -> PreparedExperimentPoint:
         config = self._config_for_point(point)
@@ -527,6 +541,7 @@ class ChengduPointRunner:
                 checkpoint_load_mode=CheckpointLoadMode.WEIGHTS_ONLY,
                 prepared_split_override=prepared,
                 runtime_split=self.dataset_split,
+                comparison_dataset_split=self.comparison_dataset_split,
                 local_matchers_override=timed_matchers,
                 performance_profiler=profiler,
             )

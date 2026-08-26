@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from config import PlatformSourceFiles, synthetic_experiment_config
+from config import DatasetSplit, ExperimentConfig, PlatformSourceFiles, synthetic_experiment_config
 from experiments.environment_runner import ChengduPointRunner
 from experiments.metrics import AlgorithmResult, aggregate_algorithm_result
 from experiments.orchestrator import (
@@ -75,6 +75,24 @@ def test_formal_cd_axes_default_and_alias_are_canonical() -> None:
     assert canonical.serving_range_km == 5
     assert canonical.window_start_s == 8 * 60 * 60
     assert canonical.window_end_s == 9 * 60 * 60
+
+
+def test_formal_test_source_mapping_covers_the_canonical_maximum_pool() -> None:
+    config = ExperimentConfig()
+    assert tuple(
+        len(config.dataset.source_files_for_platform(platform, DatasetSplit.TEST))
+        for platform in config.platform_ids
+    ) == (3, 3, 2, 2)
+    maximum = build_sweep_points(
+        preset="formal_cd", axis="parcel_num", master_seed=config.master_seed
+    )[-1]
+    assert maximum.parcel_num == 200_000
+    assert maximum.pickup_counts_by_platform == {
+        "P1": 50_000,
+        "P2": 50_000,
+        "P3": 50_000,
+        "P4": 50_000,
+    }
 
 
 def test_runner_deadline_is_formal_fixed_and_small_inherits_base(

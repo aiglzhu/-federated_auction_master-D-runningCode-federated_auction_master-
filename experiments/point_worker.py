@@ -49,8 +49,10 @@ _REQUEST_FIELDS = frozenset(
         "trusted_root_path",
         "canonical_context_fingerprint",
         "road_artifact_fingerprint",
+        "comparison_dataset_split",
     }
 )
+_OPTIONAL_REQUEST_FIELDS = frozenset({"comparison_dataset_split"})
 _POINT_REQUIRED_FIELDS = frozenset(
     {
         "preset",
@@ -273,6 +275,24 @@ def _validate_runtime_inputs(
     road_manifest = read_json(road_manifest_path)
     if context_manifest.get("context_fingerprint") != request.canonical_context_fingerprint:
         raise ValueError("canonical context fingerprint does not match request")
+    context_payload = context_manifest.get("context_manifest")
+    if not isinstance(context_payload, Mapping):
+        raise ValueError("canonical context manifest payload is missing")
+    expected_split = request.dataset_split
+    context_split = context_payload.get("dataset_split")
+    if context_split != expected_split:
+        raise ValueError(
+            "canonical context split does not match request dataset_split: "
+            f"context={context_split!r}, request={expected_split!r}"
+        )
+    comparison_split = (
+        request.comparison_dataset_split or request.dataset_split
+    )
+    if context_split != comparison_split:
+        raise ValueError(
+            "canonical context split does not match comparison_dataset_split: "
+            f"context={context_split!r}, comparison={comparison_split!r}"
+        )
     if road_manifest.get("fingerprint") != request.road_artifact_fingerprint:
         raise ValueError("road artifact fingerprint does not match request")
 
@@ -341,6 +361,7 @@ class PointWorkerRequest:
     trusted_root_path: str
     canonical_context_fingerprint: str | None
     road_artifact_fingerprint: str | None
+    comparison_dataset_split: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -374,6 +395,28 @@ class PointWorkerRequest:
             raise ValueError(
                 f"dataset_split is not a supported split: {self.dataset_split!r}"
             ) from error
+        if self.comparison_dataset_split is not None:
+            if type(self.comparison_dataset_split) is not str:
+                raise TypeError(
+                    "comparison_dataset_split must be a string or None"
+                )
+            try:
+                comparison_split = DatasetSplit(
+                    self.comparison_dataset_split
+                )
+            except ValueError as error:
+                raise ValueError(
+                    "comparison_dataset_split is not a supported split: "
+                    f"{self.comparison_dataset_split!r}"
+                ) from error
+            if comparison_split is DatasetSplit.TRAIN:
+                raise ValueError(
+                    "comparison_dataset_split cannot select the training split"
+                )
+            if comparison_split.value != self.dataset_split:
+                raise ValueError(
+                    "comparison_dataset_split must match dataset_split"
+                )
         for name, value, optional in (
             ("base_config_path", self.base_config_path, True),
             ("checkpoint_path", self.checkpoint_path, True),
@@ -424,6 +467,7 @@ class PointWorkerRequest:
             "trusted_root_path": self.trusted_root_path,
             "canonical_context_fingerprint": self.canonical_context_fingerprint,
             "road_artifact_fingerprint": self.road_artifact_fingerprint,
+            "comparison_dataset_split": self.comparison_dataset_split,
         }
 
     @classmethod
@@ -434,7 +478,7 @@ class PointWorkerRequest:
         if not isinstance(copied, dict):  # pragma: no cover - guarded above
             raise TypeError("point worker request must be a JSON object")
         unknown = set(copied) - _REQUEST_FIELDS
-        missing = _REQUEST_FIELDS - set(copied)
+        missing = _REQUEST_FIELDS - _OPTIONAL_REQUEST_FIELDS - set(copied)
         if unknown:
             raise ValueError(f"request contains unknown fields: {sorted(unknown)}")
         if missing:
@@ -460,6 +504,7 @@ class PointWorkerRequest:
             trusted_root_path=copied["trusted_root_path"],
             canonical_context_fingerprint=copied["canonical_context_fingerprint"],
             road_artifact_fingerprint=copied["road_artifact_fingerprint"],
+            comparison_dataset_split=copied.get("comparison_dataset_split"),
         )
 
     @classmethod
@@ -615,6 +660,11 @@ def run_point_worker(request: PointWorkerRequest) -> int:
             canonical_context_path=Path(request.canonical_context_path),
             road_artifact_path=Path(request.road_artifact_path),
             canonical_context_root=Path(request.trusted_root_path),
+            comparison_dataset_split=(
+                None
+                if request.comparison_dataset_split is None
+                else DatasetSplit(request.comparison_dataset_split)
+            ),
         )
         writer.update("preparing", event="preparing", point_id=point.point_id)
         prepared = runner.prepare(point)

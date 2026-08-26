@@ -661,6 +661,13 @@ def _prepare_from_canonical_context(
         )
     else:
         context = canonical_context
+    context_split = context.manifest.dataset_split
+    if context_split != split.value:
+        raise ValueError(
+            "canonical context split "
+            f"{context_split!r} does not match requested split "
+            f"{split.value!r}"
+        )
     if (
         context.manifest.preset == "formal_cd"
         and config.stations.station_grid_parts != 11

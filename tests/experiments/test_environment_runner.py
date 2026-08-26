@@ -26,6 +26,8 @@ from experiments.metrics import AlgorithmResult
 from training.Experiment import (
     CheckpointCompatibilityError,
     ExperimentMethod,
+    RunMode,
+    _execute_flta,
     _build_environment_services,
     _build_runtime_randomness,
     build_experiment_runtime,
@@ -287,6 +289,47 @@ def test_flta_runtime_accepts_local_matcher_override(tmp_path) -> None:
             runtime.services.local_matchers[platform_id] is matchers[platform_id]
             for platform_id in config.platform_ids
         )
+    finally:
+        runtime.close()
+
+
+def test_flta_comparison_split_override_selects_eval_data_without_changing_training_validation(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = synthetic_experiment_config(output_root=tmp_path / "run")
+    prepared_splits = Environment.prepare_split_bundle_from_config(config)
+    runtime = build_experiment_runtime(
+        config=config,
+        method=ExperimentMethod.FLTA,
+        prepared_splits_override=prepared_splits,
+        comparison_dataset_split=DatasetSplit.TEST,
+    )
+    try:
+        assert runtime.comparison_dataset_split is DatasetSplit.TEST
+        assert runtime.trainer is not None
+        assert runtime.trainer._validation_runner.dataset_split is DatasetSplit.VALIDATION
+
+        observed: dict[str, object] = {}
+
+        class ProbeValidationRunner:
+            def __init__(self, **kwargs):
+                observed.update(kwargs)
+                raise RuntimeError("probe validation runner")
+
+        monkeypatch.setattr(
+            "training.Experiment._DetachedValidationRunner",
+            ProbeValidationRunner,
+        )
+        with pytest.raises(RuntimeError, match="probe validation runner"):
+            _execute_flta(
+                runtime=runtime,
+                mode=RunMode.EVAL,
+                artifact_stem="flta-eval",
+                progress_stream=None,
+                comparison_dataset_split=DatasetSplit.TEST,
+            )
+        assert observed["dataset_split"] is DatasetSplit.TEST
     finally:
         runtime.close()
 

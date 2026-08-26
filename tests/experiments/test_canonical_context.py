@@ -259,6 +259,21 @@ def test_manifest_and_context_copy_their_mappings() -> None:
         context.orders_by_platform["P1"] = ()  # type: ignore[index]
 
 
+def test_environment_rejects_canonical_context_for_a_different_split(
+    tmp_path,
+) -> None:
+    config = synthetic_experiment_config(output_root=tmp_path / "run")
+    context = _context()
+
+    with pytest.raises(ValueError, match="canonical context split"):
+        Environment.prepare_environment_split(
+            config,
+            DatasetSplit.VALIDATION,
+            canonical_context=context,
+            canonical_context_root=tmp_path,
+        )
+
+
 def test_context_rejects_duplicate_ids_and_short_maximum_pool() -> None:
     context = _context()
     duplicate = list(context.orders_by_platform["P2"])

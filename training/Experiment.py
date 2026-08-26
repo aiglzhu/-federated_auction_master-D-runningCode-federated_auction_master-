@@ -246,8 +246,18 @@ class ExperimentRuntime:
     config_resolution: ResolvedExperimentConfig
     randomness_audit: RuntimeRandomnessAudit
     owns_prepared: bool = False
+    comparison_dataset_split: DatasetSplit | None = None
 
     def __post_init__(self) -> None:
+        if self.comparison_dataset_split is not None:
+            if not isinstance(self.comparison_dataset_split, DatasetSplit):
+                raise TypeError(
+                    "comparison_dataset_split must be a DatasetSplit"
+                )
+            if self.comparison_dataset_split is DatasetSplit.TRAIN:
+                raise ValueError(
+                    "comparison_dataset_split cannot select the training split"
+                )
         self.config_resolution.validate()
         if self.config_resolution.config != self.config:
             raise ValueError(
@@ -778,12 +788,22 @@ def build_experiment_runtime(
     performance_profiler: PerformanceProfiler | None = None,
     config_resolution: ResolvedExperimentConfig | None = None,
     stage_reporter: StageReporter | None = None,
+    comparison_dataset_split: DatasetSplit | None = None,
 ) -> ExperimentRuntime:
     """Build a complete runtime without reading legacy JSON settings."""
     resolved_method = ExperimentMethod(method)
     resolved_checkpoint_mode = CheckpointLoadMode(checkpoint_load_mode)
     if not isinstance(runtime_split, DatasetSplit):
         raise TypeError("runtime_split must be a DatasetSplit")
+    if comparison_dataset_split is not None:
+        if not isinstance(comparison_dataset_split, DatasetSplit):
+            raise TypeError(
+                "comparison_dataset_split must be a DatasetSplit"
+            )
+        if comparison_dataset_split is DatasetSplit.TRAIN:
+            raise ValueError(
+                "comparison_dataset_split cannot select the training split"
+            )
     config.validate()
     resolution = (
         ResolvedExperimentConfig(
@@ -901,6 +921,7 @@ def build_experiment_runtime(
             config_resolution=resolution,
             randomness_audit=runtime_randomness.audit,
             owns_prepared=owns_prepared,
+            comparison_dataset_split=comparison_dataset_split,
         )
 
     agents = {
@@ -1045,6 +1066,7 @@ def build_experiment_runtime(
         config_resolution=resolution,
         randomness_audit=runtime_randomness.audit,
         owns_prepared=owns_prepared,
+        comparison_dataset_split=comparison_dataset_split,
     )
 
 
@@ -1055,6 +1077,7 @@ def execute_experiment(
     progress_stream: TextIO | None = None,
     stage_reporter: StageReporter | None = None,
     allow_final_test: bool = False,
+    comparison_dataset_split: DatasetSplit | None = None,
 ) -> ExperimentRunSummary:
     """Execute one configured run and write partition/experiment manifests."""
     resolved_mode = RunMode(mode)
@@ -1069,7 +1092,37 @@ def execute_experiment(
             "selected runtime overrides are for internal point execution"
         )
     config = runtime.config
-    active_split = _dataset_split_for_mode(resolved_mode)
+    if comparison_dataset_split is not None:
+        if not isinstance(comparison_dataset_split, DatasetSplit):
+            raise TypeError(
+                "comparison_dataset_split must be a DatasetSplit"
+            )
+        if (
+            runtime.comparison_dataset_split is not None
+            and runtime.comparison_dataset_split is not comparison_dataset_split
+        ):
+            raise ValueError(
+                "explicit comparison_dataset_split differs from runtime selection"
+            )
+        selected_comparison_split = comparison_dataset_split
+    else:
+        selected_comparison_split = runtime.comparison_dataset_split
+    if selected_comparison_split is DatasetSplit.TRAIN:
+        raise ValueError(
+            "comparison_dataset_split cannot select the training split"
+        )
+    if (
+        resolved_mode is RunMode.TRAIN
+        and selected_comparison_split is not None
+    ):
+        raise ValueError(
+            "comparison_dataset_split is only valid for evaluation"
+        )
+    active_split = (
+        selected_comparison_split
+        if selected_comparison_split is not None
+        else _dataset_split_for_mode(resolved_mode)
+    )
     active_prepared = runtime.prepared_splits.by_split[active_split]
     artifact_stem = f"{runtime.method.value}-{resolved_mode.value}"
     split_partition_paths = {
@@ -1130,6 +1183,7 @@ def execute_experiment(
                 mode=resolved_mode,
                 artifact_stem=artifact_stem,
                 progress_stream=progress_stream,
+                comparison_dataset_split=selected_comparison_split,
             )
             if runtime.method is ExperimentMethod.FLTA
             else _execute_greedy(
@@ -1137,6 +1191,7 @@ def execute_experiment(
                 mode=resolved_mode,
                 artifact_stem=artifact_stem,
                 progress_stream=progress_stream,
+                comparison_dataset_split=selected_comparison_split,
             )
         )
     manifest_path = (
@@ -1176,6 +1231,7 @@ def execute_experiment(
             summary,
             data_splits_manifest_path=data_splits_manifest_path,
             split_partition_paths=split_partition_paths,
+            active_split=active_split,
         ),
     )
     return summary
@@ -1643,6 +1699,7 @@ def _execute_flta(
     mode: RunMode,
     artifact_stem: str,
     progress_stream: TextIO | None,
+    comparison_dataset_split: DatasetSplit | None = None,
 ) -> _ExecutionTotals:
     trainer = runtime.trainer
     if trainer is None:
@@ -1693,11 +1750,22 @@ def _execute_flta(
             ),
         )
 
+    evaluation_split = (
+        comparison_dataset_split
+        if comparison_dataset_split is not None
+        else _dataset_split_for_mode(mode)
+    )
+    if not isinstance(evaluation_split, DatasetSplit):
+        raise TypeError("comparison_dataset_split must be a DatasetSplit")
+    if evaluation_split is DatasetSplit.TRAIN:
+        raise ValueError(
+            "comparison_dataset_split cannot select the training split"
+        )
     validation_runner = _DetachedValidationRunner(
         config=config,
         prepared_splits=runtime.prepared_splits,
         config_resolution=runtime.config_resolution,
-        dataset_split=_dataset_split_for_mode(mode),
+        dataset_split=evaluation_split,
     )
     after_episode = trainer.completed_training_episodes
     metric_artifacts = (
@@ -1825,15 +1893,25 @@ def _execute_greedy(
     mode: RunMode,
     artifact_stem: str,
     progress_stream: TextIO | None,
+    comparison_dataset_split: DatasetSplit | None = None,
 ) -> _ExecutionTotals:
     config = runtime.config
     if mode is RunMode.TRAIN:
         environment = runtime.environment
         policies = runtime.greedy_policies
     else:
-        prepared = runtime.prepared_splits.by_split[
-            _dataset_split_for_mode(mode)
-        ]
+        evaluation_split = (
+            comparison_dataset_split
+            if comparison_dataset_split is not None
+            else _dataset_split_for_mode(mode)
+        )
+        if not isinstance(evaluation_split, DatasetSplit):
+            raise TypeError("comparison_dataset_split must be a DatasetSplit")
+        if evaluation_split is DatasetSplit.TRAIN:
+            raise ValueError(
+                "comparison_dataset_split cannot select the training split"
+            )
+        prepared = runtime.prepared_splits.by_split[evaluation_split]
         randomness = _build_runtime_randomness(config)
         services = _build_environment_services(
             config=config,
@@ -2147,9 +2225,16 @@ def _experiment_manifest(
     *,
     data_splits_manifest_path: Path,
     split_partition_paths: Mapping[DatasetSplit, Path],
+    active_split: DatasetSplit | None = None,
 ) -> dict[str, Any]:
     config = runtime.config
-    active_split = _dataset_split_for_mode(summary.mode)
+    active_split = (
+        _dataset_split_for_mode(summary.mode)
+        if active_split is None
+        else active_split
+    )
+    if not isinstance(active_split, DatasetSplit):
+        raise TypeError("active_split must be a DatasetSplit")
     prepared = runtime.prepared_splits.by_split[active_split]
     partition = prepared.task_partition.manifest
     counts = {

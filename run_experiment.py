@@ -12,6 +12,7 @@ from typing import Any, Sequence
 from config import (
     ConfigOverride,
     ConfigSource,
+    DatasetSplit,
     ExperimentConfig,
     ResolvedExperimentConfig,
     load_experiment_config,
@@ -34,6 +35,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--method",
         choices=("greedy", "flta"),
         required=True,
+    )
+    parser.add_argument(
+        "--comparison-dataset-split",
+        choices=("validation", "test"),
+        default=None,
+        help=(
+            "Explicit split for standalone FLTA evaluation; defaults to "
+            "validation for --mode eval and test for --mode test."
+        ),
     )
     parser.add_argument(
         "--master-seed",
@@ -406,6 +416,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "profile evaluation requires the preceding FLTA "
                 f"training checkpoint: {checkpoint_path}"
             )
+    comparison_dataset_split = (
+        None
+        if args.comparison_dataset_split is None
+        else DatasetSplit(args.comparison_dataset_split)
+    )
     stage_log_path = (
         config.paths.training_log_path.parent / "stages.jsonl"
     )
@@ -430,6 +445,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 checkpoint_path=checkpoint_path,
                 config_resolution=config_resolution,
                 stage_reporter=reporter,
+                comparison_dataset_split=comparison_dataset_split,
             )
         try:
             summary = execute_experiment(
@@ -437,6 +453,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 mode=RunMode(args.mode),
                 stage_reporter=reporter,
                 allow_final_test=args.allow_final_test,
+                comparison_dataset_split=comparison_dataset_split,
             )
         finally:
             runtime.close()
