@@ -344,6 +344,8 @@ class RegionIndex:
 
     __slots__ = (
         "_bounds_by_region_id",
+        "_max_latitude",
+        "_max_longitude",
         "_node_to_region_id",
         "_regions",
         "_regions_by_id",
@@ -394,6 +396,16 @@ class RegionIndex:
         self._regions_by_id = MappingProxyType(regions_by_id)
         self._node_to_region_id = MappingProxyType(node_to_region_id)
         self._bounds_by_region_id = MappingProxyType(bounds_by_region_id)
+        if bounds_by_region_id:
+            self._max_longitude = max(
+                bounds[2] for bounds in bounds_by_region_id.values()
+            )
+            self._max_latitude = max(
+                bounds[3] for bounds in bounds_by_region_id.values()
+            )
+        else:
+            self._max_longitude = None
+            self._max_latitude = None
 
     @property
     def regions(self) -> tuple[Region, ...]:
@@ -421,10 +433,15 @@ class RegionIndex:
             raise ValueError("point coordinates must be finite")
         for region_id, bounds in self._bounds_by_region_id.items():
             min_lng, min_lat, max_lng, max_lat = bounds
-            if (
-                min_lng <= point.longitude_deg < max_lng
-                and min_lat <= point.latitude_deg < max_lat
-            ):
+            longitude_match = min_lng <= point.longitude_deg < max_lng or (
+                point.longitude_deg == max_lng
+                and max_lng == self._max_longitude
+            )
+            latitude_match = min_lat <= point.latitude_deg < max_lat or (
+                point.latitude_deg == max_lat
+                and max_lat == self._max_latitude
+            )
+            if longitude_match and latitude_match:
                 return region_id
         return None
 

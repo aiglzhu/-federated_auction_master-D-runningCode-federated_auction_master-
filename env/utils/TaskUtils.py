@@ -1169,8 +1169,8 @@ def scan_platform_order_split_bounds(
                     counts[order.parcel_type] += 1
                 for point in (order.pickup_location, order.dropoff_location):
                     if point_bounds is not None and not (
-                        point_bounds[0] <= point.longitude_deg < point_bounds[2]
-                        and point_bounds[1] <= point.latitude_deg < point_bounds[3]
+                        point_bounds[0] <= point.longitude_deg <= point_bounds[2]
+                        and point_bounds[1] <= point.latitude_deg <= point_bounds[3]
                     ):
                         continue
                     reference_point_count += 1

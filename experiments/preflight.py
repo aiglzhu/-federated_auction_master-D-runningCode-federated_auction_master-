@@ -14,12 +14,20 @@ from collections.abc import Mapping, Sequence
 import math
 import os
 from pathlib import Path
+import shutil
+import signal
 import subprocess
 import sys
 from typing import Any
+from uuid import uuid4
 
 from .canonical_context import _stable_identifier_key
-from .process_progress import read_json, write_json_atomic
+from .canonical_validation import validate_axis_report
+from .process_progress import (
+    process_creation_identity,
+    read_json,
+    write_json_atomic,
+)
 from .specs import (
     DEFAULT_COMPARISON_AXIS,
     SWEEP_AXES,
@@ -165,7 +173,7 @@ def _prepare_axis(
     # canonical loader deliberately uses a disk-backed SQLite dedup set; keep
     # that temporary I/O beside the cache so a Linux run does not pay a
     # per-row cross-filesystem penalty.
-    worker_tmp = paths["cache_root"] / "tmp"
+    worker_tmp = paths["cache_root"] / f"tmp-{uuid4().hex}"
     worker_tmp.mkdir(parents=True, exist_ok=True)
     request = {
         "version": PROTOCOL_VERSION,
@@ -181,6 +189,7 @@ def _prepare_axis(
         "trusted_root_path": str(output_dir.parent),
         "manifest_path": str(paths["manifest"]),
         "parent_pid": os.getpid(),
+        "parent_process_start_ticks": process_creation_identity(os.getpid()),
     }
     write_json_atomic(paths["request"], request)
 
@@ -215,9 +224,34 @@ def _prepare_axis(
             kwargs["start_new_session"] = True
         process = subprocess.Popen(command, **kwargs)
         return_code = process.wait()
+    except BaseException:
+        if process is not None:
+            try:
+                if os.name == "nt":
+                    process.terminate()
+                else:
+                    os.killpg(process.pid, signal.SIGTERM)
+            except (OSError, AttributeError):
+                pass
+            try:
+                process.wait(timeout=1.0)
+            except (subprocess.TimeoutExpired, OSError):
+                try:
+                    if os.name == "nt":
+                        process.kill()
+                    else:
+                        os.killpg(process.pid, signal.SIGKILL)
+                except (OSError, AttributeError):
+                    pass
+                try:
+                    process.wait(timeout=1.0)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+        raise
     finally:
         stdout_handle.close()
         stderr_handle.close()
+        shutil.rmtree(worker_tmp, ignore_errors=True)
     if return_code != 0:
         raise RuntimeError(
             f"axis prepare worker exited with code {return_code}; "
@@ -246,176 +280,6 @@ def _prepare_axis(
         }
     )
     return manifest
-
-
-def _expected_counts(
-    points: Sequence[ExperimentPoint],
-) -> dict[str, dict[str, int]]:
-    platform_ids = tuple(
-        sorted(
-            {
-                platform_id
-                for point in points
-                for platform_id in point.pickup_counts_by_platform
-            },
-            key=_stable_identifier_key,
-        )
-    )
-    return {
-        platform_id: {
-            "pickup": max(
-                point.pickup_counts_by_platform.get(platform_id, 0)
-                for point in points
-            ),
-            "dropoff": max(
-                point.dropoff_counts_by_platform.get(platform_id, 0)
-                for point in points
-            ),
-            "ev": max(
-                point.ev_counts_by_platform.get(platform_id, 0)
-                for point in points
-            ),
-        }
-        for platform_id in platform_ids
-    }
-
-
-def _count_mapping(
-    report: Mapping[str, Any], field_name: str
-) -> Mapping[str, Mapping[str, Any]]:
-    value = report.get(field_name)
-    if not isinstance(value, Mapping):
-        raise ValueError(f"preflight report has no {field_name}")
-    return value
-
-
-def _require_count_mapping(
-    value: Mapping[str, Any],
-    *,
-    name: str,
-    platform_ids: Sequence[str],
-) -> dict[str, dict[str, int]]:
-    if tuple(sorted(value, key=_stable_identifier_key)) != tuple(platform_ids):
-        raise ValueError(f"preflight {name} platforms do not match requested points")
-    result: dict[str, dict[str, int]] = {}
-    for platform_id in platform_ids:
-        counts = value[platform_id]
-        if not isinstance(counts, Mapping):
-            raise ValueError(f"preflight {name} has invalid {platform_id} counts")
-        typed: dict[str, int] = {}
-        for parcel_type in ("pickup", "dropoff", "ev"):
-            count = counts.get(parcel_type)
-            if type(count) is not int or count < 0:
-                raise ValueError(
-                    f"preflight {name} has invalid {platform_id}/{parcel_type} count"
-                )
-            typed[parcel_type] = count
-        result[platform_id] = typed
-    return result
-
-
-def validate_axis_report(
-    points: Sequence[ExperimentPoint],
-    report: Mapping[str, Any],
-) -> None:
-    """Validate exact point prefixes and non-empty canonical maximum supply."""
-
-    if not points:
-        raise ValueError("preflight report has no points")
-    if report.get("status") != "success":
-        raise ValueError("preflight axis report does not report success")
-    expected = _expected_counts(points)
-    platform_ids = tuple(expected)
-    required = _require_count_mapping(
-        _count_mapping(report, "required_counts_by_platform"),
-        name="required_counts_by_platform",
-        platform_ids=platform_ids,
-    )
-    available = _require_count_mapping(
-        _count_mapping(report, "available_counts_by_platform"),
-        name="available_counts_by_platform",
-        platform_ids=platform_ids,
-    )
-    if required != expected:
-        raise ValueError(
-            "preflight required counts do not equal the maximum point quotas"
-        )
-    for platform_id in platform_ids:
-        for parcel_type in ("pickup", "dropoff", "ev"):
-            needed = required[platform_id][parcel_type]
-            supplied = available[platform_id][parcel_type]
-            if supplied < needed:
-                raise ValueError(
-                    f"preflight available {platform_id}/{parcel_type} "
-                    f"{supplied} is below required {needed}"
-                )
-            if needed > 0 and supplied <= 0:
-                raise ValueError(
-                    f"preflight available {platform_id}/{parcel_type} is zero"
-                )
-
-    prefixes = report.get("point_prefix_counts")
-    if not isinstance(prefixes, list) or len(prefixes) != len(points):
-        raise ValueError("preflight prefix count list does not cover every point")
-    by_id: dict[str, Mapping[str, Any]] = {}
-    for prefix in prefixes:
-        if not isinstance(prefix, Mapping) or not isinstance(
-            prefix.get("point_id"), str
-        ):
-            raise ValueError("preflight prefix entry is invalid")
-        point_id = prefix["point_id"]
-        if point_id in by_id:
-            raise ValueError(f"preflight prefix is duplicated for {point_id}")
-        by_id[point_id] = prefix
-    for point in points:
-        prefix = by_id.get(point.point_id)
-        if prefix is None:
-            raise ValueError(f"preflight prefix is missing for {point.point_id}")
-        for field_name, expected_values in (
-            ("pickup_counts_by_platform", point.pickup_counts_by_platform),
-            ("dropoff_counts_by_platform", point.dropoff_counts_by_platform),
-            ("ev_counts_by_platform", point.ev_counts_by_platform),
-        ):
-            actual = prefix.get(field_name)
-            if not isinstance(actual, Mapping) or dict(actual) != dict(expected_values):
-                raise ValueError(
-                    f"preflight prefix {field_name} is not exact for {point.point_id}"
-                )
-        for field_name, expected_value in (
-            ("pickup_total", point.pickup_total),
-            ("dropoff_total", point.dropoff_total),
-            ("ev_total", point.ev_num),
-        ):
-            if prefix.get(field_name) != expected_value:
-                raise ValueError(
-                    f"preflight prefix {field_name} is not exact for {point.point_id}"
-                )
-    if report.get("validated_points") != len(points):
-        raise ValueError("preflight worker did not validate every point")
-
-    for field_name in (
-        "canonical_context_fingerprint",
-        "road_artifact_fingerprint",
-        "region_station_fingerprint",
-        "canonical_context_path",
-        "road_artifact_path",
-    ):
-        value = report.get(field_name)
-        if type(value) is not str or not value:
-            raise ValueError(f"preflight report has no {field_name}")
-    snap_distance = report.get("station_max_snap_distance_m")
-    if (
-        isinstance(snap_distance, bool)
-        or not isinstance(snap_distance, (int, float))
-        or not math.isfinite(float(snap_distance))
-        or float(snap_distance) < 0
-    ):
-        raise ValueError("preflight station maximum snap distance is invalid")
-    cache_status = report.get("cache_status")
-    if cache_status not in {"hit", "miss", "rebuild"}:
-        raise ValueError("preflight cache status is invalid")
-    if report.get("cache_hit") is not (cache_status == "hit"):
-        raise ValueError("preflight cache_hit disagrees with cache_status")
 
 
 def _prefix_summary(report: Mapping[str, Any]) -> str:

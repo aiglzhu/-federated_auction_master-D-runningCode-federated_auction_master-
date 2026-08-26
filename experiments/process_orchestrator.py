@@ -34,6 +34,7 @@ from .metrics import (
     AlgorithmResult,
     aggregate_algorithm_result,
 )
+from .canonical_validation import validate_axis_report
 from .orchestrator import (
     ExperimentSuiteResult,
     PointSummary,
@@ -613,8 +614,6 @@ class ProcessOrchestrator:
         )
         road_path = self.road_artifact_path or (cache_root / "road")
         manifest_path = cache_root / f"{points[0].axis_name}-{self.dataset_split.value}-prepare.json"
-        worker_tmp = cache_root / "tmp"
-        worker_tmp.mkdir(parents=True, exist_ok=True)
         request_path = cache_root / f"{points[0].axis_name}-{self.dataset_split.value}-prepare-request.json"
         write_json_atomic(
             request_path,
@@ -637,10 +636,14 @@ class ProcessOrchestrator:
         )
         stdout_path = cache_root / "axis-prepare.stdout.log"
         stderr_path = cache_root / "axis-prepare.stderr.log"
-        stdout_handle = stdout_path.open("w", encoding="utf-8")
-        stderr_handle = stderr_path.open("w", encoding="utf-8")
+        worker_tmp = cache_root / f"tmp-{self.run_id or uuid4().hex}"
+        worker_tmp.mkdir(parents=True, exist_ok=True)
+        stdout_handle: Any = None
+        stderr_handle: Any = None
         process = None
         try:
+            stdout_handle = stdout_path.open("w", encoding="utf-8")
+            stderr_handle = stderr_path.open("w", encoding="utf-8")
             kwargs: dict[str, Any] = {
                 "cwd": self.cwd,
                 "stdout": stdout_handle,
@@ -685,8 +688,11 @@ class ProcessOrchestrator:
                         pass
             raise
         finally:
-            stdout_handle.close()
-            stderr_handle.close()
+            if stdout_handle is not None:
+                stdout_handle.close()
+            if stderr_handle is not None:
+                stderr_handle.close()
+            shutil.rmtree(worker_tmp, ignore_errors=True)
         manifest = read_json(manifest_path)
         if (
             manifest.get("version") != 1
@@ -697,6 +703,7 @@ class ProcessOrchestrator:
             or manifest.get("master_seed") != self.master_seed
         ):
             raise ValueError("axis prepare manifest does not match the requested axis")
+        validate_axis_report(points, manifest)
         for name in (
             "canonical_context_path",
             "road_artifact_path",

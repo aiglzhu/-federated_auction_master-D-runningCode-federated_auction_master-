@@ -376,6 +376,44 @@ def test_build_lock_reclaims_confirmed_dead_owner_with_fresh_heartbeat(
         winner.release()
 
 
+def test_build_lock_liveness_probe_permission_is_conservatively_alive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    build_lock_module = importlib.import_module("env.utils.BuildLock")
+    owner = {
+        "pid": 1234,
+        "host": socket.gethostname(),
+        "start_token": "start",
+    }
+    monkeypatch.setattr(
+        build_lock_module.os,
+        "kill",
+        lambda *_args: (_ for _ in ()).throw(PermissionError()),
+    )
+
+    assert build_lock_module._owner_is_alive(owner)
+    assert not build_lock_module._owner_is_confirmed_dead(owner)
+
+
+def test_build_lock_pid_reuse_is_confirmed_dead(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    build_lock_module = importlib.import_module("env.utils.BuildLock")
+    owner = {
+        "pid": 1234,
+        "host": socket.gethostname(),
+        "start_token": "old-start",
+    }
+    monkeypatch.setattr(build_lock_module.os, "kill", lambda *_args: None)
+    monkeypatch.setattr(
+        build_lock_module,
+        "_process_start_token",
+        lambda _pid: "new-start",
+    )
+
+    assert build_lock_module._owner_is_confirmed_dead(owner)
+
+
 def test_build_lock_default_waiter_survives_active_owner_lease(
     tmp_path: Path,
 ) -> None:

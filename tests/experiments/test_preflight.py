@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from experiments import preflight
+from experiments.process_progress import read_json, write_json_atomic
 from experiments.specs import build_sweep_points
 
 
@@ -110,6 +111,44 @@ def test_preflight_rejects_zero_available_and_non_exact_prefixes() -> None:
     manifest = _worker_manifest(points, available=0)
     with pytest.raises(ValueError, match="available"):
         preflight.validate_axis_report(points, manifest)
+
+
+def test_prepare_axis_passes_parent_identity_and_cleans_worker_tmp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    points = build_sweep_points(preset="small", axis="default", master_seed=7)
+    observed: dict[str, object] = {}
+
+    class FakeProcess:
+        pid = 321
+
+        def wait(self, *_args, **_kwargs) -> int:
+            return 0
+
+    def fake_popen(command, **kwargs):
+        request = read_json(Path(command[-1]))
+        observed["request"] = request
+        observed["env"] = kwargs["env"]
+        write_json_atomic(Path(request["manifest_path"]), _worker_manifest(points))
+        return FakeProcess()
+
+    monkeypatch.setattr(preflight.subprocess, "Popen", fake_popen)
+    preflight._prepare_axis(
+        points,
+        output_dir=tmp_path / "preflight",
+        dataset_split="test",
+        master_seed=7,
+    )
+
+    request = observed["request"]
+    assert isinstance(request, dict)
+    assert request["parent_pid"] > 0
+    assert request["parent_process_start_ticks"] is not None
+    env = observed["env"]
+    assert isinstance(env, dict)
+    tmp_root = Path(env["TMPDIR"])
+    assert not tmp_root.exists()
 
     manifest = _worker_manifest(points)
     prefixes = manifest["point_prefix_counts"]

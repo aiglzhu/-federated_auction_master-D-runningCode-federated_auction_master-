@@ -156,10 +156,20 @@ def test_region_point_lookup_uses_half_open_bounds() -> None:
     assert region_index.region_id_for_point(
         GeoPoint(longitude_deg=center_lng, latitude_deg=center_lat)
     ) == "R4"
-    # Outside the service grid nothing is assigned.
+    # The exact upper boundary belongs to the final row/column.
     assert (
         region_index.region_id_for_point(
             GeoPoint(longitude_deg=max_lng, latitude_deg=center_lat)
+        )
+        == "R4"
+    )
+    assert region_index.region_id_for_point(
+        GeoPoint(longitude_deg=max_lng, latitude_deg=max_lat)
+    ) == "R4"
+    # Outside the service grid nothing is assigned.
+    assert (
+        region_index.region_id_for_point(
+            GeoPoint(longitude_deg=max_lng + 1e-9, latitude_deg=center_lat)
         )
         is None
     )

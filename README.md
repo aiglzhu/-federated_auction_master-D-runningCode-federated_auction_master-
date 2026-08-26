@@ -368,7 +368,8 @@ python -m experiments.run_suite --help
 ```
 
 首次运行正式点位前先做 manifest-only preflight。cold cache 会在独立的 axis
-prepare worker 中解析道路、扫描所选 split、地图匹配并建立 maximum pool；父进程
+prepare worker 中解析道路、扫描所选 split、地图匹配并建立 maximum pool；cold path
+会先扫描边界再进行第二遍解析/分区；父进程
 只接收小 manifest，不加载完整 context，也不运行任何 baseline。再次运行相同命令
 会显示 `cache=hit`，`--rebuild-data-pool` 可显式重建 canonical pool：
 
@@ -401,7 +402,7 @@ Windows PowerShell 对应的一行命令：
 
 ```powershell
 conda run -n flta python -m experiments.run_suite --preset small --experiment all --dataset-split test --output-dir output/baseline-experiments/small-full --max-workers 2 --flta-max-workers 1
-conda run -n flta python -m experiments.run_suite --preset formal_cd --experiment all --dataset-split test --output-dir output/baseline-experiments/formal-full --max-workers 4 --flta-max-workers 1 --checkpoint C:\absolute\path\to\checkpoints\trainer-episode-000500.pt
+conda run -n flta python -m experiments.run_suite --preset formal_cd --experiment all --dataset-split test --output-dir output/baseline-experiments/formal-full --max-workers 4 --flta-max-workers 1 --checkpoint "C:\absolute\path\to\checkpoints\trainer-episode-000500.pt"
 ```
 
 检查全部 formal 点位并写入 `points.json`（不加载地图、checkpoint 或模型）：
@@ -522,8 +523,8 @@ FLTA unavailable 时 summary 只包含 `status`/`reason` 与方法 metadata，�
 `simulated time`、`Batch N/max` 与百分比、`matched+expired/total`、Local Waiting、
 Cross Pool、累计失败跨平台次数、OP、AR、BPT 和 wall runtime。
 
-仓库已用真实成都 `small/default` 点位完成六算法闭环；该结果只用于实现门禁，不能替代
-formal 全点位、多 seed 实验，也不能据此宣称某算法在全部规模上最优。
+真实成都 `small/default` 六算法闭环尚未作为本次实现的验证结果；完成后该结果也只用于
+实现门禁，不能替代 formal 全点位、多 seed 实验，也不能据此宣称某算法在全部规模上最优。
 
 ### 9.5 Preflight 与故障排查
 

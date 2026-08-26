@@ -21,6 +21,37 @@ _GUARD_SUFFIX = ".guard"
 def _process_start_token(pid: int) -> str | None:
     """Return a PID incarnation token where the platform exposes one."""
 
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = ctypes.windll.kernel32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION, False, pid
+            )
+            if not handle:
+                return None
+            try:
+                creation = wintypes.FILETIME()
+                exit_time = wintypes.FILETIME()
+                kernel_time = wintypes.FILETIME()
+                user_time = wintypes.FILETIME()
+                ok = ctypes.windll.kernel32.GetProcessTimes(
+                    handle,
+                    ctypes.byref(creation),
+                    ctypes.byref(exit_time),
+                    ctypes.byref(kernel_time),
+                    ctypes.byref(user_time),
+                )
+                if not ok:
+                    return None
+                value = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+                return str(value)
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except (AttributeError, OSError, TypeError, ValueError):
+            return None
     try:
         fields = Path(f"/proc/{pid}/stat").read_text(
             encoding="ascii"
@@ -41,8 +72,14 @@ def _owner_is_alive(owner: dict[str, object]) -> bool:
         if host != socket.gethostname() or pid <= 0:
             return False
         os.kill(pid, 0)
-    except (KeyError, OSError, TypeError, ValueError):
+    except KeyError:
         return False
+    except PermissionError:
+        # An access-denied liveness probe is not proof of death.
+        return True
+    except OSError:
+        # Unsupported/temporarily unavailable probes are conservatively live.
+        return True
     current_token = _process_start_token(pid)
     if current_token is None:
         # Windows has no /proc incarnation token; heartbeat plus PID liveness

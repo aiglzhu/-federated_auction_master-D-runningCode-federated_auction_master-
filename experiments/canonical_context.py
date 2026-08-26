@@ -1532,16 +1532,20 @@ def _build_or_load_canonical_context_unlocked(
             }
             for platform_id in platform_ids
         }
-        details = "; ".join(
-            f"{split.value}/{platform_id}/{parcel_type.value} "
-            f"required={(
-                pickup_counts[platform_id]
-                if parcel_type is ParcelType.PICKUP
-                else dropoff_counts[platform_id]
-            )}, available={available[platform_id][parcel_type]}"
-            for platform_id in platform_ids
-            for parcel_type in ParcelType
-        )
+        detail_parts: list[str] = []
+        for platform_id in platform_ids:
+            for parcel_type in ParcelType:
+                required_count = (
+                    pickup_counts[platform_id]
+                    if parcel_type is ParcelType.PICKUP
+                    else dropoff_counts[platform_id]
+                )
+                detail_parts.append(
+                    f"{split.value}/{platform_id}/{parcel_type.value} "
+                    f"required={required_count}, "
+                    f"available={available[platform_id][parcel_type]}"
+                )
+        details = "; ".join(detail_parts)
         raise ValueError(
             f"canonical {split.value} maximum pool is insufficient: {details}; "
             f"source_error={error}"

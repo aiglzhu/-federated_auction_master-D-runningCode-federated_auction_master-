@@ -191,6 +191,23 @@ def test_small_default_process_bootstraps_canonical_axis(tmp_path: Path) -> None
         prepare_calls.append(tuple(command))
         request = read_json(Path(command[-1]))
         manifest_path = Path(request["manifest_path"])
+        required = {
+            platform_id: {
+                "pickup": max(
+                    point.pickup_counts_by_platform[platform_id]
+                    for point in points
+                ),
+                "dropoff": max(
+                    point.dropoff_counts_by_platform[platform_id]
+                    for point in points
+                ),
+                "ev": max(
+                    point.ev_counts_by_platform[platform_id]
+                    for point in points
+                ),
+            }
+            for platform_id in points[-1].pickup_counts_by_platform
+        }
         write_json_atomic(
             manifest_path,
             {
@@ -204,6 +221,29 @@ def test_small_default_process_bootstraps_canonical_axis(tmp_path: Path) -> None
                 "road_artifact_path": request["road_artifact_path"],
                 "canonical_context_fingerprint": "a" * 64,
                 "road_artifact_fingerprint": "b" * 64,
+                "region_station_fingerprint": "c" * 64,
+                "station_max_snap_distance_m": 0.0,
+                "cache_status": "hit",
+                "cache_hit": True,
+                "required_counts_by_platform": required,
+                "available_counts_by_platform": required,
+                "point_prefix_counts": [
+                    {
+                        "point_id": point.point_id,
+                        "pickup_counts_by_platform": dict(
+                            point.pickup_counts_by_platform
+                        ),
+                        "dropoff_counts_by_platform": dict(
+                            point.dropoff_counts_by_platform
+                        ),
+                        "ev_counts_by_platform": dict(point.ev_counts_by_platform),
+                        "pickup_total": point.pickup_total,
+                        "dropoff_total": point.dropoff_total,
+                        "ev_total": point.ev_num,
+                    }
+                    for point in points
+                ],
+                "validated_points": len(points),
             },
         )
         return FakeProcess()
