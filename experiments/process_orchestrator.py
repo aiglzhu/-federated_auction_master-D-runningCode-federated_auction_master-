@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import inspect
 import os
+import signal
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -18,6 +19,7 @@ from pathlib import Path
 from time import monotonic, time
 from time import sleep as _sleep
 from typing import Any, TextIO
+from uuid import uuid4
 
 from config import DatasetSplit
 
@@ -34,10 +36,12 @@ from .orchestrator import (
 )
 from .point_worker import (
     PointWorkerRequest,
+    RESULT_PROTOCOL_VERSION,
     write_point_worker_request,
 )
 from .process_progress import (
     FltaSlotPool,
+    PointOwnerLock,
     read_json,
     write_json_atomic,
 )
@@ -74,7 +78,7 @@ def _read_progress(path: Path) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _reclaim_owner_lock(path: Path) -> None:
+def _reclaim_owner_lock(path: Path, *, assume_dead: bool = False) -> None:
     """Reclaim a dead point lock without touching a live child owner."""
 
     if not path.exists() or path.is_symlink():
@@ -101,14 +105,14 @@ def _reclaim_owner_lock(path: Path) -> None:
         if actual_start is not None:
             alive = actual_start == expected_start
         else:
-            alive = True
+            alive = not assume_dead
     else:
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             alive = False
         except OSError:
-            alive = True
+            alive = not assume_dead
         else:
             alive = True
     if alive:
@@ -167,6 +171,7 @@ class ProcessOrchestrator:
         road_artifact_fingerprint: str | None = None,
         comparison_dataset_split: DatasetSplit | str | None = None,
         request_builder: RequestBuilder | None = None,
+        axis_bootstrap: Callable[[Sequence[ExperimentPoint]], Mapping[str, object]] | None = None,
         command_builder: CommandBuilder | Callable[..., Sequence[str]] | None = None,
         popen_factory: Callable[..., Any] = subprocess.Popen,
         cwd: str | Path | None = None,
@@ -207,8 +212,8 @@ class ProcessOrchestrator:
             raise ValueError(
                 "comparison_dataset_split must match dataset_split"
             )
-        if poll_interval_s < 0 or not isfinite(float(poll_interval_s)):
-            raise ValueError("poll_interval_s must be finite and non-negative")
+        if poll_interval_s <= 0 or not isfinite(float(poll_interval_s)):
+            raise ValueError("poll_interval_s must be finite and positive")
         if interrupt_grace_s < 0 or not isfinite(float(interrupt_grace_s)):
             raise ValueError(
                 "interrupt_grace_s must be finite and non-negative"
@@ -247,6 +252,7 @@ class ProcessOrchestrator:
         self.canonical_context_fingerprint = canonical_context_fingerprint
         self.road_artifact_fingerprint = road_artifact_fingerprint
         self.request_builder = request_builder
+        self.axis_bootstrap = axis_bootstrap
         self.command_builder = command_builder
         self.popen_factory = popen_factory
         self.cwd = (
@@ -262,10 +268,20 @@ class ProcessOrchestrator:
         self.clock = clock
         self.sleep_fn = sleep_fn
         self.master_seed = master_seed
+        self.run_id = uuid4().hex
         self.max_active_processes: list[int] = []
         self.point_records: dict[str, dict[str, Any]] = {}
 
     def _default_request(self, point: ExperimentPoint, output_dir: Path) -> PointWorkerRequest:
+        if point.preset in {"formal", "formal_cd"} and (
+            not isinstance(self.canonical_context_fingerprint, str)
+            or not self.canonical_context_fingerprint
+            or not isinstance(self.road_artifact_fingerprint, str)
+            or not self.road_artifact_fingerprint
+        ):
+            raise ValueError(
+                "formal point requests require canonical-context and road-artifact fingerprints"
+            )
         cache_root = self.output_dir / ".cache"
         context_path = self.canonical_context_path or (
             cache_root
@@ -297,7 +313,63 @@ class ProcessOrchestrator:
             canonical_context_fingerprint=self.canonical_context_fingerprint,
             road_artifact_fingerprint=self.road_artifact_fingerprint,
             comparison_dataset_split=self.comparison_dataset_split.value,
+            run_id=self.run_id,
         )
+
+    def _bootstrap_axis(self, points: Sequence[ExperimentPoint]) -> None:
+        """Resolve one axis' shared artifacts before writing point requests."""
+
+        if self.axis_bootstrap is not None:
+            values = self.axis_bootstrap(points)
+            if not isinstance(values, Mapping):
+                raise TypeError("axis_bootstrap must return a mapping")
+            for name in (
+                "canonical_context_path",
+                "road_artifact_path",
+                "canonical_context_fingerprint",
+                "road_artifact_fingerprint",
+                "trusted_root_path",
+            ):
+                if name in values and values[name] is not None:
+                    setattr(
+                        self,
+                        name,
+                        _absolute(values[name])
+                        if name.endswith("_path")
+                        else values[name],
+                    )
+            return
+        if points[0].preset not in {"formal", "formal_cd"}:
+            return
+        from config import ExperimentConfig, load_experiment_config
+        from .canonical_context import build_or_load_canonical_context
+
+        base_config = (
+            ExperimentConfig()
+            if self.base_config_path is None
+            else load_experiment_config(self.base_config_path).config
+        )
+        cache_root = self.output_dir / ".cache"
+        context_path = self.canonical_context_path or (
+            cache_root / "formal_cd" / f"{points[0].axis_name}-{self.dataset_split.value}"
+        )
+        road_path = self.road_artifact_path or (cache_root / "road")
+        context = build_or_load_canonical_context(
+            base_config,
+            points,
+            self.dataset_split,
+            context_path,
+            road_artifact_dir=road_path,
+            trusted_root=self.trusted_root_path or self.output_dir.parent,
+        )
+        road_manifest = read_json(road_path / "manifest.json")
+        self.canonical_context_path = _absolute(context_path)
+        self.road_artifact_path = _absolute(road_path)
+        self.trusted_root_path = _absolute(self.trusted_root_path or self.output_dir.parent)
+        self.canonical_context_fingerprint = context.fingerprint
+        self.road_artifact_fingerprint = road_manifest.get("fingerprint")
+        if not isinstance(self.road_artifact_fingerprint, str):
+            raise ValueError("road artifact manifest has no fingerprint")
 
     def _build_request(self, point: ExperimentPoint, output_dir: Path) -> PointWorkerRequest:
         builder = self.request_builder
@@ -355,7 +427,7 @@ class ProcessOrchestrator:
         self,
         point: ExperimentPoint,
         point_dir: Path,
-    ) -> tuple[Any, Any, Any, Path]:
+    ) -> tuple[Any, Any, Any, Path, PointWorkerRequest]:
         point_dir.mkdir(parents=True, exist_ok=True)
         _reclaim_owner_lock(point_dir / ".point-owner.lock")
         request = self._build_request(point, point_dir)
@@ -366,12 +438,21 @@ class ProcessOrchestrator:
         command = self._build_command(point, request_path, point_dir)
         try:
             try:
+                process_kwargs: dict[str, Any] = {
+                    "cwd": self.cwd,
+                    "stdout": stdout_handle,
+                    "stderr": stderr_handle,
+                    "text": True,
+                }
+                if os.name == "nt":
+                    process_kwargs["creationflags"] = getattr(
+                        subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+                    )
+                else:
+                    process_kwargs["start_new_session"] = True
                 process = self.popen_factory(
                     list(command),
-                    cwd=self.cwd,
-                    stdout=stdout_handle,
-                    stderr=stderr_handle,
-                    text=True,
+                    **process_kwargs,
                 )
             except TypeError as first_error:
                 # Tiny injected fakes often model only ``Popen(command)``;
@@ -384,7 +465,7 @@ class ProcessOrchestrator:
             stdout_handle.close()
             stderr_handle.close()
             raise
-        return process, stdout_handle, stderr_handle, request_path
+        return process, stdout_handle, stderr_handle, request_path, request
 
     def _record_snapshot(
         self,
@@ -463,29 +544,49 @@ class ProcessOrchestrator:
         self,
         point: ExperimentPoint,
         point_dir: Path,
+        *,
+        expected_run_id: str | None,
     ) -> tuple[PointSummary | None, str | None, str | None]:
         result_path = point_dir / "result.json"
         try:
             payload = read_json(result_path)
         except (FileNotFoundError, OSError, TypeError, ValueError) as error:
             return None, f"point result is unavailable: {error}", None
+        if payload.get("version") != RESULT_PROTOCOL_VERSION:
+            return None, "point result protocol version is unsupported", None
         if payload.get("status") != "success":
             return None, "point result does not have success status", None
         if payload.get("point_id") != point.point_id:
             return None, "point result ID does not match request", None
+        if expected_run_id is not None and payload.get("run_id") != expected_run_id:
+            return None, "point result run ID does not match request", None
         raw_payload = payload.get("algorithms")
         compact_payload = payload.get("metrics")
         raw = raw_payload if isinstance(raw_payload, Mapping) else {}
         compact = compact_payload if isinstance(compact_payload, Mapping) else {}
         normalized: dict[str, AggregatedAlgorithmResult] = {}
         try:
+            if set(raw) | set(compact) != set(self.methods):
+                raise ValueError("point result algorithms do not match request")
+            if raw and set(raw) != set(self.methods):
+                raise ValueError("point result raw algorithms do not match request")
+            if compact and set(compact) != set(self.methods):
+                raise ValueError("point result metric algorithms do not match request")
             for method in self.methods:
-                method_payload = raw.get(method, compact.get(method))
-                if not isinstance(method_payload, Mapping):
-                    raise ValueError(f"point result is missing method {method!r}")
-                normalized[method] = aggregate_algorithm_result(
-                    AlgorithmResult.from_payload(method, method_payload)
-                )
+                if method in raw:
+                    method_payload = raw[method]
+                    if not isinstance(method_payload, Mapping):
+                        raise TypeError(f"point result method {method!r} is not an object")
+                    normalized[method] = aggregate_algorithm_result(
+                        AlgorithmResult.from_payload(method, method_payload)
+                    )
+                else:
+                    method_payload = compact[method]
+                    if not isinstance(method_payload, Mapping):
+                        raise TypeError(f"point result metric {method!r} is not an object")
+                    normalized[method] = AggregatedAlgorithmResult.from_payload(
+                        method, method_payload
+                    )
         except (TypeError, ValueError, KeyError) as error:
             return None, f"point result metrics are invalid: {error}", None
         return PointSummary(point=point, algorithms=normalized), None, None
@@ -502,7 +603,11 @@ class ProcessOrchestrator:
         entry["returncode"] = returncode
         point_dir = entry["output_dir"]
         progress = _read_progress(point_dir / "progress.json")
-        summary, error, traceback = self._read_point_result(point, point_dir)
+        summary, error, traceback = self._read_point_result(
+            point,
+            point_dir,
+            expected_run_id=entry.get("run_id"),
+        )
         if returncode == 0 and summary is not None and error is None:
             record = self._record_snapshot(
                 point,
@@ -581,7 +686,7 @@ class ProcessOrchestrator:
         for entry in processes:
             process = entry["process"]
             try:
-                process.terminate()
+                self._signal_process_group(process, terminate=True)
             except (OSError, ProcessLookupError):
                 pass
         deadline = float(self.clock()) + self.interrupt_grace_s
@@ -613,14 +718,14 @@ class ProcessOrchestrator:
             process = entry["process"]
             try:
                 if process.poll() is None:
-                    process.kill()
+                    self._signal_process_group(process, terminate=False)
             except (OSError, ProcessLookupError):
                 pass
         for entry in running.values():
             process = entry["process"]
             try:
                 process.wait()
-            except (OSError, ProcessLookupError, TypeError):
+            except (AttributeError, OSError, ProcessLookupError, TypeError):
                 pass
             point = points_by_id[entry["point_id"]]
             point_dir = entry["output_dir"]
@@ -637,11 +742,37 @@ class ProcessOrchestrator:
                 error="interrupted by user",
                 traceback="interrupted by user",
             )
-            _reclaim_owner_lock(point_dir / ".point-owner.lock")
+            _reclaim_owner_lock(point_dir / ".point-owner.lock", assume_dead=True)
         slot_dir = self.flta_slot_dir or (self.output_dir / ".cache" / "flta-slots")
         try:
             FltaSlotPool(slot_dir, max_workers=self.flta_max_workers).reclaim_stale()
         except (OSError, ValueError):
+            pass
+
+    @staticmethod
+    def _signal_process_group(process: Any, *, terminate: bool) -> None:
+        """Stop a child session/process group with a portable fallback."""
+
+        pid = getattr(process, "pid", None)
+        if os.name != "nt" and type(pid) is int and pid > 0:
+            try:
+                os.killpg(pid, signal.SIGTERM if terminate else signal.SIGKILL)
+                return
+            except (OSError, ProcessLookupError):
+                # Injected fakes and already-reaped children do not have a
+                # usable process group; use the direct process API below.
+                pass
+        if os.name == "nt" and terminate:
+            ctrl_break = getattr(signal, "CTRL_BREAK_EVENT", None)
+            if ctrl_break is not None:
+                try:
+                    process.send_signal(ctrl_break)
+                    return
+                except (AttributeError, OSError, ProcessLookupError):
+                    pass
+        try:
+            (process.terminate if terminate else process.kill)()
+        except (AttributeError, OSError, ProcessLookupError):
             pass
 
     def _write_outputs(
@@ -709,10 +840,37 @@ class ProcessOrchestrator:
         points_by_id = {point.point_id: point for point in resolved_points}
         if len(points_by_id) != len(resolved_points):
             raise ValueError("point IDs must be unique")
+        run_lock = PointOwnerLock(self.output_dir / ".run-owner.lock")
+        run_lock.acquire()
+        self.run_id = uuid4().hex
+        self.point_records = {}
+        self.max_active_processes = []
         running: dict[str, dict[str, Any]] = {}
         failures: list[dict[str, Any]] = []
         summaries: dict[str, PointSummary] = {}
         next_index = 0
+        try:
+            # Formal CD setup is axis-scoped.  It runs once, before any point
+            # request is materialized, so every child receives the same real
+            # context/road fingerprints.
+            self._bootstrap_axis(resolved_points)
+        except BaseException:
+            run_lock.release()
+            raise
+        try:
+            for point in resolved_points:
+                self._record_snapshot(
+                    point,
+                    self.output_dir / point.point_id,
+                    pid=None,
+                    state="pending",
+                    returncode=None,
+                    started_at_epoch_s=0.0,
+                    started_at_monotonic_s=float(self.clock()),
+                )
+        except BaseException:
+            run_lock.release()
+            raise
         reporter = ProcessProgressReporter(
             enabled=self.progress_enabled,
             stream=self.progress_stream,
@@ -722,7 +880,11 @@ class ProcessOrchestrator:
             min_interval_s=self.progress_min_interval_s,
             clock=self.clock,
         )
-        reporter.__enter__()
+        try:
+            reporter.__enter__()
+        except BaseException:
+            run_lock.release()
+            raise
         try:
             self._write_split_status(points=resolved_points, state="starting")
             while next_index < len(resolved_points) or running:
@@ -736,7 +898,7 @@ class ProcessOrchestrator:
                     started_epoch = float(time())
                     started_mono = float(self.clock())
                     try:
-                        process, stdout_handle, stderr_handle, _request_path = self._spawn(
+                        process, stdout_handle, stderr_handle, _request_path, request = self._spawn(
                             point, point_dir
                         )
                     except Exception as error:  # noqa: BLE001 - point failure is isolated
@@ -772,6 +934,7 @@ class ProcessOrchestrator:
                         "returncode": None,
                         "started_at_epoch_s": started_epoch,
                         "started_at_monotonic_s": started_mono,
+                        "run_id": request.run_id,
                     }
                     running[point.point_id] = entry
                     self._record_snapshot(
@@ -816,13 +979,16 @@ class ProcessOrchestrator:
                 state=final_state,
                 failures=failures,
             )
-        except KeyboardInterrupt:
+        except BaseException as error:
             self._interrupt_children(points_by_id, running)
-            self._write_split_status(
-                points=resolved_points,
-                state="interrupted",
-                failures=failures,
-            )
+            try:
+                self._write_split_status(
+                    points=resolved_points,
+                    state=("interrupted" if isinstance(error, KeyboardInterrupt) else "failed"),
+                    failures=failures,
+                )
+            finally:
+                run_lock.release()
             raise
         finally:
             for entry in running.values():
@@ -858,7 +1024,10 @@ class ProcessOrchestrator:
             master_seeds=(() if self.master_seed is None else (self.master_seed,)),
             failures=tuple(failures),
         )
-        return self._write_outputs(result)
+        try:
+            return self._write_outputs(result)
+        finally:
+            run_lock.release()
 
     def run_all(
         self,
@@ -923,6 +1092,7 @@ class ProcessOrchestrator:
             clock=self.clock,
             sleep_fn=self.sleep_fn,
             master_seed=self.master_seed,
+            axis_bootstrap=self.axis_bootstrap,
         )
 
 

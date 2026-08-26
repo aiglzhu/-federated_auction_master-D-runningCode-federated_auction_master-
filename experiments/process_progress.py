@@ -199,6 +199,36 @@ class PointAlreadyOwnedError(RuntimeError):
 def _process_start_ticks(pid: int) -> int | None:
     """Return Linux process-start ticks when available for PID-reuse safety."""
 
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _FileTime(ctypes.Structure):
+                _fields_ = [("low", wintypes.DWORD), ("high", wintypes.DWORD)]
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return None
+            creation = _FileTime()
+            exit_time = _FileTime()
+            kernel_time = _FileTime()
+            user_time = _FileTime()
+            try:
+                if not kernel32.GetProcessTimes(
+                    handle,
+                    ctypes.byref(creation),
+                    ctypes.byref(exit_time),
+                    ctypes.byref(kernel_time),
+                    ctypes.byref(user_time),
+                ):
+                    return None
+                return (int(creation.high) << 32) | int(creation.low)
+            finally:
+                kernel32.CloseHandle(handle)
+        except (AttributeError, OSError, TypeError, ValueError):
+            return None
     try:
         fields = (Path(f"/proc/{pid}/stat").read_text(encoding="ascii")).split(
             " ", 2
@@ -220,6 +250,10 @@ def _owner_is_alive(owner: Mapping[str, Any]) -> bool:
         actual_start = _process_start_ticks(pid)
         if actual_start is not None:
             return actual_start == expected_start
+    if os.name == "nt" and expected_start is None:
+        # Without a Windows creation identity, PID reuse cannot be ruled out.
+        # Keep the claim occupied until its owner explicitly releases it.
+        return True
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -387,8 +421,8 @@ class FltaSlotPool:
         self.slot_dir = _validate_file_path(Path(slot_dir))
         if type(max_workers) is not int or max_workers <= 0:
             raise ValueError("max_workers must be a positive integer")
-        if not math.isfinite(float(poll_interval_s)) or poll_interval_s < 0:
-            raise ValueError("poll_interval_s must be finite and non-negative")
+        if not math.isfinite(float(poll_interval_s)) or poll_interval_s <= 0:
+            raise ValueError("poll_interval_s must be finite and positive")
         if not callable(clock) or not callable(sleep_fn):
             raise TypeError("clock and sleep_fn must be callable")
         self.max_workers = max_workers

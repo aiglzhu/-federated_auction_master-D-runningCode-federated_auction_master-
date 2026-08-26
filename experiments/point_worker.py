@@ -51,9 +51,10 @@ _REQUEST_FIELDS = frozenset(
         "canonical_context_fingerprint",
         "road_artifact_fingerprint",
         "comparison_dataset_split",
+        "run_id",
     }
 )
-_OPTIONAL_REQUEST_FIELDS = frozenset({"comparison_dataset_split"})
+_OPTIONAL_REQUEST_FIELDS = frozenset({"comparison_dataset_split", "run_id"})
 _POINT_REQUIRED_FIELDS = frozenset(
     {
         "preset",
@@ -363,6 +364,7 @@ class PointWorkerRequest:
     canonical_context_fingerprint: str | None
     road_artifact_fingerprint: str | None
     comparison_dataset_split: str | None = None
+    run_id: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -418,6 +420,15 @@ class PointWorkerRequest:
                 raise ValueError(
                     "comparison_dataset_split must match dataset_split"
                 )
+        if self.run_id is not None:
+            if (
+                type(self.run_id) is not str
+                or not self.run_id
+                or "/" in self.run_id
+                or "\\" in self.run_id
+                or "\x00" in self.run_id
+            ):
+                raise ValueError("run_id must be a safe non-empty string or None")
         for name, value, optional in (
             ("base_config_path", self.base_config_path, True),
             ("checkpoint_path", self.checkpoint_path, True),
@@ -469,6 +480,7 @@ class PointWorkerRequest:
             "canonical_context_fingerprint": self.canonical_context_fingerprint,
             "road_artifact_fingerprint": self.road_artifact_fingerprint,
             "comparison_dataset_split": self.comparison_dataset_split,
+            "run_id": self.run_id,
         }
 
     @classmethod
@@ -506,6 +518,7 @@ class PointWorkerRequest:
             canonical_context_fingerprint=copied["canonical_context_fingerprint"],
             road_artifact_fingerprint=copied["road_artifact_fingerprint"],
             comparison_dataset_split=copied.get("comparison_dataset_split"),
+            run_id=copied.get("run_id"),
         )
 
     @classmethod
@@ -793,6 +806,7 @@ def run_point_worker(request: PointWorkerRequest) -> int:
             "exit_code": 0,
             "pid": os.getpid(),
             "point_id": point.point_id,
+            "run_id": request.run_id,
             "point": point.to_dict(),
             # ``algorithms`` is the raw, existing AlgorithmResult shape so a
             # parent can reconstruct it with AlgorithmResult.from_payload.

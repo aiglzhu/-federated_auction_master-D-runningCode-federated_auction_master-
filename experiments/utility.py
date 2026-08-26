@@ -452,6 +452,7 @@ def _normalize_process_point(
     return {
         "point_id": point_id,
         "point": dict(point),
+        "axis_name": point.get("axis_name", record.get("axis_name", "-")),
         "axis_value": point.get("axis_value", record.get("axis_value")),
         "pid": pid,
         "state": state,
@@ -561,7 +562,8 @@ def render_process_progress_text(snapshot: Mapping[str, Any]) -> str:
             else "-"
         )
         lines.append(
-            f"{point['point_id']} | pid={point['pid'] or '-'} "
+            f"axis={point.get('axis_name', '-')} | point={point['point_id']} "
+            f"| pid={point['pid'] or '-'} "
             f"| state={point['state']} | algorithm={point['algorithm']} "
             f"| batch={batch} ({point['percentage']:.1f}%) "
             f"| matched/expired/total={point['matched']}/"
@@ -587,6 +589,7 @@ def build_process_progress_panel(
 
     table = Table(show_header=True, header_style="bold cyan", expand=True)
     for name in (
+        "axis",
         "point",
         "pid",
         "state",
@@ -608,6 +611,7 @@ def build_process_progress_panel(
             else "-"
         )
         table.add_row(
+            str(point.get("axis_name", "-")),
             str(point["point_id"]),
             "-" if point["pid"] is None else str(point["pid"]),
             str(point["state"]),

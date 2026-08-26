@@ -35,6 +35,7 @@ progress = {
     "version": 1,
     "pid": __import__("os").getpid(),
     "point_id": point["point_id"],
+    "run_id": payload.get("run_id"),
     "state": "running",
     "algorithm": "localsum",
     "completed_algorithms": 0,
@@ -69,6 +70,7 @@ result = {
     "status": "success",
     "pid": __import__("os").getpid(),
     "point_id": point["point_id"],
+    "run_id": payload.get("run_id"),
     "algorithms": {
         "localsum": {
             "method": "localsum",
