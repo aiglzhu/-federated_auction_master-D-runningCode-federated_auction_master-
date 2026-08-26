@@ -85,7 +85,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--rebuild-data-pool",
         action="store_true",
-        help="rebuild formal canonical/road caches before launching points",
+        help="rebuild canonical caches before launching points",
     )
     parser.add_argument(
         "--checkpoint",

@@ -385,6 +385,16 @@ small 快速闭环（WSL/Linux，一行；`default` 只跑一个门禁点；省�
 python -m experiments.run_suite --preset small --experiment default --dataset-split test --output-dir output/baseline-experiments/small-quick --max-workers 2 --flta-max-workers 1
 ```
 
+已实际完成一次真实成都 `small/default` 闭环：上述 process CLI（`--no-progress`、
+`--max-workers 2`、`--flta-max-workers 1`）退出码为 0，5 个 baseline 成功，FLTA
+因未提供 checkpoint 标记 `unavailable`，summary/plots/logs/progress 均已生成。由于
+`default` 只有一个点，实际 effective workers 为 1；点位并发由 process tests 与
+`parcel_num` 全量运行覆盖，需用户按需执行 `--experiment all`。
+
+formal 的 manifest-only preflight 也已在 warm cache 命中路径验证，覆盖全部 6 个
+axis、26 个点，并检查 selected split、quota/prefix、context/road fingerprints 与
+cache metadata；这些是运行记录概述，不依赖固定测试断言。
+
 small 全量各轴运行使用 `--experiment all`（Windows/WSL 也使用同一参数形式）：
 
 ```bash
@@ -523,8 +533,8 @@ FLTA unavailable 时 summary 只包含 `status`/`reason` 与方法 metadata，�
 `simulated time`、`Batch N/max` 与百分比、`matched+expired/total`、Local Waiting、
 Cross Pool、累计失败跨平台次数、OP、AR、BPT 和 wall runtime。
 
-真实成都 `small/default` 六算法闭环尚未作为本次实现的验证结果；完成后该结果也只用于
-实现门禁，不能替代 formal 全点位、多 seed 实验，也不能据此宣称某算法在全部规模上最优。
+真实成都 `small/default` 闭环已通过，但该结果只用于实现门禁，不能替代 formal 全点位、
+多 seed 实验，也不能据此宣称某算法在全部规模上最优。
 
 ### 9.5 Preflight 与故障排查
 
