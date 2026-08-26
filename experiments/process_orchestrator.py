@@ -107,6 +107,8 @@ _CHECKPOINT_EPISODE = re.compile(
     flags=re.IGNORECASE,
 )
 
+_CANONICAL_PROCESS_PRESETS = frozenset({"small", "formal", "formal_cd"})
+
 
 def _resolve_checkpoint_file(path: Path) -> Path:
     """Resolve a checkpoint directory to its deterministic checkpoint file."""
@@ -556,7 +558,13 @@ class ProcessOrchestrator:
     def _bootstrap_axis(self, points: Sequence[ExperimentPoint]) -> None:
         """Resolve one axis' shared artifacts before writing point requests."""
 
-        if points[0].preset in {"formal", "formal_cd"}:
+        preset = points[0].preset
+        builtin_process = (
+            self.axis_bootstrap is None
+            and self.command_builder is None
+            and self.request_builder is None
+        )
+        if preset in _CANONICAL_PROCESS_PRESETS and builtin_process:
             if self.master_seed is None:
                 raise ValueError("formal process runs require master_seed")
             for point in points:
@@ -590,7 +598,14 @@ class ProcessOrchestrator:
                         else values[name],
                     )
             return
-        if points[0].preset not in {"formal", "formal_cd"}:
+        # A custom command or request builder is an explicit process seam for
+        # tests/in-process callers.  Preserve that seam's legacy data setup;
+        # only the built-in point-worker protocol owns canonical axis setup.
+        if (
+            preset not in _CANONICAL_PROCESS_PRESETS
+            or self.command_builder is not None
+            or self.request_builder is not None
+        ):
             return
         cache_root = self.output_dir / ".cache"
         context_path = self.canonical_context_path or (
