@@ -1351,79 +1351,83 @@ def build_or_load_canonical_context(
 
         road_network = _synthetic_road_network(canonical_config)
 
-    scan = None
-    if base_config.dataset.adapter != "synthetic":
-        with _stage_context(stage_reporter, "dataset_scan", split=split.value):
-            scan = scan_platform_order_split_bounds(
-                base_config.paths.dataset_root,
-                full_day_dataset,
-                split=split,
-                platform_ids=platform_ids,
-            )
-    if base_config.dataset.adapter == "synthetic":
-        from env.Preparation import _synthetic_pool
-        from env.Domain import Station
-        from env.utils.GraphUtils import Region
-
-        with _stage_context(stage_reporter, "dataset_parse", split=split.value):
-            raw_pools = {
-                platform_id: _synthetic_pool(
-                    config=canonical_config,
+    try:
+        scan = None
+        if base_config.dataset.adapter != "synthetic":
+            with _stage_context(stage_reporter, "dataset_scan", split=split.value):
+                scan = scan_platform_order_split_bounds(
+                    base_config.paths.dataset_root,
+                    full_day_dataset,
                     split=split,
-                    platform_id=platform_id,
-                    road_network=road_network,
+                    platform_ids=platform_ids,
                 )
-                for platform_id in platform_ids
-            }
+        if base_config.dataset.adapter == "synthetic":
+            from env.Preparation import _synthetic_pool
+            from env.Domain import Station
+            from env.utils.GraphUtils import Region
 
-        region_index = RegionIndex(
-            regions=(
-                Region(
-                    region_id=f"R{index + 1}",
-                    node_ids=frozenset((f"n{index}",)),
-                )
-                for index in range(base_config.regions.region_count)
-            ),
-            graph_node_ids=road_network.node_ids,
-        )
-        station_index = StationIndex(
-            stations=(
-                Station(
-                    station_id=f"S{index + 1}",
-                    region_id=f"R{index + 1}",
-                    road_node_id=f"n{index}",
-                    location=road_network.location(f"n{index}"),
-                )
-                for index in range(base_config.regions.region_count)
-            ),
-            road_network=road_network,
-        )
-        grid_audit = {
-            "adapter": "synthetic",
-            "reference_point_count": sum(
-                len(pool.orders) * 2 for pool in raw_pools.values()
-            ),
-            "station_count": len(station_index.stations),
-            "station_snap_distances_m": [0.0] * len(station_index.stations),
-        }
-    else:
-        assert scan is not None
-        region_index, station_index, grid_audit = build_legacy_station_grid(
-            road_network=road_network,
-            reference_bounds=scan.reference_bounds,
-            parts=base_config.stations.station_grid_parts,
-            inset_ratio=base_config.stations.station_bounds_inset_ratio,
-            max_station_map_distance_m=None,
-        )
-        with _stage_context(stage_reporter, "dataset_parse", split=split.value):
-            raw_pools = load_platform_order_split(
-                base_config.paths.dataset_root,
-                full_day_dataset,
-                split=split,
-                platform_ids=platform_ids,
-                region_index=region_index,
-                master_seed=canonical_seed,
+            with _stage_context(stage_reporter, "dataset_parse", split=split.value):
+                raw_pools = {
+                    platform_id: _synthetic_pool(
+                        config=canonical_config,
+                        split=split,
+                        platform_id=platform_id,
+                        road_network=road_network,
+                    )
+                    for platform_id in platform_ids
+                }
+
+            region_index = RegionIndex(
+                regions=(
+                    Region(
+                        region_id=f"R{index + 1}",
+                        node_ids=frozenset((f"n{index}",)),
+                    )
+                    for index in range(base_config.regions.region_count)
+                ),
+                graph_node_ids=road_network.node_ids,
             )
+            station_index = StationIndex(
+                stations=(
+                    Station(
+                        station_id=f"S{index + 1}",
+                        region_id=f"R{index + 1}",
+                        road_node_id=f"n{index}",
+                        location=road_network.location(f"n{index}"),
+                    )
+                    for index in range(base_config.regions.region_count)
+                ),
+                road_network=road_network,
+            )
+            grid_audit = {
+                "adapter": "synthetic",
+                "reference_point_count": sum(
+                    len(pool.orders) * 2 for pool in raw_pools.values()
+                ),
+                "station_count": len(station_index.stations),
+                "station_snap_distances_m": [0.0] * len(station_index.stations),
+            }
+        else:
+            assert scan is not None
+            region_index, station_index, grid_audit = build_legacy_station_grid(
+                road_network=road_network,
+                reference_bounds=scan.reference_bounds,
+                parts=base_config.stations.station_grid_parts,
+                inset_ratio=base_config.stations.station_bounds_inset_ratio,
+                max_station_map_distance_m=None,
+            )
+            with _stage_context(stage_reporter, "dataset_parse", split=split.value):
+                raw_pools = load_platform_order_split(
+                    base_config.paths.dataset_root,
+                    full_day_dataset,
+                    split=split,
+                    platform_ids=platform_ids,
+                    region_index=region_index,
+                    master_seed=canonical_seed,
+                )
+    except BaseException:
+        road_network.close()
+        raise
     partition_seed = canonical_seed
     try:
         partition = TaskPartitioner(
@@ -1438,6 +1442,7 @@ def build_or_load_canonical_context(
             platform_ids=platform_ids,
         )
     except ValueError as error:
+        road_network.close()
         available = {
             platform_id: {
                 ParcelType.PICKUP: sum(
@@ -1465,6 +1470,9 @@ def build_or_load_canonical_context(
             f"canonical {split.value} maximum pool is insufficient: {details}; "
             f"source_error={error}"
         ) from error
+    except BaseException:
+        road_network.close()
+        raise
 
     original_by_id = {
         order.canonical_order_id: order
