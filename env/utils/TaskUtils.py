@@ -1063,7 +1063,7 @@ def _disk_seen_ids() -> Iterable[sqlite3.Connection]:
 
     with TemporaryDirectory(prefix=".task-dedup-") as temporary_dir:
         database_path = Path(temporary_dir) / "seen.sqlite3"
-        connection = sqlite3.connect(str(database_path), isolation_level=None)
+        connection = sqlite3.connect(str(database_path))
         try:
             connection.execute(
                 "CREATE TABLE semantic_ids (value TEXT PRIMARY KEY)"
@@ -1071,7 +1071,12 @@ def _disk_seen_ids() -> Iterable[sqlite3.Connection]:
             connection.execute(
                 "CREATE TABLE canonical_ids (value TEXT PRIMARY KEY)"
             )
+            connection.execute("BEGIN")
             yield connection
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
         finally:
             connection.close()
 

@@ -15,6 +15,7 @@ from uuid import uuid4
 
 _OWNER_FILENAME = "owner.json"
 _HEARTBEAT_FILENAME = "heartbeat"
+_GUARD_SUFFIX = ".guard"
 
 
 def _process_start_token(pid: int) -> str | None:
@@ -50,6 +51,86 @@ def _owner_is_alive(owner: dict[str, object]) -> bool:
     return current_token == start_token
 
 
+class _OperationGuard:
+    """Crash-recoverable short guard for lock-path transitions."""
+
+    def __init__(self, lock_dir: Path, timeout_s: float) -> None:
+        self._guard_dir = lock_dir.with_name(lock_dir.name + _GUARD_SUFFIX)
+        self._timeout_s = timeout_s
+        self._owner = uuid4().hex
+
+    def _try_reclaim(self) -> bool:
+        try:
+            age_s = time.time() - self._guard_dir.stat().st_mtime
+        except OSError:
+            return True
+        if age_s <= self._timeout_s:
+            return False
+        try:
+            owner = json.loads(
+                (self._guard_dir / _OWNER_FILENAME).read_text(
+                    encoding="ascii"
+                )
+            )
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            owner = {}
+        if isinstance(owner, dict) and _owner_is_alive(owner):
+            return False
+        reclaimed = self._guard_dir.with_name(
+            f".{self._guard_dir.name}.stale-{uuid4().hex}"
+        )
+        try:
+            os.replace(self._guard_dir, reclaimed)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        shutil.rmtree(reclaimed, ignore_errors=True)
+        return True
+
+    def __enter__(self) -> _OperationGuard:
+        self._guard_dir.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + self._timeout_s
+        while True:
+            try:
+                self._guard_dir.mkdir()
+                try:
+                    (self._guard_dir / _OWNER_FILENAME).write_text(
+                        json.dumps(
+                            {
+                                "pid": os.getpid(),
+                                "host": socket.gethostname(),
+                                "start_token": _process_start_token(os.getpid()),
+                                "token": self._owner,
+                            },
+                            sort_keys=True,
+                        ),
+                        encoding="ascii",
+                    )
+                except BaseException:
+                    shutil.rmtree(self._guard_dir, ignore_errors=True)
+                    raise
+                return self
+            except FileExistsError:
+                if self._try_reclaim():
+                    continue
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"timed out waiting for lock guard: {self._guard_dir}"
+                    )
+                time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
+
+    def __exit__(self, *_args: object) -> None:
+        owner_path = self._guard_dir / _OWNER_FILENAME
+        try:
+            owner = json.loads(owner_path.read_text(encoding="ascii"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return
+        if not isinstance(owner, dict) or owner.get("token") != self._owner:
+            return
+        shutil.rmtree(self._guard_dir, ignore_errors=True)
+
+
 class ExclusiveBuildLock:
     """Bounded, heartbeat-backed lock usable on POSIX and Windows."""
 
@@ -57,11 +138,13 @@ class ExclusiveBuildLock:
         self,
         target: Path,
         *,
-        timeout_s: float = 120.0,
+        timeout_s: float | None = None,
         stale_after_s: float = 600.0,
     ) -> None:
-        if timeout_s <= 0 or stale_after_s <= 0:
-            raise ValueError("lock timeouts must be positive")
+        if timeout_s is not None and timeout_s <= 0:
+            raise ValueError("lock timeout must be positive")
+        if stale_after_s <= 0:
+            raise ValueError("stale timeout must be positive")
         self._lock_dir = Path(target).with_name(
             f".{Path(target).name}.lock"
         )
@@ -81,37 +164,45 @@ class ExclusiveBuildLock:
 
     def acquire(self) -> None:
         self._lock_dir.parent.mkdir(parents=True, exist_ok=True)
-        deadline = time.monotonic() + self._timeout_s
+        deadline = (
+            None
+            if self._timeout_s is None
+            else time.monotonic() + self._timeout_s
+        )
         while True:
-            if self._lock_dir.is_symlink():
-                raise RuntimeError(f"build lock is a symlink: {self._lock_dir}")
-            try:
-                self._lock_dir.mkdir()
-                try:
-                    (self._lock_dir / _OWNER_FILENAME).write_text(
-                        json.dumps(self._owner_payload(), sort_keys=True),
-                        encoding="ascii",
+            guard_timeout = self._timeout_s or self._stale_after_s
+            with _OperationGuard(self._lock_dir, guard_timeout):
+                if self._lock_dir.is_symlink():
+                    raise RuntimeError(
+                        f"build lock is a symlink: {self._lock_dir}"
                     )
-                    (self._lock_dir / _HEARTBEAT_FILENAME).touch()
-                except BaseException:
-                    shutil.rmtree(self._lock_dir, ignore_errors=True)
-                    raise
-                self._heartbeat_stop.clear()
-                self._heartbeat_thread = Thread(
-                    target=self._heartbeat,
-                    name=f"build-lock-{self._owner[:8]}",
-                    daemon=True,
-                )
-                self._heartbeat_thread.start()
-                return
-            except FileExistsError:
-                if self._try_reclaim_stale():
-                    continue
-                if time.monotonic() >= deadline:
+                try:
+                    self._lock_dir.mkdir()
+                    try:
+                        (self._lock_dir / _OWNER_FILENAME).write_text(
+                            json.dumps(self._owner_payload(), sort_keys=True),
+                            encoding="ascii",
+                        )
+                        (self._lock_dir / _HEARTBEAT_FILENAME).touch()
+                    except BaseException:
+                        shutil.rmtree(self._lock_dir, ignore_errors=True)
+                        raise
+                    self._heartbeat_stop.clear()
+                    self._heartbeat_thread = Thread(
+                        target=self._heartbeat,
+                        name=f"build-lock-{self._owner[:8]}",
+                        daemon=True,
+                    )
+                    self._heartbeat_thread.start()
+                    return
+                except FileExistsError:
+                    progressed = not self._try_reclaim_stale()
+            if progressed:
+                if deadline is not None and time.monotonic() >= deadline:
                     raise TimeoutError(
                         f"timed out waiting for build lock: {self._lock_dir}"
                     )
-                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+                time.sleep(0.05)
 
     def _heartbeat(self) -> None:
         interval = min(1.0, max(0.01, self._stale_after_s / 3.0))
@@ -161,14 +252,16 @@ class ExclusiveBuildLock:
             self._heartbeat_stop.set()
             self._heartbeat_thread.join(timeout=1.0)
             self._heartbeat_thread = None
-        owner_path = self._lock_dir / _OWNER_FILENAME
-        try:
-            owner = json.loads(owner_path.read_text(encoding="ascii"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            return
-        if not isinstance(owner, dict) or owner.get("token") != self._owner:
-            return
-        shutil.rmtree(self._lock_dir, ignore_errors=True)
+        guard_timeout = self._timeout_s or self._stale_after_s
+        with _OperationGuard(self._lock_dir, guard_timeout):
+            owner_path = self._lock_dir / _OWNER_FILENAME
+            try:
+                owner = json.loads(owner_path.read_text(encoding="ascii"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                return
+            if not isinstance(owner, dict) or owner.get("token") != self._owner:
+                return
+            shutil.rmtree(self._lock_dir, ignore_errors=True)
 
     def __enter__(self) -> ExclusiveBuildLock:
         self.acquire()

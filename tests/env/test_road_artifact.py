@@ -289,3 +289,21 @@ def test_build_lock_reclaims_dead_owner_and_old_owner_cannot_delete_winner(
         assert lock_dir.is_dir()
     finally:
         winner.release()
+
+
+def test_build_lock_default_waiter_survives_active_owner_lease(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "artifact"
+    holder = ExclusiveBuildLock(target, stale_after_s=0.05)
+    holder.acquire()
+    contender = ExclusiveBuildLock(target, stale_after_s=0.05)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(contender.acquire)
+        try:
+            time.sleep(0.15)
+            assert not future.done()
+            holder.release()
+            future.result(timeout=1.0)
+        finally:
+            contender.release()
