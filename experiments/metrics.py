@@ -427,6 +427,16 @@ class AlgorithmResult:
             reason=reason,
         )
 
+    @classmethod
+    def from_dict(
+        cls,
+        method: str,
+        payload: Mapping[str, Any],
+    ) -> AlgorithmResult:
+        """Reconstruct a raw result from a worker-owned JSON object."""
+
+        return cls.from_payload(method, payload)
+
 
 @dataclass(frozen=True, slots=True)
 class PlatformAggregate:
@@ -536,6 +546,42 @@ class AggregatedAlgorithmResult:
                 for platform_id, samples in self.platform_series.items()
             }
         return payload
+
+    @classmethod
+    def from_payload(
+        cls,
+        method: str,
+        payload: AggregatedAlgorithmResult | Mapping[str, Any],
+    ) -> AggregatedAlgorithmResult:
+        """Rebuild canonical metrics from a plain worker result payload.
+
+        The raw ``AlgorithmResult`` remains the source of truth.  Recomputing
+        here intentionally preserves the existing OP/AR/BPT aggregation
+        semantics instead of trusting duplicated display-only scalar fields in
+        a JSON document.
+        """
+
+        if isinstance(payload, cls):
+            if payload.method == method:
+                return payload
+            raise ValueError(
+                f"aggregated result method differs: {payload.method!r} != {method!r}"
+            )
+        if not isinstance(payload, Mapping):
+            raise TypeError("aggregated result payload must be a mapping")
+        return aggregate_algorithm_result(
+            AlgorithmResult.from_payload(method, payload)
+        )
+
+    @classmethod
+    def from_dict(
+        cls,
+        method: str,
+        payload: Mapping[str, Any],
+    ) -> AggregatedAlgorithmResult:
+        """Alias for reconstructing metrics from a decoded JSON object."""
+
+        return cls.from_payload(method, payload)
 
 
 def aggregate_algorithm_result(result: AlgorithmResult) -> AggregatedAlgorithmResult:

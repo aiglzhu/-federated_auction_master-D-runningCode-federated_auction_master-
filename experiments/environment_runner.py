@@ -35,13 +35,13 @@ from training.Experiment import (
     build_experiment_runtime,
 )
 
+from .canonical_context import build_or_load_canonical_context
 from .metrics import AlgorithmResult, PlatformMetricSample
 from .specs import (
     FORMAL_PICKUP_DEADLINE_S,
     ExperimentPoint,
     build_sweep_points,
 )
-from .canonical_context import build_or_load_canonical_context
 from .utility import BatchProgressEvent
 
 
@@ -116,6 +116,9 @@ class ChengduPointRunner:
         checkpoint_path: Path | None = None,
         output_root: Path = Path("output/baseline_experiments/runtime"),
         dataset_split: DatasetSplit = DatasetSplit.TEST,
+        canonical_context_path: Path | None = None,
+        road_artifact_path: Path | None = None,
+        canonical_context_root: Path | None = None,
     ) -> None:
         self.base_config = base_config or ExperimentConfig()
         self.checkpoint_path = (
@@ -123,6 +126,19 @@ class ChengduPointRunner:
         )
         self.output_root = Path(output_root)
         self.dataset_split = dataset_split
+        self.canonical_context_path = (
+            None
+            if canonical_context_path is None
+            else Path(canonical_context_path)
+        )
+        self.road_artifact_path = (
+            None if road_artifact_path is None else Path(road_artifact_path)
+        )
+        self.canonical_context_root = (
+            None
+            if canonical_context_root is None
+            else Path(canonical_context_root)
+        )
         if not isinstance(dataset_split, DatasetSplit):
             raise TypeError("dataset_split must be a DatasetSplit")
 
@@ -135,20 +151,33 @@ class ChengduPointRunner:
                 master_seed=self.base_config.master_seed,
             )
             cache_dir = (
-                self.output_root
-                / ".cache"
-                / point.preset
-                / f"{point.axis_name}-{self.dataset_split.value}"
+                self.canonical_context_path
+                if self.canonical_context_path is not None
+                else (
+                    self.output_root
+                    / ".cache"
+                    / point.preset
+                    / f"{point.axis_name}-{self.dataset_split.value}"
+                )
             )
-            road_artifact_dir = self.output_root / ".cache" / "road"
+            road_artifact_dir = (
+                self.road_artifact_path
+                if self.road_artifact_path is not None
+                else self.output_root / ".cache" / "road"
+            )
             cache_root = self.output_root / ".cache"
+            trusted_root = (
+                self.canonical_context_root
+                if self.canonical_context_root is not None
+                else cache_root
+            )
             context = build_or_load_canonical_context(
                 self.base_config,
                 axis_points,
                 self.dataset_split,
                 cache_dir,
                 road_artifact_dir=road_artifact_dir,
-                trusted_root=cache_root,
+                trusted_root=trusted_root,
             )
             prepared = Environment.prepare_environment_split(
                 config,
