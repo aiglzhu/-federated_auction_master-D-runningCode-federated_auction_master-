@@ -2,7 +2,7 @@
 
 > **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
 
-**Goal:** Add `formal_cainiao` as a fully supported Chengdu experiment preset with its requested scales, time window, and preset-owned 600-second pickup deadline.
+**Goal:** Add and maintain `formal_cainiao` as a fully executable Chengdu experiment preset with its requested scales, time window, and preset-owned 600-second pickup deadline.
 
 **Architecture:** Extend `PresetSpec` so the existing preset contract owns the fixed pickup deadline alongside its time window. Pass that value through the existing `ParcelConfig` deadline fields and canonical context generation, while registering the new preset at the same CLI/process boundaries used by `formal_cd`.
 
@@ -104,3 +104,63 @@ Expected: all tests pass.
 Run: `git diff --check`
 
 Expected: no output and exit status 0.
+
+### Task 5: Support double-digit platform IDs in runtime randomness
+
+**Files:**
+- Modify: `tests/experiments/test_environment_runner.py`
+- Modify: `training/Experiment.py:1605-1637`
+
+**Step 1: Write the failing regression test**
+
+Build a `formal_cainiao` 16-platform point, create its runtime randomness, and
+assert every platform has all 15 peer secrets and each pair receives identical
+secret bytes from both providers.
+
+**Step 2: Run the test and confirm RED**
+
+Run: `python -m pytest -q tests/experiments/test_environment_runner.py::test_runtime_randomness_supports_double_digit_platform_ids`
+
+Expected: FAIL with `KeyError: ('P10', 'P2')`.
+
+**Step 3: Canonicalize pair identities at generation**
+
+Use `tuple(sorted((left, right)))` as the dictionary key and `_runtime_secret`
+identity when `pair_keys` is created, matching the existing lookup rule.
+
+**Step 4: Run the test and confirm GREEN**
+
+Run: `python -m pytest -q tests/experiments/test_environment_runner.py::test_runtime_randomness_supports_double_digit_platform_ids`
+
+Expected: PASS.
+
+### Task 6: Revise Cainiao sweep values and defaults
+
+**Files:**
+- Modify: `tests/experiments/test_suite.py`
+- Modify: `tests/experiments/test_flows_and_seeds.py`
+- Modify: `experiments/specs.py`
+- Modify: `README.md`
+
+**Step 1: Update tests first**
+
+Require EV values `(100, 150, 200, 300, 500)`, serving ranges
+`(1, 2, 4, 8, 10)`, default parcel count 5,000, default EV count 200, and
+default serving range 4 km.
+
+**Step 2: Run the focused tests and confirm RED**
+
+Run: `python -m pytest -q tests/experiments/test_suite.py::test_formal_cainiao_axes_defaults_window_and_deadline tests/experiments/test_flows_and_seeds.py::test_cli_accepts_formal_cainiao`
+
+Expected: failures showing the old values/defaults.
+
+**Step 3: Update the preset and README**
+
+Change only `formal_cainiao` axis/default entries and their documented table,
+default description, and dry-run expectations.
+
+**Step 4: Verify the complete experiment suite**
+
+Run: `python -c 'import arguments; arguments.TRAINING_DEVICE="cpu"; import pytest; raise SystemExit(pytest.main(["-q", "tests/experiments"]))'`
+
+Expected: all tests pass.
