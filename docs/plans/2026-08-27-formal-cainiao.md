@@ -20,8 +20,9 @@
 **Step 1: Write failing preset tests**
 
 Add assertions that `formal_cainiao` has parcel values `(500, 1000, 2000,
-5000, 10000)`, EV values `(50, 100, 200, 500, 1000)`, formal_cd's other
-axes/defaults, window `[46800, 50400)`, and preset deadline 600.
+5000, 10000)`, EV values `(100, 150, 200, 300, 500)`, serving ranges
+`(1, 2, 4, 8, 10)`, the approved defaults, window `[46800, 50400)`, and
+preset deadline 600.
 
 **Step 2: Write failing integration tests**
 

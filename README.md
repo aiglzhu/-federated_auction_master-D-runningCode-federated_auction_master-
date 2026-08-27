@@ -354,14 +354,14 @@ canonical fingerprint 不变。
 | 轴 | small | formal_cd | formal_cainiao |
 |---|---|---|---|
 | `parcel_num` | 100, 200, 300, 400, 500 | 5k, 20k, 50k, 100k, 200k | 500, 1k, 2k, 5k, 10k |
-| `ev_num` | 5, 10, 15, 20, 30 | 1k, 2k, 3k, 4k, 5k | 50, 100, 200, 500, 1k |
+| `ev_num` | 5, 10, 15, 20, 30 | 1k, 2k, 3k, 4k, 5k | 100, 150, 200, 300, 500 |
 | `capacity` | 10, 20, 30, 40, 50 | 20, 30, 50, 80, 100 | 20, 30, 50, 80, 100 |
 | `platform_num` | 2, 3, 4 | 2, 4, 8, 12, 16 | 2, 4, 8, 12, 16 |
-| `serving_range` (km) | 0.5, 1.0, 1.5, 2.0, 2.5 | 1, 2, 5, 10, 20 | 1, 2, 5, 10, 20 |
+| `serving_range` (km) | 0.5, 1.0, 1.5, 2.0, 2.5 | 1, 2, 5, 10, 20 | 1, 2, 4, 8, 10 |
 
 `default` 是单点门禁流程：small default 为 300 pickup、10 EV、容量 30、4 平台、
 1.5 km；formal_cd default 为 20,000 pickup、2,000 EV、容量 50、4 平台、5 km；
-formal_cainiao default 为 2,000 pickup、200 EV，其余三项与 formal_cd 相同。
+formal_cainiao default 为 5,000 pickup、200 EV、容量 50、4 平台、4 km。
 
 ### 9.2 命令
 

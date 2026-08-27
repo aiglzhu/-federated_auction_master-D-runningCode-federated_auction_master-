@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from baseline.Greedy import GreedyLocalMatcher
-from config import DatasetSplit, synthetic_experiment_config
+from config import DatasetSplit, ExperimentConfig, synthetic_experiment_config
 from env.Domain import (
     DecisionOutcomeCode,
     ParcelAction,
@@ -23,6 +23,7 @@ from experiments.environment_runner import (
     _empty_episode_accumulators,
 )
 from experiments.metrics import AlgorithmResult
+from experiments.specs import build_sweep_points
 from training.Experiment import (
     CheckpointCompatibilityError,
     ExperimentMethod,
@@ -142,6 +143,40 @@ def _build_synthetic_baseline_environment(config):
         prepared=prepared,
         **services.environment_kwargs(),
     )
+
+
+def test_runtime_randomness_supports_double_digit_platform_ids() -> None:
+    point = build_sweep_points(
+        preset="formal_cainiao",
+        axis="platform_num",
+    )[-1]
+    config = ChengduPointRunner(
+        base_config=ExperimentConfig(),
+    )._config_for_point(point)
+
+    randomness = _build_runtime_randomness(config)
+
+    providers = randomness.pairwise_key_providers
+    for left_index, left in enumerate(config.platform_ids):
+        for right in config.platform_ids[left_index + 1 :]:
+            context = {
+                "round_id": 1,
+                "base_model_version": 0,
+                "round_nonce": "runtime-randomness-test",
+                "quantization_scale": 1,
+                "tensor_name": "weight",
+                "shape": (1,),
+                "dtype": "torch.int64",
+            }
+            left_mask = providers[left].derive_mask(
+                peer_platform_id=right,
+                **context,
+            )
+            right_mask = providers[right].derive_mask(
+                peer_platform_id=left,
+                **context,
+            )
+            assert left_mask.equal(right_mask)
 
 
 def _actions_for(observations, action: ParcelAction):

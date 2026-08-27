@@ -84,10 +84,10 @@ def test_formal_cd_axes_default_and_alias_are_canonical() -> None:
 def test_formal_cainiao_axes_defaults_window_and_deadline() -> None:
     expected = {
         "parcel_num": (500, 1000, 2000, 5000, 10000),
-        "ev_num": (50, 100, 200, 500, 1000),
+        "ev_num": (100, 150, 200, 300, 500),
         "capacity": (20, 30, 50, 80, 100),
         "platform_num": (2, 4, 8, 12, 16),
-        "serving_range": (1, 2, 5, 10, 20),
+        "serving_range": (1, 2, 4, 8, 10),
     }
     for axis, values in expected.items():
         points = build_sweep_points(
@@ -99,11 +99,11 @@ def test_formal_cainiao_axes_defaults_window_and_deadline() -> None:
     point = build_sweep_points(
         preset="formal_cainiao", axis="default", master_seed=12
     )[0]
-    assert point.parcel_num == 2_000
+    assert point.parcel_num == 5_000
     assert point.ev_num == 200
     assert point.capacity == 50
     assert point.platform_num == 4
-    assert point.serving_range_km == 5
+    assert point.serving_range_km == 4
     assert point.window_start_s == 13 * 60 * 60
     assert point.window_end_s == 14 * 60 * 60
     assert get_preset("formal_cainiao").pickup_deadline_s == 600

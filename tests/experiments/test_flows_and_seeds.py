@@ -195,8 +195,9 @@ def test_cli_accepts_formal_cainiao(tmp_path: Path) -> None:
     assert payload["preset"] == "formal_cainiao"
     point = payload["points"][0]
     assert point["preset"] == "formal_cainiao"
-    assert point["parcel_num"] == 2_000
+    assert point["parcel_num"] == 5_000
     assert point["ev_num"] == 200
+    assert point["serving_range_km"] == 4.0
     assert point["window_start_s"] == 13 * 60 * 60
     assert point["window_end_s"] == 14 * 60 * 60
 

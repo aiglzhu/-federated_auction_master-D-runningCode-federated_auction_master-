@@ -1603,10 +1603,10 @@ def _build_runtime_randomness(
         }
     )
     pair_keys = {
-        (left, right): _runtime_secret(
+        _pairwise_platform_identity(left, right): _runtime_secret(
             config=config,
             domain=_RESEARCH_PAIRWISE_SECRET_DOMAIN,
-            identities=(left, right),
+            identities=_pairwise_platform_identity(left, right),
         )
         for left_index, left in enumerate(platform_ids)
         for right in platform_ids[left_index + 1 :]
@@ -1633,7 +1633,7 @@ def _build_runtime_randomness(
                 ),
                 shared_secrets_by_peer_id={
                     peer_id: pair_keys[
-                        tuple(sorted((platform_id, peer_id)))
+                        _pairwise_platform_identity(platform_id, peer_id)
                     ]
                     for peer_id in platform_ids
                     if peer_id != platform_id
@@ -1652,6 +1652,10 @@ def _build_runtime_randomness(
             ),
         ),
     )
+
+
+def _pairwise_platform_identity(left: str, right: str) -> tuple[str, str]:
+    return tuple(sorted((left, right)))
 
 
 def _runtime_secret(
