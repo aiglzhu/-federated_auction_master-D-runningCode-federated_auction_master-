@@ -669,7 +669,7 @@ def _prepare_from_canonical_context(
             f"{split.value!r}"
         )
     if (
-        context.manifest.preset == "formal_cd"
+        context.manifest.preset in {"formal_cd", "formal_cainiao"}
         and config.stations.station_grid_parts != 11
     ):
         raise ValueError(
@@ -755,13 +755,16 @@ def _prepare_from_canonical_context(
             )
 
         adapter = preparation_adapter(config.dataset.adapter)
+        pickup_deadline_s = int(
+            context.manifest.time_mapping["pickup_deadline_s"]
+        )
         canonical_materialize_config = replace(
             config,
             parcel=replace(
                 config.parcel,
                 pickup_deadline_policy="fixed",
-                pickup_deadline_min_s=720,
-                pickup_deadline_max_s=720,
+                pickup_deadline_min_s=pickup_deadline_s,
+                pickup_deadline_max_s=pickup_deadline_s,
             ),
         )
         prepared = _prepare_one_split(

@@ -175,6 +175,32 @@ def test_cli_accepts_formal_cd_and_formal_alias(tmp_path: Path) -> None:
         assert point["serving_range_km"] == 5.0
 
 
+def test_cli_accepts_formal_cainiao(tmp_path: Path) -> None:
+    output_dir = tmp_path / "formal_cainiao"
+    assert (
+        run_suite_main(
+            [
+                "--preset",
+                "formal_cainiao",
+                "--experiment",
+                "default",
+                "--output-dir",
+                str(output_dir),
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    payload = json.loads((output_dir / "points.json").read_text())
+    assert payload["preset"] == "formal_cainiao"
+    point = payload["points"][0]
+    assert point["preset"] == "formal_cainiao"
+    assert point["parcel_num"] == 2_000
+    assert point["ev_num"] == 200
+    assert point["window_start_s"] == 13 * 60 * 60
+    assert point["window_end_s"] == 14 * 60 * 60
+
+
 def test_run_all_exposes_six_shared_flow_entries() -> None:
     results = run_all(
         point_runner=_Runner(),

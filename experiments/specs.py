@@ -50,6 +50,15 @@ _AXIS_VALUES: Mapping[str, Mapping[str, tuple[int | float, ...]]] = {
             "serving_range": (1, 2, 5, 10, 20),
         }
     ),
+    "formal_cainiao": MappingProxyType(
+        {
+            "parcel_num": (500, 1000, 2000, 5000, 10000),
+            "ev_num": (50, 100, 200, 500, 1000),
+            "capacity": (20, 30, 50, 80, 100),
+            "platform_num": (2, 4, 8, 12, 16),
+            "serving_range": (1, 2, 5, 10, 20),
+        }
+    ),
 }
 
 FORMAL_WINDOW_START_S = 8 * 60 * 60
@@ -66,12 +75,21 @@ class PresetSpec:
     defaults: Mapping[str, int | float]
     window_start_s: int
     window_end_s: int
+    pickup_deadline_s: int | None
 
     def __post_init__(self) -> None:
         if self.name not in _AXIS_VALUES:
             raise ValueError(f"unknown experiment preset: {self.name}")
         if self.window_start_s < 0 or self.window_end_s <= self.window_start_s:
             raise ValueError("preset time window must be a positive interval")
+        if (
+            self.pickup_deadline_s is not None
+            and (
+                type(self.pickup_deadline_s) is not int
+                or self.pickup_deadline_s <= 0
+            )
+        ):
+            raise ValueError("preset pickup deadline must be a positive integer")
         values = {
             axis: tuple(values)
             for axis, values in self.axis_values.items()
@@ -102,6 +120,7 @@ PRESETS: Mapping[str, PresetSpec] = MappingProxyType(
             },
             window_start_s=8 * 60 * 60,
             window_end_s=9 * 60 * 60,
+            pickup_deadline_s=None,
         ),
         "formal_cd": PresetSpec(
             name="formal_cd",
@@ -115,6 +134,21 @@ PRESETS: Mapping[str, PresetSpec] = MappingProxyType(
             },
             window_start_s=FORMAL_WINDOW_START_S,
             window_end_s=FORMAL_WINDOW_END_S,
+            pickup_deadline_s=FORMAL_PICKUP_DEADLINE_S,
+        ),
+        "formal_cainiao": PresetSpec(
+            name="formal_cainiao",
+            axis_values=_AXIS_VALUES["formal_cainiao"],
+            defaults={
+                "parcel_num": 2_000,
+                "ev_num": 200,
+                "capacity": 50,
+                "platform_num": 4,
+                "serving_range": 5,
+            },
+            window_start_s=13 * 60 * 60,
+            window_end_s=14 * 60 * 60,
+            pickup_deadline_s=10 * 60,
         ),
     }
 )

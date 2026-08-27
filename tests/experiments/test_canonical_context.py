@@ -625,8 +625,14 @@ def test_canonical_cache_publish_restore_error_keeps_uuid_backup(
     assert (backups[0] / "old").read_text(encoding="utf-8") == "old"
 
 
+@pytest.mark.parametrize(
+    ("preset", "expected_deadline_s"),
+    (("small", 720), ("formal_cainiao", 600)),
+)
 def test_canonical_prepare_materializes_integer_time_and_fixed_deadline(
     tmp_path,
+    preset: str,
+    expected_deadline_s: int,
 ) -> None:
     config = synthetic_experiment_config(output_root=tmp_path / "run")
     config = replace(
@@ -639,6 +645,7 @@ def test_canonical_prepare_materializes_integer_time_and_fixed_deadline(
     )
     point = replace(
         _point(seed=1, pickup=2, dropoff=1, ev=2),
+        preset=preset,
         window_start_s=0,
         window_end_s=60,
     )
@@ -657,13 +664,18 @@ def test_canonical_prepare_materializes_integer_time_and_fixed_deadline(
         canonical_context_root=tmp_path,
     )
 
-    assert context.manifest.time_mapping["pickup_deadline_s"] == 720.0
+    assert context.manifest.time_mapping["pickup_deadline_s"] == float(
+        expected_deadline_s
+    )
     for dataset in prepared.task_partition.datasets.values():
         for parcel in (*dataset.pickup_parcels, *dataset.dropoff_parcels):
             assert type(parcel.arrival_time_s) is int
             assert 0 <= parcel.arrival_time_s < 60
             if parcel.parcel_type is ParcelType.PICKUP:
-                assert parcel.deadline_s - parcel.arrival_time_s == 720
+                assert (
+                    parcel.deadline_s - parcel.arrival_time_s
+                    == expected_deadline_s
+                )
     source_selections = {
         selection.platform_id: selection.source_ids
         for selection in prepared.task_partition.manifest.source_selections

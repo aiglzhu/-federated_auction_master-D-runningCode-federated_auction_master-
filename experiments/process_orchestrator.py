@@ -108,7 +108,9 @@ _CHECKPOINT_EPISODE = re.compile(
     flags=re.IGNORECASE,
 )
 
-_CANONICAL_PROCESS_PRESETS = frozenset({"small", "formal", "formal_cd"})
+_CANONICAL_PROCESS_PRESETS = frozenset(
+    {"small", "formal", "formal_cd", "formal_cainiao"}
+)
 
 
 def _resolve_checkpoint_file(path: Path) -> Path:
@@ -510,7 +512,7 @@ class ProcessOrchestrator:
                 )
 
     def _default_request(self, point: ExperimentPoint, output_dir: Path) -> PointWorkerRequest:
-        if point.preset in {"formal", "formal_cd"} and (
+        if point.preset in {"formal", "formal_cd", "formal_cainiao"} and (
             not isinstance(self.canonical_context_fingerprint, str)
             or not self.canonical_context_fingerprint
             or not isinstance(self.road_artifact_fingerprint, str)

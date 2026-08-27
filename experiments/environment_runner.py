@@ -43,9 +43,9 @@ from .canonical_context import (
 )
 from .metrics import AlgorithmResult, PlatformMetricSample
 from .specs import (
-    FORMAL_PICKUP_DEADLINE_S,
     ExperimentPoint,
     build_sweep_points,
+    get_preset,
 )
 from .utility import BatchProgressEvent
 
@@ -173,10 +173,10 @@ class ChengduPointRunner:
 
     def prepare(self, point: ExperimentPoint) -> PreparedExperimentPoint:
         config = self._config_for_point(point)
-        use_canonical_context = point.preset in {
-            "formal_cd",
-            "formal",
-        } or self.canonical_context_fingerprint is not None
+        use_canonical_context = (
+            get_preset(point.preset).pickup_deadline_s is not None
+            or self.canonical_context_fingerprint is not None
+        )
         if use_canonical_context:
             axis_points = build_sweep_points(
                 preset=point.preset,
@@ -328,10 +328,11 @@ class ChengduPointRunner:
 
     def _config_for_point(self, point: ExperimentPoint) -> ExperimentConfig:
         base = self.base_config
+        preset = get_preset(point.preset)
         pickup_deadline_s = (
-            FORMAL_PICKUP_DEADLINE_S
-            if point.preset in {"formal_cd", "formal"}
-            else base.parcel.pickup_deadline_max_s
+            base.parcel.pickup_deadline_max_s
+            if preset.pickup_deadline_s is None
+            else preset.pickup_deadline_s
         )
         parcel = (
             replace(
@@ -339,7 +340,7 @@ class ChengduPointRunner:
                 pickup_deadline_min_s=pickup_deadline_s,
                 pickup_deadline_max_s=pickup_deadline_s,
             )
-            if point.preset in {"formal_cd", "formal"}
+            if preset.pickup_deadline_s is not None
             else base.parcel
         )
         platform_ids = tuple(
@@ -387,7 +388,7 @@ class ChengduPointRunner:
             dropoff_counts_per_platform=dropoff_counts,
             max_source_records=(
                 base.dataset.max_source_records
-                if point.preset in {"formal_cd", "formal"}
+                if preset.pickup_deadline_s is not None
                 else max(
                     base.dataset.max_source_records,
                     max(
@@ -472,7 +473,10 @@ class ChengduPointRunner:
             **components.environment_kwargs(),
         )
         try:
-            if point is not None and point.preset == "formal_cd":
+            if (
+                point is not None
+                and get_preset(point.preset).pickup_deadline_s is not None
+            ):
                 environment.enable_pickup_terminal_stop()
             observations = environment.reset(seed)
             started = monotonic()
@@ -613,7 +617,10 @@ class ChengduPointRunner:
         started = monotonic()
         max_batches = self._max_batches(config)
         try:
-            if point is not None and point.preset == "formal_cd":
+            if (
+                point is not None
+                and get_preset(point.preset).pickup_deadline_s is not None
+            ):
                 runtime.environment.enable_pickup_terminal_stop()
             observations = trainer.start_episode(
                 seed=seed,

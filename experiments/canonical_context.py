@@ -70,6 +70,13 @@ def _canonical_preset_name(preset: str) -> str:
     return get_preset(preset).name
 
 
+def _canonical_pickup_deadline_s(preset: str) -> float:
+    configured = get_preset(preset).pickup_deadline_s
+    return float(
+        _FORMAL_PICKUP_DEADLINE_S if configured is None else configured
+    )
+
+
 def derive_axis_seed(master_seed: int, preset: str, axis_name: str) -> int:
     """Derive the one stable data-order seed for an experiment axis."""
 
@@ -1061,6 +1068,7 @@ def _canonical_cache_identity(
     ev_counts: Mapping[str, int],
 ) -> tuple[str, dict[str, object]]:
     first = points[0]
+    deadline_s = _canonical_pickup_deadline_s(first.preset)
     payload: dict[str, object] = {
         "cache_schema": _CANONICAL_CACHE_SCHEMA,
         "dataset_split": split.value,
@@ -1088,7 +1096,7 @@ def _canonical_cache_identity(
             "window_start_s": first.window_start_s,
             "window_end_s": first.window_end_s,
             "source_day_s": _SECONDS_PER_DAY,
-            "pickup_deadline_s": _FORMAL_PICKUP_DEADLINE_S,
+            "pickup_deadline_s": deadline_s,
         },
         "pickup_counts_by_platform": dict(pickup_counts),
         "dropoff_counts_by_platform": dict(dropoff_counts),
@@ -1250,6 +1258,7 @@ def _build_or_load_canonical_context_unlocked(
     ):
         raise ValueError("canonical axis points must be non-empty ExperimentPoints")
     first = normalised_points[0]
+    deadline_s = _canonical_pickup_deadline_s(first.preset)
     if any(
         _canonical_preset_name(point.preset) != _canonical_preset_name(first.preset)
         or point.axis_name != first.axis_name
@@ -1257,7 +1266,7 @@ def _build_or_load_canonical_context_unlocked(
     ):
         raise ValueError("canonical points must share one preset and axis")
     if (
-        _canonical_preset_name(first.preset) == "formal_cd"
+        get_preset(first.preset).pickup_deadline_s is not None
         and base_config.stations.station_grid_parts != 11
     ):
         raise ValueError(
@@ -1386,8 +1395,8 @@ def _build_or_load_canonical_context_unlocked(
         parcel=replace(
             base_config.parcel,
             pickup_deadline_policy="fixed",
-            pickup_deadline_min_s=int(_FORMAL_PICKUP_DEADLINE_S),
-            pickup_deadline_max_s=int(_FORMAL_PICKUP_DEADLINE_S),
+            pickup_deadline_min_s=int(deadline_s),
+            pickup_deadline_max_s=int(deadline_s),
         ),
     )
     if base_config.dataset.adapter == "chengdu":
@@ -1620,6 +1629,8 @@ def _materialize_canonical_context(
 
     from env.Environment import _fleet_seeds_for_split, _generate_initial_vehicles
 
+    deadline_s = _canonical_pickup_deadline_s(first.preset)
+
     original_by_id = {
         order.canonical_order_id: order
         for pool in raw_pools.values()
@@ -1712,7 +1723,7 @@ def _materialize_canonical_context(
             "window_start_s": first.window_start_s,
             "window_end_s": first.window_end_s,
             "source_day_s": _SECONDS_PER_DAY,
-            "pickup_deadline_s": _FORMAL_PICKUP_DEADLINE_S,
+            "pickup_deadline_s": deadline_s,
         },
         "source_identities": source_identities,
         "schema_version": _CANONICAL_CONTEXT_SCHEMA_VERSION,

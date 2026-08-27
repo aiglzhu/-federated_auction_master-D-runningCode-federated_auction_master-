@@ -332,32 +332,36 @@ Batch 按该方法重新抽样/竞价；同一 Batch 不换 EV、不 fallback，
 
 ### 9.1 实验点位与时间
 
-`small` 与 `formal_cd` 都使用 demand window `[08:00, 09:00)`；`formal` 是兼容
-别名，解析后统一记录为 `formal_cd`。formal_cd 每个 pickup 的 deadline 固定为
-`720 s`，因此仿真最多运行到 `09:12`（`window_end + deadline`），全部订单已经
-`ASSIGNED` 或 `EXPIRED` 时提前结束。最大 Batch 数为
-`ceil(4320 / batch_interval_s)`，进度百分比按该上限计算并限制在 100%。
+`small` 与 `formal_cd` 使用 demand window `[08:00, 09:00)`；`formal` 是兼容
+别名，解析后统一记录为 `formal_cd`。`formal_cainiao` 使用 `[13:00, 14:00)`。
+`formal_cd` 每个 pickup 的 deadline 固定为 `720 s`，因此仿真最多运行到 `09:12`；
+`formal_cainiao` 固定为 `600 s`，最多运行到 `14:10`（均为
+`window_end + deadline`）。全部订单已经
+`ASSIGNED` 或 `EXPIRED` 时提前结束。formal_cd 最大 Batch 数为
+`ceil(4320 / batch_interval_s)`，formal_cainiao 为
+`ceil(4200 / batch_interval_s)`；进度百分比按对应上限计算并限制在 100%。
 
 formal 的 canonical pool 只读取命令指定的 dataset split。每个 axis 先从该 split
 的全天订单流建立一个 maximum pool，再从同一份稳定排列取 nested prefix；因此
 `parcel_num`/`ev_num` 的小点位不会重新抽样，也不会混用 train、validation、test。
-全天秒数 `t` 压缩到一小时的公式是 `08:00 + t / 24`，pickup deadline 是压缩后的
-arrival 加 `720 s`，最终仿真上限为 `09:12`。
+formal_cd 将全天秒数 `t` 按 `08:00 + t / 24` 压缩，pickup deadline 是压缩后的
+arrival 加 `720 s`；formal_cainiao 对应为 `13:00 + t / 24` 和 arrival 加 `600 s`。
 
 正式 comparison split 建议每个平台固定使用该 split 的 2--3 个完整日期（当前
 成都 test 映射为每个平台 2--3 天）；比较时保持 split、source mapping、seed 和
 canonical fingerprint 不变。
 
-| 轴 | small | formal_cd |
-|---|---|---|
-| `parcel_num` | 100, 200, 300, 400, 500 | 5k, 20k, 50k, 100k, 200k |
-| `ev_num` | 5, 10, 15, 20, 30 | 1k, 2k, 3k, 4k, 5k |
-| `capacity` | 10, 20, 30, 40, 50 | 20, 30, 50, 80, 100 |
-| `platform_num` | 2, 3, 4 | 2, 4, 8, 12, 16 |
-| `serving_range` (km) | 0.5, 1.0, 1.5, 2.0, 2.5 | 1, 2, 5, 10, 20 |
+| 轴 | small | formal_cd | formal_cainiao |
+|---|---|---|---|
+| `parcel_num` | 100, 200, 300, 400, 500 | 5k, 20k, 50k, 100k, 200k | 500, 1k, 2k, 5k, 10k |
+| `ev_num` | 5, 10, 15, 20, 30 | 1k, 2k, 3k, 4k, 5k | 50, 100, 200, 500, 1k |
+| `capacity` | 10, 20, 30, 40, 50 | 20, 30, 50, 80, 100 | 20, 30, 50, 80, 100 |
+| `platform_num` | 2, 3, 4 | 2, 4, 8, 12, 16 | 2, 4, 8, 12, 16 |
+| `serving_range` (km) | 0.5, 1.0, 1.5, 2.0, 2.5 | 1, 2, 5, 10, 20 | 1, 2, 5, 10, 20 |
 
 `default` 是单点门禁流程：small default 为 300 pickup、10 EV、容量 30、4 平台、
-1.5 km；formal_cd default 为 20,000 pickup、2,000 EV、容量 50、4 平台、5 km。
+1.5 km；formal_cd default 为 20,000 pickup、2,000 EV、容量 50、4 平台、5 km；
+formal_cainiao default 为 2,000 pickup、200 EV，其余三项与 formal_cd 相同。
 
 ### 9.2 命令
 
@@ -376,6 +380,7 @@ prepare worker 中解析道路、扫描所选 split、地图匹配并建立 maxi
 ```bash
 python -m experiments.preflight --preset formal_cd --experiment all --dataset-split test --output-dir output/baseline-experiments/formal_cd-preflight
 python -m experiments.preflight --preset formal_cd --experiment all --dataset-split test --output-dir output/baseline-experiments/formal_cd-preflight --rebuild-data-pool
+python -m experiments.preflight --preset formal_cainiao --experiment all --dataset-split test --output-dir output/baseline-experiments/formal_cainiao-preflight
 ```
 
 small 快速闭环（WSL/Linux，一行；`default` 只跑一个门禁点；省略 checkpoint
@@ -407,6 +412,7 @@ formal 全量比较（WSL/Linux，一行；checkpoint 必须是已经验证过�
 
 ```bash
 python -m experiments.run_suite --preset formal_cd --experiment all --dataset-split test --output-dir output/baseline-experiments/formal-full --max-workers 4 --flta-max-workers 1 --checkpoint model/flta-episode-000200.pt
+python -m experiments.run_suite --preset formal_cainiao --experiment all --dataset-split test --output-dir output/baseline-experiments/formal-cainiao-full --max-workers 4 --flta-max-workers 1 --checkpoint model/flta-episode-000200.pt
 ```
 
 Windows PowerShell 对应的一行命令：
@@ -466,7 +472,7 @@ FLTA summary 只写 `status=unavailable` 和 reason。
 
 | 参数 | 作用与当前约束 |
 |---|---|
-| `--preset` | `small`、`formal_cd`（`formal` 仅兼容别名）；决定点位与时间契约 |
+| `--preset` | `small`、`formal_cd`、`formal_cainiao`（`formal` 仅兼容别名）；决定点位、时间与 deadline 契约 |
 | `--experiment` / `--axis` | named flow：`default`、`parcel_num`、`ev_num`、`capacity`、`platform_num`、`serving_range` 或 `all`；`--axis` 只兼容单 flow |
 | `--methods` | 一个或多个 `localsum rl-capa mra impgta fed-ltd flta`；默认全部六个 |
 | `--master-seed` | 单个 master seed（默认 `20260717`）；决定可复现的点 seed 与重试抽样 |
@@ -510,7 +516,7 @@ baseline 内部 `BaselineConfig` 默认值不是 CLI 独立参数：
 ```text
 output-dir/
 ├── .cache/road/                    # immutable road arrays + manifest/fingerprint
-├── .cache/formal_cd/<axis>-<split>/# axis maximum context + manifest
+├── .cache/<preset>/<axis>-<split>/ # axis maximum context + manifest
 ├── .cache/*-prepare.stdout.log     # axis worker stdout
 ├── .cache/*-prepare.stderr.log     # axis worker errors/traceback
 ├── preflight.json                  # manifest-only preflight summary (if requested)

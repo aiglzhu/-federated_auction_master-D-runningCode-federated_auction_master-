@@ -106,6 +106,18 @@ def test_preflight_uses_axis_manifest_and_writes_compact_summary(
     assert "context-fingerprint" in rendered
 
 
+def test_preflight_cli_accepts_formal_cainiao(tmp_path: Path) -> None:
+    args = preflight.build_parser().parse_args(
+        [
+            "--preset",
+            "formal_cainiao",
+            "--output-dir",
+            str(tmp_path),
+        ]
+    )
+    assert args.preset == "formal_cainiao"
+
+
 def test_preflight_rejects_zero_available_and_non_exact_prefixes() -> None:
     points = build_sweep_points(preset="small", axis="default", master_seed=7)
     manifest = _worker_manifest(points, available=0)

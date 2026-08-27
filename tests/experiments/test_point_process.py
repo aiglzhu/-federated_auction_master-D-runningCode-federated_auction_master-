@@ -173,6 +173,17 @@ def test_formal_worker_rejects_context_manifest_for_a_different_split(
         _validate_runtime_inputs(request, point)
 
 
+def test_formal_cainiao_worker_requires_canonical_fingerprints(
+    tmp_path: Path,
+) -> None:
+    point = replace(_tiny_point(), preset="formal_cainiao")
+    request_payload = _request(tmp_path).to_dict()
+    request_payload["point"] = point.to_dict()
+
+    with pytest.raises(TypeError, match="fingerprint"):
+        PointWorkerRequest.from_dict(request_payload)
+
+
 def test_small_worker_rejects_context_manifest_for_a_different_split(
     tmp_path: Path,
 ) -> None:
