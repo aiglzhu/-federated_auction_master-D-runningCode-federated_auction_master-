@@ -11,13 +11,14 @@ demand window, and a fixed 600-second pickup deadline.
 `formal_cainiao` is an independent preset identity, not an alias of
 `formal_cd`.
 
-- `parcel_num`: 500, 1,000, 2,000, 5,000, 10,000; default 2,000.
-- `ev_num`: 50, 100, 200, 500, 1,000; default 200.
+- `parcel_num`: 500, 1,000, 2,000, 5,000, 10,000; default 5,000.
+- `ev_num`: 100, 150, 200, 300, 500; default 200.
 - Demand window: `[13:00, 14:00)`.
 - Fixed pickup deadline: 600 seconds after parcel arrival.
 - Simulation horizon: 14:10.
-- `capacity`, `platform_num`, and `serving_range` sweep values and defaults are
-  identical to `formal_cd`.
+- `capacity` and `platform_num` sweep values and defaults are identical to
+  `formal_cd`.
+- `serving_range`: 1, 2, 4, 8, 10 km; default 4 km.
 
 The deadline belongs to the preset contract. `PresetSpec` supplies it to the
 existing `ParcelConfig.pickup_deadline_min_s` and
@@ -36,6 +37,14 @@ The built-in CLI and process-preset allowlists accept `formal_cainiao`.
 Pickup-terminal stopping and required canonical artifacts apply exactly as they
 do for `formal_cd`.
 
+## Pairwise randomness compatibility
+
+Runtime pairwise keys represent unordered platform pairs. Key generation and
+lookup must use the same lexical canonical form so double-digit platform IDs
+such as `P10` cannot reverse the tuple between storage and lookup. This keeps
+all existing single-digit identities unchanged and makes the 12- and
+16-platform sweep points executable.
+
 ## Verification
 
 Tests will establish:
@@ -45,4 +54,5 @@ Tests will establish:
 - CLI dry-run output and canonical preset identity;
 - canonical context manifests and materialized pickup deadlines use 600;
 - existing `formal_cd` remains fixed at 720 seconds;
+- runtime randomness builds symmetric pairwise providers for P1 through P16;
 - the focused experiment test suite passes.
