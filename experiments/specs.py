@@ -59,6 +59,15 @@ _AXIS_VALUES: Mapping[str, Mapping[str, tuple[int | float, ...]]] = {
             "serving_range": (1, 2, 4, 8, 10),
         }
     ),
+    "formal_cainiao_long": MappingProxyType(
+        {
+            "parcel_num": (500, 1000, 2000, 5000, 10000),
+            "ev_num": (100, 150, 200, 300, 500),
+            "capacity": (20, 30, 50, 80, 100),
+            "platform_num": (2, 4, 8, 12, 16),
+            "serving_range": (1, 2, 4, 8, 10),
+        }
+    ),
 }
 
 FORMAL_WINDOW_START_S = 8 * 60 * 60
@@ -148,6 +157,20 @@ PRESETS: Mapping[str, PresetSpec] = MappingProxyType(
             },
             window_start_s=13 * 60 * 60,
             window_end_s=14 * 60 * 60,
+            pickup_deadline_s=10 * 60,
+        ),
+        "formal_cainiao_long": PresetSpec(
+            name="formal_cainiao_long",
+            axis_values=_AXIS_VALUES["formal_cainiao_long"],
+            defaults={
+                "parcel_num": 10_000,
+                "ev_num": 200,
+                "capacity": 50,
+                "platform_num": 4,
+                "serving_range": 4,
+            },
+            window_start_s=8 * 60 * 60,
+            window_end_s=22 * 60 * 60,
             pickup_deadline_s=10 * 60,
         ),
     }

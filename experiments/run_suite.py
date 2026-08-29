@@ -41,7 +41,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run a shared-seed experiment sweep.")
     parser.add_argument(
         "--preset",
-        choices=("small", "formal_cd", "formal_cainiao", "formal"),
+        choices=(
+            "small",
+            "formal_cd",
+            "formal_cainiao",
+            "formal_cainiao_long",
+            "formal",
+        ),
         default="small",
     )
     parser.add_argument(

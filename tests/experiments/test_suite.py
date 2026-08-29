@@ -109,6 +109,23 @@ def test_formal_cainiao_axes_defaults_window_and_deadline() -> None:
     assert get_preset("formal_cainiao").pickup_deadline_s == 600
 
 
+def test_formal_cainiao_long_default_uses_requested_workload_and_window() -> None:
+    point = build_sweep_points(
+        preset="formal_cainiao_long",
+        axis="default",
+        master_seed=12,
+    )[0]
+
+    assert point.parcel_num == 10_000
+    assert point.ev_num == 200
+    assert point.capacity == 50
+    assert point.platform_num == 4
+    assert point.serving_range_km == 4.0
+    assert point.window_start_s == 8 * 60 * 60
+    assert point.window_end_s == 22 * 60 * 60
+    assert get_preset("formal_cainiao_long").pickup_deadline_s == 600
+
+
 def test_formal_test_source_mapping_covers_the_canonical_maximum_pool() -> None:
     config = ExperimentConfig()
     assert tuple(

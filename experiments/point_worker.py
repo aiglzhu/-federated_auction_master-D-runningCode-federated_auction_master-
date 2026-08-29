@@ -38,7 +38,13 @@ POINT_WORKER_PROTOCOL_VERSION = 1
 RESULT_PROTOCOL_VERSION = 1
 
 _CANONICAL_PROCESS_PRESETS = frozenset(
-    {"small", "formal", "formal_cd", "formal_cainiao"}
+    {
+        "small",
+        "formal",
+        "formal_cd",
+        "formal_cainiao",
+        "formal_cainiao_long",
+    }
 )
 
 _REQUEST_FIELDS = frozenset(
@@ -529,13 +535,23 @@ class PointWorkerRequest:
             "canonical_context_fingerprint",
             self.canonical_context_fingerprint,
             required=point.get("preset")
-            in {"formal", "formal_cd", "formal_cainiao"},
+            in {
+                "formal",
+                "formal_cd",
+                "formal_cainiao",
+                "formal_cainiao_long",
+            },
         )
         _validate_fingerprint(
             "road_artifact_fingerprint",
             self.road_artifact_fingerprint,
             required=point.get("preset")
-            in {"formal", "formal_cd", "formal_cainiao"},
+            in {
+                "formal",
+                "formal_cd",
+                "formal_cainiao",
+                "formal_cainiao_long",
+            },
         )
         _validate_request_layout(
             trusted_root_path=self.trusted_root_path,

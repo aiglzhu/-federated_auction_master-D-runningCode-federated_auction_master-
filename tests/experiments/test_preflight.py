@@ -118,6 +118,18 @@ def test_preflight_cli_accepts_formal_cainiao(tmp_path: Path) -> None:
     assert args.preset == "formal_cainiao"
 
 
+def test_preflight_cli_accepts_formal_cainiao_long(tmp_path: Path) -> None:
+    args = preflight.build_parser().parse_args(
+        [
+            "--preset",
+            "formal_cainiao_long",
+            "--output-dir",
+            str(tmp_path),
+        ]
+    )
+    assert args.preset == "formal_cainiao_long"
+
+
 def test_preflight_rejects_zero_available_and_non_exact_prefixes() -> None:
     points = build_sweep_points(preset="small", axis="default", master_seed=7)
     manifest = _worker_manifest(points, available=0)

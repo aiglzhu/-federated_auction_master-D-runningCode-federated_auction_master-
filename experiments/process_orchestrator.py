@@ -109,7 +109,13 @@ _CHECKPOINT_EPISODE = re.compile(
 )
 
 _CANONICAL_PROCESS_PRESETS = frozenset(
-    {"small", "formal", "formal_cd", "formal_cainiao"}
+    {
+        "small",
+        "formal",
+        "formal_cd",
+        "formal_cainiao",
+        "formal_cainiao_long",
+    }
 )
 
 

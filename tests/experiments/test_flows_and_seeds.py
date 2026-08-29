@@ -202,6 +202,35 @@ def test_cli_accepts_formal_cainiao(tmp_path: Path) -> None:
     assert point["window_end_s"] == 14 * 60 * 60
 
 
+def test_cli_accepts_formal_cainiao_long(tmp_path: Path) -> None:
+    output_dir = tmp_path / "formal_cainiao_long"
+    assert (
+        run_suite_main(
+            [
+                "--preset",
+                "formal_cainiao_long",
+                "--experiment",
+                "default",
+                "--methods",
+                "flta",
+                "--output-dir",
+                str(output_dir),
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    payload = json.loads((output_dir / "points.json").read_text())
+    assert payload["preset"] == "formal_cainiao_long"
+    point = payload["points"][0]
+    assert point["parcel_num"] == 10_000
+    assert point["ev_num"] == 200
+    assert point["platform_num"] == 4
+    assert point["window_start_s"] == 8 * 60 * 60
+    assert point["window_end_s"] == 22 * 60 * 60
+    assert point["preset"] == "formal_cainiao_long"
+
+
 def test_run_all_exposes_six_shared_flow_entries() -> None:
     results = run_all(
         point_runner=_Runner(),
