@@ -333,35 +333,42 @@ Batch 按该方法重新抽样/竞价；同一 Batch 不换 EV、不 fallback，
 ### 9.1 实验点位与时间
 
 `small` 与 `formal_cd` 使用 demand window `[08:00, 09:00)`；`formal` 是兼容
-别名，解析后统一记录为 `formal_cd`。`formal_cainiao` 使用 `[13:00, 14:00)`。
+别名，解析后统一记录为 `formal_cd`。`formal_cainiao` 使用 `[13:00, 14:00)`；
+`formal_cainiao_long` 是独立的 default 点，使用 `[08:00, 22:00)`。
 `formal_cd` 每个 pickup 的 deadline 固定为 `720 s`，因此仿真最多运行到 `09:12`；
 `formal_cainiao` 固定为 `600 s`，最多运行到 `14:10`（均为
-`window_end + deadline`）。全部订单已经
+`window_end + deadline`）。`formal_cainiao_long` 同样固定为 `600 s`，因此最多运行到
+`22:10`。全部订单已经
 `ASSIGNED` 或 `EXPIRED` 时提前结束。formal_cd 最大 Batch 数为
 `ceil(4320 / batch_interval_s)`，formal_cainiao 为
-`ceil(4200 / batch_interval_s)`；进度百分比按对应上限计算并限制在 100%。
+`ceil(4200 / batch_interval_s)`，formal_cainiao_long 为
+`ceil(51000 / batch_interval_s)`；进度百分比按对应上限计算并限制在 100%。
 
 formal 的 canonical pool 只读取命令指定的 dataset split。每个 axis 先从该 split
 的全天订单流建立一个 maximum pool，再从同一份稳定排列取 nested prefix；因此
 `parcel_num`/`ev_num` 的小点位不会重新抽样，也不会混用 train、validation、test。
 formal_cd 将全天秒数 `t` 按 `08:00 + t / 24` 压缩，pickup deadline 是压缩后的
 arrival 加 `720 s`；formal_cainiao 对应为 `13:00 + t / 24` 和 arrival 加 `600 s`。
+formal_cainiao_long 将同一全天秒数按 `08:00 + t / 24` 映射，arrival 加 `600 s`；
+这里的 22:00 是包裹到达窗口上界，22:00--22:10 的 deadline tail 仍计入仿真。
 
 正式 comparison split 建议每个平台固定使用该 split 的 2--3 个完整日期（当前
 成都 test 映射为每个平台 2--3 天）；比较时保持 split、source mapping、seed 和
 canonical fingerprint 不变。
 
-| 轴 | small | formal_cd | formal_cainiao |
-|---|---|---|---|
-| `parcel_num` | 100, 200, 300, 400, 500 | 5k, 20k, 50k, 100k, 200k | 500, 1k, 2k, 5k, 10k |
-| `ev_num` | 5, 10, 15, 20, 30 | 1k, 2k, 3k, 4k, 5k | 100, 150, 200, 300, 500 |
-| `capacity` | 10, 20, 30, 40, 50 | 20, 30, 50, 80, 100 | 20, 30, 50, 80, 100 |
-| `platform_num` | 2, 3, 4 | 2, 4, 8, 12, 16 | 2, 4, 8, 12, 16 |
-| `serving_range` (km) | 0.5, 1.0, 1.5, 2.0, 2.5 | 1, 2, 5, 10, 20 | 1, 2, 4, 8, 10 |
+| 轴 | small | formal_cd | formal_cainiao | formal_cainiao_long |
+|---|---|---|---|---|
+| `parcel_num` | 100, 200, 300, 400, 500 | 5k, 20k, 50k, 100k, 200k | 500, 1k, 2k, 5k, 10k | 500, 1k, 2k, 5k, 10k |
+| `ev_num` | 5, 10, 15, 20, 30 | 1k, 2k, 3k, 4k, 5k | 100, 150, 200, 300, 500 | 100, 150, 200, 300, 500 |
+| `capacity` | 10, 20, 30, 40, 50 | 20, 30, 50, 80, 100 | 20, 30, 50, 80, 100 | 20, 30, 50, 80, 100 |
+| `platform_num` | 2, 3, 4 | 2, 4, 8, 12, 16 | 2, 4, 8, 12, 16 | 2, 4, 8, 12, 16 |
+| `serving_range` (km) | 0.5, 1.0, 1.5, 2.0, 2.5 | 1, 2, 5, 10, 20 | 1, 2, 4, 8, 10 | 1, 2, 4, 8, 10 |
 
 `default` 是单点门禁流程：small default 为 300 pickup、10 EV、容量 30、4 平台、
 1.5 km；formal_cd default 为 20,000 pickup、2,000 EV、容量 50、4 平台、5 km；
-formal_cainiao default 为 5,000 pickup、200 EV、容量 50、4 平台、4 km。
+formal_cainiao default 为 5,000 pickup、200 EV、容量 50、4 平台、4 km；
+formal_cainiao_long default 为 10,000 pickup、200 EV、容量 50、4 平台、4 km，
+arrival window 为 `[08:00, 22:00)`。
 
 ### 9.2 命令
 
@@ -381,6 +388,7 @@ prepare worker 中解析道路、扫描所选 split、地图匹配并建立 maxi
 python -m experiments.preflight --preset formal_cd --experiment all --dataset-split test --output-dir output/baseline-experiments/formal_cd-preflight
 python -m experiments.preflight --preset formal_cd --experiment all --dataset-split test --output-dir output/baseline-experiments/formal_cd-preflight --rebuild-data-pool
 python -m experiments.preflight --preset formal_cainiao --experiment all --dataset-split test --output-dir output/baseline-experiments/formal_cainiao-preflight
+python -m experiments.preflight --preset formal_cainiao_long --experiment default --dataset-split test --output-dir output/baseline-experiments/formal-cainiao-long-preflight
 ```
 
 small 快速闭环（WSL/Linux，一行；`default` 只跑一个门禁点；省略 checkpoint
@@ -413,6 +421,19 @@ formal 全量比较（WSL/Linux，一行；checkpoint 必须是已经验证过�
 ```bash
 python -m experiments.run_suite --preset formal_cd --experiment all --dataset-split test --output-dir output/baseline-experiments/formal-full --max-workers 4 --flta-max-workers 1 --checkpoint model/flta-episode-000200.pt
 python -m experiments.run_suite --preset formal_cainiao --experiment all --dataset-split test --output-dir output/baseline-experiments/formal-cainiao-full --max-workers 4 --flta-max-workers 1 --checkpoint model/flta-episode-000200.pt
+```
+
+单独运行 `formal_cainiao_long` 的 FLTA default（200 EV、4 个 Platform、10,000
+pickup；先完成上面的 preflight）:
+
+```bash
+python -m experiments.run_suite --preset formal_cainiao_long --experiment default --methods flta --dataset-split test --output-dir output/baseline-experiments/formal-cainiao-long-default --max-workers 1 --flta-max-workers 1 --checkpoint model/flta-episode-000200.pt --no-progress
+```
+
+只检查点位生成、不加载数据或 checkpoint：
+
+```bash
+python -m experiments.run_suite --preset formal_cainiao_long --experiment default --output-dir output/baseline-experiments/formal-cainiao-long-dry-run --dry-run
 ```
 
 Windows PowerShell 对应的一行命令：
@@ -472,7 +493,7 @@ FLTA summary 只写 `status=unavailable` 和 reason。
 
 | 参数 | 作用与当前约束 |
 |---|---|
-| `--preset` | `small`、`formal_cd`、`formal_cainiao`（`formal` 仅兼容别名）；决定点位、时间与 deadline 契约 |
+| `--preset` | `small`、`formal_cd`、`formal_cainiao`、`formal_cainiao_long`（`formal` 仅兼容别名）；决定点位、时间与 deadline 契约 |
 | `--experiment` / `--axis` | named flow：`default`、`parcel_num`、`ev_num`、`capacity`、`platform_num`、`serving_range` 或 `all`；`--axis` 只兼容单 flow |
 | `--methods` | 一个或多个 `localsum rl-capa mra impgta fed-ltd flta`；默认全部六个 |
 | `--master-seed` | 单个 master seed（默认 `20260717`）；决定可复现的点 seed 与重试抽样 |
@@ -522,12 +543,22 @@ output-dir/
 ├── preflight.json                  # manifest-only preflight summary (if requested)
 ├── summary.json                  # 状态、OP/AR/BPT、CI metadata、artifact paths
 ├── metrics.csv                   # 点位级汇总；unavailable 的数值列为空
-├── raw/seed-<seed>/<point>/<method>/ # 每个 seed 的原始 metrics/CSV
-├── aggregate/<point>/<method>/       # 多 seed 汇总 metrics.json 与平台 plots
+├── raw/seed-<seed>/<point>/<method>/ # 每个 seed 的原始 metrics/CSV/平台 plots
+├── aggregate/<point>/<method>/       # 多 seed 汇总 metrics.json/CSV/平台 plots
 └── *.png                              # sweep OP/AR/BPT PNG
 ```
 
-`metrics.csv`、`platform_timeseries.csv` 和每个 raw seed 的原始数值永不平滑或重写。
+`metrics.csv`、`platform_timeseries.csv`、`profit_timeseries.csv` 和每个 raw seed 的原始
+数值永不平滑或重写。default 点会额外输出：
+
+- `profit_timeseries.csv`：按 120 s（2 min）窗口的每个平台和 `ALL` 行；包含
+  `local_profit`、`origin_cross_profit`、`serving_cross_profit`、`op`、
+  `origin_op` 以及三个对应的 rate。每个平台的 rate 分母是本行 `op`；`ALL` 先
+  汇总三个利润分量，再计算 OP 和 rate；`op=0` 时 rate 为 0。
+- `platform_origin_op.png`：不含 serving profit 的 origin OP 曲线。
+- `platform_profit_rates.png`：local、origin-cross、serving-cross 三个 rate 的三联图。
+
+`platform_timeseries.csv` 仍保留原有累计 20 s 样本；上述 2 min 数据是独立派生产物。
 平台收益图保留淡色 raw line/marker；有至少三个有序不同 x 点时，另画只用于展示的
 SciPy PCHIP 曲线，端点精确经过 raw 点；点数不足或 SciPy 不可用时退化为直线。
 Sweep 图同样保留 raw marker，并在多 seed metadata 提供 CI 时绘制 mean 的 95% CI
