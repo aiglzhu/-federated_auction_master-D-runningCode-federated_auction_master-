@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -411,6 +412,93 @@ def _multi_platform_result(method: str = "localsum"):
             total_orders=40,
         )
     )
+
+
+def _fixed_profit_interval_result():
+    start = 8 * 60 * 60
+    return aggregate_algorithm_result(
+        AlgorithmResult(
+            method="flta",
+            platform_series={
+                "P1": [
+                    {
+                        "timestamp_s": start + 120,
+                        "step_index": 5,
+                        "local_profit": 6,
+                        "origin_cross_profit": 2,
+                        "serving_cross_profit": 2,
+                        "total_profit": 10,
+                    },
+                    {
+                        "timestamp_s": start + 240,
+                        "step_index": 11,
+                        "local_profit": 6,
+                        "origin_cross_profit": 2,
+                        "serving_cross_profit": 2,
+                        "total_profit": 10,
+                    },
+                ],
+                "P2": [
+                    {
+                        "timestamp_s": start + 120,
+                        "step_index": 5,
+                        "local_profit": 4,
+                        "origin_cross_profit": 1,
+                        "serving_cross_profit": 1,
+                        "total_profit": 6,
+                    },
+                    {
+                        "timestamp_s": start + 240,
+                        "step_index": 11,
+                        "local_profit": 5,
+                        "origin_cross_profit": 1,
+                        "serving_cross_profit": 1,
+                        "total_profit": 7,
+                    },
+                ],
+            },
+            matched_orders=0,
+            total_orders=2,
+        )
+    )
+
+
+def test_profit_timeseries_csv_contains_op_origin_op_and_rates(tmp_path) -> None:
+    output_path = utility.write_profit_timeseries_csv(
+        _fixed_profit_interval_result(),
+        tmp_path / "profit_timeseries.csv",
+    )
+
+    with output_path.open(encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    by_key = {
+        (row["platform_id"], int(row["interval_index"])): row
+        for row in rows
+    }
+
+    first_p1 = by_key[("P1", 0)]
+    assert float(first_p1["op"]) == pytest.approx(10.0)
+    assert float(first_p1["origin_op"]) == pytest.approx(8.0)
+    assert float(first_p1["local_profit_rate"]) == pytest.approx(6 / 10)
+    assert float(first_p1["origin_cross_profit_rate"]) == pytest.approx(2 / 10)
+    assert float(first_p1["serving_cross_profit_rate"]) == pytest.approx(2 / 10)
+
+    first_all = by_key[("ALL", 0)]
+    assert float(first_all["local_profit"]) == pytest.approx(10.0)
+    assert float(first_all["origin_cross_profit"]) == pytest.approx(3.0)
+    assert float(first_all["serving_cross_profit"]) == pytest.approx(3.0)
+    assert float(first_all["op"]) == pytest.approx(16.0)
+    assert float(first_all["origin_op"]) == pytest.approx(13.0)
+    assert float(first_all["local_profit_rate"]) == pytest.approx(10 / 16)
+    assert float(first_all["origin_cross_profit_rate"]) == pytest.approx(3 / 16)
+    assert float(first_all["serving_cross_profit_rate"]) == pytest.approx(3 / 16)
+
+    second_p1 = by_key[("P1", 1)]
+    assert float(second_p1["op"]) == pytest.approx(0.0)
+    assert float(second_p1["origin_op"]) == pytest.approx(0.0)
+    assert float(second_p1["local_profit_rate"]) == pytest.approx(0.0)
+    assert float(second_p1["origin_cross_profit_rate"]) == pytest.approx(0.0)
+    assert float(second_p1["serving_cross_profit_rate"]) == pytest.approx(0.0)
 
 
 def test_cumulative_matched_orders_must_not_decrease() -> None:

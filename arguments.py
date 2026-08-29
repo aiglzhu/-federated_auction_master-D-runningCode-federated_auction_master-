@@ -113,6 +113,7 @@ PLATFORM_NUM = 4  # 参与仿真的平台数量。
 SIMULATION_START_TIME_S = 8 * 60 * 60  # 仿真起始秒数。
 SIMULATION_END_TIME_S = ARRIVAL_WINDOW_END_S + PICKUP_DEADLINE_MAX_S  # 仿真结束秒数。
 SIMULATION_STEP_SIZE_S = 20  # 全局逻辑时钟步长（秒）。
+PROFIT_INTERVAL_S = 2 * 60  # 利润数据与曲线的固定记录间隔（秒）。
 WAIT_MASK_ADVANCE_STEPS = 5  # WAIT 合法需至少再存活 N 个决策步，为截止前强制 RELEASE 预留窗口。
 
 # 奖励与拍卖

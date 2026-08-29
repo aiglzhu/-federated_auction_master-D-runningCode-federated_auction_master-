@@ -15,6 +15,8 @@ from time import monotonic
 from types import MappingProxyType
 from typing import Any, TextIO
 
+from arguments import PROFIT_INTERVAL_S, SIMULATION_STEP_SIZE_S
+
 from .metrics import AggregatedAlgorithmResult
 
 
@@ -830,8 +832,182 @@ _PROFIT_FIELDS: tuple[tuple[str, str], ...] = (
     ("origin_cross_profit", "Origin cross profit"),
     ("serving_cross_profit", "Serving cross profit"),
 )
-_PROFIT_INTERVAL_STEPS = 6
-_PROFIT_INTERVAL_MINUTES = 2
+_RATE_FIELDS: tuple[tuple[str, str], ...] = (
+    ("local_profit_rate", "Local profit rate"),
+    ("origin_cross_profit_rate", "Origin cross-profit rate"),
+    ("serving_cross_profit_rate", "Serving cross-profit rate"),
+)
+_PROFIT_INTERVAL_STEPS = PROFIT_INTERVAL_S // SIMULATION_STEP_SIZE_S
+_PROFIT_INTERVAL_MINUTES = PROFIT_INTERVAL_S // 60
+_PROFIT_TIMESERIES_FIELDS = (
+    "master_seed",
+    "seed",
+    "method",
+    "platform_id",
+    "interval_index",
+    "interval_start_s",
+    "interval_end_s",
+    "local_profit",
+    "origin_cross_profit",
+    "serving_cross_profit",
+    "op",
+    "origin_op",
+    "local_profit_rate",
+    "origin_cross_profit_rate",
+    "serving_cross_profit_rate",
+)
+
+
+if PROFIT_INTERVAL_S <= 0 or SIMULATION_STEP_SIZE_S <= 0:
+    raise ValueError("profit interval and simulation step must be positive")
+if PROFIT_INTERVAL_S % SIMULATION_STEP_SIZE_S:
+    raise ValueError("profit interval must be divisible by simulation step")
+
+
+def _safe_profit_rate(profit: float, op: float) -> float:
+    return 0.0 if op == 0.0 else profit / op
+
+
+def _interval_profit_rows(
+    result: AggregatedAlgorithmResult,
+) -> dict[str, tuple[dict[str, Any], ...]]:
+    """Project cumulative samples into fixed-width profit intervals."""
+
+    platform_rows: dict[str, tuple[dict[str, Any], ...]] = {}
+    all_rows: dict[int, dict[str, Any]] = {}
+    component_fields = (
+        "local_profit",
+        "origin_cross_profit",
+        "serving_cross_profit",
+    )
+    for platform_id, samples in result.platform_series.items():
+        ordered = sorted(samples, key=lambda sample: sample.step_index)
+        if not ordered:
+            continue
+        endpoints: dict[int, Any] = {}
+        for sample in ordered:
+            interval_index = int(sample.step_index) // _PROFIT_INTERVAL_STEPS
+            endpoints[interval_index] = sample
+        previous_cumulative = {field: 0.0 for field in component_fields}
+        previous_cumulative_total = 0.0
+        rows: list[dict[str, Any]] = []
+        for interval_index, sample in sorted(endpoints.items()):
+            components = {
+                field: float(getattr(sample, field)) - previous_cumulative[field]
+                for field in component_fields
+            }
+            op = float(sample.total_profit) - previous_cumulative_total
+            row = {
+                "platform_id": str(platform_id),
+                "interval_index": interval_index,
+                "interval_start_s": float(sample.timestamp_s) - PROFIT_INTERVAL_S,
+                "interval_end_s": float(sample.timestamp_s),
+                **components,
+                "op": op,
+                "origin_op": op - components["serving_cross_profit"],
+            }
+            row.update(
+                {
+                    field: _safe_profit_rate(
+                        float(row[profit_field]),
+                        op,
+                    )
+                    for field, profit_field in (
+                        ("local_profit_rate", "local_profit"),
+                        ("origin_cross_profit_rate", "origin_cross_profit"),
+                        ("serving_cross_profit_rate", "serving_cross_profit"),
+                    )
+                }
+            )
+            rows.append(row)
+            previous_cumulative = {
+                field: float(getattr(sample, field))
+                for field in component_fields
+            }
+            previous_cumulative_total = float(sample.total_profit)
+
+            aggregate = all_rows.setdefault(
+                interval_index,
+                {
+                    "platform_id": "ALL",
+                    "interval_index": interval_index,
+                    "interval_start_s": [],
+                    "interval_end_s": [],
+                    **{field: 0.0 for field in component_fields},
+                },
+            )
+            aggregate["interval_start_s"].append(row["interval_start_s"])
+            aggregate["interval_end_s"].append(row["interval_end_s"])
+            for field in component_fields:
+                aggregate[field] += components[field]
+        platform_rows[str(platform_id)] = tuple(rows)
+
+    if all_rows:
+        rows = []
+        for interval_index, aggregate in sorted(all_rows.items()):
+            components = {
+                field: float(aggregate[field])
+                for field in (
+                    "local_profit",
+                    "origin_cross_profit",
+                    "serving_cross_profit",
+                )
+            }
+            op = fsum(components.values())
+            row = {
+                "platform_id": "ALL",
+                "interval_index": interval_index,
+                "interval_start_s": fsum(aggregate["interval_start_s"])
+                / len(aggregate["interval_start_s"]),
+                "interval_end_s": fsum(aggregate["interval_end_s"])
+                / len(aggregate["interval_end_s"]),
+                **components,
+                "op": op,
+                "origin_op": op - components["serving_cross_profit"],
+            }
+            row.update(
+                {
+                    field: _safe_profit_rate(
+                        float(row[profit_field]),
+                        op,
+                    )
+                    for field, profit_field in (
+                        ("local_profit_rate", "local_profit"),
+                        ("origin_cross_profit_rate", "origin_cross_profit"),
+                        ("serving_cross_profit_rate", "serving_cross_profit"),
+                    )
+                }
+            )
+            rows.append(row)
+        platform_rows["ALL"] = tuple(rows)
+    return platform_rows
+
+
+def write_profit_timeseries_csv(
+    result: AggregatedAlgorithmResult,
+    output_path: Path,
+    *,
+    seed: int | None = None,
+    master_seed: int | None = None,
+) -> Path:
+    """Write fixed-interval component profits, OP, and profit rates."""
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    rows_by_platform = _interval_profit_rows(result)
+    with output_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=_PROFIT_TIMESERIES_FIELDS)
+        writer.writeheader()
+        for platform_id, rows in rows_by_platform.items():
+            for row in rows:
+                writer.writerow(
+                    {
+                        "master_seed": master_seed,
+                        "seed": seed,
+                        "method": result.method,
+                        **row,
+                    }
+                )
+    return output_path
 
 
 def _clock_label(value: float, _position: float | None = None) -> str:
@@ -899,25 +1075,20 @@ def _platform_field_series(
     if field not in {name for name, _title in _PROFIT_FIELDS}:
         raise ValueError(f"unsupported platform profit field: {field}")
 
+    interval_field = "op" if field == "total_profit" else field
+    rows_by_platform = _interval_profit_rows(result)
     platform_curves: dict[str, tuple[list[float], list[float]]] = {}
     values_by_window: dict[str, dict[int, tuple[float, float]]] = {}
-    for platform_id, samples in result.platform_series.items():
-        ordered = sorted(samples, key=lambda sample: sample.step_index)
-        if not ordered:
+    for platform_id in result.platform_series:
+        rows = rows_by_platform.get(str(platform_id), ())
+        if not rows:
             continue
-        endpoints: dict[int, Any] = {}
-        for sample in ordered:
-            window_index = int(sample.step_index) // _PROFIT_INTERVAL_STEPS
-            endpoints[window_index] = sample
-        previous_cumulative = 0.0
         window_values: dict[int, tuple[float, float]] = {}
-        for window_index, sample in sorted(endpoints.items()):
-            cumulative = float(getattr(sample, field))
-            window_values[window_index] = (
-                float(sample.timestamp_s),
-                cumulative - previous_cumulative,
+        for row in rows:
+            window_values[int(row["interval_index"])] = (
+                float(row["interval_end_s"]),
+                float(row[interval_field]),
             )
-            previous_cumulative = cumulative
         values_by_window[platform_id] = window_values
         platform_curves[platform_id] = (
             [timestamp for timestamp, _value in window_values.values()],
