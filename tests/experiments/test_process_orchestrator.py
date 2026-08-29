@@ -175,6 +175,52 @@ def test_process_run_all_uses_instance_master_seed_for_supplied_points(
     assert results["default"].master_seeds == (13,)
 
 
+def test_process_default_writes_profit_data_and_plots(tmp_path: Path) -> None:
+    script = _write_fake_worker(tmp_path / "fake_worker.py")
+    points = build_sweep_points(
+        preset="small", axis="default", master_seed=7
+    )
+    orchestrator = ProcessOrchestrator(
+        output_dir=tmp_path / "run",
+        methods=("localsum",),
+        max_workers=1,
+        progress_enabled=False,
+        command_builder=lambda point, request_path, output_dir: (
+            sys.executable,
+            str(script),
+            str(request_path),
+            str(output_dir),
+        ),
+    )
+
+    result = orchestrator.run(points)
+
+    method_dir = tmp_path / "run" / points[0].point_id / "localsum"
+    assert result.status == "succeeded"
+    assert (method_dir / "profit_timeseries.csv").exists()
+    assert {
+        path.name for path in method_dir.glob("*.png")
+    } == {
+        "platform_total_profit.png",
+        "platform_local_profit.png",
+        "platform_origin_cross_profit.png",
+        "platform_serving_cross_profit.png",
+        "platform_origin_op.png",
+        "platform_profit_rates.png",
+    }
+    assert set(result.points[0].artifacts["localsum"]) == {
+        "metrics_json",
+        "platform_timeseries_csv",
+        "profit_timeseries_csv",
+        "platform_total_profit_png",
+        "platform_local_profit_png",
+        "platform_origin_cross_profit_png",
+        "platform_serving_cross_profit_png",
+        "platform_origin_op_png",
+        "platform_profit_rates_png",
+    }
+
+
 def test_small_default_process_bootstraps_canonical_axis(tmp_path: Path) -> None:
     points = build_sweep_points(
         preset="small", axis="parcel_num", master_seed=7

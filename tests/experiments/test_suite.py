@@ -385,13 +385,30 @@ def test_orchestrator_prepares_once_and_passes_same_seed_in_method_order(
         metrics_payload = json.loads((method_dir / "metrics.json").read_text(encoding="utf-8"))
         assert metrics_payload["seed"] == points[0].seed
         assert metrics_payload["batch_processing_time_mean_ms"] == pytest.approx(500)
-        assert not list(method_dir.glob("*.png"))
+        assert (method_dir / "profit_timeseries.csv").exists()
+        assert {
+            path.name for path in method_dir.glob("*.png")
+        } == {
+            "platform_total_profit.png",
+            "platform_local_profit.png",
+            "platform_origin_cross_profit.png",
+            "platform_serving_cross_profit.png",
+            "platform_origin_op.png",
+            "platform_profit_rates.png",
+        }
     assert result.points[0].artifacts["localsum"]["metrics_json"].endswith(
         "metrics.json"
     )
     assert set(result.points[0].artifacts["localsum"]) == {
         "metrics_json",
         "platform_timeseries_csv",
+        "profit_timeseries_csv",
+        "platform_total_profit_png",
+        "platform_local_profit_png",
+        "platform_origin_cross_profit_png",
+        "platform_serving_cross_profit_png",
+        "platform_origin_op_png",
+        "platform_profit_rates_png",
     }
 
 

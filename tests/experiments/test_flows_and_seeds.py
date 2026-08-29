@@ -281,24 +281,38 @@ def test_multi_seed_writes_raw_csv_and_cross_seed_aggregate(
     csv_payload = csv_paths[0].read_text()
     assert "timestamp_s" in csv_payload
     assert "P1" in csv_payload
-    assert not list((output_dir / "raw").rglob("*.png"))
+    raw_pngs = list((output_dir / "raw").rglob("*.png"))
+    assert len(raw_pngs) == 12
+    assert {path.name for path in raw_pngs} == {
+        "platform_total_profit.png",
+        "platform_local_profit.png",
+        "platform_origin_cross_profit.png",
+        "platform_serving_cross_profit.png",
+        "platform_origin_op.png",
+        "platform_profit_rates.png",
+    }
     aggregate_pngs = list((output_dir / "aggregate").rglob("*.png"))
-    assert len(aggregate_pngs) == 4
+    assert len(aggregate_pngs) == 6
     assert {path.name for path in aggregate_pngs} == {
         "platform_total_profit.png",
         "platform_local_profit.png",
         "platform_origin_cross_profit.png",
         "platform_serving_cross_profit.png",
+        "platform_origin_op.png",
+        "platform_profit_rates.png",
     }
     assert not list(output_dir.glob("comparison_*.png"))
     artifact_keys = set(result.points[0].artifacts["localsum"])
     assert artifact_keys == {
         "metrics_json",
         "platform_timeseries_csv",
+        "profit_timeseries_csv",
         "platform_total_profit_png",
         "platform_local_profit_png",
         "platform_origin_cross_profit_png",
         "platform_serving_cross_profit_png",
+        "platform_origin_op_png",
+        "platform_profit_rates_png",
     }
 
 
@@ -625,16 +639,22 @@ def test_platform_plots_use_two_minute_profit_and_same_window_average(
     )
 
     pngs = sorted((tmp_path / "algorithm").glob("*.png"))
-    assert len(pngs) == 4
+    assert len(pngs) == 6
     assert set(artifacts) == {
         "metrics_json",
         "platform_timeseries_csv",
+        "profit_timeseries_csv",
         "platform_total_profit_png",
         "platform_local_profit_png",
         "platform_origin_cross_profit_png",
         "platform_serving_cross_profit_png",
+        "platform_origin_op_png",
+        "platform_profit_rates_png",
     }
-    axis = captured_figures[-1].axes[0]
+    profit_figures = [figure for figure in captured_figures if len(figure.axes) == 1]
+    assert len(profit_figures) == 5
+    rate_figure = next(figure for figure in captured_figures if len(figure.axes) == 3)
+    axis = profit_figures[-1].axes[0]
     assert {line.get_label() for line in axis.get_lines()} == {
         "P1",
         "P2",
@@ -642,7 +662,7 @@ def test_platform_plots_use_two_minute_profit_and_same_window_average(
         "P4",
         "average",
     }
-    total_axis = captured_figures[0].axes[0]
+    total_axis = profit_figures[0].axes[0]
     average_line = next(
         line for line in total_axis.get_lines() if line.get_label() == "average"
     )
@@ -663,6 +683,12 @@ def test_platform_plots_use_two_minute_profit_and_same_window_average(
     assert formatter(8 * 60 * 60, 0) == "08:00"
     assert axis.get_xlabel() == "time (HH:MM)"
     assert axis.get_ylabel() == "profit per 2 min"
+    assert len(rate_figure.axes) == 3
+    assert {
+        line.get_label()
+        for line in rate_figure.axes[0].get_lines()
+    } == {"P1", "P2", "P3", "P4", "ALL", "average"}
+    assert rate_figure.axes[-1].xaxis.get_major_formatter()(start + 120, 0) == "08:02"
 
 
 def test_sweep_comparison_writes_three_independent_figures(tmp_path: Path) -> None:

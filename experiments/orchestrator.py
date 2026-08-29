@@ -307,6 +307,9 @@ class ExperimentOrchestrator:
                     point_dir / method,
                     seed=point_summary.point.seed,
                     master_seed=self.master_seed,
+                    include_platform_plots=(
+                        result.axis_name == DEFAULT_COMPARISON_AXIS
+                    ),
                 )
             point_summaries.append(
                 PointSummary(

@@ -55,6 +55,7 @@ from .process_progress import (
 )
 from .specs import (
     ALGORITHM_METHODS,
+    DEFAULT_COMPARISON_AXIS,
     ExperimentPoint,
     build_sweep_points,
     derive_point_seed,
@@ -1185,6 +1186,9 @@ class ProcessOrchestrator:
                     point_dir / method,
                     seed=point_summary.point.seed,
                     master_seed=self.master_seed,
+                    include_platform_plots=(
+                        result.axis_name == DEFAULT_COMPARISON_AXIS
+                    ),
                 )
             point_summaries.append(
                 PointSummary(

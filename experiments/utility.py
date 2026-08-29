@@ -831,6 +831,7 @@ _PROFIT_FIELDS: tuple[tuple[str, str], ...] = (
     ("local_profit", "Local profit"),
     ("origin_cross_profit", "Origin cross profit"),
     ("serving_cross_profit", "Serving cross profit"),
+    ("origin_op", "Origin OP (excluding serving profit)"),
 )
 _RATE_FIELDS: tuple[tuple[str, str], ...] = (
     ("local_profit_rate", "Local profit rate"),
@@ -1198,6 +1199,109 @@ def plot_platform_series(
     return output_path
 
 
+def _average_interval_series(
+    rows_by_platform: Mapping[str, Sequence[Mapping[str, Any]]],
+    platform_ids: Sequence[str],
+    field: str,
+) -> tuple[list[float], list[float]]:
+    values_by_window: dict[str, dict[int, tuple[float, float]]] = {}
+    for platform_id in platform_ids:
+        values_by_window[platform_id] = {
+            int(row["interval_index"]): (
+                float(row["interval_end_s"]),
+                float(row[field]),
+            )
+            for row in rows_by_platform.get(platform_id, ())
+        }
+    if not values_by_window:
+        return [], []
+    common_windows = set.intersection(
+        *(set(values) for values in values_by_window.values())
+    )
+    timestamps: list[float] = []
+    values: list[float] = []
+    for interval_index in sorted(common_windows):
+        aligned = [
+            values_by_window[platform_id][interval_index]
+            for platform_id in platform_ids
+        ]
+        timestamps.append(aligned[0][0])
+        values.append(fsum(value for _timestamp, value in aligned) / len(aligned))
+    return timestamps, values
+
+
+def plot_profit_rates(
+    result: AggregatedAlgorithmResult,
+    output_path: Path,
+) -> Path | None:
+    """Plot local, origin-cross, and serving-cross profit rates."""
+
+    plt = _matplotlib()
+    if plt is None:
+        return None
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    rows_by_platform = _interval_profit_rows(result)
+    platform_ids = tuple(
+        str(platform_id)
+        for platform_id in result.platform_series
+        if rows_by_platform.get(str(platform_id))
+    )
+    figure, axes = plt.subplots(
+        len(_RATE_FIELDS),
+        1,
+        figsize=(10, 10),
+        sharex=True,
+    )
+    axes = tuple(axes)
+    for axis, (field, title) in zip(axes, _RATE_FIELDS):
+        for platform_id in platform_ids:
+            rows = rows_by_platform[platform_id]
+            axis.plot(
+                [float(row["interval_end_s"]) for row in rows],
+                [float(row[field]) for row in rows],
+                label=platform_id,
+                marker="o",
+                linewidth=1.1,
+                alpha=0.65,
+            )
+        all_rows = rows_by_platform.get("ALL", ())
+        if all_rows:
+            axis.plot(
+                [float(row["interval_end_s"]) for row in all_rows],
+                [float(row[field]) for row in all_rows],
+                label="ALL",
+                color="black",
+                linewidth=2.2,
+                alpha=0.9,
+            )
+        average_timestamps, average_values = _average_interval_series(
+            rows_by_platform,
+            platform_ids,
+            field,
+        )
+        if average_timestamps:
+            axis.plot(
+                average_timestamps,
+                average_values,
+                label="average",
+                color="black",
+                linestyle="--",
+                linewidth=1.8,
+                alpha=0.75,
+            )
+        axis.set_title(f"{result.method}: {title}")
+        axis.set_ylabel("rate")
+        axis.grid(True, alpha=0.25)
+        handles, labels = axis.get_legend_handles_labels()
+        if handles:
+            axis.legend(handles, labels, loc="best")
+    _set_clock_x_axis(axes[-1])
+    figure.tight_layout()
+    figure.savefig(output_path, dpi=180)
+    plt.close(figure)
+    return output_path
+
+
 def plot_sweep_comparison(
     point_summaries: Sequence[Any],
     output_path: Path,
@@ -1354,6 +1458,13 @@ def write_algorithm_artifacts(
         "platform_timeseries_csv": str(csv_path),
     }
     if include_platform_plots:
+        profit_csv_path = write_profit_timeseries_csv(
+            result,
+            output_dir / "profit_timeseries.csv",
+            seed=seed,
+            master_seed=master_seed,
+        )
+        artifacts["profit_timeseries_csv"] = str(profit_csv_path)
         for field, _title in _PROFIT_FIELDS:
             plot_path = plot_platform_series(
                 result,
@@ -1362,4 +1473,10 @@ def write_algorithm_artifacts(
             )
             if plot_path is not None:
                 artifacts[f"platform_{field}_png"] = str(plot_path)
+        rate_path = plot_profit_rates(
+            result,
+            output_dir / "platform_profit_rates.png",
+        )
+        if rate_path is not None:
+            artifacts["platform_profit_rates_png"] = str(rate_path)
     return artifacts
