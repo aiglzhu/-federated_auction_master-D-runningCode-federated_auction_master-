@@ -559,8 +559,9 @@ output-dir/
 - `platform_profit_rates.png`：local、origin-cross、serving-cross 三个 rate 的三联图。
 
 `platform_timeseries.csv` 仍保留原有累计 20 s 样本；上述 2 min 数据是独立派生产物。
-平台收益图保留淡色 raw line/marker；有至少三个有序不同 x 点时，另画只用于展示的
-SciPy PCHIP 曲线，端点精确经过 raw 点；点数不足或 SciPy 不可用时退化为直线。
+平台图只以稀疏淡色 marker 标出 raw 观测值，主曲线先做展示专用的高斯平滑，再用
+SciPy PCHIP 连接平滑点；原始点值和 CSV 不会被改写。点数不足或 SciPy 不可用时
+退化为平滑后的折线。
 Sweep 图同样保留 raw marker，并在多 seed metadata 提供 CI 时绘制 mean 的 95% CI
 阴影（`1.96 * sample_std / sqrt(n)`）；单 seed 不生成或伪造 CI。累计 matched/AR
 输入若下降会直接报错，绝不会通过 clamp 修复，也不要求不同 sweep 轴上的 AR 单调。

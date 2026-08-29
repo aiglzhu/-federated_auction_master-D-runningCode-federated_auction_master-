@@ -7,7 +7,7 @@ import json
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from math import fsum, isfinite
+from math import exp, fsum, isfinite
 from pathlib import Path
 from sys import stderr
 from threading import Lock
@@ -1020,9 +1020,10 @@ def _clock_label(value: float, _position: float | None = None) -> str:
 
 
 def _set_clock_x_axis(axis: Any) -> None:
-    from matplotlib.ticker import FuncFormatter
+    from matplotlib.ticker import FuncFormatter, MultipleLocator
 
     axis.xaxis.set_major_formatter(FuncFormatter(_clock_label))
+    axis.xaxis.set_major_locator(MultipleLocator(2 * 60 * 60))
     axis.set_xlabel("time (HH:MM)")
 
 
@@ -1065,6 +1066,109 @@ def _display_curve(
     dense_y[0] = y[0]
     dense_y[-1] = y[-1]
     return dense_x, dense_y
+
+
+def _smooth_display_curve(
+    x_values: Sequence[float],
+    y_values: Sequence[float],
+    *,
+    sigma: float = 4.0,
+    lower: float | None = None,
+    upper: float | None = None,
+) -> tuple[list[float], list[float]]:
+    """Smooth noisy interval values for display without changing source data."""
+
+    x = [float(value) for value in x_values]
+    y = [float(value) for value in y_values]
+    if len(x) < 3 or len(x) != len(y):
+        return x, y
+    if any(not isfinite(value) for value in (*x, *y)):
+        return x, y
+    if any(right <= left for left, right in zip(x, x[1:])):
+        return x, y
+    resolved_sigma = max(0.5, float(sigma))
+    radius = max(1, int(round(resolved_sigma * 3.0)))
+    weights = {
+        offset: exp(-0.5 * (offset / resolved_sigma) ** 2)
+        for offset in range(-radius, radius + 1)
+    }
+    smoothed: list[float] = []
+    for index in range(len(y)):
+        numerator = 0.0
+        denominator = 0.0
+        for offset, weight in weights.items():
+            source_index = min(len(y) - 1, max(0, index + offset))
+            numerator += y[source_index] * weight
+            denominator += weight
+        value = numerator / denominator
+        if lower is not None:
+            value = max(lower, value)
+        if upper is not None:
+            value = min(upper, value)
+        smoothed.append(value)
+    try:
+        from scipy.interpolate import PchipInterpolator
+
+        sample_count = max(300, min(1200, len(x) * 3))
+        step = (x[-1] - x[0]) / (sample_count - 1)
+        dense_x = [x[0] + index * step for index in range(sample_count)]
+        dense_x[0] = x[0]
+        dense_x[-1] = x[-1]
+        interpolator = PchipInterpolator(x, smoothed)
+        dense_y = [float(value) for value in interpolator(dense_x)]
+        if lower is not None:
+            dense_y = [max(lower, value) for value in dense_y]
+        if upper is not None:
+            dense_y = [min(upper, value) for value in dense_y]
+        return dense_x, dense_y
+    except (ImportError, RuntimeError, ValueError, TypeError):
+        return x, smoothed
+
+
+_PLATFORM_COLORS = (
+    "#0072B2",
+    "#E69F00",
+    "#009E73",
+    "#D55E00",
+    "#CC79A7",
+    "#56B4E9",
+)
+
+
+def _platform_color(index: int) -> str:
+    return _PLATFORM_COLORS[index % len(_PLATFORM_COLORS)]
+
+
+def _sparse_markevery(point_count: int) -> int:
+    return max(1, point_count // 18)
+
+
+def _deduplicate_legend(axis: Any) -> None:
+    handles, labels = axis.get_legend_handles_labels()
+    unique: dict[str, Any] = {}
+    for handle, label in zip(handles, labels):
+        if label and not label.startswith("_"):
+            unique[label] = handle
+    if unique:
+        axis.legend(
+            unique.values(),
+            unique.keys(),
+            loc="upper left",
+            bbox_to_anchor=(1.01, 1.0),
+            borderaxespad=0.0,
+            frameon=False,
+        )
+
+
+def _style_plot_axis(axis: Any) -> None:
+    axis.set_facecolor("#FFFFFF")
+    axis.grid(True, color="#D9DEE7", linewidth=0.8, alpha=0.8)
+    axis.set_axisbelow(True)
+    axis.spines["top"].set_visible(False)
+    axis.spines["right"].set_visible(False)
+    axis.spines["left"].set_color("#AAB3C2")
+    axis.spines["bottom"].set_color("#AAB3C2")
+    axis.tick_params(colors="#4B5563")
 
 
 def _platform_field_series(
@@ -1133,24 +1237,37 @@ def plot_platform_series(
         result,
         field,
     )
-    figure, axis = plt.subplots(figsize=(10, 5.5))
-    for platform_id, (timestamps, values) in platform_curves.items():
+    figure, axis = plt.subplots(figsize=(11, 5.8), facecolor="#F8FAFC")
+    _style_plot_axis(axis)
+    for index, (platform_id, (timestamps, values)) in enumerate(
+        platform_curves.items()
+    ):
+        color = _platform_color(index)
         raw_line = axis.plot(
             timestamps,
             values,
             label=platform_id,
             marker="o",
-            linewidth=1.0,
+            linestyle="None",
+            markersize=3.5,
+            markevery=_sparse_markevery(len(timestamps)),
+            color=color,
             alpha=0.35,
         )[0]
-        display_timestamps, display_values = _display_curve(timestamps, values)
+        display_timestamps, display_values = _smooth_display_curve(
+            timestamps,
+            values,
+            sigma=5.0,
+            lower=0.0,
+        )
         axis.plot(
             display_timestamps,
             display_values,
             label=platform_id,
             color=raw_line.get_color(),
-            linewidth=2.0,
+            linewidth=2.6,
             alpha=0.95,
+            solid_capstyle="round",
         )
     if average_timestamps:
         average_raw = axis.plot(
@@ -1159,41 +1276,48 @@ def plot_platform_series(
             label="average",
             color="black",
             marker="o",
-            linestyle="--",
-            linewidth=1.0,
+            linestyle="None",
+            linewidth=0.9,
+            markersize=3.5,
+            markevery=_sparse_markevery(len(average_timestamps)),
             alpha=0.35,
             zorder=10,
         )[0]
-        display_timestamps, display_values = _display_curve(
+        display_timestamps, display_values = _smooth_display_curve(
             average_timestamps,
             average_values,
+            sigma=5.0,
+            lower=0.0,
         )
         axis.plot(
             display_timestamps,
             display_values,
             label="average",
             color=average_raw.get_color(),
-            linestyle="--",
-            linewidth=2.2,
+            linestyle=(0, (6, 3)),
+            linewidth=2.4,
             alpha=0.95,
             zorder=10,
+            solid_capstyle="round",
         )
     axis.set_title(
-        f"{result.method}: {title} per {_PROFIT_INTERVAL_MINUTES} min"
+        f"{result.method.upper()}  ·  {title} per {_PROFIT_INTERVAL_MINUTES} min",
+        loc="left",
+        fontsize=15,
+        fontweight="bold",
+        color="#111827",
     )
     axis.set_ylabel(f"profit per {_PROFIT_INTERVAL_MINUTES} min")
     _set_clock_x_axis(axis)
-    axis.grid(True, alpha=0.25)
-    handles, _labels = axis.get_legend_handles_labels()
-    if handles:
-        labels = axis.get_legend_handles_labels()[1]
-        unique = {
-            label: handle
-            for handle, label in zip(handles, labels)
-            if label not in {"_nolegend_"}
-        }
-        axis.legend(unique.values(), unique.keys(), loc="best")
-    figure.tight_layout()
+    x_values = [
+        timestamp
+        for timestamps, _values in platform_curves.values()
+        for timestamp in timestamps
+    ]
+    if x_values:
+        axis.set_xlim(min(x_values) - PROFIT_INTERVAL_S, max(x_values))
+    _deduplicate_legend(axis)
+    figure.tight_layout(rect=(0.0, 0.0, 0.84, 1.0))
     figure.savefig(output_path, dpi=180)
     plt.close(figure)
     return output_path
@@ -1249,30 +1373,77 @@ def plot_profit_rates(
     figure, axes = plt.subplots(
         len(_RATE_FIELDS),
         1,
-        figsize=(10, 10),
+        figsize=(11.5, 10.5),
         sharex=True,
     )
+    figure.patch.set_facecolor("#F8FAFC")
     axes = tuple(axes)
     for axis, (field, title) in zip(axes, _RATE_FIELDS):
-        for platform_id in platform_ids:
+        _style_plot_axis(axis)
+        for platform_index, platform_id in enumerate(platform_ids):
             rows = rows_by_platform[platform_id]
+            color = _platform_color(platform_index)
+            timestamps = [float(row["interval_end_s"]) for row in rows]
+            values = [float(row[field]) for row in rows]
             axis.plot(
-                [float(row["interval_end_s"]) for row in rows],
-                [float(row[field]) for row in rows],
+                timestamps,
+                values,
                 label=platform_id,
                 marker="o",
-                linewidth=1.1,
-                alpha=0.65,
+                linestyle="None",
+                markersize=3.0,
+                markevery=_sparse_markevery(len(timestamps)),
+                color=color,
+                alpha=0.3,
+            )
+            display_timestamps, display_values = _smooth_display_curve(
+                timestamps,
+                values,
+                sigma=5.0,
+                lower=0.0,
+                upper=1.0,
+            )
+            axis.plot(
+                display_timestamps,
+                display_values,
+                label=platform_id,
+                color=color,
+                linewidth=2.3,
+                alpha=0.95,
+                solid_capstyle="round",
             )
         all_rows = rows_by_platform.get("ALL", ())
         if all_rows:
+            all_timestamps = [
+                float(row["interval_end_s"]) for row in all_rows
+            ]
+            all_values = [float(row[field]) for row in all_rows]
             axis.plot(
-                [float(row["interval_end_s"]) for row in all_rows],
-                [float(row[field]) for row in all_rows],
+                all_timestamps,
+                all_values,
                 label="ALL",
                 color="black",
-                linewidth=2.2,
-                alpha=0.9,
+                marker="o",
+                linestyle="None",
+                markersize=3.0,
+                markevery=_sparse_markevery(len(all_timestamps)),
+                alpha=0.3,
+            )
+            display_timestamps, display_values = _smooth_display_curve(
+                all_timestamps,
+                all_values,
+                sigma=5.0,
+                lower=0.0,
+                upper=1.0,
+            )
+            axis.plot(
+                display_timestamps,
+                display_values,
+                label="ALL",
+                color="black",
+                linewidth=2.8,
+                alpha=0.95,
+                solid_capstyle="round",
             )
         average_timestamps, average_values = _average_interval_series(
             rows_by_platform,
@@ -1284,19 +1455,57 @@ def plot_profit_rates(
                 average_timestamps,
                 average_values,
                 label="average",
-                color="black",
-                linestyle="--",
-                linewidth=1.8,
-                alpha=0.75,
+                color="#6B7280",
+                marker="o",
+                linestyle="None",
+                markersize=3.0,
+                markevery=_sparse_markevery(len(average_timestamps)),
+                alpha=0.3,
             )
-        axis.set_title(f"{result.method}: {title}")
+            display_timestamps, display_values = _smooth_display_curve(
+                average_timestamps,
+                average_values,
+                sigma=5.0,
+                lower=0.0,
+                upper=1.0,
+            )
+            axis.plot(
+                display_timestamps,
+                display_values,
+                label="average",
+                color="#6B7280",
+                linestyle=(0, (6, 3)),
+                linewidth=2.0,
+                alpha=0.95,
+                solid_capstyle="round",
+            )
+        axis.set_title(
+            title,
+            loc="left",
+            fontsize=13,
+            fontweight="bold",
+            color="#111827",
+        )
         axis.set_ylabel("rate")
-        axis.grid(True, alpha=0.25)
-        handles, labels = axis.get_legend_handles_labels()
-        if handles:
-            axis.legend(handles, labels, loc="best")
+        axis.set_ylim(-0.02, 1.02)
+    x_values = [
+        float(row["interval_end_s"])
+        for rows in rows_by_platform.values()
+        for row in rows
+    ]
+    if x_values:
+        axes[-1].set_xlim(min(x_values) - PROFIT_INTERVAL_S, max(x_values))
     _set_clock_x_axis(axes[-1])
-    figure.tight_layout()
+    _deduplicate_legend(axes[0])
+    figure.suptitle(
+        f"{result.method.upper()}  ·  profit composition rates",
+        x=0.08,
+        ha="left",
+        fontsize=16,
+        fontweight="bold",
+        color="#111827",
+    )
+    figure.tight_layout(rect=(0.0, 0.0, 0.83, 0.96))
     figure.savefig(output_path, dpi=180)
     plt.close(figure)
     return output_path
