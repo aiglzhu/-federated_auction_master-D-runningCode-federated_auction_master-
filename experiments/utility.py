@@ -1022,8 +1022,17 @@ def _clock_label(value: float, _position: float | None = None) -> str:
 def _set_clock_x_axis(axis: Any) -> None:
     from matplotlib.ticker import FuncFormatter, MultipleLocator
 
+    span_s = abs(float(axis.get_xlim()[1]) - float(axis.get_xlim()[0]))
+    if span_s <= 2 * 60 * 60:
+        tick_interval_s = 10 * 60
+    elif span_s <= 8 * 60 * 60:
+        tick_interval_s = 30 * 60
+    elif span_s <= 16 * 60 * 60:
+        tick_interval_s = 60 * 60
+    else:
+        tick_interval_s = 2 * 60 * 60
     axis.xaxis.set_major_formatter(FuncFormatter(_clock_label))
-    axis.xaxis.set_major_locator(MultipleLocator(2 * 60 * 60))
+    axis.xaxis.set_major_locator(MultipleLocator(tick_interval_s))
     axis.set_xlabel("time (HH:MM)")
 
 
@@ -1273,7 +1282,7 @@ def plot_platform_series(
         average_raw = axis.plot(
             average_timestamps,
             average_values,
-            label="average",
+            label="platform mean",
             color="black",
             marker="o",
             linestyle="None",
@@ -1292,7 +1301,7 @@ def plot_platform_series(
         axis.plot(
             display_timestamps,
             display_values,
-            label="average",
+            label="platform mean",
             color=average_raw.get_color(),
             linestyle=(0, (6, 3)),
             linewidth=2.4,
@@ -1308,7 +1317,6 @@ def plot_platform_series(
         color="#111827",
     )
     axis.set_ylabel(f"profit per {_PROFIT_INTERVAL_MINUTES} min")
-    _set_clock_x_axis(axis)
     x_values = [
         timestamp
         for timestamps, _values in platform_curves.values()
@@ -1316,6 +1324,7 @@ def plot_platform_series(
     ]
     if x_values:
         axis.set_xlim(min(x_values) - PROFIT_INTERVAL_S, max(x_values))
+    _set_clock_x_axis(axis)
     _deduplicate_legend(axis)
     figure.tight_layout(rect=(0.0, 0.0, 0.84, 1.0))
     figure.savefig(output_path, dpi=180)
@@ -1421,7 +1430,7 @@ def plot_profit_rates(
             axis.plot(
                 all_timestamps,
                 all_values,
-                label="ALL",
+                label="ALL (federation)",
                 color="black",
                 marker="o",
                 linestyle="None",
@@ -1439,7 +1448,7 @@ def plot_profit_rates(
             axis.plot(
                 display_timestamps,
                 display_values,
-                label="ALL",
+                label="ALL (federation)",
                 color="black",
                 linewidth=2.8,
                 alpha=0.95,
@@ -1454,7 +1463,7 @@ def plot_profit_rates(
             axis.plot(
                 average_timestamps,
                 average_values,
-                label="average",
+                label="platform mean",
                 color="#6B7280",
                 marker="o",
                 linestyle="None",
@@ -1472,7 +1481,7 @@ def plot_profit_rates(
             axis.plot(
                 display_timestamps,
                 display_values,
-                label="average",
+                label="platform mean",
                 color="#6B7280",
                 linestyle=(0, (6, 3)),
                 linewidth=2.0,
@@ -1622,7 +1631,9 @@ def plot_sweep_comparison(
                     label=f"_{method} 95% CI",
                 )
         axis.set_title(title)
-        axis.set_xlabel(axis_name)
+        axis.set_xlabel(
+            "EVs per platform" if axis_name == "ev_num" else axis_name
+        )
         axis.grid(True, alpha=0.25)
         if methods:
             axis.legend(loc="best")

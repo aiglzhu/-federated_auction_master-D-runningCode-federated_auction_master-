@@ -705,11 +705,13 @@ def test_platform_plots_use_two_minute_profit_and_same_window_average(
         "P2",
         "P3",
         "P4",
-        "average",
+        "platform mean",
     }
     total_axis = profit_figures[0].axes[0]
     average_line = next(
-        line for line in total_axis.get_lines() if line.get_label() == "average"
+        line
+        for line in total_axis.get_lines()
+        if line.get_label() == "platform mean"
     )
     start = 8 * 60 * 60
     assert average_line.get_xdata().tolist() == [
@@ -727,16 +729,48 @@ def test_platform_plots_use_two_minute_profit_and_same_window_average(
     formatter = axis.xaxis.get_major_formatter()
     assert formatter(8 * 60 * 60, 0) == "08:00"
     assert axis.get_xlabel() == "time (HH:MM)"
+    assert axis.xaxis.get_major_locator()._edge.step == 10 * 60
+    long_figure, long_axis = real_pyplot.subplots()
+    long_axis.set_xlim(start, start + 24 * 60 * 60)
+    utility._set_clock_x_axis(long_axis)
+    assert long_axis.xaxis.get_major_locator()._edge.step == 2 * 60 * 60
+    real_pyplot.close(long_figure)
     assert axis.get_ylabel() == "profit per 2 min"
     assert len(rate_figure.axes) == 3
     assert {
         line.get_label()
         for line in rate_figure.axes[0].get_lines()
-    } == {"P1", "P2", "P3", "P4", "ALL", "average"}
+    } == {
+        "P1",
+        "P2",
+        "P3",
+        "P4",
+        "ALL (federation)",
+        "platform mean",
+    }
     assert rate_figure.axes[-1].xaxis.get_major_formatter()(start + 120, 0) == "08:02"
 
 
-def test_sweep_comparison_writes_three_independent_figures(tmp_path: Path) -> None:
+def test_sweep_comparison_writes_three_independent_figures(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg", force=True)
+    from matplotlib import pyplot as real_pyplot
+
+    captured_figures = []
+
+    class _PyplotProxy:
+        def __getattr__(self, name):
+            return getattr(real_pyplot, name)
+
+        def close(self, figure):
+            captured_figures.append(figure)
+            real_pyplot.close(figure)
+
+    monkeypatch.setattr(utility, "_matplotlib", lambda: _PyplotProxy())
     points = build_sweep_points(preset="small", axis="capacity", master_seed=5)
     summaries = tuple(
         PointSummary(
@@ -768,6 +802,15 @@ def test_sweep_comparison_writes_three_independent_figures(tmp_path: Path) -> No
         "batch_processing_time",
     }
     assert len(list(tmp_path.glob("*.png"))) == 3
+    utility.plot_sweep_comparison(
+        summaries,
+        tmp_path / "ev_num",
+        axis_name="ev_num",
+    )
+    assert all(
+        figure.axes[0].get_xlabel() == "EVs per platform"
+        for figure in captured_figures[-3:]
+    )
     assert utility.plot_sweep_comparison(
         summaries,
         tmp_path / "default.png",
