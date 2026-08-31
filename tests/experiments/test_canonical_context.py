@@ -36,9 +36,10 @@ from experiments.canonical_context import (
     derive_point_selection,
     build_or_load_canonical_context,
     pickup_deadline_s,
+    resolve_point_from_context,
 )
 import experiments.canonical_context as canonical_context_module
-from experiments.specs import ExperimentPoint, derive_point_seed
+from experiments.specs import ExperimentPoint, ExperimentPointSpec, derive_point_seed
 
 
 def _order(platform: str, index: int, parcel_type: ParcelType) -> CanonicalOrder:
@@ -757,21 +758,18 @@ def test_formal_canonical_context_rejects_non_10_by_10_grid(tmp_path) -> None:
         config,
         stations=replace(config.stations, station_grid_parts=4),
     )
-    point = ExperimentPoint(
+    point = ExperimentPointSpec(
         preset="formal_cd",
-        axis_name="parcel_num",
-        axis_value=5_000,
+        axis_name="platform_num",
+        axis_value=2,
         seed=1,
-        parcel_num=2,
         ev_num=2,
         platform_num=2,
-        pickup_counts_by_platform={"P1": 1, "P2": 1},
-        dropoff_counts_by_platform={"P1": 1, "P2": 1},
-        ev_counts_by_platform={"P1": 1, "P2": 1},
         capacity=20,
         serving_range_km=1.0,
         window_start_s=8 * 60 * 60,
         window_end_s=9 * 60 * 60,
+        workload_policy="window_all",
     )
     with pytest.raises(ValueError, match="station_grid_parts=11"):
         build_or_load_canonical_context(
@@ -1010,3 +1008,120 @@ def test_formal_window_location_audit_separates_region_and_map_rejections() -> N
         "unmappable": 1,
         "accepted": 1,
     }
+
+
+def _formal_context_for_selection() -> CanonicalAxisContext:
+    platforms = tuple(f"P{index}" for index in range(1, 17))
+    source_ids_by_platform = {
+        platform: (f"source-P{(int(platform[1:]) - 1) % 4 + 1}",)
+        for platform in platforms
+    }
+    manifest_values = {
+        "preset": "formal_cd",
+        "axis_name": "platform_num",
+        "dataset_split": "test",
+        "canonical_seed": derive_axis_seed(17, "formal_cd", "platform_num"),
+        "road_fingerprint": "road-fingerprint",
+        "region_station_fingerprint": "region-station-fingerprint",
+        "source_ids": tuple(f"source-P{index}" for index in range(1, 5)),
+        "source_ids_by_platform": source_ids_by_platform,
+        "pickup_counts_by_platform": {platform: 1 for platform in platforms},
+        "dropoff_counts_by_platform": {platform: 1 for platform in platforms},
+        "ev_counts_by_platform": {platform: 1 for platform in platforms},
+        "time_mapping": {
+            "window_start_s": 13 * 60 * 60,
+            "window_end_s": 14 * 60 * 60,
+            "source_day_s": 86_400.0,
+            "pickup_deadline_s": 720.0,
+            "arrival_mapping": "identity",
+        },
+        "workload_policy": "window_all",
+    }
+    manifest = CanonicalContextManifest(
+        fingerprint=canonical_manifest_fingerprint(**manifest_values),
+        **manifest_values,
+    )
+    orders = {}
+    vehicles = {}
+    for index, platform in enumerate(platforms, start=1):
+        group = f"P{(index - 1) % 4 + 1}"
+        values = []
+        for parcel_type in (ParcelType.PICKUP, ParcelType.DROPOFF):
+            order = _order(group, index, parcel_type)
+            identifier = f"{platform}-{parcel_type.value}"
+            values.append(
+                replace(
+                    order,
+                    canonical_order_id=identifier,
+                    semantic_order_id=identifier,
+                    raw_order_id=identifier,
+                )
+            )
+        orders[platform] = tuple(values)
+        vehicles[platform] = (_vehicle(platform, 1),)
+    return CanonicalAxisContext(
+        manifest=manifest,
+        orders_by_platform=orders,
+        vehicles_by_platform=vehicles,
+        regions=(Region(region_id="R1", node_ids=frozenset({"node-1"})),),
+        stations=(
+            Station(
+                station_id="S1",
+                region_id="R1",
+                road_node_id="node-1",
+                location=GeoPoint(longitude_deg=104.0, latitude_deg=30.0),
+            ),
+        ),
+    )
+
+
+@pytest.mark.parametrize("platform_num", (2, 4, 8, 12, 16))
+def test_formal_selection_reassigns_union_and_resolves_counts(
+    platform_num: int,
+) -> None:
+    context = _formal_context_for_selection()
+    spec = ExperimentPointSpec(
+        preset="formal_cd",
+        axis_name="platform_num",
+        axis_value=platform_num,
+        seed=derive_point_seed(
+            17,
+            preset="formal_cd",
+            axis_name="platform_num",
+            axis_value=platform_num,
+        ),
+        ev_num=1,
+        platform_num=platform_num,
+        capacity=20,
+        serving_range_km=1.0,
+        window_start_s=13 * 60 * 60,
+        window_end_s=14 * 60 * 60,
+        workload_policy="window_all",
+    )
+    all_ids = {
+        order.canonical_order_id
+        for orders in context.orders_by_platform.values()
+        for order in orders
+    }
+    selection = derive_point_selection(context, spec)
+    selected_ids = set(selection.canonical_order_ids)
+    assert selected_ids == all_ids
+    assert len(selection.canonical_order_ids) == len(selected_ids)
+    assert derive_point_selection(
+        context,
+        replace(spec, seed=spec.seed + 1),
+    ) == selection
+    assert tuple(selection.vehicles_by_platform) == tuple(
+        f"P{index}" for index in range(1, platform_num + 1)
+    )
+
+    resolved = resolve_point_from_context(context, spec)
+    assert resolved.parcel_num == sum(
+        len(values) for values in selection.pickup_orders_by_platform.values()
+    )
+    assert resolved.pickup_total == resolved.parcel_num
+    assert resolved.ev_total == platform_num
+    assert dict(resolved.ev_counts_by_platform) == {
+        f"P{index}": 1 for index in range(1, platform_num + 1)
+    }
+    assert derive_point_selection(context, resolved) == selection

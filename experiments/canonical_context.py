@@ -1,8 +1,8 @@
 """Deterministic, immutable inputs shared by points on one experiment axis.
 
-The axis context owns data ordering.  A point only asks for prefixes of that
-already shuffled maximum pool; its point seed is intentionally not consulted
-here and remains available to algorithm-specific randomness.
+The axis context owns data ordering. Fixed-quota points ask for prefixes of the
+maximum pool; formal points deterministically reassign the complete accepted
+window union. Point seeds are intentionally not consulted for either selection.
 """
 
 from __future__ import annotations
@@ -26,15 +26,27 @@ from uuid import uuid4
 from env.Domain import ParcelType, Station, VehicleSnapshot
 from env.utils.BuildLock import ExclusiveBuildLock
 from env.utils.GraphUtils import Region
-from env.utils.TaskUtils import CanonicalOrder
+from env.utils.TaskUtils import (
+    CanonicalOrder,
+    CanonicalOrderPool,
+    PartitionManifest,
+    assign_formal_window_orders,
+)
 from experiments.specs import ExperimentPoint, get_preset
+from experiments.specs import (
+    FIXED_QUOTA_WORKLOAD,
+    WINDOW_ALL_WORKLOAD,
+    ExperimentPointSpec,
+)
 
 _SECONDS_PER_DAY = 86_400.0
 _MAX_SEED = 2**63
 _FORMAL_PICKUP_DEADLINE_S = 720.0
-_CANONICAL_CACHE_SCHEMA = "canonical-context-v2"
-_CANONICAL_CONTEXT_SCHEMA_VERSION = "canonical-order-v2"
-_CANONICAL_ADAPTER_VERSION = "canonical-adapter-v2"
+_CANONICAL_CACHE_SCHEMA = "canonical-context-v3"
+_CANONICAL_CONTEXT_SCHEMA_VERSION = "canonical-order-v3"
+_CANONICAL_ADAPTER_VERSION = "canonical-adapter-v3"
+_FORMAL_WINDOW_SCAN_VERSION = "formal-window-v1"
+_FORMAL_ALLOCATION_VERSION = "formal-source-rotation-v1"
 _CANONICAL_PAYLOAD_FILENAME = "context.pkl"
 _CANONICAL_MANIFEST_FILENAME = "manifest.json"
 _CANONICAL_MARKER = "trusted-local-canonical-context"
@@ -244,6 +256,8 @@ def _manifest_payload(
     map_match_distance_m: float = 1_000.0,
     grid_parts: int = 11,
     grid_inset_ratio: float = 0.0,
+    workload_policy: str = FIXED_QUOTA_WORKLOAD,
+    window_audit: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     return {
         "preset": _canonical_preset_name(preset),
@@ -279,6 +293,8 @@ def _manifest_payload(
         "map_match_distance_m": float(map_match_distance_m),
         "grid_parts": grid_parts,
         "grid_inset_ratio": float(grid_inset_ratio),
+        "workload_policy": workload_policy,
+        "window_audit": dict(window_audit or {}),
     }
 
 
@@ -359,6 +375,8 @@ def canonical_manifest_fingerprint(
     map_match_distance_m: float = 1_000.0,
     grid_parts: int = 11,
     grid_inset_ratio: float = 0.0,
+    workload_policy: str = FIXED_QUOTA_WORKLOAD,
+    window_audit: Mapping[str, object] | None = None,
 ) -> str:
     """Return the SHA-256 identity for a manifest's non-fingerprint fields."""
 
@@ -382,6 +400,8 @@ def canonical_manifest_fingerprint(
         map_match_distance_m=map_match_distance_m,
         grid_parts=grid_parts,
         grid_inset_ratio=grid_inset_ratio,
+        workload_policy=workload_policy,
+        window_audit=window_audit,
     )
     return sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
 
@@ -414,6 +434,8 @@ class CanonicalContextManifest:
     map_match_distance_m: float = 1_000.0
     grid_parts: int = 11
     grid_inset_ratio: float = 0.0
+    workload_policy: str = FIXED_QUOTA_WORKLOAD
+    window_audit: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if type(self.fingerprint) is not str or not self.fingerprint:
@@ -499,6 +521,14 @@ class CanonicalContextManifest:
             )
         if not self.schema_version or not self.parser_version or not self.adapter_version:
             raise ValueError("manifest version fields must be non-empty")
+        if self.workload_policy not in {
+            FIXED_QUOTA_WORKLOAD,
+            WINDOW_ALL_WORKLOAD,
+        }:
+            raise ValueError("manifest workload policy is invalid")
+        if not isinstance(self.window_audit, Mapping):
+            raise TypeError("manifest window_audit must be a mapping")
+        window_audit = dict(self.window_audit)
         if (
             not isfinite(float(self.map_match_distance_m))
             or self.map_match_distance_m <= 0
@@ -515,6 +545,7 @@ class CanonicalContextManifest:
         object.__setattr__(self, "dropoff_counts_by_platform", dropoff_counts)
         object.__setattr__(self, "ev_counts_by_platform", ev_counts)
         object.__setattr__(self, "time_mapping", time_mapping)
+        object.__setattr__(self, "window_audit", _FrozenDict(window_audit))
         object.__setattr__(self, "source_identities", _FrozenDict(
             (key, _FrozenDict(value))
             for key, value in sorted(source_identities.items())
@@ -550,6 +581,8 @@ class CanonicalContextManifest:
             map_match_distance_m=self.map_match_distance_m,
             grid_parts=self.grid_parts,
             grid_inset_ratio=self.grid_inset_ratio,
+            workload_policy=self.workload_policy,
+            window_audit=window_audit,
         )
         if self.fingerprint != expected:
             raise ValueError("manifest fingerprint does not match SHA-256 payload")
@@ -582,6 +615,8 @@ class CanonicalContextManifest:
             "map_match_distance_m": self.map_match_distance_m,
             "grid_parts": self.grid_parts,
             "grid_inset_ratio": self.grid_inset_ratio,
+            "workload_policy": self.workload_policy,
+            "window_audit": dict(self.window_audit),
         }
 
 
@@ -781,7 +816,7 @@ class CanonicalAxisContext:
 
 @dataclass(frozen=True, slots=True)
 class CanonicalPointSelection:
-    """Typed task prefixes and EV prefixes for one experiment point."""
+    """Typed task and EV selections for one experiment point."""
 
     pickup_orders_by_platform: Mapping[str, tuple[CanonicalOrder, ...]]
     dropoff_orders_by_platform: Mapping[str, tuple[CanonicalOrder, ...]]
@@ -833,14 +868,18 @@ class CanonicalPointSelection:
 
 def derive_point_selection(
     context: CanonicalAxisContext,
-    point: ExperimentPoint,
+    point: ExperimentPoint | ExperimentPointSpec,
 ) -> CanonicalPointSelection:
-    """Take exact per-type/per-platform prefixes from an axis maximum pool."""
+    """Select one fixed-quota prefix or the complete formal window union."""
 
     if not isinstance(context, CanonicalAxisContext):
         raise TypeError("context must be a CanonicalAxisContext")
+    if isinstance(point, ExperimentPointSpec):
+        return _derive_formal_point_selection(context, point)
     if not isinstance(point, ExperimentPoint):
         raise TypeError("point must be an ExperimentPoint")
+    if point.workload_policy == WINDOW_ALL_WORKLOAD:
+        return _derive_formal_point_selection(context, point)
     point_platforms = tuple(point.pickup_counts_by_platform)
     if (
         tuple(point.dropoff_counts_by_platform) != point_platforms
@@ -919,6 +958,147 @@ def derive_point_selection(
     )
 
 
+def _derive_formal_point_selection(
+    context: CanonicalAxisContext,
+    point: ExperimentPoint | ExperimentPointSpec,
+) -> CanonicalPointSelection:
+    """Reassign the complete formal window union to a point's platform axis."""
+
+    if context.manifest.workload_policy != WINDOW_ALL_WORKLOAD:
+        raise ValueError("formal point requires a window-all canonical context")
+    if (
+        context.manifest.preset != point.preset
+        or context.manifest.axis_name != point.axis_name
+    ):
+        raise ValueError("formal point does not match the canonical context")
+    platform_count = point.platform_num
+    if platform_count not in {2, 4, 8, 12, 16}:
+        raise ValueError(
+            "formal window platform count must be one of 2, 4, 8, 12, or 16"
+        )
+    point_platforms = tuple(f"P{index}" for index in range(1, platform_count + 1))
+    context_platforms = tuple(context.orders_by_platform)
+    if len(context_platforms) not in {2, 4, 8, 12, 16}:
+        raise ValueError("formal context has an unsupported platform count")
+    if not set(point_platforms).issubset(context_platforms):
+        missing = sorted(
+            set(point_platforms) - set(context_platforms),
+            key=_stable_identifier_key,
+        )
+        raise ValueError(f"point requests unknown context platform(s): {missing}")
+    if len(context_platforms) == 2:
+        if platform_count != 2:
+            raise ValueError("two-platform formal context cannot serve this point")
+        allocated = {
+            platform_id: context.orders_by_platform[platform_id]
+            for platform_id in point_platforms
+        }
+    else:
+        expected = tuple(
+            f"P{index}" for index in range(1, len(context_platforms) + 1)
+        )
+        if context_platforms != expected:
+            raise ValueError("formal context platforms must be contiguous P1..Pn")
+        grouped: dict[str, list[CanonicalOrder]] = {
+            f"P{index}": [] for index in range(1, 5)
+        }
+        for platform_id, orders in context.orders_by_platform.items():
+            group = f"P{(int(platform_id[1:]) - 1) % 4 + 1}"
+            grouped[group].extend(orders)
+        allocated = assign_formal_window_orders(
+            grouped,
+            point_platforms,
+        )
+
+    pickup_selected: dict[str, tuple[CanonicalOrder, ...]] = {}
+    dropoff_selected: dict[str, tuple[CanonicalOrder, ...]] = {}
+    vehicles_selected: dict[str, tuple[VehicleSnapshot, ...]] = {}
+    selected_ids: set[str] = set()
+    for platform_id in point_platforms:
+        orders = tuple(allocated[platform_id])
+        if any(order.parcel_type is None for order in orders):
+            raise ValueError("formal context orders require an explicit parcel type")
+        pickup = tuple(
+            order for order in orders if order.parcel_type is ParcelType.PICKUP
+        )
+        dropoff = tuple(
+            order for order in orders if order.parcel_type is ParcelType.DROPOFF
+        )
+        for order in orders:
+            if order.canonical_order_id in selected_ids:
+                raise ValueError("canonical order ID is reused across selection")
+            selected_ids.add(order.canonical_order_id)
+        ev_num = point.ev_num
+        if ev_num > context.manifest.ev_counts_by_platform[platform_id]:
+            raise ValueError(
+                f"EV quota {ev_num} exceeds manifest maximum for {platform_id}"
+            )
+        vehicle_pool = context.vehicles_by_platform[platform_id]
+        if len(vehicle_pool) < ev_num:
+            raise ValueError(
+                f"EV maximum pool is short for {platform_id}: "
+                f"available={len(vehicle_pool)}, required={ev_num}"
+            )
+        pickup_selected[platform_id] = pickup
+        dropoff_selected[platform_id] = dropoff
+        vehicles_selected[platform_id] = tuple(vehicle_pool[:ev_num])
+    return CanonicalPointSelection(
+        pickup_orders_by_platform=pickup_selected,
+        dropoff_orders_by_platform=dropoff_selected,
+        vehicles_by_platform=vehicles_selected,
+        regions=context.regions,
+        stations=context.stations,
+    )
+
+
+def resolve_point_from_context(
+    context: CanonicalAxisContext,
+    spec: ExperimentPointSpec,
+) -> ExperimentPoint:
+    """Resolve a formal spec using all accepted orders in its context."""
+
+    if not isinstance(context, CanonicalAxisContext):
+        raise TypeError("context must be a CanonicalAxisContext")
+    if not isinstance(spec, ExperimentPointSpec):
+        raise TypeError("spec must be an ExperimentPointSpec")
+    if (
+        context.manifest.preset != spec.preset
+        or context.manifest.axis_name != spec.axis_name
+    ):
+        raise ValueError("formal spec does not match the canonical context")
+    selection = derive_point_selection(context, spec)
+    pickup_counts = {
+        platform_id: len(values)
+        for platform_id, values in selection.pickup_orders_by_platform.items()
+    }
+    dropoff_counts = {
+        platform_id: len(values)
+        for platform_id, values in selection.dropoff_orders_by_platform.items()
+    }
+    parcel_num = sum(pickup_counts.values())
+    if parcel_num <= 0:
+        raise ValueError("formal context contains no accepted pickup orders")
+    return ExperimentPoint(
+        preset=spec.preset,
+        axis_name=spec.axis_name,
+        axis_value=spec.axis_value,
+        seed=spec.seed,
+        parcel_num=parcel_num,
+        ev_num=spec.ev_num,
+        platform_num=spec.platform_num,
+        capacity=spec.capacity,
+        serving_range_km=spec.serving_range_km,
+        window_start_s=spec.window_start_s,
+        window_end_s=spec.window_end_s,
+        pickup_counts_by_platform=pickup_counts,
+        dropoff_counts_by_platform=dropoff_counts,
+        ev_counts_by_platform={
+            platform_id: spec.ev_num
+            for platform_id in pickup_counts
+        },
+    )
+
+
 def _canonical_cache_directory(path: Path) -> Path:
     candidate = Path(path)
     if candidate.name in {
@@ -973,6 +1153,42 @@ def _source_ids_by_platform(
         )
         for platform_id in sorted(platform_ids, key=_stable_identifier_key)
     }
+
+
+def _formal_source_ids_by_platform(
+    config: Any,
+    split: Any,
+    platform_ids: Sequence[str],
+) -> dict[str, tuple[str, ...]]:
+    """Expand the four Chengdu source groups over a formal platform axis."""
+
+    base = _source_ids_by_platform(
+        config,
+        split,
+        tuple(f"P{index}" for index in range(1, 5)),
+    )
+    ordered_platform_ids = tuple(
+        sorted(platform_ids, key=_stable_identifier_key)
+    )
+    if len(ordered_platform_ids) == 2:
+        return {
+            "P1": tuple(sorted(set(base["P1"]) | set(base["P3"]))),
+            "P2": tuple(sorted(set(base["P2"]) | set(base["P4"]))),
+        }
+    return {
+        platform_id: base[
+            f"P{(int(platform_id.removeprefix('P')) - 1) % 4 + 1}"
+        ]
+        for platform_id in ordered_platform_ids
+    }
+
+
+def _formal_platform_ids(points: Sequence[ExperimentPoint | ExperimentPointSpec]) -> tuple[str, ...]:
+    supported = {2, 4, 8, 12, 16}
+    if any(point.platform_num not in supported for point in points):
+        raise ValueError("formal window platform count must be one of 2, 4, 8, 12, or 16")
+    platform_count = max(point.platform_num for point in points)
+    return tuple(f"P{index}" for index in range(1, platform_count + 1))
 
 
 def _road_identity(config: Any) -> tuple[str, str]:
@@ -1057,7 +1273,7 @@ def _canonical_cache_identity(
     *,
     config: Any,
     split: Any,
-    points: tuple[ExperimentPoint, ...],
+    points: tuple[ExperimentPoint | ExperimentPointSpec, ...],
     canonical_seed: int,
     source_identities: Mapping[str, Mapping[str, int | str]],
     source_ids_by_platform: Mapping[str, Sequence[str]],
@@ -1073,6 +1289,7 @@ def _canonical_cache_identity(
         "cache_schema": _CANONICAL_CACHE_SCHEMA,
         "dataset_split": split.value,
         "preset": _canonical_preset_name(first.preset),
+        "workload_policy": get_preset(first.preset).workload_policy,
         "axis_name": first.axis_name,
         "canonical_seed": canonical_seed,
         "master_seed": config.master_seed,
@@ -1088,6 +1305,8 @@ def _canonical_cache_identity(
         "timezone": config.dataset.timezone,
         "adapter": config.dataset.adapter,
         "parser_version": parser_version,
+        "formal_window_scan_version": _FORMAL_WINDOW_SCAN_VERSION,
+        "formal_allocation_version": _FORMAL_ALLOCATION_VERSION,
         "road_fingerprint": road_fingerprint,
         "map_match_distance_m": config.dataset.max_map_match_distance_m,
         "grid_parts": config.stations.station_grid_parts,
@@ -1097,6 +1316,11 @@ def _canonical_cache_identity(
             "window_end_s": first.window_end_s,
             "source_day_s": _SECONDS_PER_DAY,
             "pickup_deadline_s": deadline_s,
+            "arrival_mapping": (
+                "identity"
+                if get_preset(first.preset).workload_policy == WINDOW_ALL_WORKLOAD
+                else "linear_full_day"
+            ),
         },
         "pickup_counts_by_platform": dict(pickup_counts),
         "dropoff_counts_by_platform": dict(dropoff_counts),
@@ -1189,7 +1413,8 @@ def load_canonical_context(
 
 def build_or_load_canonical_context(
     base_config: Any,
-    points: tuple[ExperimentPoint, ...] | list[ExperimentPoint],
+    points: tuple[ExperimentPoint | ExperimentPointSpec, ...]
+    | list[ExperimentPoint | ExperimentPointSpec],
     split: Any,
     cache_dir: Path,
     force: bool = False,
@@ -1222,7 +1447,8 @@ def build_or_load_canonical_context(
 
 def _build_or_load_canonical_context_unlocked(
     base_config: Any,
-    points: tuple[ExperimentPoint, ...] | list[ExperimentPoint],
+    points: tuple[ExperimentPoint | ExperimentPointSpec, ...]
+    | list[ExperimentPoint | ExperimentPointSpec],
     split: Any,
     cache_dir: Path,
     force: bool = False,
@@ -1244,7 +1470,9 @@ def _build_or_load_canonical_context_unlocked(
     from env.utils.RoadNetwork import RoadNetwork
     from env.utils.TaskUtils import (
         TaskPartitioner,
+        build_formal_window_partition_manifest,
         load_platform_order_split,
+        scan_formal_window_order_split,
         scan_platform_order_split_bounds,
     )
 
@@ -1254,10 +1482,26 @@ def _build_or_load_canonical_context_unlocked(
         raise TypeError("base_config must be an ExperimentConfig")
     normalised_points = tuple(points)
     if not normalised_points or any(
-        not isinstance(point, ExperimentPoint) for point in normalised_points
+        not isinstance(point, (ExperimentPoint, ExperimentPointSpec))
+        for point in normalised_points
     ):
-        raise ValueError("canonical axis points must be non-empty ExperimentPoints")
+        raise ValueError(
+            "canonical axis points must be non-empty ExperimentPoints or specs"
+        )
     first = normalised_points[0]
+    workload_policy = get_preset(first.preset).workload_policy
+    if any(
+        get_preset(point.preset).workload_policy != workload_policy
+        or point.workload_policy != workload_policy
+        for point in normalised_points
+    ):
+        raise ValueError("canonical points must share one workload policy")
+    if workload_policy == WINDOW_ALL_WORKLOAD and any(
+        isinstance(point, ExperimentPoint)
+        and point.axis_name == "parcel_num"
+        for point in normalised_points
+    ):
+        raise ValueError("formal window-all points cannot use parcel_num")
     deadline_s = _canonical_pickup_deadline_s(first.preset)
     if any(
         _canonical_preset_name(point.preset) != _canonical_preset_name(first.preset)
@@ -1281,14 +1525,26 @@ def _build_or_load_canonical_context_unlocked(
         first.preset,
         axis_name,
     )
-    pickup_counts, dropoff_counts, ev_counts, platform_ids = _axis_maxima(
-        normalised_points
-    )
-    source_ids_by_platform = _source_ids_by_platform(
-        base_config,
-        split,
-        platform_ids,
-    )
+    if workload_policy == WINDOW_ALL_WORKLOAD:
+        platform_ids = _formal_platform_ids(normalised_points)
+        pickup_counts = {platform_id: 0 for platform_id in platform_ids}
+        dropoff_counts = {platform_id: 0 for platform_id in platform_ids}
+        maximum_ev = max(point.ev_num for point in normalised_points)
+        ev_counts = {platform_id: maximum_ev for platform_id in platform_ids}
+        source_ids_by_platform = _formal_source_ids_by_platform(
+            base_config,
+            split,
+            platform_ids,
+        )
+    else:
+        pickup_counts, dropoff_counts, ev_counts, platform_ids = _axis_maxima(
+            tuple(point for point in normalised_points if isinstance(point, ExperimentPoint))
+        )
+        source_ids_by_platform = _source_ids_by_platform(
+            base_config,
+            split,
+            platform_ids,
+        )
     source_ids = tuple(
         sorted(
             {
@@ -1372,6 +1628,11 @@ def _build_or_load_canonical_context_unlocked(
         arrival_window_start_s=0,
         arrival_window_end_s=int(_SECONDS_PER_DAY),
     )
+    window_dataset = replace(
+        base_config.dataset,
+        arrival_window_start_s=first.window_start_s,
+        arrival_window_end_s=first.window_end_s,
+    )
     ev_overrides = tuple(
         PlatformEVConfig(
             platform_id=platform_id,
@@ -1431,6 +1692,7 @@ def _build_or_load_canonical_context_unlocked(
 
     try:
         scan = None
+        window_audit: Mapping[str, object] = {}
         if base_config.dataset.adapter != "synthetic":
             reference_point_bounds = _road_reference_point_bounds(
                 road_network,
@@ -1443,10 +1705,18 @@ def _build_or_load_canonical_context_unlocked(
                     base_config.paths.dataset_root,
                     full_day_dataset,
                     split=split,
-                    platform_ids=platform_ids,
+                    platform_ids=(
+                        tuple(f"P{index}" for index in range(1, 5))
+                        if workload_policy == WINDOW_ALL_WORKLOAD
+                        else platform_ids
+                    ),
                     point_bounds=reference_point_bounds,
                 )
         if base_config.dataset.adapter == "synthetic":
+            if workload_policy == WINDOW_ALL_WORKLOAD:
+                raise ValueError(
+                    "formal window-all canonical preparation requires Chengdu data"
+                )
             from env.Preparation import _synthetic_pool
             from env.Domain import Station
             from env.utils.GraphUtils import Region
@@ -1502,30 +1772,56 @@ def _build_or_load_canonical_context_unlocked(
                 max_station_map_distance_m=None,
             )
             with _stage_context(stage_reporter, "dataset_parse", split=split.value):
-                raw_pools = load_platform_order_split(
-                    base_config.paths.dataset_root,
-                    full_day_dataset,
-                    split=split,
-                    platform_ids=platform_ids,
-                    region_index=region_index,
-                    master_seed=canonical_seed,
-                )
+                if workload_policy == WINDOW_ALL_WORKLOAD:
+                    partition, window_audit, accepted_orders = (
+                        build_formal_window_partition_manifest(
+                            scan=scan_formal_window_order_split(
+                                base_config.paths.dataset_root,
+                                window_dataset,
+                                split=split,
+                            ),
+                            platform_ids=platform_ids,
+                            source_ids_by_platform=source_ids_by_platform,
+                            road_network=road_network,
+                            region_index=region_index,
+                            station_index=station_index,
+                            dataset_config=window_dataset,
+                            master_seed=canonical_seed,
+                        )
+                    )
+                    raw_pools = {
+                        "formal-window": CanonicalOrderPool(
+                            role=split,
+                            source_ids=source_ids,
+                            orders=accepted_orders,
+                        )
+                    }
+                else:
+                    raw_pools = load_platform_order_split(
+                        base_config.paths.dataset_root,
+                        full_day_dataset,
+                        split=split,
+                        platform_ids=platform_ids,
+                        region_index=region_index,
+                        master_seed=canonical_seed,
+                    )
     except BaseException:
         road_network.close()
         raise
     partition_seed = canonical_seed
     try:
-        partition = TaskPartitioner(
-            road_network=road_network,
-            region_index=region_index,
-            station_index=station_index,
-            dataset_config=full_day_dataset,
-            parcel_config=canonical_config.parcel,
-            master_seed=partition_seed,
-        ).partition_platform_pools(
-            raw_pools,
-            platform_ids=platform_ids,
-        )
+        if workload_policy != WINDOW_ALL_WORKLOAD:
+            partition = TaskPartitioner(
+                road_network=road_network,
+                region_index=region_index,
+                station_index=station_index,
+                dataset_config=full_day_dataset,
+                parcel_config=canonical_config.parcel,
+                master_seed=partition_seed,
+            ).partition_platform_pools(
+                raw_pools,
+                platform_ids=platform_ids,
+            )
     except ValueError as error:
         road_network.close()
         available = {
@@ -1588,6 +1884,8 @@ def _build_or_load_canonical_context_unlocked(
             cache_fingerprint=cache_fingerprint,
             cache_identity=cache_identity,
             grid_audit=grid_audit,
+            workload_policy=workload_policy,
+            window_audit=window_audit,
         )
     finally:
         # This function owns the loaded road network until context publication
@@ -1598,7 +1896,7 @@ def _build_or_load_canonical_context_unlocked(
 def _materialize_canonical_context(
     *,
     base_config: Any,
-    first: ExperimentPoint,
+    first: ExperimentPoint | ExperimentPointSpec,
     split: Any,
     canonical_seed: int,
     pickup_counts: Mapping[str, int],
@@ -1620,6 +1918,8 @@ def _materialize_canonical_context(
     cache_fingerprint: str,
     cache_identity: Mapping[str, object],
     grid_audit: object,
+    workload_policy: str = FIXED_QUOTA_WORKLOAD,
+    window_audit: Mapping[str, object] | None = None,
 ) -> CanonicalAxisContext:
     """Materialize snapshots and publish a canonical context cache.
 
@@ -1644,7 +1944,12 @@ def _materialize_canonical_context(
         for platform_id in platform_ids
     }
     seen_ids: set[str] = set()
-    for entry in partition.manifest.entries:
+    partition_manifest = (
+        partition
+        if isinstance(partition, PartitionManifest)
+        else partition.manifest
+    )
+    for entry in partition_manifest.entries:
         if entry.canonical_order_id in seen_ids:
             raise ValueError(
                 "canonical maximum partition reuses a canonical order ID"
@@ -1660,21 +1965,34 @@ def _materialize_canonical_context(
         orders_by_platform[entry.origin_platform_id].append(
             replace(
                 original,
-                arrival_time_s=materialize_canonical_arrival_s(
-                    compress_seconds_of_day(
-                        original.arrival_time_s,
+                arrival_time_s=(
+                    original.arrival_time_s
+                    if workload_policy == WINDOW_ALL_WORKLOAD
+                    else materialize_canonical_arrival_s(
+                        compress_seconds_of_day(
+                            original.arrival_time_s,
+                            window_start_s=first.window_start_s,
+                            window_end_s=first.window_end_s,
+                        ),
                         window_start_s=first.window_start_s,
                         window_end_s=first.window_end_s,
-                    ),
-                    window_start_s=first.window_start_s,
-                    window_end_s=first.window_end_s,
+                    )
                 ),
             )
         )
+    if workload_policy == WINDOW_ALL_WORKLOAD:
+        pickup_counts = {
+            platform_id: selected_type_counts[platform_id][ParcelType.PICKUP]
+            for platform_id in platform_ids
+        }
+        dropoff_counts = {
+            platform_id: selected_type_counts[platform_id][ParcelType.DROPOFF]
+            for platform_id in platform_ids
+        }
     for platform_id in platform_ids:
         pickup_count = selected_type_counts[platform_id][ParcelType.PICKUP]
         dropoff_count = selected_type_counts[platform_id][ParcelType.DROPOFF]
-        if (
+        if workload_policy != WINDOW_ALL_WORKLOAD and (
             pickup_count != pickup_counts[platform_id]
             or dropoff_count != dropoff_counts[platform_id]
         ):
@@ -1688,13 +2006,25 @@ def _materialize_canonical_context(
         config=canonical_config,
         split=split,
     )
+    if isinstance(partition, PartitionManifest):
+        region_counts: dict[str, dict[str, int]] = {
+            platform_id: {} for platform_id in platform_ids
+        }
+        for entry in partition_manifest.entries:
+            platform_counts = region_counts[entry.origin_platform_id]
+            platform_counts[entry.region_id] = (
+                platform_counts.get(entry.region_id, 0) + 1
+            )
+        region_task_counts_by_platform = region_counts
+    else:
+        region_task_counts_by_platform = {
+            platform_id: dict(dataset.region_task_counts)
+            for platform_id, dataset in partition.datasets.items()
+        }
     vehicles = _generate_initial_vehicles(
         config=canonical_config,
         station_index=station_index,
-        region_task_counts_by_platform={
-            platform_id: dict(dataset.region_task_counts)
-            for platform_id, dataset in partition.datasets.items()
-        },
+        region_task_counts_by_platform=region_task_counts_by_platform,
         fleet_seeds_by_platform=fleet_seeds,
     )
     region_station_fingerprint = sha256(
@@ -1724,6 +2054,11 @@ def _materialize_canonical_context(
             "window_end_s": first.window_end_s,
             "source_day_s": _SECONDS_PER_DAY,
             "pickup_deadline_s": deadline_s,
+            "arrival_mapping": (
+                "identity"
+                if workload_policy == WINDOW_ALL_WORKLOAD
+                else "linear_full_day"
+            ),
         },
         "source_identities": source_identities,
         "schema_version": _CANONICAL_CONTEXT_SCHEMA_VERSION,
@@ -1732,6 +2067,8 @@ def _materialize_canonical_context(
         "map_match_distance_m": full_day_dataset.max_map_match_distance_m,
         "grid_parts": base_config.stations.station_grid_parts,
         "grid_inset_ratio": base_config.stations.station_bounds_inset_ratio,
+        "workload_policy": workload_policy,
+        "window_audit": window_audit or {},
     }
     context_manifest = CanonicalContextManifest(
         fingerprint=canonical_manifest_fingerprint(**manifest_values),
@@ -1887,4 +2224,5 @@ __all__ = (
     "load_canonical_context",
     "materialize_canonical_arrival_s",
     "pickup_deadline_s",
+    "resolve_point_from_context",
 )
