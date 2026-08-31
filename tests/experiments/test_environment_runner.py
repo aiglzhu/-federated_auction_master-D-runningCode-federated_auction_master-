@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import pytest
 
 from baseline.Greedy import GreedyLocalMatcher
 from config import DatasetSplit, ExperimentConfig, synthetic_experiment_config
+import env.Preparation as preparation_module
 from env.Domain import (
     DecisionOutcomeCode,
     ParcelAction,
@@ -23,7 +24,7 @@ from experiments.environment_runner import (
     _empty_episode_accumulators,
 )
 from experiments.metrics import AlgorithmResult
-from experiments.specs import build_sweep_points
+from experiments.specs import ExperimentPoint, build_sweep_points
 from training.Experiment import (
     CheckpointCompatibilityError,
     ExperimentMethod,
@@ -177,6 +178,152 @@ def test_runtime_randomness_supports_double_digit_platform_ids() -> None:
                 **context,
             )
             assert left_mask.equal(right_mask)
+
+
+@dataclass(frozen=True)
+class _PreparationVehicleProbe:
+    vehicle_id: str
+    max_capacity: int = 1
+    service_radius_km: float = 1.0
+    speed_km_per_s: float = 1.0
+
+
+@dataclass(frozen=True)
+class _PreparedEnvironmentProbe:
+    adapter_name: str
+    adapter_version: str
+
+
+def test_formal_runner_preparation_uses_redistributed_selection(monkeypatch, tmp_path) -> None:
+    import experiments.canonical_context as canonical_context_module
+    import experiments.environment_runner as environment_runner_module
+
+    point = ExperimentPoint(
+        preset="formal_cd",
+        axis_name="default",
+        axis_value=None,
+        seed=19,
+        parcel_num=4,
+        ev_num=1,
+        platform_num=2,
+        capacity=20,
+        serving_range_km=1.0,
+        window_start_s=13 * 60 * 60,
+        window_end_s=14 * 60 * 60,
+        pickup_counts_by_platform={"P1": 2, "P2": 2},
+        dropoff_counts_by_platform={"P1": 1, "P2": 1},
+        ev_counts_by_platform={"P1": 1, "P2": 1},
+    )
+    old_orders = {
+        platform_id: (
+            SimpleNamespace(
+                parcel_type=ParcelType.PICKUP,
+                source_partition=f"context-{platform_id}",
+            ),
+        )
+        for platform_id in ("P1", "P2")
+    }
+    manifest = SimpleNamespace(
+        dataset_split=DatasetSplit.TEST.value,
+        preset="formal_cd",
+        axis_name="default",
+        workload_policy="window_all",
+        pickup_counts_by_platform={"P1": 2, "P2": 2},
+        dropoff_counts_by_platform={"P1": 1, "P2": 1},
+        ev_counts_by_platform={"P1": 1, "P2": 1},
+        source_ids_by_platform={
+            "P1": ("stale-context-p1",),
+            "P2": ("stale-context-p2",),
+        },
+        time_mapping={"pickup_deadline_s": 12 * 60},
+        to_dict=lambda: {"workload_policy": "window_all"},
+    )
+    context = SimpleNamespace(
+        fingerprint="f" * 64,
+        manifest=manifest,
+        orders_by_platform=old_orders,
+        vehicles_by_platform={
+            platform_id: (_PreparationVehicleProbe(f"context-{platform_id}"),)
+            for platform_id in ("P1", "P2")
+        },
+        regions=(),
+        stations=(),
+    )
+    selected_orders = {
+        "P1": (
+            SimpleNamespace(source_partition="source-P1"),
+            SimpleNamespace(source_partition="source-P3"),
+        ),
+        "P2": (
+            SimpleNamespace(source_partition="source-P2"),
+            SimpleNamespace(source_partition="source-P4"),
+        ),
+    }
+    selection = SimpleNamespace(
+        pickup_orders_by_platform=selected_orders,
+        dropoff_orders_by_platform={
+            "P1": (SimpleNamespace(source_partition="source-P1"),),
+            "P2": (SimpleNamespace(source_partition="source-P4"),),
+        },
+        vehicles_by_platform={
+            "P1": (_PreparationVehicleProbe("selected-p1"),),
+            "P2": (_PreparationVehicleProbe("selected-p2"),),
+        },
+    )
+    observed: dict[str, object] = {}
+
+    def fake_build(*args, **kwargs):
+        return context
+
+    def fake_select(context_arg, point_arg):
+        observed["selection_call"] = (context_arg, point_arg)
+        return selection
+
+    def fake_road(_config):
+        return SimpleNamespace(node_ids=(), close=lambda: None)
+
+    def fake_prepare_one_split(**kwargs):
+        observed["platform_pools"] = kwargs["platform_pools"]
+        observed["initial_vehicles"] = kwargs["initial_vehicles_override"]
+        return _PreparedEnvironmentProbe(
+            adapter_name="synthetic",
+            adapter_version="synthetic-v1",
+        )
+
+    def fake_pool(*, role, source_ids, orders):
+        return SimpleNamespace(role=role, source_ids=source_ids, orders=orders)
+
+    monkeypatch.setattr(environment_runner_module, "build_or_load_canonical_context", fake_build)
+    monkeypatch.setattr(environment_runner_module, "derive_point_selection", fake_select)
+    monkeypatch.setattr(canonical_context_module, "derive_point_selection", fake_select)
+    monkeypatch.setattr(preparation_module, "_synthetic_road_network", fake_road)
+    monkeypatch.setattr(
+        preparation_module,
+        "RegionIndex",
+        lambda **kwargs: SimpleNamespace(regions=()),
+    )
+    monkeypatch.setattr(
+        preparation_module,
+        "StationIndex",
+        lambda **kwargs: SimpleNamespace(stations=()),
+    )
+    monkeypatch.setattr(preparation_module, "CanonicalOrderPool", fake_pool)
+    monkeypatch.setattr(preparation_module, "_prepare_one_split", fake_prepare_one_split)
+
+    runner = ChengduPointRunner(
+        base_config=synthetic_experiment_config(output_root=tmp_path / "run"),
+        output_root=tmp_path / "run",
+        dataset_split=DatasetSplit.TEST,
+        canonical_context_root=tmp_path,
+    )
+    runner.prepare(point)
+
+    pools = observed["platform_pools"]
+    assert set(pools["P1"].source_ids) == {"source-P1", "source-P3"}
+    assert set(pools["P2"].source_ids) == {"source-P2", "source-P4"}
+    vehicles = observed["initial_vehicles"]
+    assert vehicles["P1"][0].vehicle_id == "selected-p1"
+    assert vehicles["P2"][0].vehicle_id == "selected-p2"
 
 
 def _actions_for(observations, action: ParcelAction):

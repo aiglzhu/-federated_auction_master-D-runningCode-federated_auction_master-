@@ -31,7 +31,7 @@ from .process_progress import (
     read_json,
     write_json_atomic,
 )
-from .specs import ExperimentPoint, derive_point_seed
+from .specs import ExperimentPoint, WINDOW_ALL_WORKLOAD, derive_point_seed
 from .utility import BatchProgressEvent
 
 POINT_WORKER_PROTOCOL_VERSION = 1
@@ -91,7 +91,16 @@ _POINT_REQUIRED_FIELDS = frozenset(
         "ev_counts_by_platform",
     }
 )
-_POINT_DERIVED_FIELDS = frozenset({"point_id", "pickup_total", "dropoff_total"})
+_POINT_DERIVED_FIELDS = frozenset(
+    {
+        "point_id",
+        "pickup_total",
+        "dropoff_total",
+        "parcel_total",
+        "ev_total",
+        "workload_policy",
+    }
+)
 
 
 def _copy_json_value(value: object, *, path: str) -> object:
@@ -354,6 +363,15 @@ def _validate_runtime_inputs(
         ("dropoff_counts_by_platform", point.dropoff_counts_by_platform),
         ("ev_counts_by_platform", point.ev_counts_by_platform),
     ):
+        if (
+            point.workload_policy == WINDOW_ALL_WORKLOAD
+            and field_name
+            in {"pickup_counts_by_platform", "dropoff_counts_by_platform"}
+        ):
+            # Formal window-all ownership is reallocated per point.  The
+            # context's same-name platform counts describe the neutral axis
+            # cache, not the point's derived ownership.
+            continue
         maximum_counts = context_payload.get(field_name)
         if not isinstance(maximum_counts, Mapping):
             raise ValueError(
@@ -416,6 +434,12 @@ def _point_from_mapping(value: Mapping[str, object]) -> ExperimentPoint:
         raise ValueError("point.pickup_total does not match pickup counts")
     if "dropoff_total" in copied and copied["dropoff_total"] != point.dropoff_total:
         raise ValueError("point.dropoff_total does not match drop-off counts")
+    if "parcel_total" in copied and copied["parcel_total"] != point.parcel_total:
+        raise ValueError("point.parcel_total does not match parcel counts")
+    if "ev_total" in copied and copied["ev_total"] != point.ev_total:
+        raise ValueError("point.ev_total does not match EV counts")
+    if "workload_policy" in copied and copied["workload_policy"] != point.workload_policy:
+        raise ValueError("point.workload_policy does not match the preset")
     return point
 
 

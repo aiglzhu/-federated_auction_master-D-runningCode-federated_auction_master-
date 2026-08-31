@@ -44,6 +44,7 @@ from .orchestrator import (
 from .point_worker import (
     PointWorkerRequest,
     RESULT_PROTOCOL_VERSION,
+    _point_from_mapping,
     write_point_worker_request,
 )
 from .process_progress import (
@@ -57,8 +58,10 @@ from .specs import (
     ALGORITHM_METHODS,
     DEFAULT_COMPARISON_AXIS,
     ExperimentPoint,
+    ExperimentPointSpec,
     build_sweep_points,
     derive_point_seed,
+    experiments_for_preset,
 )
 from .utility import (
     ProcessProgressReporter,
@@ -66,9 +69,8 @@ from .utility import (
     write_algorithm_artifacts,
 )
 
-CommandBuilder = Callable[
-    [ExperimentPoint, Path, Path], Sequence[str]
-]
+PointInput = ExperimentPoint | ExperimentPointSpec
+CommandBuilder = Callable[[ExperimentPoint, Path, Path], Sequence[str]]
 RequestBuilder = Callable[[ExperimentPoint, Path], PointWorkerRequest]
 
 
@@ -283,7 +285,7 @@ class ProcessOrchestrator:
         road_artifact_fingerprint: str | None = None,
         comparison_dataset_split: DatasetSplit | str | None = None,
         request_builder: RequestBuilder | None = None,
-        axis_bootstrap: Callable[[Sequence[ExperimentPoint]], Mapping[str, object]] | None = None,
+        axis_bootstrap: Callable[[Sequence[PointInput]], Mapping[str, object]] | None = None,
         command_builder: CommandBuilder | Callable[..., Sequence[str]] | None = None,
         popen_factory: Callable[..., Any] = subprocess.Popen,
         cwd: str | Path | None = None,
@@ -565,7 +567,9 @@ class ProcessOrchestrator:
             parent_process_start_ticks=process_creation_identity(os.getpid()),
         )
 
-    def _bootstrap_axis(self, points: Sequence[ExperimentPoint]) -> None:
+    def _bootstrap_axis(
+        self, points: Sequence[PointInput]
+    ) -> tuple[ExperimentPoint, ...]:
         """Resolve one axis' shared artifacts before writing point requests."""
 
         preset = points[0].preset
@@ -607,7 +611,7 @@ class ProcessOrchestrator:
                         if name.endswith("_path")
                         else values[name],
                     )
-            return
+            return tuple(points)  # type: ignore[return-value]
         # A custom command or request builder is an explicit process seam for
         # tests/in-process callers.  Preserve that seam's legacy data setup;
         # only the built-in point-worker protocol owns canonical axis setup.
@@ -616,7 +620,7 @@ class ProcessOrchestrator:
             or self.command_builder is not None
             or self.request_builder is not None
         ):
-            return
+            return tuple(points)  # type: ignore[return-value]
         cache_root = self.output_dir / ".cache"
         context_path = self.canonical_context_path or (
             cache_root / preset / f"{points[0].axis_name}-{self.dataset_split.value}"
@@ -713,6 +717,23 @@ class ProcessOrchestrator:
         ):
             raise ValueError("axis prepare manifest does not match the requested axis")
         validate_axis_report(points, manifest)
+        if any(isinstance(point, ExperimentPointSpec) for point in points):
+            resolved_payload = manifest.get("resolved_points")
+            if not isinstance(resolved_payload, list):
+                raise ValueError(
+                    "formal axis prepare manifest has no resolved points"
+                )
+            resolved_points = tuple(
+                _point_from_mapping(value) for value in resolved_payload
+            )
+            if tuple(point.point_id for point in resolved_points) != tuple(
+                point.point_id for point in points
+            ):
+                raise ValueError(
+                    "formal axis prepare resolved points do not match request"
+                )
+        else:
+            resolved_points = tuple(points)  # type: ignore[assignment]
         for name in (
             "canonical_context_path",
             "road_artifact_path",
@@ -725,6 +746,7 @@ class ProcessOrchestrator:
         self.road_artifact_path = _absolute(manifest["road_artifact_path"])
         self.canonical_context_fingerprint = manifest["canonical_context_fingerprint"]
         self.road_artifact_fingerprint = manifest["road_artifact_fingerprint"]
+        return resolved_points
 
     def _build_request(self, point: ExperimentPoint, output_dir: Path) -> PointWorkerRequest:
         builder = self.request_builder
@@ -1225,29 +1247,31 @@ class ProcessOrchestrator:
                 pass
         return written
 
-    def run(self, points: Sequence[ExperimentPoint]) -> ExperimentSuiteResult:
+    def run(self, points: Sequence[PointInput]) -> ExperimentSuiteResult:
         """Run one axis, retaining successful artifacts after point failures."""
 
-        resolved_points = tuple(points)
-        if not resolved_points:
+        requested_points = tuple(points)
+        if not requested_points:
             raise ValueError("experiment requires at least one point")
-        if len({point.axis_name for point in resolved_points}) != 1:
+        if len({point.axis_name for point in requested_points}) != 1:
             raise ValueError("one process run may contain only one axis")
-        if len({point.preset for point in resolved_points}) != 1:
+        if len({point.preset for point in requested_points}) != 1:
             raise ValueError("one process run may contain only one preset")
         cpu_count = os.cpu_count() or 1
         effective_workers = min(
             self.requested_max_workers,
-            len(resolved_points),
+            len(requested_points),
             cpu_count,
         )
         # Keep the requested value for diagnostics and clone construction, but
         # schedule no more than the actual point/CPU bound for this axis.
         self.max_workers = effective_workers
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        points_by_id = {point.point_id: point for point in resolved_points}
-        if len(points_by_id) != len(resolved_points):
+        requested_ids = {point.point_id for point in requested_points}
+        if len(requested_ids) != len(requested_points):
             raise ValueError("point IDs must be unique")
+        resolved_points: tuple[ExperimentPoint, ...] = ()
+        points_by_id: dict[str, ExperimentPoint] = {}
         run_lock = PointOwnerLock(self.output_dir / ".run-owner.lock")
         run_lock.acquire()
         self.run_id = uuid4().hex
@@ -1262,7 +1286,12 @@ class ProcessOrchestrator:
             # request is materialized, so every child receives the same real
             # context/road fingerprints.
             self._snapshot_external_inputs()
-            self._bootstrap_axis(resolved_points)
+            resolved_points = self._bootstrap_axis(requested_points)
+            if not all(isinstance(point, ExperimentPoint) for point in resolved_points):
+                raise TypeError("process orchestration requires resolved points")
+            points_by_id = {point.point_id: point for point in resolved_points}
+            if len(points_by_id) != len(resolved_points):
+                raise ValueError("resolved point IDs must be unique")
         except BaseException:
             run_lock.release()
             raise
@@ -1477,7 +1506,7 @@ class ProcessOrchestrator:
 
     def run_all(
         self,
-        points_by_axis: Mapping[str, Sequence[ExperimentPoint]] | None = None,
+        points_by_axis: Mapping[str, Sequence[PointInput]] | None = None,
         *,
         preset: str = "small",
         master_seed: int | None = None,
@@ -1493,14 +1522,7 @@ class ProcessOrchestrator:
                 raise ValueError(
                     "run_all requires master_seed when points are not provided"
                 )
-            selected_axes = tuple(axes or (
-                "parcel_num",
-                "ev_num",
-                "capacity",
-                "platform_num",
-                "serving_range",
-                "default",
-            ))
+            selected_axes = tuple(axes or experiments_for_preset(preset))
             points_by_axis = {
                 axis: build_sweep_points(
                     preset=preset,
@@ -1552,7 +1574,7 @@ class ProcessOrchestrator:
 
 
 def run_process_sweep(
-    points: Sequence[ExperimentPoint],
+    points: Sequence[PointInput],
     **kwargs: Any,
 ) -> ExperimentSuiteResult:
     """Convenience entry point for one process-backed sweep axis."""
@@ -1561,7 +1583,7 @@ def run_process_sweep(
 
 
 def run_process_all(
-    points_by_axis: Mapping[str, Sequence[ExperimentPoint]],
+    points_by_axis: Mapping[str, Sequence[PointInput]],
     **kwargs: Any,
 ) -> dict[str, ExperimentSuiteResult]:
     """Convenience entry point that preserves mapping insertion order."""

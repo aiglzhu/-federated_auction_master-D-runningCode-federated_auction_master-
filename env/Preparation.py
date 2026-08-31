@@ -645,12 +645,14 @@ def _prepare_from_canonical_context(
     road_artifact_dir: Path | None,
     stage_reporter: object | None,
 ) -> PreparedEnvironment:
-    """Materialize one point prefix from a trusted maximum context cache."""
+    """Materialize one point selection from a trusted maximum context cache."""
 
     from experiments.canonical_context import (
         _typed_order_pools,
+        derive_point_selection,
         load_canonical_context,
     )
+    from experiments.specs import ExperimentPoint, WINDOW_ALL_WORKLOAD
 
     if canonical_context is None:
         assert canonical_context_path is not None
@@ -701,47 +703,127 @@ def _prepare_from_canonical_context(
         )
         platform_pools: dict[str, CanonicalOrderPool] = {}
         selected_vehicles: dict[str, tuple[object, ...]] = {}
+        formal_selection = None
+        if context.manifest.workload_policy == WINDOW_ALL_WORKLOAD:
+            pickup_counts = {
+                platform_id: config.dataset.pickup_quota_for_platform(platform_id)
+                for platform_id in config.platform_ids
+            }
+            dropoff_counts = {
+                platform_id: config.dataset.dropoff_quota_for_platform(platform_id)
+                for platform_id in config.platform_ids
+            }
+            fleets = {
+                platform_id: config.ev.for_platform(platform_id)
+                for platform_id in config.platform_ids
+            }
+            ev_counts = {
+                platform_id: fleet.vehicles_per_platform
+                for platform_id, fleet in fleets.items()
+            }
+            if not pickup_counts or sum(pickup_counts.values()) <= 0:
+                raise ValueError(
+                    "formal canonical selection requires accepted pickup orders"
+                )
+            if len(set(ev_counts.values())) != 1:
+                raise ValueError(
+                    "formal canonical selection requires one EV count per platform"
+                )
+            first_fleet = next(iter(fleets.values()))
+            formal_point = ExperimentPoint(
+                preset=context.manifest.preset,
+                axis_name=context.manifest.axis_name,
+                axis_value=None,
+                seed=config.master_seed,
+                parcel_num=sum(pickup_counts.values()),
+                ev_num=next(iter(ev_counts.values())),
+                platform_num=len(config.platform_ids),
+                capacity=first_fleet.vehicle_capacity,
+                serving_range_km=first_fleet.service_radius_km,
+                window_start_s=config.dataset.arrival_window_start_s,
+                window_end_s=config.dataset.arrival_window_end_s,
+                pickup_counts_by_platform=pickup_counts,
+                dropoff_counts_by_platform=dropoff_counts,
+                ev_counts_by_platform=ev_counts,
+            )
+            formal_selection = derive_point_selection(context, formal_point)
         for platform_id in config.platform_ids:
             pickup_quota, dropoff_quota = config.dataset.quota_for_platform(
                 platform_id
             )
-            pickup_pool, dropoff_pool = _typed_order_pools(
-                context.orders_by_platform[platform_id],
-                pickup_quota=context.manifest.pickup_counts_by_platform[platform_id],
-                dropoff_quota=context.manifest.dropoff_counts_by_platform[platform_id],
-            )
-            if len(pickup_pool) < pickup_quota:
-                raise ValueError(
-                    f"canonical pickup pool is short for {split.value}/"
-                    f"{platform_id}: required={pickup_quota}, "
-                    f"available={len(pickup_pool)}"
+            if formal_selection is None:
+                pickup_pool, dropoff_pool = _typed_order_pools(
+                    context.orders_by_platform[platform_id],
+                    pickup_quota=context.manifest.pickup_counts_by_platform[platform_id],
+                    dropoff_quota=context.manifest.dropoff_counts_by_platform[platform_id],
                 )
-            if len(dropoff_pool) < dropoff_quota:
-                raise ValueError(
-                    f"canonical dropoff pool is short for {split.value}/"
-                    f"{platform_id}: required={dropoff_quota}, "
-                    f"available={len(dropoff_pool)}"
+                if len(pickup_pool) < pickup_quota:
+                    raise ValueError(
+                        f"canonical pickup pool is short for {split.value}/"
+                        f"{platform_id}: required={pickup_quota}, "
+                        f"available={len(pickup_pool)}"
+                    )
+                if len(dropoff_pool) < dropoff_quota:
+                    raise ValueError(
+                        f"canonical dropoff pool is short for {split.value}/"
+                        f"{platform_id}: required={dropoff_quota}, "
+                        f"available={len(dropoff_pool)}"
+                    )
+                selected_orders = tuple(
+                    (*pickup_pool[:pickup_quota], *dropoff_pool[:dropoff_quota])
                 )
-            selected_orders = tuple(
-                (*pickup_pool[:pickup_quota], *dropoff_pool[:dropoff_quota])
-            )
-            source_ids = context.manifest.source_ids_by_platform.get(platform_id)
-            if not source_ids:
-                raise ValueError(
-                    "canonical context is missing source mapping for "
-                    f"{split.value}/{platform_id}"
+                source_ids = context.manifest.source_ids_by_platform.get(platform_id)
+                if not source_ids:
+                    raise ValueError(
+                        "canonical context is missing source mapping for "
+                        f"{split.value}/{platform_id}"
+                    )
+            else:
+                pickup_pool = tuple(
+                    formal_selection.pickup_orders_by_platform[platform_id]
                 )
+                dropoff_pool = tuple(
+                    formal_selection.dropoff_orders_by_platform[platform_id]
+                )
+                if len(pickup_pool) != pickup_quota:
+                    raise ValueError(
+                        f"formal pickup selection count differs for {split.value}/"
+                        f"{platform_id}: required={pickup_quota}, "
+                        f"selected={len(pickup_pool)}"
+                    )
+                if len(dropoff_pool) != dropoff_quota:
+                    raise ValueError(
+                        f"formal dropoff selection count differs for {split.value}/"
+                        f"{platform_id}: required={dropoff_quota}, "
+                        f"selected={len(dropoff_pool)}"
+                    )
+                selected_orders = tuple(
+                    (*pickup_pool, *dropoff_pool)
+                )
+                source_ids = tuple(
+                    sorted({order.source_partition for order in selected_orders})
+                )
+                if not source_ids:
+                    raise ValueError(
+                        f"formal canonical selection is empty for {split.value}/"
+                        f"{platform_id}"
+                    )
             platform_pools[platform_id] = CanonicalOrderPool(
                 role=split,
                 source_ids=source_ids,
                 orders=selected_orders,
             )
             fleet = config.ev.for_platform(platform_id)
-            if len(context.vehicles_by_platform[platform_id]) < fleet.vehicles_per_platform:
+            vehicle_pool = (
+                context.vehicles_by_platform[platform_id]
+                if formal_selection is None
+                else formal_selection.vehicles_by_platform[platform_id]
+            )
+            if len(vehicle_pool) < fleet.vehicles_per_platform:
                 raise ValueError(
                     f"canonical EV pool is short for {split.value}/"
                     f"{platform_id}: required={fleet.vehicles_per_platform}, "
-                    f"available={len(context.vehicles_by_platform[platform_id])}"
+                    f"available={len(vehicle_pool)}"
                 )
             selected_vehicles[platform_id] = tuple(
                 replace(
@@ -750,9 +832,7 @@ def _prepare_from_canonical_context(
                     service_radius_km=fleet.service_radius_km,
                     speed_km_per_s=fleet.speed_km_per_s,
                 )
-                for vehicle in context.vehicles_by_platform[platform_id][
-                    : fleet.vehicles_per_platform
-                ]
+                for vehicle in vehicle_pool[: fleet.vehicles_per_platform]
             )
 
         adapter = preparation_adapter(config.dataset.adapter)

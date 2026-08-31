@@ -13,6 +13,7 @@ import signal
 import sys
 import threading
 import traceback
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from math import isfinite
 from pathlib import Path
@@ -20,12 +21,106 @@ from config import DatasetSplit, ExperimentConfig, load_experiment_config
 
 from env.Domain import ParcelType
 
-from .canonical_context import build_or_load_canonical_context, derive_point_selection
+from .canonical_context import (
+    build_or_load_canonical_context,
+    derive_point_selection,
+    resolve_point_from_context,
+)
 from .point_worker import _point_from_mapping
 from .process_progress import process_creation_identity, read_json, write_json_atomic
-from .specs import derive_point_seed
+from .specs import ExperimentPoint, ExperimentPointSpec, derive_point_seed
 
 PROTOCOL_VERSION = 1
+
+_SPEC_REQUIRED_FIELDS = frozenset(
+    {
+        "preset",
+        "axis_name",
+        "axis_value",
+        "seed",
+        "workload_policy",
+        "parcel_num",
+        "ev_num",
+        "platform_num",
+        "capacity",
+        "serving_range_km",
+        "window_start_s",
+        "window_end_s",
+    }
+)
+_SPEC_DERIVED_FIELDS = frozenset(
+    {"point_id", "pickup_total", "dropoff_total", "parcel_total", "ev_total"}
+)
+
+
+def _point_spec_from_mapping(value: Mapping[str, object]) -> ExperimentPointSpec:
+    """Reconstruct one unresolved specification at the prepare boundary."""
+
+    if not isinstance(value, Mapping):
+        raise TypeError("point specification must be a JSON object")
+    unknown = set(value) - _SPEC_REQUIRED_FIELDS - _SPEC_DERIVED_FIELDS
+    if unknown:
+        raise ValueError(
+            f"point specification contains unknown fields: {sorted(unknown)}"
+        )
+    missing = _SPEC_REQUIRED_FIELDS - set(value)
+    if missing:
+        raise ValueError(
+            f"point specification is missing fields: {sorted(missing)}"
+        )
+    if any(
+        value.get(name) is not None
+        for name in ("pickup_total", "dropoff_total", "parcel_total")
+    ):
+        raise ValueError("unresolved point specification cannot carry parcel totals")
+    try:
+        spec = ExperimentPointSpec(
+            preset=value["preset"],
+            axis_name=value["axis_name"],
+            axis_value=value["axis_value"],
+            seed=value["seed"],
+            ev_num=value["ev_num"],
+            platform_num=value["platform_num"],
+            capacity=value["capacity"],
+            serving_range_km=value["serving_range_km"],
+            window_start_s=value["window_start_s"],
+            window_end_s=value["window_end_s"],
+            workload_policy=value["workload_policy"],
+            parcel_num=value["parcel_num"],
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"invalid point specification: {error}") from error
+    if "point_id" in value and value["point_id"] != spec.point_id:
+        raise ValueError("point specification point_id does not match its fields")
+    if "ev_total" in value and value["ev_total"] != spec.ev_total:
+        raise ValueError("point specification ev_total does not match its fields")
+    return spec
+
+
+def _point_from_prepare_mapping(value: Mapping[str, object]) -> ExperimentPoint | ExperimentPointSpec:
+    """Parse fixed points or unresolved window-all specs, never a mixed payload."""
+
+    if not isinstance(value, Mapping):
+        raise TypeError("axis prepare point must be a JSON object")
+    if "workload_policy" in value and value.get("parcel_num") is None:
+        return _point_spec_from_mapping(value)
+    return _point_from_mapping(value)
+
+
+def _resolve_points(
+    context: object,
+    points: Sequence[ExperimentPoint | ExperimentPointSpec],
+) -> tuple[ExperimentPoint, ...]:
+    """Resolve specs after the canonical context has been built."""
+
+    resolved: list[ExperimentPoint] = []
+    for point in points:
+        if isinstance(point, ExperimentPointSpec):
+            point = resolve_point_from_context(context, point)
+            if not isinstance(point, ExperimentPoint):
+                raise TypeError("canonical resolver must return ExperimentPoint")
+        resolved.append(point)
+    return tuple(resolved)
 
 
 def _parent_is_alive(parent_pid: int, expected_identity: int | None) -> bool:
@@ -53,7 +148,7 @@ def run(request_path: Path) -> int:
     points_payload = request.get("points")
     if not isinstance(points_payload, list) or not points_payload:
         raise ValueError("axis prepare points must be a non-empty list")
-    points = tuple(_point_from_mapping(value) for value in points_payload)
+    points = tuple(_point_from_prepare_mapping(value) for value in points_payload)
     if len({point.point_id for point in points}) != len(points):
         raise ValueError("axis prepare points must be unique")
     if len({point.axis_name for point in points}) != 1:
@@ -109,14 +204,15 @@ def run(request_path: Path) -> int:
             trusted_root=trusted_root,
             cache_status_reporter=record_cache_status,
         )
+        resolved_points = _resolve_points(context, points)
         road_manifest = read_json(road_path / "manifest.json")
         road_fingerprint = road_manifest.get("fingerprint")
         if not isinstance(road_fingerprint, str) or not road_fingerprint:
             raise ValueError("road artifact manifest has no fingerprint")
 
-        # Keep all quota and prefix checks in this short-lived preparation
-        # process.  The scheduler receives only JSON metadata and never loads
-        # the complete canonical context.
+        # Keep all workload and selection checks in this short-lived
+        # preparation process.  The scheduler receives only JSON metadata and
+        # never loads the complete canonical context.
         required_counts = {
             platform_id: {
                 "pickup": context.manifest.pickup_counts_by_platform[platform_id],
@@ -138,7 +234,7 @@ def run(request_path: Path) -> int:
             }
 
         point_prefix_counts = []
-        for point in points:
+        for point in resolved_points:
             selection = derive_point_selection(context, point)
             prefix = {
                 "point_id": point.point_id,
@@ -171,7 +267,7 @@ def run(request_path: Path) -> int:
                 raise ValueError(
                     f"canonical dropoff prefix mismatch for {point.point_id}"
                 )
-            if prefix["ev_total"] != point.ev_num:
+            if prefix["ev_total"] != point.ev_total:
                 raise ValueError(f"canonical EV prefix mismatch for {point.point_id}")
             point_prefix_counts.append(prefix)
 
@@ -187,11 +283,12 @@ def run(request_path: Path) -> int:
             raise ValueError("station snap distances must be finite and non-negative")
         if cache_status is None:
             raise ValueError("canonical cache status was not reported")
+        context_manifest = context.manifest.to_dict()
         manifest = {
             "version": PROTOCOL_VERSION,
             "status": "success",
-            "preset": points[0].preset,
-            "axis_name": points[0].axis_name,
+            "preset": resolved_points[0].preset,
+            "axis_name": resolved_points[0].axis_name,
             "dataset_split": split.value,
             "master_seed": master_seed,
             "canonical_context_path": str(context_path.resolve()),
@@ -202,11 +299,16 @@ def run(request_path: Path) -> int:
             "station_max_snap_distance_m": station_max_snap_distance_m,
             "cache_status": cache_status,
             "cache_hit": cache_status == "hit",
+            "workload_policy": context_manifest.get(
+                "workload_policy", resolved_points[0].workload_policy
+            ),
             "required_counts_by_platform": required_counts,
             "available_counts_by_platform": available_counts,
             "point_prefix_counts": point_prefix_counts,
             "validated_points": len(point_prefix_counts),
-            "context_manifest": context.manifest.to_dict(),
+            "resolved_points": [point.to_dict() for point in resolved_points],
+            "window_audit": context_manifest.get("window_audit", {}),
+            "context_manifest": context_manifest,
             "grid_audit": grid_audit,
         }
         write_json_atomic(Path(request["manifest_path"]), manifest)

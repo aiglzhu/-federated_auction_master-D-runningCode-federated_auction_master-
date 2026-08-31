@@ -10,7 +10,7 @@ import pytest
 from experiments.flows import run_process_experiment
 from experiments.process_orchestrator import ProcessOrchestrator
 from experiments.process_progress import FltaSlotPool, read_json, write_json_atomic
-from experiments.specs import build_sweep_points
+from experiments.specs import ExperimentPoint, ExperimentPointSpec, build_sweep_points
 from experiments.utility import (
     ProcessProgressReporter,
     aggregate_process_progress,
@@ -312,6 +312,97 @@ def test_small_default_process_bootstraps_canonical_axis(tmp_path: Path) -> None
     assert orchestrator.road_artifact_path == tmp_path / "run" / ".cache" / "road"
     assert orchestrator.canonical_context_fingerprint == "a" * 64
     assert orchestrator.road_artifact_fingerprint == "b" * 64
+
+
+def test_builtin_bootstrap_adopts_resolved_formal_points(tmp_path: Path) -> None:
+    spec = build_sweep_points(
+        preset="formal_cd", axis="default", master_seed=7
+    )[0]
+    assert isinstance(spec, ExperimentPointSpec)
+    platform_ids = tuple(f"P{index}" for index in range(1, 5))
+    resolved = ExperimentPoint(
+        preset=spec.preset,
+        axis_name=spec.axis_name,
+        axis_value=spec.axis_value,
+        seed=spec.seed,
+        parcel_num=8,
+        ev_num=spec.ev_num,
+        platform_num=spec.platform_num,
+        capacity=spec.capacity,
+        serving_range_km=spec.serving_range_km,
+        window_start_s=spec.window_start_s,
+        window_end_s=spec.window_end_s,
+        pickup_counts_by_platform={platform_id: 2 for platform_id in platform_ids},
+        dropoff_counts_by_platform={platform_id: 1 for platform_id in platform_ids},
+        ev_counts_by_platform={platform_id: spec.ev_num for platform_id in platform_ids},
+    )
+    required = {
+        platform_id: {"pickup": 2, "dropoff": 1, "ev": spec.ev_num}
+        for platform_id in platform_ids
+    }
+
+    class FakeProcess:
+        pid = 31338
+
+        def wait(self, *_args, **_kwargs) -> int:
+            return 0
+
+    def fake_popen(command: list[str], **_kwargs: object) -> FakeProcess:
+        request = read_json(Path(command[-1]))
+        write_json_atomic(
+            Path(request["manifest_path"]),
+            {
+                "version": 1,
+                "status": "success",
+                "preset": "formal_cd",
+                "axis_name": "default",
+                "dataset_split": "test",
+                "master_seed": 7,
+                "canonical_context_path": request["canonical_context_path"],
+                "road_artifact_path": request["road_artifact_path"],
+                "canonical_context_fingerprint": "a" * 64,
+                "road_artifact_fingerprint": "b" * 64,
+                "region_station_fingerprint": "c" * 64,
+                "station_max_snap_distance_m": 0.0,
+                "cache_status": "hit",
+                "cache_hit": True,
+                "required_counts_by_platform": required,
+                "available_counts_by_platform": required,
+                "point_prefix_counts": [
+                    {
+                        "point_id": resolved.point_id,
+                        "pickup_counts_by_platform": dict(resolved.pickup_counts_by_platform),
+                        "dropoff_counts_by_platform": dict(resolved.dropoff_counts_by_platform),
+                        "ev_counts_by_platform": dict(resolved.ev_counts_by_platform),
+                        "pickup_total": resolved.pickup_total,
+                        "dropoff_total": resolved.dropoff_total,
+                        "ev_total": resolved.ev_total,
+                    }
+                ],
+                "resolved_points": [resolved.to_dict()],
+                "workload_policy": "window_all",
+                "window_audit": {"P1": {"pickup": {"accepted": 8}}},
+                "context_manifest": {"workload_policy": "window_all"},
+                "validated_points": 1,
+            },
+        )
+        return FakeProcess()
+
+    orchestrator = ProcessOrchestrator(
+        output_dir=tmp_path / "run",
+        methods=("localsum",),
+        master_seed=7,
+        progress_enabled=False,
+        popen_factory=fake_popen,
+    )
+    orchestrator.output_dir.mkdir(parents=True)
+
+    adopted = orchestrator._bootstrap_axis((spec,))
+
+    assert len(adopted) == 1
+    assert isinstance(adopted[0], ExperimentPoint)
+    assert adopted[0].to_dict() == resolved.to_dict()
+    assert adopted[0].ev_total == spec.ev_num * spec.platform_num
 
 
 def test_process_snapshots_external_inputs_by_digest_and_reuses_them(

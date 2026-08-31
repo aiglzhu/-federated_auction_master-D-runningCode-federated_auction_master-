@@ -33,6 +33,7 @@ from .specs import (
     SWEEP_AXES,
     ExperimentPoint,
     ExperimentPointSpec,
+    WINDOW_ALL_WORKLOAD,
     build_sweep_points,
     experiments_for_preset,
     get_preset,
@@ -298,14 +299,17 @@ def _prepare_axis(
 
 
 def _prefix_summary(report: Mapping[str, Any]) -> str:
-    prefixes = report.get("point_prefix_counts")
-    if not isinstance(prefixes, list):
+    entries = report.get("point_prefix_counts")
+    if report.get("workload_policy") == WINDOW_ALL_WORKLOAD:
+        entries = report.get("resolved_points", entries)
+    if not isinstance(entries, list):
         return "-"
     return ", ".join(
         f"{item.get('point_id', '?')}:"
-        f"task={item.get('pickup_total', '?')}+{item.get('dropoff_total', '?')}"
+        f"{'actual' if report.get('workload_policy') == WINDOW_ALL_WORKLOAD else 'task'}="
+        f"{item.get('pickup_total', '?')}+{item.get('dropoff_total', '?')}"
         f",EV={item.get('ev_total', '?')}"
-        for item in prefixes
+        for item in entries
         if isinstance(item, Mapping)
     )
 
@@ -332,6 +336,12 @@ def _counts_summary(report: Mapping[str, Any]) -> str:
 def render_preflight_text(summary: Mapping[str, Any]) -> str:
     """Render a deterministic compact table for redirected/non-TTY output."""
 
+    window_all = summary.get("workload_policy") == WINDOW_ALL_WORKLOAD or any(
+        isinstance(report, Mapping)
+        and report.get("workload_policy") == WINDOW_ALL_WORKLOAD
+        for report in summary.get("axes", ())
+    )
+    task_column = "task/EV totals" if window_all else "task/EV prefixes"
     lines = [
         "preflight "
         f"status={summary.get('status', 'unknown')} "
@@ -340,7 +350,7 @@ def render_preflight_text(summary: Mapping[str, Any]) -> str:
         f"master_seed={summary.get('master_seed', '?')}",
         "axis | split | status | cache | platform/type required/available | "
         "fingerprints (context/road/region-station) | station max snap (m) | "
-        "task/EV prefixes | artifacts",
+        f"{task_column} | artifacts",
     ]
     axes = summary.get("axes", ())
     if isinstance(axes, list):
@@ -378,6 +388,12 @@ def build_rich_table(summary: Mapping[str, Any]) -> Any:
     from rich.table import Table
 
     table = Table(title="Canonical data preflight", expand=True)
+    window_all = summary.get("workload_policy") == WINDOW_ALL_WORKLOAD or any(
+        isinstance(report, Mapping)
+        and report.get("workload_policy") == WINDOW_ALL_WORKLOAD
+        for report in summary.get("axes", ())
+    )
+    task_column = "task/EV totals" if window_all else "task/EV prefixes"
     for column in (
         "axis",
         "split",
@@ -386,7 +402,7 @@ def build_rich_table(summary: Mapping[str, Any]) -> Any:
         "platform/type required/available",
         "fingerprints (context/road/region-station)",
         "station max snap (m)",
-        "task/EV prefixes",
+        task_column,
         "artifacts",
     ):
         table.add_column(column, overflow="fold")
@@ -476,7 +492,17 @@ def run_preflight(
             )
             validate_axis_report(points, manifest)
             report = dict(manifest)
-            report["points"] = [point.to_dict() for point in points]
+            resolved_points = manifest.get("resolved_points")
+            report["points"] = (
+                list(resolved_points)
+                if isinstance(resolved_points, list)
+                else [point.to_dict() for point in points]
+            )
+            report["requested_points"] = [point.to_dict() for point in points]
+            report["workload_policy"] = manifest.get(
+                "workload_policy",
+                get_preset(canonical_preset).workload_policy,
+            )
             report["point_count"] = len(points)
             reports.append(report)
         except Exception as error:  # continue independent axes for diagnosis
@@ -494,6 +520,7 @@ def run_preflight(
         "experiment": experiment,
         "dataset_split": dataset_split,
         "master_seed": master_seed,
+        "workload_policy": get_preset(canonical_preset).workload_policy,
         "rebuild_data_pool": rebuild_data_pool,
         "axes": reports,
         "failures": failures,
