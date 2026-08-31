@@ -4,6 +4,7 @@ from dataclasses import replace
 import json
 from concurrent.futures import ThreadPoolExecutor
 from math import isfinite, nextafter
+from types import SimpleNamespace
 
 import pytest
 
@@ -20,7 +21,11 @@ from env.Domain import (
     VehicleStatus,
 )
 from env.utils.GraphUtils import Region
-from env.utils.TaskUtils import CanonicalOrder
+from env.utils.TaskUtils import (
+    CanonicalOrder,
+    FormalWindowOrderScan,
+    build_formal_window_partition_manifest,
+)
 from env.Environment import Environment
 from experiments.canonical_context import (
     CanonicalAxisContext,
@@ -918,3 +923,90 @@ def test_tiny_chengdu_canonical_materialize_uses_real_sources_and_road(
         for dataset in prepared.task_partition.datasets.values()
         for parcel in dataset.pickup_parcels
     )
+
+
+def test_formal_window_location_audit_separates_region_and_map_rejections() -> None:
+    class RegionStub:
+        has_point_bounds = True
+
+        @staticmethod
+        def region_id_for_point(point: GeoPoint) -> str | None:
+            return "R1" if point.longitude_deg < 104.4 else None
+
+    class RoadStub:
+        @staticmethod
+        def nearest_node_ids_within(points, *, max_distance_m):
+            return [
+                "node-1" if point.longitude_deg < 104.2 else None
+                for point in points
+            ]
+
+    station = SimpleNamespace(station_id="S1")
+    orders = (
+        _order("P1", 1, ParcelType.PICKUP),
+        replace(
+            _order("P1", 2, ParcelType.PICKUP),
+            pickup_location=GeoPoint(longitude_deg=105.0, latitude_deg=30.0),
+        ),
+        replace(
+            _order("P1", 3, ParcelType.PICKUP),
+            pickup_location=GeoPoint(longitude_deg=104.3, latitude_deg=30.0),
+        ),
+    )
+    scan = FormalWindowOrderScan(
+        source_ids_by_group={
+            group: (f"source-{group}",)
+            for group in ("P1", "P2", "P3", "P4")
+        },
+        orders_by_group={
+            "P1": orders,
+            "P2": (),
+            "P3": (),
+            "P4": (),
+        },
+        raw_in_window={"P1": 4, "P2": 0, "P3": 0, "P4": 0},
+        duplicate={"P1": 1, "P2": 0, "P3": 0, "P4": 0},
+        raw_in_window_by_group_type={
+            group: {
+                "pickup": 4 if group == "P1" else 0,
+                "dropoff": 0,
+            }
+            for group in ("P1", "P2", "P3", "P4")
+        },
+        duplicate_by_group_type={
+            group: {
+                "pickup": 1 if group == "P1" else 0,
+                "dropoff": 0,
+            }
+            for group in ("P1", "P2", "P3", "P4")
+        },
+    )
+
+    _, audits, _ = build_formal_window_partition_manifest(
+        scan=scan,
+        platform_ids=("P1", "P2", "P3", "P4"),
+        source_ids_by_platform={
+            f"P{index}": (f"source-P{index}",)
+            for index in range(1, 5)
+        },
+        road_network=RoadStub(),
+        region_index=RegionStub(),
+        station_index=SimpleNamespace(
+            station_for_region=lambda _region_id: station,
+        ),
+        dataset_config=replace(
+            synthetic_experiment_config().dataset,
+            arrival_window_start_s=0,
+            arrival_window_end_s=10_000,
+        ),
+        master_seed=1,
+    )
+    audit = audits["P1"]["pickup"]
+
+    assert audit == {
+        "raw_in_window": 4,
+        "duplicate": 1,
+        "outside_service_region": 1,
+        "unmappable": 1,
+        "accepted": 1,
+    }

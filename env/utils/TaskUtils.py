@@ -219,6 +219,12 @@ class FormalWindowOrderScan:
     orders_by_group: Mapping[str, tuple[CanonicalOrder, ...]]
     raw_in_window: Mapping[str, int]
     duplicate: Mapping[str, int]
+    raw_in_window_by_group_type: Mapping[str, Mapping[str, int]] = field(
+        default_factory=dict
+    )
+    duplicate_by_group_type: Mapping[str, Mapping[str, int]] = field(
+        default_factory=dict
+    )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1138,6 +1144,14 @@ def scan_formal_window_order_split(
     }
     raw_in_window = {group: 0 for group in _FORMAL_BASE_SOURCE_GROUPS}
     duplicate = {group: 0 for group in _FORMAL_BASE_SOURCE_GROUPS}
+    raw_in_window_by_group_type = {
+        group: {parcel_type.value: 0 for parcel_type in ParcelType}
+        for group in _FORMAL_BASE_SOURCE_GROUPS
+    }
+    duplicate_by_group_type = {
+        group: {parcel_type.value: 0 for parcel_type in ParcelType}
+        for group in _FORMAL_BASE_SOURCE_GROUPS
+    }
     with _disk_seen_ids() as seen_ids:
         for group in _FORMAL_BASE_SOURCE_GROUPS:
             paths = tuple(
@@ -1146,6 +1160,13 @@ def scan_formal_window_order_split(
             )
             for order in _iter_canonical_orders(paths, dataset_config):
                 raw_in_window[group] += 1
+                order_types = (
+                    (order.parcel_type,)
+                    if order.parcel_type is not None
+                    else tuple(ParcelType)
+                )
+                for parcel_type in order_types:
+                    raw_in_window_by_group_type[group][parcel_type.value] += 1
                 if not _claim_seen_id(
                     seen_ids,
                     "semantic_ids",
@@ -1156,6 +1177,8 @@ def scan_formal_window_order_split(
                     order.canonical_order_id,
                 ):
                     duplicate[group] += 1
+                    for parcel_type in order_types:
+                        duplicate_by_group_type[group][parcel_type.value] += 1
                     continue
                 orders_by_group[group].append(order)
     return FormalWindowOrderScan(
@@ -1171,6 +1194,8 @@ def scan_formal_window_order_split(
         },
         raw_in_window=raw_in_window,
         duplicate=duplicate,
+        raw_in_window_by_group_type=raw_in_window_by_group_type,
+        duplicate_by_group_type=duplicate_by_group_type,
     )
 
 
@@ -2204,6 +2229,8 @@ def _locate_candidates(
     region_index: RegionIndex,
     station_index: StationIndex,
     dataset_config: DatasetConfig,
+    audit: dict[str, dict[str, dict[str, int]]] | None = None,
+    audit_group: str | None = None,
 ) -> tuple[_LocatedCandidate, ...]:
     candidates: list[_LocatedCandidate] = []
     for parcel_type in (ParcelType.PICKUP, ParcelType.DROPOFF):
@@ -2222,16 +2249,21 @@ def _locate_candidates(
         # before map matching so out-of-grid rows never consume map-matching
         # work or source quota.
         if region_index.has_point_bounds:
-            eligible_orders = tuple(
-                order
-                for order in eligible_orders
-                if region_index.region_id_for_point(
+            in_region: list[CanonicalOrder] = []
+            for order in eligible_orders:
+                point = (
                     order.pickup_location
                     if parcel_type is ParcelType.PICKUP
                     else order.dropoff_location
                 )
-                is not None
-            )
+                if region_index.region_id_for_point(point) is None:
+                    if audit is not None and audit_group is not None:
+                        audit[audit_group][parcel_type.value][
+                            "outside_service_region"
+                        ] += 1
+                    continue
+                in_region.append(order)
+            eligible_orders = tuple(in_region)
         service_points = tuple(
             order.pickup_location
             if parcel_type is ParcelType.PICKUP
@@ -2249,6 +2281,8 @@ def _locate_candidates(
             strict=True,
         ):
             if road_node_id is None:
+                if audit is not None and audit_group is not None:
+                    audit[audit_group][parcel_type.value]["unmappable"] += 1
                 continue
             region_id = region_index.region_id_for_point(location)
             if region_id is None:
@@ -2259,7 +2293,11 @@ def _locate_candidates(
                 except KeyError:
                     # 旧项目语义：订单点必须先落入 legacy Station grid 服务域，
                     # 否则不进入候选任务池；不是运行时删点，而是 supply 过滤。
+                    if audit is not None and audit_group is not None:
+                        audit[audit_group][parcel_type.value]["unmappable"] += 1
                     continue
+            if audit is not None and audit_group is not None:
+                audit[audit_group][parcel_type.value]["accepted"] += 1
             candidates.append(
                 _LocatedCandidate(
                     order=order,
@@ -2277,6 +2315,163 @@ def _locate_candidates(
                 )
             )
     return tuple(candidates)
+
+
+def build_formal_window_partition_manifest(
+    *,
+    scan: FormalWindowOrderScan,
+    platform_ids: Sequence[str],
+    source_ids_by_platform: Mapping[str, Sequence[str]],
+    road_network: RoadNetwork,
+    region_index: RegionIndex,
+    station_index: StationIndex,
+    dataset_config: DatasetConfig,
+    master_seed: int,
+) -> tuple[
+    PartitionManifest,
+    Mapping[str, Mapping[str, Mapping[str, int]]],
+    tuple[CanonicalOrder, ...],
+]:
+    """Locate and assign the complete formal window without reading quotas."""
+
+    if type(master_seed) is not int or master_seed < 0:
+        raise ValueError("master_seed must be a non-negative integer")
+    ordered_platform_ids = tuple(
+        sorted(set(platform_ids), key=_identifier_key)
+    )
+    if (
+        not ordered_platform_ids
+        or len(ordered_platform_ids) != len(platform_ids)
+    ):
+        raise ValueError("platform IDs must be non-empty and unique")
+    if set(source_ids_by_platform) != set(ordered_platform_ids):
+        raise ValueError("formal source mappings must cover platforms exactly")
+    source_selections = tuple(
+        PlatformSourceSelection(
+            platform_id=platform_id,
+            source_ids=tuple(source_ids_by_platform[platform_id]),
+        )
+        for platform_id in ordered_platform_ids
+    )
+    dataset_config.validate()
+    audit: dict[str, dict[str, dict[str, int]]] = {}
+    candidates_by_group: dict[str, tuple[_LocatedCandidate, ...]] = {}
+    for group in _FORMAL_BASE_SOURCE_GROUPS:
+        raw_by_type = scan.raw_in_window_by_group_type.get(group, {})
+        duplicate_by_type = scan.duplicate_by_group_type.get(group, {})
+        audit[group] = {
+            parcel_type.value: {
+                "raw_in_window": int(raw_by_type.get(parcel_type.value, 0)),
+                "duplicate": int(duplicate_by_type.get(parcel_type.value, 0)),
+                "outside_service_region": 0,
+                "unmappable": 0,
+                "accepted": 0,
+            }
+            for parcel_type in ParcelType
+        }
+        candidates = _locate_candidates(
+            orders=tuple(scan.orders_by_group.get(group, ())),
+            road_network=road_network,
+            region_index=region_index,
+            station_index=station_index,
+            dataset_config=dataset_config,
+            audit=audit,
+            audit_group=group,
+        )
+        candidates_by_group[group] = tuple(
+            sorted(
+                candidates,
+                key=lambda item: (
+                    item.order.canonical_order_id,
+                    _parcel_type_rank(item.parcel_type),
+                ),
+            )
+        )
+    for group in _FORMAL_BASE_SOURCE_GROUPS:
+        for parcel_type in ParcelType:
+            counts = audit[group][parcel_type.value]
+            if counts["raw_in_window"] != sum(
+                counts[field]
+                for field in (
+                    "duplicate",
+                    "outside_service_region",
+                    "unmappable",
+                    "accepted",
+                )
+            ):
+                raise ValueError(
+                    "formal window audit does not reconcile for "
+                    f"{group}/{parcel_type.value}"
+                )
+    if not any(
+        candidate.parcel_type is ParcelType.PICKUP
+        for candidates in candidates_by_group.values()
+        for candidate in candidates
+    ):
+        raise ValueError("formal window contains no accepted pickup orders")
+    orders_by_group = {
+        group: tuple(candidate.order for candidate in candidates)
+        for group, candidates in candidates_by_group.items()
+    }
+    if any(
+        order.parcel_type is None
+        for orders in orders_by_group.values()
+        for order in orders
+    ):
+        raise ValueError(
+            "formal window requires an explicit parcel type for allocation"
+        )
+    allocated = assign_formal_window_orders(
+        orders_by_group,
+        ordered_platform_ids,
+    )
+    candidate_by_key = {
+        (candidate.order.canonical_order_id, candidate.parcel_type): candidate
+        for candidates in candidates_by_group.values()
+        for candidate in candidates
+    }
+    entries: list[ManifestEntry] = []
+    for platform_id in ordered_platform_ids:
+        allowed_sources = set(source_ids_by_platform[platform_id])
+        for order in allocated[platform_id]:
+            if order.source_partition not in allowed_sources:
+                raise ValueError(
+                    "formal allocation placed an order outside its source mapping"
+                )
+            candidate = candidate_by_key.get((order.canonical_order_id, order.parcel_type))
+            if candidate is None:
+                raise ValueError("formal allocation references an unknown candidate")
+            entries.append(
+                ManifestEntry(
+                    canonical_order_id=order.canonical_order_id,
+                    source_partition=order.source_partition,
+                    raw_order_id=order.raw_order_id,
+                    origin_platform_id=platform_id,
+                    parcel_type=order.parcel_type,
+                    arrival_time_s=order.arrival_time_s,
+                    road_node_id=candidate.road_node_id,
+                    location=candidate.location,
+                    region_id=candidate.region_id,
+                    dispatch_station_id=candidate.dispatch_station_id,
+                    fare_amount=order.fare_amount,
+                    capacity_units=order.capacity_units,
+                )
+            )
+    return (
+        PartitionManifest(
+            dataset_name=dataset_config.name,
+            master_seed=master_seed,
+            platform_ids=ordered_platform_ids,
+            source_selections=source_selections,
+            entries=tuple(entries),
+        ),
+        audit,
+        tuple(
+            order
+            for candidates in candidates_by_group.values()
+            for order in (candidate.order for candidate in candidates)
+        ),
+    )
 
 
 def _order_in_region_bounds(
