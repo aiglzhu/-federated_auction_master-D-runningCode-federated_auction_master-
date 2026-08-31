@@ -4,12 +4,17 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from config import DatasetConfig, DatasetSplit, PlatformSourceFiles
 from env.Domain import GeoPoint
 from env.Preparation import _combine_platform_pools
 from env.utils.GraphUtils import Region, RegionIndex
-from env.utils.TaskUtils import load_platform_order_splits
-
+from env.utils.TaskUtils import (
+    assign_formal_window_orders,
+    load_platform_order_splits,
+    scan_formal_window_order_split,
+)
 
 _TIMEZONE = ZoneInfo("Asia/Shanghai")
 
@@ -277,3 +282,165 @@ def test_old_schema_v31_snapshot_defaults_new_quotas_to_uniform() -> None:
         restored.dataset.pickup_count_per_platform,
         restored.dataset.dropoff_count_per_platform,
     )
+
+
+def _window_epoch(second: int, *, hour: int = 13) -> int:
+    return int(
+        datetime(
+            2016,
+            11,
+            1,
+            hour,
+            0,
+            second,
+            tzinfo=_TIMEZONE,
+        ).timestamp()
+    )
+
+
+def _window_v2_row(raw_id: str, *, second: int, hour: int = 13) -> str:
+    start = _window_epoch(second, hour=hour)
+    return ",".join(
+        (
+            raw_id,
+            str(start),
+            str(start + 60),
+            "104.0",
+            "30.0",
+            "104.1",
+            "30.1",
+            "0",
+            "12.0",
+            "2",
+        )
+    )
+
+
+def _window_config() -> DatasetConfig:
+    source_ids = {
+        split: tuple(f"{split.value}-g{index}" for index in range(1, 5))
+        for split in DatasetSplit
+    }
+    return DatasetConfig(
+        train_source_files=source_ids[DatasetSplit.TRAIN],
+        validation_source_files=source_ids[DatasetSplit.VALIDATION],
+        test_source_files=source_ids[DatasetSplit.TEST],
+        platform_source_files=tuple(
+            PlatformSourceFiles(
+                platform_id=f"P{index}",
+                train_source_files=(source_ids[DatasetSplit.TRAIN][index - 1],),
+                validation_source_files=(
+                    source_ids[DatasetSplit.VALIDATION][index - 1],
+                ),
+                test_source_files=(source_ids[DatasetSplit.TEST][index - 1],),
+            )
+            for index in range(1, 5)
+        ),
+        schema_name="didi_chengdu_parcel_v2",
+        max_source_records=1,
+        arrival_window_start_s=13 * 60 * 60,
+        arrival_window_end_s=14 * 60 * 60,
+    )
+
+
+def test_formal_window_scan_keeps_real_window_and_deduplicates_without_quota(
+    tmp_path: Path,
+) -> None:
+    config = _window_config()
+    source_ids = config.source_files_for(DatasetSplit.TEST)
+    for index, source_id in enumerate(source_ids, start=1):
+        rows = [
+            _window_v2_row(f"g{index}-{offset}", second=offset)
+            for offset in range(2)
+        ]
+        rows.append(_window_v2_row(f"g{index}-0", second=0))
+        rows.extend(
+            (
+                _window_v2_row(f"g{index}-before", second=0, hour=12),
+                _window_v2_row(f"g{index}-at-end", second=0, hour=14),
+            )
+        )
+        if index == 3:
+            rows.append(_window_v2_row("g1-0", second=0))
+        (tmp_path / source_id).write_text("\n".join(rows) + "\n")
+
+    scan = scan_formal_window_order_split(
+        tmp_path,
+        config,
+        split=DatasetSplit.TEST,
+    )
+
+    assert scan.raw_in_window == {"P1": 3, "P2": 3, "P3": 4, "P4": 3}
+    assert scan.duplicate["P1"] == 1
+    assert scan.duplicate["P2"] == 1
+    assert scan.duplicate["P3"] == 2
+    assert scan.duplicate["P4"] == 1
+    assert sum(scan.duplicate.values()) == 5
+    assert sum(len(orders) for orders in scan.orders_by_group.values()) == 8
+    assert all(
+        13 * 60 * 60 <= order.arrival_time_s < 14 * 60 * 60
+        for orders in scan.orders_by_group.values()
+        for order in orders
+    )
+
+
+@pytest.mark.parametrize("platform_count", (2, 4, 8, 12, 16))
+def test_formal_window_platform_allocation_is_seed_free_and_conservative(
+    tmp_path: Path,
+    platform_count: int,
+) -> None:
+    config = _window_config()
+    for index, source_id in enumerate(
+        config.source_files_for(DatasetSplit.TEST),
+        start=1,
+    ):
+        rows = [
+            _window_v2_row(f"g{index}-{offset}", second=offset)
+            for offset in range(4)
+        ]
+        (tmp_path / source_id).write_text("\n".join(rows) + "\n")
+
+    scan = scan_formal_window_order_split(
+        tmp_path,
+        config,
+        split=DatasetSplit.TEST,
+    )
+    platform_ids = tuple(f"P{index}" for index in range(1, platform_count + 1))
+    first = assign_formal_window_orders(scan.orders_by_group, platform_ids)
+    second = assign_formal_window_orders(scan.orders_by_group, platform_ids)
+    first_ids = {
+        platform_id: tuple(order.canonical_order_id for order in orders)
+        for platform_id, orders in first.items()
+    }
+    second_ids = {
+        platform_id: tuple(order.canonical_order_id for order in orders)
+        for platform_id, orders in second.items()
+    }
+    source_union = {
+        order.canonical_order_id
+        for orders in scan.orders_by_group.values()
+        for order in orders
+    }
+    assigned_ids = [order_id for values in first_ids.values() for order_id in values]
+    assert first_ids == second_ids
+    assert len(assigned_ids) == len(set(assigned_ids))
+    assert set(assigned_ids) == source_union
+    if platform_count == 2:
+        assert set(first_ids["P1"]) == {
+            order.canonical_order_id
+            for order in (*scan.orders_by_group["P1"], *scan.orders_by_group["P3"])
+        }
+    if platform_count == 4:
+        assert set(first_ids["P1"]) == {
+            order.canonical_order_id for order in scan.orders_by_group["P1"]
+        }
+    if platform_count == 8:
+        assert all(
+            set(first_ids[platform_id]).issubset(
+                {order.canonical_order_id for order in scan.orders_by_group[group]}
+            )
+            for group, platform_id in zip(
+                ("P1", "P2", "P3", "P4", "P1", "P2", "P3", "P4"),
+                platform_ids,
+            )
+        )

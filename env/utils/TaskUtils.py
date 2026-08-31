@@ -212,6 +212,16 @@ class PlatformOrderSplitScan:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class FormalWindowOrderScan:
+    """All unique schema-valid orders in one real local-time window."""
+
+    source_ids_by_group: Mapping[str, tuple[str, ...]]
+    orders_by_group: Mapping[str, tuple[CanonicalOrder, ...]]
+    raw_in_window: Mapping[str, int]
+    duplicate: Mapping[str, int]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class ManifestEntry:
     """A frozen ownership assignment before fare/deadline materialization."""
 
@@ -1100,6 +1110,183 @@ def _claim_seen_id(
         (value,),
     )
     return cursor.rowcount == 1
+
+
+_FORMAL_BASE_SOURCE_GROUPS = ("P1", "P2", "P3", "P4")
+_FORMAL_PLATFORM_COUNTS = frozenset((2, 4, 8, 12, 16))
+
+
+def scan_formal_window_order_split(
+    dataset_root: Path,
+    dataset_config: DatasetConfig,
+    *,
+    split: DatasetSplit,
+) -> FormalWindowOrderScan:
+    """Read all unique schema-valid orders in the configured local-time window."""
+
+    if not isinstance(split, DatasetSplit):
+        raise TypeError("split must be a DatasetSplit")
+    dataset_config.validate()
+    source_ids_by_group, _, source_paths_by_id = _resolve_platform_source_groups(
+        dataset_root,
+        dataset_config,
+        split=split,
+        platform_ids=_FORMAL_BASE_SOURCE_GROUPS,
+    )
+    orders_by_group: dict[str, list[CanonicalOrder]] = {
+        group: [] for group in _FORMAL_BASE_SOURCE_GROUPS
+    }
+    raw_in_window = {group: 0 for group in _FORMAL_BASE_SOURCE_GROUPS}
+    duplicate = {group: 0 for group in _FORMAL_BASE_SOURCE_GROUPS}
+    with _disk_seen_ids() as seen_ids:
+        for group in _FORMAL_BASE_SOURCE_GROUPS:
+            paths = tuple(
+                source_paths_by_id[source_id]
+                for source_id in source_ids_by_group[group]
+            )
+            for order in _iter_canonical_orders(paths, dataset_config):
+                raw_in_window[group] += 1
+                if not _claim_seen_id(
+                    seen_ids,
+                    "semantic_ids",
+                    order.semantic_order_id,
+                ) or not _claim_seen_id(
+                    seen_ids,
+                    "canonical_ids",
+                    order.canonical_order_id,
+                ):
+                    duplicate[group] += 1
+                    continue
+                orders_by_group[group].append(order)
+    return FormalWindowOrderScan(
+        source_ids_by_group=source_ids_by_group,
+        orders_by_group={
+            group: tuple(
+                sorted(
+                    orders_by_group[group],
+                    key=lambda item: item.canonical_order_id,
+                )
+            )
+            for group in _FORMAL_BASE_SOURCE_GROUPS
+        },
+        raw_in_window=raw_in_window,
+        duplicate=duplicate,
+    )
+
+
+def _formal_group_for_platform(
+    platform_id: str,
+    *,
+    position: int,
+    platform_count: int,
+) -> str:
+    """Return a base source group for one requested platform."""
+
+    if platform_count == 2:
+        return "P1" if position == 0 else "P2"
+    if platform_count == 4:
+        return _FORMAL_BASE_SOURCE_GROUPS[position]
+    suffix = platform_id.removeprefix("P")
+    if suffix.isdigit() and int(suffix) > 0:
+        return _FORMAL_BASE_SOURCE_GROUPS[(int(suffix) - 1) % 4]
+    return _FORMAL_BASE_SOURCE_GROUPS[position % 4]
+
+
+def assign_formal_window_orders(
+    orders_by_group: Mapping[str, Sequence[CanonicalOrder]],
+    platform_ids: Sequence[str],
+) -> Mapping[str, tuple[CanonicalOrder, ...]]:
+    """Assign every window order once using stable source-group rotation.
+
+    Two requested platforms receive ``P1+P3`` and ``P2+P4`` respectively.  For
+    four platforms each base group remains local.  At 8/12/16 platforms, a
+    base group's orders are sorted by canonical ID and rotated across its
+    same-modulo-four platform family.  No random seed is accepted or consulted.
+    """
+
+    ordered_platform_ids = tuple(sorted(set(platform_ids), key=_identifier_key))
+    if (
+        not ordered_platform_ids
+        or len(ordered_platform_ids) != len(platform_ids)
+        or len(ordered_platform_ids) not in _FORMAL_PLATFORM_COUNTS
+    ):
+        raise ValueError(
+            "formal window platform count must be one of 2, 4, 8, 12, or 16"
+        )
+    sorted_orders_by_group = {
+        group: sorted(
+            orders_by_group.get(group, ()),
+            key=lambda item: item.canonical_order_id,
+        )
+        for group in _FORMAL_BASE_SOURCE_GROUPS
+    }
+    source_ids = {
+        order.canonical_order_id
+        for orders in sorted_orders_by_group.values()
+        for order in orders
+    }
+    source_count = sum(len(orders) for orders in sorted_orders_by_group.values())
+
+    groups_by_platform: dict[str, tuple[str, ...]] = {}
+    if len(ordered_platform_ids) == 2:
+        groups_by_platform[ordered_platform_ids[0]] = ("P1", "P3")
+        groups_by_platform[ordered_platform_ids[1]] = ("P2", "P4")
+    else:
+        family_members: dict[str, list[str]] = {
+            group: [] for group in _FORMAL_BASE_SOURCE_GROUPS
+        }
+        for position, platform_id in enumerate(ordered_platform_ids):
+            group = _formal_group_for_platform(
+                platform_id,
+                position=position,
+                platform_count=len(ordered_platform_ids),
+            )
+            family_members[group].append(platform_id)
+            groups_by_platform[platform_id] = (group,)
+        if any(not members for members in family_members.values()):
+            raise ValueError(
+                "formal window platform IDs must cover all four source families"
+            )
+
+    assigned: dict[str, list[CanonicalOrder]] = {
+        platform_id: [] for platform_id in ordered_platform_ids
+    }
+    for platform_id in ordered_platform_ids:
+        groups = groups_by_platform[platform_id]
+        if len(ordered_platform_ids) == 2:
+            assigned[platform_id].extend(
+                order
+                for group in groups
+                for order in sorted_orders_by_group[group]
+            )
+            assigned[platform_id].sort(key=lambda item: item.canonical_order_id)
+            continue
+        family_members = tuple(
+            member
+            for member in ordered_platform_ids
+            if groups_by_platform[member] == groups
+        )
+        group_orders = sorted_orders_by_group[groups[0]]
+        member_position = family_members.index(platform_id)
+        assigned[platform_id].extend(
+            order
+            for index, order in enumerate(group_orders)
+            if index % len(family_members) == member_position
+        )
+
+    assigned_ids = {
+        order.canonical_order_id
+        for values in assigned.values()
+        for order in values
+    }
+    if len(source_ids) != source_count or assigned_ids != source_ids:
+        raise ValueError("formal window platform allocation changed the order union")
+    return MappingProxyType(
+        {
+            platform_id: tuple(assigned[platform_id])
+            for platform_id in ordered_platform_ids
+        }
+    )
 
 
 def scan_platform_order_split_bounds(
