@@ -144,7 +144,11 @@ def test_point_worker_request_round_trip_and_path_validation(tmp_path: Path) -> 
 def test_formal_worker_rejects_context_manifest_for_a_different_split(
     tmp_path: Path,
 ) -> None:
-    point = replace(_tiny_point(), preset="formal_cd")
+    point = replace(
+        _tiny_point(),
+        preset="formal_cd",
+        ev_counts_by_platform={"P1": 4, "P2": 4},
+    )
     request_payload = _request(tmp_path).to_dict()
     request_payload["point"] = point.to_dict()
     request_payload["canonical_context_fingerprint"] = "a" * 64
@@ -307,7 +311,11 @@ def test_formal_runtime_validation_failure_writes_terminal_state(
     tmp_path: Path,
     failure: str,
 ) -> None:
-    point = replace(_tiny_point(), preset="formal_cd")
+    point = replace(
+        _tiny_point(),
+        preset="formal_cd",
+        ev_counts_by_platform={"P1": 4, "P2": 4},
+    )
     request_payload = _request(
         tmp_path,
         output_name=f"point-{failure}",
