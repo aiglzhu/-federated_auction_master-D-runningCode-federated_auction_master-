@@ -17,6 +17,7 @@ from .specs import (
     ALGORITHM_METHODS,
     DEFAULT_COMPARISON_AXIS,
     build_sweep_points,
+    experiments_for_preset,
 )
 
 EXPERIMENTS: tuple[str, ...] = (
@@ -34,17 +35,20 @@ def resolve_experiment(
     experiment: str = DEFAULT_COMPARISON_AXIS,
     *,
     axis: str | None = None,
+    preset: str = "small",
 ) -> str:
-    """Resolve the new named flow flag while retaining the old axis flag."""
+    """Resolve a named flow while retaining the old axis flag."""
 
     if experiment == "all":
         if axis is not None:
             raise ValueError("--axis cannot be combined with --experiment all")
         raise ValueError("all selects run_all, not a single experiment")
     selected = experiment if axis is None else axis
-    if selected not in EXPERIMENTS:
+    supported = experiments_for_preset(preset)
+    if selected not in supported:
         raise ValueError(
-            f"unknown experiment {selected!r}; choose from {EXPERIMENTS}"
+            f"unknown experiment {selected!r} for preset {preset!r}; "
+            f"choose from {supported}"
         )
     return selected
 
@@ -64,9 +68,9 @@ def run_experiment(
     progress_enabled: bool = True,
     process_orchestrator: object | None = None,
 ) -> ExperimentSuiteResult:
-    """Run exactly one of the six named flows."""
+    """Run exactly one flow supported by ``preset``."""
 
-    selected = resolve_experiment(experiment, axis=axis)
+    selected = resolve_experiment(experiment, axis=axis, preset=preset)
     if process_orchestrator is not None:
         points = build_sweep_points(
             preset=preset,
@@ -105,7 +109,9 @@ def run_all(
     progress_enabled: bool = True,
     process_orchestrator: object | None = None,
 ) -> dict[str, ExperimentSuiteResult]:
-    """Run all six named flows with one shared runner and common seed panel."""
+    """Run all supported named flows with one shared runner and seed panel."""
+
+    experiments = experiments_for_preset(preset)
 
     if process_orchestrator is not None:
         points_by_axis = {
@@ -115,7 +121,7 @@ def run_all(
                 master_seed=master_seed,
                 overrides=overrides,
             )
-            for experiment in EXPERIMENTS
+            for experiment in experiments
         }
         run_all_processes = getattr(process_orchestrator, "run_all", None)
         if not callable(run_all_processes):
@@ -124,7 +130,7 @@ def run_all(
             )
         return run_all_processes(points_by_axis)
     results: dict[str, ExperimentSuiteResult] = {}
-    for experiment in EXPERIMENTS:
+    for experiment in experiments:
         flow_output = (
             None
             if output_dir is None
@@ -170,7 +176,7 @@ def run_process_experiment(
 
     from .process_orchestrator import ProcessOrchestrator
 
-    selected = resolve_experiment(experiment, axis=axis)
+    selected = resolve_experiment(experiment, axis=axis, preset=preset)
     resolved_seeds = _validate_master_seeds(master_seed, master_seeds)
     if len(resolved_seeds) == 1:
         seed = resolved_seeds[0]
@@ -253,6 +259,7 @@ def run_process_all(
 
     from .process_orchestrator import ProcessOrchestrator
 
+    experiments = experiments_for_preset(preset)
     resolved_seeds = _validate_master_seeds(master_seed, master_seeds)
     if len(resolved_seeds) == 1:
         seed = resolved_seeds[0]
@@ -263,7 +270,7 @@ def run_process_all(
                 master_seed=seed,
                 overrides=overrides,
             )
-            for experiment in EXPERIMENTS
+            for experiment in experiments
         }
         return ProcessOrchestrator(
             output_dir=output_dir or Path("output") / preset,
@@ -277,7 +284,7 @@ def run_process_all(
         ).run_all(points_by_axis)
 
     seed_results_by_axis: dict[str, list[ExperimentSuiteResult]] = {
-        experiment: [] for experiment in EXPERIMENTS
+        experiment: [] for experiment in experiments
     }
     raw_seed_dirs: dict[str, str] = {}
     for seed in resolved_seeds:
@@ -288,7 +295,7 @@ def run_process_all(
                 master_seed=seed,
                 overrides=overrides,
             )
-            for experiment in EXPERIMENTS
+            for experiment in experiments
         }
         seed_output_dir = (
             None

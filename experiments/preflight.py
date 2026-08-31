@@ -32,7 +32,9 @@ from .specs import (
     DEFAULT_COMPARISON_AXIS,
     SWEEP_AXES,
     ExperimentPoint,
+    ExperimentPointSpec,
     build_sweep_points,
+    experiments_for_preset,
     get_preset,
 )
 
@@ -112,15 +114,22 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _resolve_axes(experiment: str, axis: str | None) -> tuple[str, ...]:
+def _resolve_axes(
+    experiment: str,
+    axis: str | None,
+    *,
+    preset: str = "small",
+) -> tuple[str, ...]:
+    supported = experiments_for_preset(preset)
     if experiment == "all":
         if axis is not None:
             raise ValueError("--axis cannot be combined with --experiment all")
-        return EXPERIMENTS
+        return supported
     selected = experiment if axis is None else axis
-    if selected not in EXPERIMENTS:
+    if selected not in supported:
         raise ValueError(
-            f"unknown experiment {selected!r}; choose from {EXPERIMENTS}"
+            f"unknown experiment {selected!r} for preset {preset!r}; "
+            f"choose from {supported}"
         )
     return (selected,)
 
@@ -149,7 +158,7 @@ def _axis_paths(
 
 
 def _prepare_axis(
-    points: Sequence[ExperimentPoint],
+    points: Sequence[ExperimentPoint | ExperimentPointSpec],
     *,
     output_dir: Path,
     dataset_split: str,
@@ -437,7 +446,7 @@ def run_preflight(
     """Build every requested axis sequentially and write ``preflight.json``."""
 
     canonical_preset = get_preset(preset).name
-    axes = _resolve_axes(experiment, axis)
+    axes = _resolve_axes(experiment, axis, preset=canonical_preset)
     if dataset_split not in {"train", "validation", "test"}:
         raise ValueError("dataset_split must be train, validation, or test")
     if type(master_seed) is not int or master_seed < 0:

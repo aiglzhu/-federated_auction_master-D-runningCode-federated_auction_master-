@@ -20,6 +20,7 @@ from experiments.run_suite import build_parser
 from experiments.run_suite import main as run_suite_main
 from experiments.specs import (
     ALGORITHM_METHODS,
+    ExperimentPoint,
     build_sweep_points,
     get_preset,
     parcel_totals,
@@ -56,7 +57,6 @@ def test_small_default_uses_four_platforms() -> None:
 
 def test_formal_cd_axes_default_and_alias_are_canonical() -> None:
     expected = {
-        "parcel_num": (5000, 20000, 50000, 100000, 200000),
         "ev_num": (1000, 2000, 3000, 4000, 5000),
         "capacity": (20, 30, 50, 80, 100),
         "platform_num": (2, 4, 8, 12, 16),
@@ -72,13 +72,28 @@ def test_formal_cd_axes_default_and_alias_are_canonical() -> None:
     )[0]
     alias = build_sweep_points(preset="formal", axis="default", master_seed=12)[0]
     assert canonical.to_dict() == alias.to_dict()
-    assert canonical.parcel_num == 20_000
-    assert canonical.ev_num == 2_000
-    assert canonical.capacity == 50
-    assert canonical.platform_num == 4
-    assert canonical.serving_range_km == 5
-    assert canonical.window_start_s == 8 * 60 * 60
-    assert canonical.window_end_s == 9 * 60 * 60
+
+
+def test_formal_cd_default_is_an_unresolved_window_all_spec() -> None:
+    point = build_sweep_points(
+        preset="formal_cd", axis="default", master_seed=12
+    )[0]
+
+    assert point.workload_policy == "window_all"
+    assert point.parcel_num is None
+    assert point.window_start_s == 13 * 60 * 60
+    assert point.window_end_s == 14 * 60 * 60
+    assert point.ev_num == 2_000
+    assert point.ev_total == 2_000 * point.platform_num
+
+
+def test_formal_cd_rejects_parcel_flow_and_override() -> None:
+    with pytest.raises(ValueError, match="parcel_num"):
+        build_sweep_points(preset="formal_cd", axis="parcel_num")
+    with pytest.raises(ValueError, match="parcel_num"):
+        build_sweep_points(
+            preset="formal_cd", axis="default", overrides={"parcel_num": 10}
+        )
 
 
 def test_formal_cainiao_axes_defaults_window_and_deadline() -> None:
@@ -126,22 +141,16 @@ def test_formal_cainiao_long_default_uses_requested_workload_and_window() -> Non
     assert get_preset("formal_cainiao_long").pickup_deadline_s == 600
 
 
-def test_formal_test_source_mapping_covers_the_canonical_maximum_pool() -> None:
+def test_formal_has_no_parcel_quota_axis() -> None:
     config = ExperimentConfig()
     assert tuple(
         len(config.dataset.source_files_for_platform(platform, DatasetSplit.TEST))
         for platform in config.platform_ids
     ) == (3, 3, 2, 2)
-    maximum = build_sweep_points(
-        preset="formal_cd", axis="parcel_num", master_seed=config.master_seed
-    )[-1]
-    assert maximum.parcel_num == 200_000
-    assert maximum.pickup_counts_by_platform == {
-        "P1": 50_000,
-        "P2": 50_000,
-        "P3": 50_000,
-        "P4": 50_000,
-    }
+    with pytest.raises(ValueError, match="parcel_num"):
+        build_sweep_points(
+            preset="formal_cd", axis="parcel_num", master_seed=config.master_seed
+        )
 
 
 def test_runner_deadline_is_formal_fixed_and_small_inherits_base(
@@ -185,9 +194,53 @@ def test_runner_deadline_is_formal_fixed_and_small_inherits_base(
     runner = ChengduPointRunner(base_config=replace(base, dataset=dataset))
 
     for preset in ("formal_cd", "formal"):
-        formal_point = build_sweep_points(
+        formal_spec = build_sweep_points(
             preset=preset, axis="default", master_seed=12
         )[0]
+        formal_point = ExperimentPoint(
+            preset=formal_spec.preset,
+            axis_name=formal_spec.axis_name,
+            axis_value=formal_spec.axis_value,
+            seed=formal_spec.seed,
+            parcel_num=4,
+            ev_num=formal_spec.ev_num,
+            platform_num=formal_spec.platform_num,
+            capacity=formal_spec.capacity,
+            serving_range_km=formal_spec.serving_range_km,
+            window_start_s=formal_spec.window_start_s,
+            window_end_s=formal_spec.window_end_s,
+            pickup_counts_by_platform={
+                platform_id: 1
+                for platform_id in (
+                    "P1",
+                    "P2",
+                    "P3",
+                    "P4",
+                )
+            },
+            dropoff_counts_by_platform={
+                platform_id: 0
+                for platform_id in (
+                    "P1",
+                    "P2",
+                    "P3",
+                    "P4",
+                )
+            },
+            ev_counts_by_platform={
+                platform_id: formal_spec.ev_num
+                for platform_id in (
+                    "P1",
+                    "P2",
+                    "P3",
+                    "P4",
+                )
+            },
+        )
+        assert set(formal_point.ev_counts_by_platform.values()) == {
+            formal_spec.ev_num
+        }
+        assert formal_point.ev_total == formal_spec.ev_num * formal_point.platform_num
         formal = runner._config_for_point(formal_point)
         assert formal.parcel.pickup_deadline_min_s == 720
         assert formal.parcel.pickup_deadline_max_s == 720

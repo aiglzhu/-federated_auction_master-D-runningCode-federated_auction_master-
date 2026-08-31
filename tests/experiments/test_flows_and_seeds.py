@@ -125,6 +125,47 @@ def test_named_flows_and_axis_compatibility() -> None:
     assert compatible.axis_name == "capacity"
 
 
+def test_formal_cd_rejects_parcel_flow_at_cli_boundary(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        run_suite_main(
+            [
+                "--preset",
+                "formal_cd",
+                "--experiment",
+                "parcel_num",
+                "--output-dir",
+                str(tmp_path / "formal"),
+                "--dry-run",
+            ]
+        )
+
+
+def test_formal_cd_all_dry_run_contains_only_supported_flows(tmp_path: Path) -> None:
+    output_dir = tmp_path / "formal-all"
+    assert (
+        run_suite_main(
+            [
+                "--preset",
+                "formal_cd",
+                "--experiment",
+                "all",
+                "--output-dir",
+                str(output_dir),
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    payload = json.loads((output_dir / "points.json").read_text())
+    assert set(payload["experiments"]) == {
+        "default",
+        "ev_num",
+        "capacity",
+        "platform_num",
+        "serving_range",
+    }
+
+
 def test_cli_selects_named_experiment_and_keeps_axis_alias(tmp_path: Path) -> None:
     named_dir = tmp_path / "named"
     assert (
@@ -169,11 +210,15 @@ def test_cli_accepts_formal_cd_and_formal_alias(tmp_path: Path) -> None:
         assert payload["preset"] == "formal_cd"
         point = payload["points"][0]
         assert point["preset"] == "formal_cd"
-        assert point["parcel_num"] == 20_000
+        assert point["workload_policy"] == "window_all"
+        assert point["parcel_num"] is None
         assert point["ev_num"] == 2_000
+        assert point["ev_total"] == 8_000
         assert point["capacity"] == 50.0
         assert point["platform_num"] == 4
         assert point["serving_range_km"] == 5.0
+        assert point["window_start_s"] == 13 * 60 * 60
+        assert point["window_end_s"] == 14 * 60 * 60
 
 
 def test_cli_accepts_formal_cainiao(tmp_path: Path) -> None:

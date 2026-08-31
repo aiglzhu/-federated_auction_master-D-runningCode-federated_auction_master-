@@ -21,6 +21,7 @@ from .specs import (
     ALGORITHM_METHODS,
     DEFAULT_COMPARISON_AXIS,
     build_sweep_points,
+    experiments_for_preset,
     get_preset,
 )
 
@@ -158,7 +159,11 @@ def _validate_cli_args(
             parser.error("--axis cannot be combined with --experiment all")
         return None
     try:
-        return resolve_experiment(args.experiment, axis=args.axis)
+        return resolve_experiment(
+            args.experiment,
+            axis=args.axis,
+            preset=args.preset,
+        )
     except ValueError as error:
         parser.error(str(error))
     return None  # pragma: no cover - argparse.error always exits
@@ -183,6 +188,7 @@ def main(argv: list[str] | None = None) -> int:
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     if args.dry_run:
+        experiments = experiments_for_preset(preset)
         if args.experiment == "all":
             payload = {
                 "preset": preset,
@@ -195,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
                             master_seed=args.master_seed,
                         )
                     ]
-                    for experiment in EXPERIMENTS
+                    for experiment in experiments
                 },
             }
         else:
