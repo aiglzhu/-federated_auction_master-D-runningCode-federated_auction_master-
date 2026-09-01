@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import json
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -71,6 +72,14 @@ def _read_rows(output_root: Path, day: str) -> list[list[str]]:
     return list(csv.reader((output_root / f"order_2026{day}").read_text().splitlines()))
 
 
+def _semantic_metadata(metadata: dict[str, object]) -> dict[str, object]:
+    copied = json.loads(json.dumps(metadata))
+    for source in copied["sources"].values():
+        source.pop("source_file", None)
+        source.pop("source_sha256", None)
+    return copied
+
+
 def test_conversion_selects_raw_ds_and_maps_typed_events_and_attributes(
     tmp_path: Path,
 ) -> None:
@@ -134,6 +143,12 @@ def test_conversion_selects_raw_ds_and_maps_typed_events_and_attributes(
     assert metadata["reference_year"] == 2026
     assert metadata["timezone"] == "Asia/Shanghai"
     assert metadata["crs"] == "EPSG:4326"
+    assert metadata["sources"]["pickup"]["source_sha256"] == sha256(
+        pickup_path.read_bytes()
+    ).hexdigest()
+    assert metadata["sources"]["delivery"]["source_sha256"] == sha256(
+        delivery_path.read_bytes()
+    ).hexdigest()
     assert metadata["counts"]["raw"]["0620"]["pickup"] == 1
     assert metadata["counts"]["selected"]["0619"] == {
         "pickup": 1,
@@ -215,10 +230,10 @@ def test_output_and_metadata_are_independent_of_input_row_order(
         seed=23,
     )
 
-    assert first_metadata == second_metadata
-    assert (first_root / "metadata.json").read_bytes() == (
-        second_root / "metadata.json"
-    ).read_bytes()
+    assert _semantic_metadata(first_metadata) == _semantic_metadata(second_metadata)
+    assert first_metadata["sources"]["pickup"]["source_sha256"] != second_metadata[
+        "sources"
+    ]["pickup"]["source_sha256"]
     for day in ("0619", "0621"):
         assert (first_root / f"order_2026{day}").read_bytes() == (
             second_root / f"order_2026{day}"

@@ -16,7 +16,6 @@ from zoneinfo import ZoneInfo
 SCHEMA_NAME = "lade_shanghai_parcel_v2"
 SCHEMA_VERSION = 1
 DEFAULT_SEED = 2026
-CONVERSION_SEED = DEFAULT_SEED
 REFERENCE_YEAR = 2026
 TIMEZONE_NAME = "Asia/Shanghai"
 COORDINATE_CRS = "EPSG:4326"
@@ -40,50 +39,6 @@ DEFAULT_DELIVERY_SOURCE = (
     _REPOSITORY_ROOT / "dataset/LaDe/Shanghai/delivery/delivery_sh.csv"
 )
 DEFAULT_OUTPUT_ROOT = _REPOSITORY_ROOT / "dataset/LaDe/Shanghai/parcel_v2"
-
-
-class _StableRowDigest:
-    """A streaming, row-order-independent SHA-256 source digest.
-
-    The raw files are large enough that retaining every row merely to sort it
-    would defeat the converter's streaming boundary.  Each normalized row is
-    hashed independently, and two modular multiset accumulators retain both
-    order independence and duplicate rows before a final SHA-256 digest.
-    """
-
-    _MODULUS = 1 << 256
-
-    def __init__(self) -> None:
-        self.count = 0
-        self._sum = 0
-        self._square_sum = 0
-
-    def update(self, row: Mapping[str, str], fieldnames: Sequence[str]) -> None:
-        normalized = [
-            (field, row.get(field, ""))
-            for field in fieldnames
-        ]
-        if None in row:
-            normalized.append(("__extra__", tuple(row[None] or ())))
-        encoded = json.dumps(
-            normalized,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        value = int.from_bytes(sha256(encoded).digest(), "big")
-        self.count += 1
-        self._sum = (self._sum + value) % self._MODULUS
-        self._square_sum = (self._square_sum + value * value) % self._MODULUS
-
-    def hexdigest(self) -> str:
-        payload = b"".join(
-            (
-                self.count.to_bytes(8, "big"),
-                self._sum.to_bytes(32, "big"),
-                self._square_sum.to_bytes(32, "big"),
-            )
-        )
-        return sha256(payload).hexdigest()
 
 
 def _stable_uint64(*parts: object) -> int:
@@ -225,7 +180,11 @@ def _read_source(
     if not source_path.is_file():
         raise FileNotFoundError(f"source file does not exist: {source_path}")
 
-    digest = _StableRowDigest()
+    source_digest = sha256()
+    with source_path.open("rb") as source_file:
+        while chunk := source_file.read(1024 * 1024):
+            source_digest.update(chunk)
+
     raw_count = 0
     selected_count = 0
     with source_path.open("r", encoding="utf-8-sig", newline="") as source_file:
@@ -239,7 +198,6 @@ def _read_source(
                 f"{source_path.name} is missing required columns: {missing_header}"
             )
         for line_number, row in enumerate(reader, start=2):
-            digest.update(row, fieldnames)
             raw_count += 1
             raw_day = _normalize_ds(row.get("ds"))
             _increment(raw_counts, raw_day or "unknown", role)
@@ -303,10 +261,9 @@ def _read_source(
 
     return {
         "source_file": source_path.name,
-        "source_sha256": digest.hexdigest(),
+        "source_sha256": source_digest.hexdigest(),
         "raw_count": raw_count,
         "selected_count": selected_count,
-        "written_count": selected_count,
     }
 
 
@@ -353,7 +310,6 @@ def convert_lade_shanghai(
     seed: int = DEFAULT_SEED,
     reference_year: int = REFERENCE_YEAR,
     timezone_name: str = TIMEZONE_NAME,
-    timezone: str | None = None,
 ) -> dict[str, object]:
     """Convert selected raw Shanghai days and return the written metadata.
 
@@ -364,8 +320,6 @@ def convert_lade_shanghai(
         raise TypeError("seed must be an integer")
     if isinstance(reference_year, bool) or not isinstance(reference_year, int):
         raise TypeError("reference_year must be an integer")
-    if timezone is not None:
-        timezone_name = timezone
     selected_days = _selected_days(selected_ds)
     timezone = ZoneInfo(timezone_name)
     pickup_path = Path(pickup_source or DEFAULT_PICKUP_SOURCE)
@@ -469,44 +423,13 @@ def convert_lade_shanghai(
                 "delivery": 0,
             },
             "capacity": "deterministic integer in [2, 10]",
-            "source_digest": "order-independent SHA-256 of normalized source rows",
+            "source_digest": "SHA-256 of source file bytes",
             "attribute_digest": "SHA-256 over typed semantic identities",
             "coordinates": "WGS84 / EPSG:4326 without coordinate transform",
         },
     }
     _write_metadata_atomically(destination, metadata)
     return metadata
-
-
-def convert_to_parcel_v2(
-    pickup_source: Path | str | None = None,
-    delivery_source: Path | str | None = None,
-    output_root: Path | str | None = None,
-    **kwargs: object,
-) -> dict[str, object]:
-    """Compatibility name for callers that use the script's file name."""
-    return convert_lade_shanghai(
-        pickup_source,
-        delivery_source,
-        output_root,
-        **kwargs,
-    )
-
-
-def convert_selected_days(
-    pickup_source: Path | str | None = None,
-    delivery_source: Path | str | None = None,
-    output_root: Path | str | None = None,
-    **kwargs: object,
-) -> dict[str, object]:
-    """Explicit alias emphasizing that selection is based on raw ``ds``."""
-    return convert_lade_shanghai(
-        pickup_source,
-        delivery_source,
-        output_root,
-        **kwargs,
-    )
-
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
