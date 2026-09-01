@@ -388,10 +388,17 @@ source family 内按稳定 canonical ID 分配，保持 accepted union 不变且
 `parcel_num` 仅在 resolved output 中作为兼容字段，等于实际 `pickup_total`，不是
 输入配额。`pickup_total`、`dropoff_total`、`parcel_total`、各 Platform counts、
 `ev_num`/`ev_total`、source mapping、fingerprints 和 `window_audit` 都以运行时
-manifest/preflight 为准。设计审计仅供 sanity check：Cainiao 在 inset `0.275` 预计
-`4,486 pickup + 676 delivery = 5,162` 条，P1/P2/P3/P4 分别为
-`984+141`、`1,139+75`、`1,170+220`、`1,193+240`；这不是硬编码 quota，实际
-preflight manifest 才是权威。
+manifest/preflight 为准。当前 raw inputs、解析器和 inset 下，最终代码的 cold-cache
+default preflight 实测审计基线为：
+
+- `formal_cd`：`37,962 pickup + 16,547 dropoff = 54,509`；P1/P2/P3/P4 分别为
+  `9,454+4,100`、`9,393+4,007`、`9,542+4,129`、`9,573+4,311`。
+- `formal_cainiao`：`4,486 pickup + 676 dropoff = 5,162`；P1/P2/P3/P4 分别为
+  `984+141`、`1,139+75`、`1,170+220`、`1,193+240`。
+
+这些数字是当前数据/解析器版本的 sanity-check 基线，不是硬编码 quota，也不应作为
+parcel sampling 输入；未来 raw data 或 parser 变化时，仍以当次 runtime preflight
+manifest 为权威。
 
 ### 9.2 命令
 
