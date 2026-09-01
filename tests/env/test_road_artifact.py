@@ -12,18 +12,19 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import networkx as nx
 import numpy as np
 import pytest
 
 from env.Domain import GeoPoint
 from env.utils import GraphUtils
+from env.utils.BuildLock import ExclusiveBuildLock
 from env.utils.GraphUtils import RoadNetwork, load_legacy_chengdu_road_graph
 from env.utils.RoadArtifact import (
     compile_road_artifact,
     load_road_network_artifact,
     road_artifact_fingerprint,
 )
-from env.utils.BuildLock import ExclusiveBuildLock
 
 
 def test_unsigned_decreasing_indptr_is_rejected_before_csr_construction(
@@ -68,6 +69,90 @@ def _write_map(tmp_path: Path) -> Path:
     path = tmp_path / "map_ChengDu"
     path.write_text(_tiny_map(), encoding="utf-8")
     return path
+
+
+def _tiny_shanghai_graphml() -> str:
+    return """<?xml version="1.0" encoding="UTF-8"?>
+<graphml xmlns="http://graphml.graphdrawing.org/xmlns">
+  <key id="x" for="node" attr.name="x" attr.type="string"/>
+  <key id="y" for="node" attr.name="y" attr.type="string"/>
+  <key id="length" for="edge" attr.name="length" attr.type="string"/>
+  <graph id="G" edgedefault="directed">
+    <node id="a"><data key="x">121.0000</data><data key="y">31.0000</data></node>
+    <node id="b"><data key="x">121.0010</data><data key="y">31.0000</data></node>
+    <node id="c"><data key="x">121.0020</data><data key="y">31.0000</data></node>
+    <node id="d"><data key="x">121.1000</data><data key="y">31.1000</data></node>
+    <node id="e"><data key="x">121.1010</data><data key="y">31.1000</data></node>
+    <edge id="ab-short" source="a" target="b"><data key="length">3.0</data></edge>
+    <edge id="ab-long" source="a" target="b"><data key="length">5.0</data></edge>
+    <edge id="ba" source="b" target="a"><data key="length">7.0</data></edge>
+    <edge id="bc" source="b" target="c"><data key="length">4.0</data></edge>
+    <edge id="cb" source="c" target="b"><data key="length">6.0</data></edge>
+    <edge id="cc" source="c" target="c"><data key="length">1.0</data></edge>
+    <edge id="de" source="d" target="e"><data key="length">2.0</data></edge>
+    <edge id="ed" source="e" target="d"><data key="length">2.5</data></edge>
+  </graph>
+</graphml>
+"""
+
+
+def _write_shanghai_graphml(tmp_path: Path) -> Path:
+    path = tmp_path / "osm-shanghai.graphml"
+    path.write_text(_tiny_shanghai_graphml(), encoding="utf-8")
+    return path
+
+
+def test_shanghai_graphml_normalizes_to_undirected_largest_component_and_artifact(
+    tmp_path: Path,
+) -> None:
+    source_path = _write_shanghai_graphml(tmp_path)
+
+    loaded = GraphUtils.load_osm_shanghai_road_graph(source_path)
+    graph = loaded.graph
+
+    assert type(graph) is nx.Graph
+    assert set(graph.nodes) == {"a", "b", "c"}
+    assert set(graph.edges) == {("a", "b"), ("b", "c")}
+    assert graph["a"]["b"] == {"length_m": 3.0}
+    assert graph["b"]["c"] == {"length_m": 4.0}
+    assert all(
+        isinstance(attributes[coordinate], float)
+        for _, attributes in graph.nodes(data=True)
+        for coordinate in ("x", "y")
+    )
+    assert not list(nx.selfloop_edges(graph))
+    assert loaded.audit.source_node_count == 5
+    assert loaded.audit.source_edge_count == 8
+    assert loaded.audit.removed_self_loop_count == 1
+    assert loaded.audit.collapsed_edge_count == 4
+    assert loaded.audit.component_count == 2
+    assert loaded.audit.selected_component_node_count == 3
+    assert loaded.audit.selected_component_edge_count == 2
+
+    artifact_dir = tmp_path / "road-artifact"
+    assert road_artifact_fingerprint(
+        source_path,
+        GraphUtils.OSM_SHANGHAI_PARSER_VERSION,
+    ) != road_artifact_fingerprint(
+        source_path,
+        GraphUtils.LEGACY_CHENGDU_PARSER_VERSION,
+    )
+    manifest = compile_road_artifact(
+        source_path,
+        artifact_dir,
+        parser_version=GraphUtils.OSM_SHANGHAI_PARSER_VERSION,
+    )
+    assert manifest.parser_version == "osm-shanghai-v1"
+    assert manifest.directed is False
+    assert manifest.audit["source_edge_count"] == 8
+
+    road = load_road_network_artifact(artifact_dir, source_cache_size=2)
+    try:
+        assert road.graph_is_directed is False
+        assert road.shortest_distance_m("a", "c") == pytest.approx(7.0)
+        assert road.shortest_distance_m("c", "a") == pytest.approx(7.0)
+    finally:
+        road.close()
 
 
 def test_compiled_artifact_matches_graph_constructor(tmp_path: Path) -> None:

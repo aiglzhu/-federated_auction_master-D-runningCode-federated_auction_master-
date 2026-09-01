@@ -11,7 +11,7 @@ import json
 import os
 import shutil
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from pathlib import Path
@@ -42,6 +42,12 @@ _REQUIRED_FILES = (
 )
 _ROAD_ARTIFACT_SCHEMA_VERSION = 2
 _DIGEST_FILES = _REQUIRED_FILES[1:]
+OSM_SHANGHAI_PARSER_VERSION = GraphUtils.OSM_SHANGHAI_PARSER_VERSION
+_PARSER_LOADER_NAMES = {
+    GraphUtils.LEGACY_CHENGDU_PARSER_VERSION:
+        "load_legacy_chengdu_road_graph",
+    OSM_SHANGHAI_PARSER_VERSION: "load_osm_shanghai_road_graph",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,13 +187,24 @@ def compile_road_artifact(
     artifact_dir: Path,
     *,
     force: bool = False,
+    parser_version: str = GraphUtils.LEGACY_CHENGDU_PARSER_VERSION,
+    loader: Callable[[Path], object] | None = None,
 ) -> RoadArtifactManifest:
-    """Compile or reuse an artifact under an exclusive cross-process lock."""
+    """Compile or reuse an artifact under an exclusive cross-process lock.
+
+    Chengdu remains the default parser.  A parser version selects the
+    corresponding loader so parser semantics are part of cache identity.
+    ``loader`` is available for callers that explicitly own a parser
+    implementation while retaining the supplied parser version in the
+    manifest.
+    """
     with ExclusiveBuildLock(Path(artifact_dir)):
         return _compile_road_artifact_unlocked(
             source_path,
             artifact_dir,
             force=force,
+            parser_version=parser_version,
+            loader=loader,
         )
 
 
@@ -196,11 +213,16 @@ def _compile_road_artifact_unlocked(
     artifact_dir: Path,
     *,
     force: bool = False,
+    parser_version: str = GraphUtils.LEGACY_CHENGDU_PARSER_VERSION,
+    loader: Callable[[Path], object] | None = None,
 ) -> RoadArtifactManifest:
-    """Compile the authoritative Chengdu graph into an immutable directory."""
+    """Compile the selected parser's graph into an immutable directory."""
     source_path = Path(source_path).resolve()
     artifact_dir = Path(artifact_dir)
-    parser_version = GraphUtils.LEGACY_CHENGDU_PARSER_VERSION
+    if not isinstance(parser_version, str) or not parser_version:
+        raise ValueError("parser_version must be a non-empty string")
+    if loader is None:
+        loader = _loader_for_parser_version(parser_version)
     expected_fingerprint = road_artifact_fingerprint(source_path, parser_version)
     source_stat = source_path.stat()
 
@@ -224,7 +246,7 @@ def _compile_road_artifact_unlocked(
     )
     network: RoadNetwork | None = None
     try:
-        loaded = GraphUtils.load_legacy_chengdu_road_graph(source_path)
+        loaded = loader(source_path)
         network = RoadNetwork(loaded.graph, source_cache_size=1)
         manifest = RoadArtifactManifest(
             fingerprint=expected_fingerprint,
@@ -255,6 +277,18 @@ def _compile_road_artifact_unlocked(
             network.close()
         if temporary_dir is not None and temporary_dir.exists():
             shutil.rmtree(temporary_dir)
+
+
+def _loader_for_parser_version(
+    parser_version: str,
+) -> Callable[[Path], object]:
+    try:
+        loader_name = _PARSER_LOADER_NAMES[parser_version]
+    except KeyError as error:
+        raise ValueError(
+            f"unsupported road artifact parser_version: {parser_version}"
+        ) from error
+    return getattr(GraphUtils, loader_name)
 
 
 def load_road_network_artifact(

@@ -6,12 +6,12 @@ re-exported here so historical imports keep working unchanged.
 
 from __future__ import annotations
 
+import xml.sax
+import xml.sax.handler
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
-import xml.sax
-import xml.sax.handler
 from types import MappingProxyType
 
 import networkx as nx
@@ -23,7 +23,6 @@ from env.utils.RoadNetwork import (  # noqa: F401  (compat re-exports)
     ShortestPathCacheInfo,
 )
 from utility import haversine_distance
-
 
 _EXCLUDED_LEGACY_HIGHWAY_VALUES = frozenset(
     {
@@ -45,6 +44,7 @@ _EARTH_RADIUS_M = 6_371_008.8
 # Bump this when the authoritative parser or graph-normalization semantics
 # change; road artifacts include it in their cache fingerprint.
 LEGACY_CHENGDU_PARSER_VERSION = "legacy-chengdu-v1"
+OSM_SHANGHAI_PARSER_VERSION = "osm-shanghai-v1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +84,45 @@ class LoadedChengduRoadGraph:
     def __post_init__(self) -> None:
         if not isinstance(self.graph, nx.Graph):
             raise TypeError("operational Chengdu graph must be an undirected Graph")
+
+
+@dataclass(frozen=True, slots=True)
+class OSMShanghaiRoadGraphAudit:
+    """Audit for GraphML normalization into the Shanghai road graph."""
+
+    source_node_count: int
+    source_edge_count: int
+    removed_self_loop_count: int
+    collapsed_edge_count: int
+    component_count: int
+    selected_component_node_count: int
+    selected_component_edge_count: int
+
+    def __post_init__(self) -> None:
+        for name in (
+            "source_node_count",
+            "source_edge_count",
+            "removed_self_loop_count",
+            "collapsed_edge_count",
+            "component_count",
+            "selected_component_node_count",
+            "selected_component_edge_count",
+        ):
+            value = getattr(self, name)
+            if not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be non-negative")
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedOSMShanghaiRoadGraph:
+    """The normalized Shanghai graph and its parser audit."""
+
+    graph: nx.Graph
+    audit: OSMShanghaiRoadGraphAudit
+
+    def __post_init__(self) -> None:
+        if type(self.graph) is not nx.Graph:
+            raise TypeError("operational Shanghai graph must be an undirected Graph")
 
 
 class _LegacyChengduMapHandler(xml.sax.ContentHandler):
@@ -180,6 +219,113 @@ def _add_undirected_edge(
         graph[source][target]["length_m"] = min(previous, length_m)
     else:
         graph.add_edge(source, target, length_m=length_m)
+
+
+def load_osm_shanghai_road_graph(
+    path: Path,
+) -> LoadedOSMShanghaiRoadGraph:
+    """Normalize an OSM Shanghai GraphML graph for undirected routing.
+
+    The source GraphML is commonly a ``MultiDiGraph`` with string-valued
+    coordinate and length attributes.  The operational graph intentionally
+    drops source attributes other than normalized ``x``/``y`` and
+    ``length_m``, collapses directed/parallel edges by unordered node pair,
+    and keeps only the largest connected component.
+    """
+
+    source_path = Path(path)
+    if not source_path.is_file():
+        raise FileNotFoundError(f"Shanghai road graph does not exist: {source_path}")
+    source_graph = nx.read_graphml(source_path)
+    normalized = nx.Graph()
+    for node_id, attributes in source_graph.nodes(data=True):
+        if not isinstance(node_id, str) or not node_id:
+            raise ValueError("Shanghai road node IDs must be non-empty strings")
+        try:
+            longitude = float(attributes["x"])
+            latitude = float(attributes["y"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError(
+                f"invalid Shanghai road coordinates for road node {node_id}"
+            ) from error
+        if not isfinite(longitude) or not isfinite(latitude):
+            raise ValueError(
+                f"non-finite Shanghai road coordinates for road node {node_id}"
+            )
+        normalized.add_node(node_id, x=longitude, y=latitude)
+
+    edge_lengths: dict[tuple[str, str], float] = {}
+    removed_self_loop_count = 0
+    collapsed_edge_count = 0
+    edge_iterator = (
+        source_graph.edges(keys=True, data=True)
+        if source_graph.is_multigraph()
+        else source_graph.edges(data=True)
+    )
+    for edge in edge_iterator:
+        source, target = edge[0], edge[1]
+        if source == target:
+            removed_self_loop_count += 1
+            continue
+        attributes = edge[3] if source_graph.is_multigraph() else edge[2]
+        raw_length = attributes.get("length_m")
+        if raw_length is None:
+            raw_length = attributes.get("length")
+        try:
+            length_m = float(raw_length)
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                f"invalid Shanghai road edge length for {source!r} -> {target!r}"
+            ) from error
+        if not isfinite(length_m) or length_m <= 0.0:
+            raise ValueError(
+                "Shanghai road edge length must be finite and positive: "
+                f"{source!r} -> {target!r}"
+            )
+        pair = (source, target) if source < target else (target, source)
+        if pair in edge_lengths:
+            collapsed_edge_count += 1
+            edge_lengths[pair] = min(edge_lengths[pair], length_m)
+        else:
+            edge_lengths[pair] = length_m
+
+    for (source, target), length_m in sorted(edge_lengths.items()):
+        normalized.add_edge(source, target, length_m=length_m)
+
+    components = [
+        tuple(sorted(component))
+        for component in nx.connected_components(normalized)
+    ]
+    if not components:
+        raise ValueError("Shanghai GraphML parsing produced no connected road graph")
+    selected_nodes = min(
+        components,
+        key=lambda component: (-len(component), component),
+    )
+    operational = nx.Graph()
+    for node_id in selected_nodes:
+        operational.add_node(node_id, **normalized.nodes[node_id])
+    for source, target in normalized.subgraph(selected_nodes).edges():
+        operational.add_edge(
+            source,
+            target,
+            length_m=float(normalized[source][target]["length_m"]),
+        )
+    if operational.number_of_edges() == 0:
+        raise ValueError("Shanghai GraphML parsing produced no connected road graph")
+    if not nx.is_connected(operational):
+        raise ValueError("Shanghai operational graph is not connected")
+
+    audit = OSMShanghaiRoadGraphAudit(
+        source_node_count=source_graph.number_of_nodes(),
+        source_edge_count=source_graph.number_of_edges(),
+        removed_self_loop_count=removed_self_loop_count,
+        collapsed_edge_count=collapsed_edge_count,
+        component_count=len(components),
+        selected_component_node_count=operational.number_of_nodes(),
+        selected_component_edge_count=operational.number_of_edges(),
+    )
+    return LoadedOSMShanghaiRoadGraph(graph=operational, audit=audit)
 
 
 def load_legacy_chengdu_road_graph(
