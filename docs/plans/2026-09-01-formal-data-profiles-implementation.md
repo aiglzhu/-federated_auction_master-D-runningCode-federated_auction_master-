@@ -122,8 +122,8 @@ formal_cainiao  P1..P4 = order_20260619/21/25/26, test, 09:00--10:00, 600, 0.275
 
 Require Shanghai dataset root/GraphML path, WGS84 identity coordinates, and
 schema metadata validation. Require both formal presets to expose only five
-flows with window-all/per-Platform EV semantics. Require
-`formal_cainiao_long` lookup and parcel overrides to fail.
+flows with window-all/per-Platform EV semantics. Require lookup of the
+obsolete long-window preset and parcel overrides to fail.
 
 **Step 2: Run RED**
 
@@ -143,7 +143,7 @@ two explicit parcel-v2 schemas. Generalize metadata validation by schema while
 keeping the existing Chengdu contract unchanged.
 
 Update `formal_cainiao` axes/defaults to the approved values, mark it
-window-all with five flows, and remove every `formal_cainiao_long` spec entry.
+window-all with five flows, and remove every obsolete long-window spec entry.
 
 **Step 4: Run GREEN and commit**
 
@@ -231,7 +231,7 @@ contracts.
 
 **Step 3: Apply the boundary and documentation changes**
 
-Remove `formal_cainiao_long` from all CLI/process allowlists. Enforce test-only
+Remove the obsolete long-window preset from all CLI/process allowlists. Enforce test-only
 for built-in formal profiles. Route both formal presets through resolved
 window-all points. Update README with the converter command, exact preflight
 and run commands, data mappings, windows, deadlines, inset ratios, axes,

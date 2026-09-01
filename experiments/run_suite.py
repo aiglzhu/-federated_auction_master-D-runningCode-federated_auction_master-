@@ -46,7 +46,6 @@ def build_parser() -> argparse.ArgumentParser:
             "small",
             "formal_cd",
             "formal_cainiao",
-            "formal_cainiao_long",
             "formal",
         ),
         default="small",
@@ -142,14 +141,19 @@ def _validate_cli_args(
             parser.error("--master-seeds must contain non-negative integers")
         if len(set(args.master_seeds)) != len(args.master_seeds):
             parser.error("--master-seeds values must be unique")
-    if (
-        not args.runner_module
-        and args.dataset_split == "train"
-    ):
-        parser.error(
-            "built-in process runs do not support "
-            "--dataset-split train; choose validation or test"
-        )
+    if not args.runner_module:
+        if args.preset in {"formal", "formal_cd", "formal_cainiao"} and (
+            args.dataset_split != "test"
+        ):
+            parser.error(
+                "formal data profiles only support "
+                "--dataset-split test"
+            )
+        if args.dataset_split == "train":
+            parser.error(
+                "built-in process runs do not support "
+                "--dataset-split train; choose validation or test"
+            )
     try:
         _validate_methods(args.methods)
     except (TypeError, ValueError) as error:

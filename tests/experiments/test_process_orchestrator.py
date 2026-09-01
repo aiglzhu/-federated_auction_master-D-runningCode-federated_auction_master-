@@ -382,7 +382,14 @@ def test_builtin_bootstrap_adopts_resolved_formal_points(tmp_path: Path) -> None
                 "resolved_points": [resolved.to_dict()],
                 "workload_policy": "window_all",
                 "window_audit": {"P1": {"pickup": {"accepted": 8}}},
-                "context_manifest": {"workload_policy": "window_all"},
+                "context_manifest": {
+                    "workload_policy": "window_all",
+                    "profile_id": "chengdu_formal",
+                    "profile_metadata": {
+                        "profile_id": "chengdu_formal",
+                        "schema_name": "didi_chengdu_parcel_v2",
+                    },
+                },
                 "validated_points": 1,
             },
         )
@@ -403,6 +410,26 @@ def test_builtin_bootstrap_adopts_resolved_formal_points(tmp_path: Path) -> None
     assert isinstance(adopted[0], ExperimentPoint)
     assert adopted[0].to_dict() == resolved.to_dict()
     assert adopted[0].ev_total == spec.ev_num * spec.platform_num
+
+
+def test_builtin_formal_process_rejects_non_test_split_before_artifacts(
+    tmp_path: Path,
+) -> None:
+    point = build_sweep_points(
+        preset="formal_cainiao", axis="default", master_seed=7
+    )
+    orchestrator = ProcessOrchestrator(
+        output_dir=tmp_path / "run",
+        methods=("localsum",),
+        dataset_split="validation",
+        comparison_dataset_split="validation",
+        master_seed=7,
+        progress_enabled=False,
+    )
+
+    with pytest.raises(ValueError, match="test"):
+        orchestrator.run(point)
+    assert not (tmp_path / "run").exists()
 
 
 def test_process_snapshots_external_inputs_by_digest_and_reuses_them(

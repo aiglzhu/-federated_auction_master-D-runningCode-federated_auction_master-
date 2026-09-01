@@ -140,13 +140,17 @@ def test_formal_cd_rejects_parcel_flow_at_cli_boundary(tmp_path: Path) -> None:
         )
 
 
-def test_formal_cd_all_dry_run_contains_only_supported_flows(tmp_path: Path) -> None:
-    output_dir = tmp_path / "formal-all"
+@pytest.mark.parametrize("preset", ("formal_cd", "formal_cainiao"))
+def test_formal_all_dry_run_contains_only_supported_flows(
+    tmp_path: Path,
+    preset: str,
+) -> None:
+    output_dir = tmp_path / f"{preset}-all"
     assert (
         run_suite_main(
             [
                 "--preset",
-                "formal_cd",
+                preset,
                 "--experiment",
                 "all",
                 "--output-dir",
@@ -241,40 +245,38 @@ def test_cli_accepts_formal_cainiao(tmp_path: Path) -> None:
     assert payload["preset"] == "formal_cainiao"
     point = payload["points"][0]
     assert point["preset"] == "formal_cainiao"
-    assert point["parcel_num"] == 5_000
+    assert point["workload_policy"] == "window_all"
+    assert point["parcel_num"] is None
     assert point["ev_num"] == 200
+    assert point["ev_total"] == 800
     assert point["serving_range_km"] == 4.0
-    assert point["window_start_s"] == 13 * 60 * 60
-    assert point["window_end_s"] == 14 * 60 * 60
+    assert point["window_start_s"] == 9 * 60 * 60
+    assert point["window_end_s"] == 10 * 60 * 60
 
 
-def test_cli_accepts_formal_cainiao_long(tmp_path: Path) -> None:
-    output_dir = tmp_path / "formal_cainiao_long"
-    assert (
+@pytest.mark.parametrize("preset", ("formal_cd", "formal", "formal_cainiao"))
+@pytest.mark.parametrize("dataset_split", ("train", "validation"))
+def test_builtin_formal_cli_rejects_non_test_split_before_artifacts(
+    tmp_path: Path,
+    preset: str,
+    dataset_split: str,
+) -> None:
+    output_dir = tmp_path / f"{preset}-{dataset_split}"
+    with pytest.raises(SystemExit):
         run_suite_main(
             [
                 "--preset",
-                "formal_cainiao_long",
+                preset,
                 "--experiment",
                 "default",
-                "--methods",
-                "flta",
+                "--dataset-split",
+                dataset_split,
                 "--output-dir",
                 str(output_dir),
                 "--dry-run",
             ]
         )
-        == 0
-    )
-    payload = json.loads((output_dir / "points.json").read_text())
-    assert payload["preset"] == "formal_cainiao_long"
-    point = payload["points"][0]
-    assert point["parcel_num"] == 10_000
-    assert point["ev_num"] == 200
-    assert point["platform_num"] == 4
-    assert point["window_start_s"] == 8 * 60 * 60
-    assert point["window_end_s"] == 22 * 60 * 60
-    assert point["preset"] == "formal_cainiao_long"
+    assert not output_dir.exists()
 
 
 def test_run_all_exposes_six_shared_flow_entries() -> None:

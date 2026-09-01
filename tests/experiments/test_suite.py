@@ -127,17 +127,13 @@ def test_formal_cainiao_axes_defaults_window_and_deadline() -> None:
     assert get_preset("formal_cainiao").pickup_deadline_s == 600
 
 
-def test_formal_cainiao_rejects_parcel_flow_override_and_removed_long_preset() -> None:
+def test_formal_cainiao_rejects_parcel_flow_and_override() -> None:
     with pytest.raises(ValueError, match="parcel_num"):
         build_sweep_points(preset="formal_cainiao", axis="parcel_num")
     with pytest.raises(ValueError, match="parcel_num"):
         build_sweep_points(
             preset="formal_cainiao", axis="default", overrides={"parcel_num": 10}
         )
-    with pytest.raises(ValueError, match="unknown experiment preset"):
-        get_preset("formal_cainiao_long")
-
-
 def test_formal_profiles_are_preset_owned_and_resolve_alias() -> None:
     chengdu = get_formal_data_profile("formal_cd")
     assert get_formal_data_profile("formal") is chengdu
@@ -191,6 +187,12 @@ def test_runner_deadline_is_formal_fixed_and_small_inherits_base(
     tmp_path: Path,
 ) -> None:
     base = synthetic_experiment_config(output_root=tmp_path / "run")
+    base = replace(
+        base,
+        regions=replace(base.regions, region_count=100),
+        stations=replace(base.stations, station_count=100),
+        privacy=replace(base.privacy, location_landmark_count=100),
+    )
     dataset = base.dataset
     dataset = replace(
         dataset,

@@ -23,6 +23,7 @@ from uuid import uuid4
 
 from .canonical_context import _stable_identifier_key
 from .canonical_validation import validate_axis_report
+from .data_profiles import get_formal_data_profile
 from .process_progress import (
     process_creation_identity,
     read_json,
@@ -68,7 +69,6 @@ def build_parser() -> argparse.ArgumentParser:
             "small",
             "formal_cd",
             "formal_cainiao",
-            "formal_cainiao_long",
             "formal",
         ),
         default="small",
@@ -465,6 +465,13 @@ def run_preflight(
     axes = _resolve_axes(experiment, axis, preset=canonical_preset)
     if dataset_split not in {"train", "validation", "test"}:
         raise ValueError("dataset_split must be train, validation, or test")
+    if canonical_preset in {"formal_cd", "formal_cainiao"}:
+        profile = get_formal_data_profile(canonical_preset)
+        if dataset_split != profile.allowed_split.value:
+            raise ValueError(
+                "formal data profiles only support "
+                f"--dataset-split {profile.allowed_split.value}"
+            )
     if type(master_seed) is not int or master_seed < 0:
         raise ValueError("master_seed must be a non-negative integer")
     if type(rebuild_data_pool) is not bool:

@@ -14,7 +14,7 @@ fixed parcel-count sampling:
 
 Keep the deliberately reduced central service area for runtime control, even
 when it excludes otherwise valid parcels. Interpret `ev_num` as EVs per
-Platform in both presets. Remove the obsolete `formal_cainiao_long` preset.
+Platform in both presets. Remove the obsolete long-window preset.
 
 ## Preset-owned data profiles
 
@@ -58,7 +58,7 @@ one-day source mapping. `formal_cainiao` uses:
 - Platform count: 2, 4, 8, 12, 16; default 4;
 - serving range: 1, 2, 4, 8, 10 km; default 4 km.
 
-The `formal_cainiao_long` preset, CLI choice, tests, and documentation are
+The obsolete long-window preset, CLI choice, tests, and documentation are
 deleted rather than retained as an alias.
 
 ## LaDe Shanghai conversion

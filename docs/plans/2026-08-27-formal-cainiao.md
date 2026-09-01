@@ -1,3 +1,7 @@
+> **Superseded on 2026-09-01:** The current formal data-profile contract is in
+> [`2026-09-01-formal-data-profiles-design.md`](2026-09-01-formal-data-profiles-design.md).
+> This historical implementation plan is retained below for provenance.
+
 # Formal Cainiao Preset Implementation Plan
 
 > **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.

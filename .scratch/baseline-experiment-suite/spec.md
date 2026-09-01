@@ -12,34 +12,46 @@ cross-platform strategy.
 
 ## Shared data and formal lifecycle
 
-- Chengdu uses the existing `map_ChengDu` road graph and fixed 100-cell
-  Region/Station layout. Small and other fixed-quota presets keep their
+- Formal Chengdu uses `map_ChengDu`; Cainiao uses the Shanghai OSM drive graph;
+  both retain the fixed 100-cell Region/Station layout. Small and other
+  fixed-quota presets keep their
   historical bounds filtering, federation-wide `parcel_num`/`ev_num`, and
   deterministic drop-off rounding of `3/7 * parcel_num`.
 - One point is prepared once. Every method receives the same prepared data and
   point seed through a fresh equivalent environment instance.
-- `formal_cd` reads the selected split using real `Asia/Shanghai` local time in
-  the half-open demand window `[13:00, 14:00)`. Its pickup deadline tail ends
-  at `14:12`; stop early when all pickups are `ASSIGNED` or `EXPIRED`.
-- The formal window loader reads every schema-valid pickup/drop-off in that
-  selected split window, then globally deduplicates semantic/canonical IDs.
-  A pickup or drop-off is accepted only inside the central `0.415` inset of
-  the fixed legacy Station service area and when it map-matches within `1000 m`.
-  There is no `parcel_num` flow or override, fixed `3:7` workload ratio,
-  reservoir, or random order sampling. The central map crop intentionally
-  excludes rows for speed; raw, duplicate, service-area, map-match, and
-  accepted counts are retained in the audit.
-- `formal_cd` has exactly five flows: `default`, `ev_num`, `capacity`,
-  `platform_num`, and `serving_range`, for 21 points in `all` (one default plus
-  four five-point sweeps). `ev_num` is the EV count per platform, so the
-  federation total is `ev_num * platform_num`.
+- `formal_cd` reads test data using real `Asia/Shanghai` local time in the
+  half-open window `[13:00, 14:00)` with a `720 s` pickup deadline tail to
+  `14:12`. `formal_cainiao` reads test data in `[09:00, 10:00)` with a
+  `600 s` tail to `10:10`; its source dates are 2026-06-19, 21, 25, and 26.
+  The Chengdu source dates are 2016-11-21, 22, 23, and 24.
+- Chengdu converts GCJ-02 to WGS84 for the legacy parser; Cainiao is WGS84
+  `EPSG:4326` identity. P1--P4 map to the complete source-date groups, with
+  stable modulo-4 family assignment for larger platform counts.
+- Both formal profiles are test-only, window-all workloads. They read all
+  schema-valid records in the selected window, globally deduplicate
+  semantic/canonical IDs, and accept points only inside the profile's central
+  service inset (`0.415` for Chengdu, `0.275` for Cainiao) with map matching
+  within `1000 m`. Raw, duplicate, service-area, map-match, and accepted
+  counts are retained in the typed `window_audit`; there is no parcel sampling,
+  `parcel_num` flow, quota override, fixed `3:7` ratio, or random order sample.
+- Both formal profiles have exactly five flows: `default`, `ev_num`,
+  `capacity`, `platform_num`, and `serving_range`, for 21 points in `all`.
+  `ev_num` is per platform, so federation EVs equal `ev_num * platform_num`.
+  Defaults are Chengdu 2,000 EV/platform, capacity 50, four platforms, 5 km;
+  Cainiao 200 EV/platform, capacity 50, four platforms, 4 km.
+- Axis values are Chengdu `ev_num` 1,000/2,000/3,000/4,000/5,000, capacity
+  20/30/50/80/100, platforms 2/4/8/12/16, range 1/2/5/10/20; Cainiao uses
+  `ev_num` 100/150/200/300/500 and range 1/2/4/8/10, with the same capacity
+  and platform axes. The default values above are selected from these lists.
 - Formal source ownership preserves the complete accepted-order union. With
   two platforms, group 1+3 goes to P1 and group 2+4 to P2; four platforms keep
   P1--P4. At 8/12/16 platforms, each modulo-4 source family is assigned by
   stable canonical-ID round-robin with no duplicate order.
-- `formal_cd` reports actual pickup/drop-off totals, per-platform counts,
-  source mappings, fingerprints, and the typed window audit. `formal` is only
-  a compatibility alias and resolves to `formal_cd`.
+- Formal outputs report actual pickup/drop-off/parcel totals, per-platform
+  counts, source mappings, fingerprints, and the typed window audit. `parcel_num`
+  is only a compatibility field equal to actual accepted pickups. Runtime
+  preflight manifests, not design-time estimates, are authoritative. `formal`
+  resolves to `formal_cd`.
 - Small axes and defaults are likewise sourced from `experiments/specs.py`,
   not duplicated in this document.
 
@@ -82,7 +94,7 @@ current default `sharing_rate=0.3`.
   `fare-payment`, and serving CROSS `payment-cost`.
 - **AR:** unique pickup transitions into `LOCAL_COMMITTED` or
   `CROSS_COMMITTED`, divided by the actual accepted pickup total in the
-  selected demand window (`[13:00, 14:00)` for `formal_cd`).
+  selected demand window; the profile's runtime manifest is authoritative.
 - **BPT:** non-empty platform local decision plus final route matching time;
   candidate publication, random choice, auction/payment, UI refresh, and plot
   time are excluded. Preserve mean, sum, median, p95, and count.
@@ -96,6 +108,10 @@ current default `sharing_rate=0.3`.
   retain faint raw lines/markers. With at least three ordered distinct x
   points, SciPy PCHIP is used only for display and passes through the raw
   endpoints; fewer points or missing SciPy falls back to a straight line.
+  Formal sweep plots label EV x-values as `EVs per platform`, use clocks
+  `13:00–14:12` (Chengdu) and `09:00–10:10` (Cainiao) with roughly 10-minute
+  ticks, and do not emit parcel-count figures. `ALL` is the federation
+  aggregate while `platform mean` is the unweighted platform mean.
   Multi-seed metadata contains the mean and `1.96 * sample_std / sqrt(n)` 95%
   CI for OP/AR/BPT; a single seed has no CI metadata or band.
 - Cumulative matched/AR inputs must be naturally non-decreasing. A decrease or

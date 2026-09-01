@@ -35,6 +35,7 @@ from .metrics import (
     aggregate_algorithm_result,
 )
 from .canonical_validation import validate_axis_report
+from .data_profiles import get_formal_data_profile
 from .orchestrator import (
     ExperimentSuiteResult,
     PointSummary,
@@ -117,7 +118,6 @@ _CANONICAL_PROCESS_PRESETS = frozenset(
         "formal",
         "formal_cd",
         "formal_cainiao",
-        "formal_cainiao_long",
     }
 )
 
@@ -1257,6 +1257,21 @@ class ProcessOrchestrator:
             raise ValueError("one process run may contain only one axis")
         if len({point.preset for point in requested_points}) != 1:
             raise ValueError("one process run may contain only one preset")
+        builtin_process = (
+            self.axis_bootstrap is None
+            and self.command_builder is None
+            and self.request_builder is None
+        )
+        if builtin_process and requested_points[0].preset in {
+            "formal_cd",
+            "formal_cainiao",
+        }:
+            profile = get_formal_data_profile(requested_points[0].preset)
+            if self.dataset_split.value != profile.allowed_split.value:
+                raise ValueError(
+                    "formal data profiles only support "
+                    f"--dataset-split {profile.allowed_split.value}"
+                )
         cpu_count = os.cpu_count() or 1
         effective_workers = min(
             self.requested_max_workers,

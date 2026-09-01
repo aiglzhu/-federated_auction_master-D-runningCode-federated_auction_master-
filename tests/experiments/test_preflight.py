@@ -120,16 +120,22 @@ def test_preflight_cli_accepts_formal_cainiao(tmp_path: Path) -> None:
     assert args.preset == "formal_cainiao"
 
 
-def test_preflight_cli_accepts_formal_cainiao_long(tmp_path: Path) -> None:
-    args = preflight.build_parser().parse_args(
-        [
-            "--preset",
-            "formal_cainiao_long",
-            "--output-dir",
-            str(tmp_path),
-        ]
-    )
-    assert args.preset == "formal_cainiao_long"
+@pytest.mark.parametrize("preset", ("formal_cd", "formal", "formal_cainiao"))
+@pytest.mark.parametrize("dataset_split", ("train", "validation"))
+def test_preflight_rejects_formal_non_test_split_before_artifacts(
+    tmp_path: Path,
+    preset: str,
+    dataset_split: str,
+) -> None:
+    output_dir = tmp_path / f"{preset}-{dataset_split}"
+    with pytest.raises(ValueError, match="test"):
+        preflight.run_preflight(
+            preset=preset,
+            experiment="default",
+            dataset_split=dataset_split,
+            output_dir=output_dir,
+        )
+    assert not output_dir.exists()
 
 
 def test_preflight_rejects_formal_report_without_profile_id() -> None:

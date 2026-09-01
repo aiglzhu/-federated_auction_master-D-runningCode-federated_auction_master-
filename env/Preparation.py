@@ -776,7 +776,7 @@ def _prepare_from_canonical_context(
         )
     if (
         context.manifest.preset
-        in {"formal_cd", "formal_cainiao", "formal_cainiao_long"}
+        in {"formal_cd", "formal_cainiao"}
         and config.stations.station_grid_parts != 11
     ):
         raise ValueError(

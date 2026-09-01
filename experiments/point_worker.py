@@ -23,6 +23,7 @@ from pathlib import Path, PureWindowsPath
 from config import DatasetSplit, ExperimentConfig, load_experiment_config
 
 from .metrics import AlgorithmResult, aggregate_algorithm_result
+from .data_profiles import get_formal_data_profile
 from .process_progress import (
     FltaSlotPool,
     PointOwnerLock,
@@ -43,7 +44,6 @@ _CANONICAL_PROCESS_PRESETS = frozenset(
         "formal",
         "formal_cd",
         "formal_cainiao",
-        "formal_cainiao_long",
     }
 )
 
@@ -482,7 +482,7 @@ class PointWorkerRequest:
             raise TypeError("point must be a JSON object")
         # Constructing the domain record here catches out-of-range quotas and
         # prevents a request from carrying a non-reconstructable point.
-        _point_from_mapping(point)
+        validated_point = _point_from_mapping(point)
         if type(self.methods) not in {tuple, list}:
             raise TypeError("methods must be an array of strings")
         methods = tuple(self.methods)
@@ -499,6 +499,13 @@ class PointWorkerRequest:
             raise ValueError(
                 f"dataset_split is not a supported split: {self.dataset_split!r}"
             ) from error
+        if validated_point.preset in {"formal_cd", "formal_cainiao"}:
+            profile = get_formal_data_profile(validated_point.preset)
+            if self.dataset_split != profile.allowed_split.value:
+                raise ValueError(
+                    "formal data profiles only support "
+                    f"--dataset-split {profile.allowed_split.value}"
+                )
         if self.comparison_dataset_split is not None:
             if type(self.comparison_dataset_split) is not str:
                 raise TypeError(
@@ -563,7 +570,6 @@ class PointWorkerRequest:
                 "formal",
                 "formal_cd",
                 "formal_cainiao",
-                "formal_cainiao_long",
             },
         )
         _validate_fingerprint(
@@ -574,7 +580,6 @@ class PointWorkerRequest:
                 "formal",
                 "formal_cd",
                 "formal_cainiao",
-                "formal_cainiao_long",
             },
         )
         _validate_request_layout(

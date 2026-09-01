@@ -65,6 +65,7 @@ def _request(
     point: ExperimentPoint | None = None,
     methods: tuple[str, ...] = ("localsum", "mra"),
     output_name: str = "point",
+    dataset_split: str = "test",
 ) -> PointWorkerRequest:
     config_path = tmp_path / "base-config.json"
     config_path.write_text(
@@ -78,7 +79,7 @@ def _request(
         methods=methods,
         base_config_path=str(config_path),
         checkpoint_path=None,
-        dataset_split="test",
+        dataset_split=dataset_split,
         canonical_context_path=str(tmp_path / "canonical"),
         road_artifact_path=str(tmp_path / "road"),
         output_dir=str(output_dir),
@@ -180,7 +181,11 @@ def test_formal_worker_rejects_context_manifest_for_a_different_split(
 def test_formal_cainiao_worker_requires_canonical_fingerprints(
     tmp_path: Path,
 ) -> None:
-    point = replace(_tiny_point(), preset="formal_cainiao")
+    point = replace(
+        _tiny_point(),
+        preset="formal_cainiao",
+        ev_counts_by_platform={"P1": 4, "P2": 4},
+    )
     request_payload = _request(tmp_path).to_dict()
     request_payload["point"] = point.to_dict()
 
@@ -188,14 +193,23 @@ def test_formal_cainiao_worker_requires_canonical_fingerprints(
         PointWorkerRequest.from_dict(request_payload)
 
 
-def test_formal_cainiao_long_worker_requires_canonical_fingerprints(
+@pytest.mark.parametrize("preset", ("formal_cd", "formal", "formal_cainiao"))
+def test_formal_worker_rejects_non_test_split_before_artifacts(
     tmp_path: Path,
+    preset: str,
 ) -> None:
-    point = replace(_tiny_point(), preset="formal_cainiao_long")
+    point = replace(
+        _tiny_point(),
+        preset=preset,
+        ev_counts_by_platform={"P1": 4, "P2": 4},
+    )
     request_payload = _request(tmp_path).to_dict()
     request_payload["point"] = point.to_dict()
 
-    with pytest.raises(TypeError, match="fingerprint"):
+    request_payload["dataset_split"] = "validation"
+    request_payload["canonical_context_fingerprint"] = "a" * 64
+    request_payload["road_artifact_fingerprint"] = "b" * 64
+    with pytest.raises(ValueError, match="test"):
         PointWorkerRequest.from_dict(request_payload)
 
 
