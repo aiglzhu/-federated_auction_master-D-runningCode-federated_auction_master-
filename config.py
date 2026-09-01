@@ -485,12 +485,6 @@ class DatasetConfig:
             DatasetSplit.TEST: self.test_source_files,
         }[split]
 
-    @property
-    def road_parser_version(self) -> str:
-        """Return the road parser identity used by artifact fingerprints."""
-
-        return self.road_parser
-
     def source_files_for_platform(
         self,
         platform_id: str,
@@ -1953,10 +1947,6 @@ def config_for_data_profile(
         ),
     )
     return config
-
-
-formal_profile_config = config_for_data_profile
-
 
 def smoke_experiment_config(
     *,

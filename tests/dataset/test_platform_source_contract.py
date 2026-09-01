@@ -142,6 +142,15 @@ def test_shanghai_parcel_v2_metadata_contract_is_validated(tmp_path: Path) -> No
     with pytest.raises(ValueError, match="metadata contract"):
         _validate_parcel_v2_metadata(config)
 
+    metadata["crs"] = "EPSG:4326"
+    metadata["sources"]["pickup"]["source_sha256"] = "z" * 64
+    (tmp_path / "metadata.json").write_text(
+        json.dumps(metadata),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="source identity"):
+        _validate_parcel_v2_metadata(config)
+
 
 def _epoch(second: int) -> int:
     return int(

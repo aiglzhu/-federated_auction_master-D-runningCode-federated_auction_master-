@@ -341,6 +341,10 @@ def _validate_shanghai_parcel_metadata(config: ExperimentConfig) -> None:
             or not source["source_file"]
             or not isinstance(digest, str)
             or len(digest) != 64
+            or any(
+                character not in "0123456789abcdefABCDEF"
+                for character in digest
+            )
         ):
             raise ValueError("Shanghai parcel-v2 metadata source identity is invalid")
 

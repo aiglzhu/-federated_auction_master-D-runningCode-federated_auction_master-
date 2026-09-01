@@ -9,10 +9,10 @@ making the runner infer a data contract from a preset name at each boundary.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Literal
 
 from config import DatasetSplit
 
@@ -22,20 +22,6 @@ _FORMAL_PRESETS = frozenset({"formal_cd", "formal_cainiao"})
 _SOURCE_CRS = Literal["GCJ-02", "EPSG:4326"]
 _COORDINATE_TRANSFORM = Literal["gcj02_to_wgs84", "identity"]
 _ROAD_PARSERS = frozenset({"legacy-chengdu-v1", "osm-shanghai-v1"})
-
-
-def _freeze_mapping(value: Mapping[str, Any]) -> Mapping[str, Any]:
-    """Recursively freeze a JSON-shaped mapping used by a profile contract."""
-
-    frozen: dict[str, Any] = {}
-    for key, item in value.items():
-        if isinstance(item, Mapping):
-            frozen[key] = _freeze_mapping(item)
-        elif isinstance(item, (tuple, list)):
-            frozen[key] = tuple(item)
-        else:
-            frozen[key] = item
-    return MappingProxyType(frozen)
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,11 +47,10 @@ class FormalDataProfile:
     coordinate_transform: _COORDINATE_TRANSFORM
     road_path: Path
     road_parser: str
+    reference_year: int
     timezone: str = "Asia/Shanghai"
     max_map_match_distance_m: float = 1_000.0
     station_grid_parts: int = 11
-    reference_year: int | None = None
-    metadata_contract: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.preset not in _FORMAL_PRESETS:
@@ -123,102 +108,8 @@ class FormalDataProfile:
             raise ValueError("formal profile map-match distance must be positive")
         if self.station_grid_parts < 2:
             raise ValueError("formal profile station grid must have at least two parts")
-        if self.reference_year is None:
-            reference_year = (
-                2026
-                if self.schema_name == "lade_shanghai_parcel_v2"
-                else 2016
-            )
-            object.__setattr__(self, "reference_year", reference_year)
         if type(self.reference_year) is not int or self.reference_year <= 0:
             raise ValueError("formal profile reference year must be positive")
-        object.__setattr__(
-            self,
-            "metadata_contract",
-            _freeze_mapping(self.metadata_contract),
-        )
-
-    @property
-    def canonical_preset(self) -> str:
-        """Return the canonical preset name (aliases are resolved by lookup)."""
-
-        return self.preset
-
-    @property
-    def allowed_splits(self) -> tuple[DatasetSplit, ...]:
-        """Return the split roles accepted by this profile."""
-
-        return (self.allowed_split,)
-
-    @property
-    def split(self) -> DatasetSplit:
-        """Return the sole allowed source split."""
-
-        return self.allowed_split
-
-    @property
-    def source_ids(self) -> tuple[str, ...]:
-        """Compatibility spelling for the ordered source groups."""
-
-        return self.source_groups
-
-    @property
-    def source_files(self) -> tuple[str, ...]:
-        """Return the ordered source files used by the profile split."""
-
-        return self.source_groups
-
-    @property
-    def source_files_by_platform(self) -> Mapping[str, tuple[str, ...]]:
-        """Return the stable P1--P4 source ownership mapping."""
-
-        return MappingProxyType(
-            {
-                f"P{index}": (source_id,)
-                for index, source_id in enumerate(self.source_groups, start=1)
-            }
-        )
-
-    @property
-    def platform_source_files(self) -> Mapping[str, tuple[str, ...]]:
-        """Alias used by config and source-audit call sites."""
-
-        return self.source_files_by_platform
-
-    def source_files_for_platform(self, platform_id: str) -> tuple[str, ...]:
-        """Return one platform's stable source-file tuple."""
-
-        return (self.source_group_for_platform(platform_id),)
-
-    @property
-    def road_parser_version(self) -> str:
-        """Return the parser identity used in road artifact fingerprints."""
-
-        return self.road_parser
-
-    @property
-    def roadnetwork_path(self) -> Path:
-        """Compatibility spelling for the authoritative road input path."""
-
-        return self.road_path
-
-    @property
-    def graph_path(self) -> Path:
-        """Return the authoritative road input path."""
-
-        return self.road_path
-
-    @property
-    def grid_inset_ratio(self) -> float:
-        """Return the central Region/Station grid inset."""
-
-        return self.station_bounds_inset_ratio
-
-    @property
-    def deadline_s(self) -> int:
-        """Return the fixed pickup deadline."""
-
-        return self.pickup_deadline_s
 
     def source_group_for_platform(self, platform_id: str) -> str:
         """Resolve a platform to its stable modulo-four source group."""
@@ -230,66 +121,6 @@ class FormalDataProfile:
             raise KeyError(f"invalid platform ID: {platform_id}")
         index = (int(suffix) - 1) % len(self.source_groups)
         return self.source_groups[index]
-
-    def config_for(
-        self,
-        base_config: object | None = None,
-        *,
-        output_root: Path | None = None,
-    ) -> object:
-        """Derive an :class:`config.ExperimentConfig` at the config boundary."""
-
-        from config import config_for_data_profile
-
-        return config_for_data_profile(
-            self,
-            base_config=base_config,
-            output_root=output_root,
-        )
-
-    # These explicit verbs keep callers readable while retaining one helper.
-    derive_config = config_for
-    to_config = config_for
-
-
-_CHENGDU_METADATA_CONTRACT = {
-    "schema_name": "didi_chengdu_parcel_v2",
-    "schema_version": 1,
-    "fare_rule": {
-        "pickup_cents_min": 1000,
-        "pickup_cents_max": 1500,
-        "dropoff_cents": 0,
-    },
-    "capacity_rule": {"minimum": 2, "maximum": 10},
-}
-_SHANGHAI_METADATA_CONTRACT = {
-    "schema_name": "lade_shanghai_parcel_v2",
-    "schema_version": 1,
-    "reference_year": 2026,
-    "timezone": "Asia/Shanghai",
-    "crs": "EPSG:4326",
-    "output_columns": (
-        "id",
-        "start_epoch_s",
-        "end_epoch_s",
-        "pickup_lng",
-        "pickup_lat",
-        "dropoff_lng",
-        "dropoff_lat",
-        "tag",
-        "fare",
-        "capacity",
-    ),
-    "selected_ds": ("0619", "0621", "0625", "0626"),
-    "rules": {
-        "fare": {
-            "pickup": "deterministic integer in [10, 15]",
-            "delivery": 0,
-        },
-        "capacity": "deterministic integer in [2, 10]",
-    },
-}
-
 
 FORMAL_DATA_PROFILES: Mapping[str, FormalDataProfile] = MappingProxyType(
     {
@@ -319,7 +150,6 @@ FORMAL_DATA_PROFILES: Mapping[str, FormalDataProfile] = MappingProxyType(
             ),
             road_parser="legacy-chengdu-v1",
             reference_year=2016,
-            metadata_contract=_CHENGDU_METADATA_CONTRACT,
         ),
         "formal_cainiao": FormalDataProfile(
             preset="formal_cainiao",
@@ -347,7 +177,6 @@ FORMAL_DATA_PROFILES: Mapping[str, FormalDataProfile] = MappingProxyType(
             ),
             road_parser="osm-shanghai-v1",
             reference_year=2026,
-            metadata_contract=_SHANGHAI_METADATA_CONTRACT,
         ),
     }
 )
@@ -356,9 +185,6 @@ FORMAL_DATA_PROFILES: Mapping[str, FormalDataProfile] = MappingProxyType(
 FORMAL_DATA_PROFILE_ALIASES: Mapping[str, str] = MappingProxyType(
     {"formal": "formal_cd"}
 )
-DATA_PROFILES: Mapping[str, FormalDataProfile] = FORMAL_DATA_PROFILES
-FORMAL_PROFILES = FORMAL_DATA_PROFILES
-FORMAL_DATA_PROFILE_REGISTRY = FORMAL_DATA_PROFILES
 
 
 def get_formal_data_profile(name: str) -> FormalDataProfile:
@@ -371,22 +197,3 @@ def get_formal_data_profile(name: str) -> FormalDataProfile:
         return FORMAL_DATA_PROFILES[canonical_name]
     except KeyError as error:
         raise ValueError(f"unknown formal data profile: {name}") from error
-
-
-get_data_profile = get_formal_data_profile
-
-
-def config_for_data_profile(
-    name: str | FormalDataProfile,
-    *,
-    base_config: object | None = None,
-    output_root: Path | None = None,
-) -> object:
-    """Resolve ``name`` and derive its experiment config."""
-
-    profile = (
-        name
-        if isinstance(name, FormalDataProfile)
-        else get_formal_data_profile(name)
-    )
-    return profile.config_for(base_config=base_config, output_root=output_root)
