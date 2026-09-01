@@ -188,15 +188,11 @@ def compile_road_artifact(
     *,
     force: bool = False,
     parser_version: str = GraphUtils.LEGACY_CHENGDU_PARSER_VERSION,
-    loader: Callable[[Path], object] | None = None,
 ) -> RoadArtifactManifest:
     """Compile or reuse an artifact under an exclusive cross-process lock.
 
     Chengdu remains the default parser.  A parser version selects the
     corresponding loader so parser semantics are part of cache identity.
-    ``loader`` is available for callers that explicitly own a parser
-    implementation while retaining the supplied parser version in the
-    manifest.
     """
     with ExclusiveBuildLock(Path(artifact_dir)):
         return _compile_road_artifact_unlocked(
@@ -204,7 +200,6 @@ def compile_road_artifact(
             artifact_dir,
             force=force,
             parser_version=parser_version,
-            loader=loader,
         )
 
 
@@ -214,15 +209,12 @@ def _compile_road_artifact_unlocked(
     *,
     force: bool = False,
     parser_version: str = GraphUtils.LEGACY_CHENGDU_PARSER_VERSION,
-    loader: Callable[[Path], object] | None = None,
 ) -> RoadArtifactManifest:
     """Compile the selected parser's graph into an immutable directory."""
     source_path = Path(source_path).resolve()
     artifact_dir = Path(artifact_dir)
     if not isinstance(parser_version, str) or not parser_version:
         raise ValueError("parser_version must be a non-empty string")
-    if loader is None:
-        loader = _loader_for_parser_version(parser_version)
     expected_fingerprint = road_artifact_fingerprint(source_path, parser_version)
     source_stat = source_path.stat()
 
@@ -246,7 +238,7 @@ def _compile_road_artifact_unlocked(
     )
     network: RoadNetwork | None = None
     try:
-        loaded = loader(source_path)
+        loaded = _loader_for_parser_version(parser_version)(source_path)
         network = RoadNetwork(loaded.graph, source_cache_size=1)
         manifest = RoadArtifactManifest(
             fingerprint=expected_fingerprint,

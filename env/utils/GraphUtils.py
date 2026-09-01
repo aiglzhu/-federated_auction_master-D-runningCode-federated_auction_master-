@@ -1,4 +1,4 @@
-"""Chengdu map parsing plus Region and global Station construction utilities.
+"""Chengdu and Shanghai road parsing plus Region and Station utilities.
 
 The routing engine lives in ``env.utils.RoadNetwork``; ``RoadNetwork`` is
 re-exported here so historical imports keep working unchanged.

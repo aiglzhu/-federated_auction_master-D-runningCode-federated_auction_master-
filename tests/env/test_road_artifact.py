@@ -225,6 +225,20 @@ def test_valid_artifact_cache_hit_skips_xml_parser(
     assert second == first
 
 
+def test_unknown_parser_version_fails_fast(tmp_path: Path) -> None:
+    source_path = _write_map(tmp_path)
+    artifact_dir = tmp_path / "road-artifact"
+
+    with pytest.raises(ValueError, match="unsupported road artifact parser_version"):
+        compile_road_artifact(
+            source_path,
+            artifact_dir,
+            parser_version="unknown-parser-v1",
+        )
+
+    assert not artifact_dir.exists()
+
+
 def test_truncated_array_cache_is_rebuilt_without_force(tmp_path: Path) -> None:
     source_path = _write_map(tmp_path)
     artifact_dir = tmp_path / "road-artifact"
