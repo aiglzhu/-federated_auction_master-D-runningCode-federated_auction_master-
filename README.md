@@ -408,9 +408,9 @@ prepare worker 中解析道路、扫描所选 split、地图匹配并建立 maxi
 会显示 `cache=hit`，`--rebuild-data-pool` 可显式重建 canonical pool：
 
 ```bash
-python -m experiments.preflight --preset formal_cd --experiment all --dataset-split test --output-dir output/baseline-experiments/formal_cd-preflight
-python -m experiments.preflight --preset formal_cd --experiment all --dataset-split test --output-dir output/baseline-experiments/formal_cd-preflight --rebuild-data-pool
-python -m experiments.preflight --preset formal_cainiao --experiment all --dataset-split test --output-dir output/baseline-experiments/formal_cainiao-preflight
+python -m experiments.preflight --preset formal_cd --experiment all --dataset-split test --output-dir output/baseline-experiments/formal-full
+python -m experiments.preflight --preset formal_cd --experiment all --dataset-split test --output-dir output/baseline-experiments/formal-full --rebuild-data-pool
+python -m experiments.preflight --preset formal_cainiao --experiment all --dataset-split test --output-dir output/baseline-experiments/formal-cainiao-full
 ```
 
 small 快速闭环（WSL/Linux，一行；`default` 只跑一个门禁点；省略 checkpoint
