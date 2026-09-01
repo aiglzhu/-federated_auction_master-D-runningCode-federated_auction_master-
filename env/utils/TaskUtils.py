@@ -34,6 +34,12 @@ from env.utils.GraphUtils import (
 
 _MANIFEST_SCHEMA_VERSION = 3
 _PARTITION_ALGORITHM_VERSION = "platform-source-local-sparse-v3"
+SUPPORTED_PARCEL_V2_SCHEMAS = frozenset(
+    {
+        "didi_chengdu_parcel_v2",
+        "lade_shanghai_parcel_v2",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1600,7 +1606,7 @@ def _iter_canonical_orders(
         raise ValueError("source file basenames must be unique partitions")
 
     timezone = ZoneInfo(dataset_config.timezone)
-    is_parcel_v2 = dataset_config.schema_name == "didi_chengdu_parcel_v2"
+    is_parcel_v2 = dataset_config.schema_name in SUPPORTED_PARCEL_V2_SCHEMAS
     expected_columns = 10 if is_parcel_v2 else 7
     for path in ordered_paths:
         if not path.is_file():
@@ -1717,8 +1723,14 @@ def _iter_canonical_orders(
                     raw_order_id=raw_order_id,
                     start_epoch_s=start_epoch_s,
                     arrival_time_s=arrival_time_s,
-                    pickup_location=_transform_source_point(raw_pickup),
-                    dropoff_location=_transform_source_point(raw_dropoff),
+                    pickup_location=_transform_source_point(
+                        raw_pickup,
+                        dataset_config,
+                    ),
+                    dropoff_location=_transform_source_point(
+                        raw_dropoff,
+                        dataset_config,
+                    ),
                     parcel_type=parcel_type,
                     fare_amount=fare_amount,
                     capacity_units=capacity_units,
@@ -2692,7 +2704,27 @@ def _runtime_parcel_id(entry: ManifestEntry) -> str:
     )
 
 
-def _transform_source_point(point: GeoPoint) -> GeoPoint:
+def _transform_source_point(
+    point: GeoPoint,
+    dataset_config: DatasetConfig,
+) -> GeoPoint:
+    """Transform one source point according to its explicit CRS contract."""
+
+    if not isinstance(dataset_config, DatasetConfig):
+        raise TypeError("dataset_config must be a DatasetConfig")
+    if dataset_config.coordinate_transform == "identity":
+        return point
+    if dataset_config.coordinate_transform == "gcj02_to_wgs84":
+        return _gcj02_to_wgs84(point)
+    raise ValueError(
+        "unsupported dataset coordinate transform: "
+        f"{dataset_config.coordinate_transform!r}"
+    )
+
+
+def _gcj02_to_wgs84(point: GeoPoint) -> GeoPoint:
+    """Apply the established GCJ-02 to WGS84 transform."""
+
     longitude = point.longitude_deg
     latitude = point.latitude_deg
     if not (72.004 <= longitude <= 137.8347 and 0.8293 <= latitude <= 55.8271):

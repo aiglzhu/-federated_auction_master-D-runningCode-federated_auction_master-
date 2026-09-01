@@ -11,9 +11,11 @@ from config import (
     DatasetSplit,
     ExperimentConfig,
     PlatformSourceFiles,
+    config_for_data_profile,
     synthetic_experiment_config,
 )
 from experiments.environment_runner import ChengduPointRunner
+from experiments.data_profiles import get_formal_data_profile
 from experiments.metrics import AlgorithmResult, aggregate_algorithm_result
 from experiments.orchestrator import ExperimentOrchestrator
 from experiments.run_suite import build_parser
@@ -98,7 +100,6 @@ def test_formal_cd_rejects_parcel_flow_and_override() -> None:
 
 def test_formal_cainiao_axes_defaults_window_and_deadline() -> None:
     expected = {
-        "parcel_num": (500, 1000, 2000, 5000, 10000),
         "ev_num": (100, 150, 200, 300, 500),
         "capacity": (20, 30, 50, 80, 100),
         "platform_num": (2, 4, 8, 12, 16),
@@ -114,31 +115,64 @@ def test_formal_cainiao_axes_defaults_window_and_deadline() -> None:
     point = build_sweep_points(
         preset="formal_cainiao", axis="default", master_seed=12
     )[0]
-    assert point.parcel_num == 5_000
+    assert point.workload_policy == "window_all"
+    assert point.parcel_num is None
     assert point.ev_num == 200
+    assert point.ev_total == 200 * point.platform_num
     assert point.capacity == 50
     assert point.platform_num == 4
     assert point.serving_range_km == 4
-    assert point.window_start_s == 13 * 60 * 60
-    assert point.window_end_s == 14 * 60 * 60
+    assert point.window_start_s == 9 * 60 * 60
+    assert point.window_end_s == 10 * 60 * 60
     assert get_preset("formal_cainiao").pickup_deadline_s == 600
 
 
-def test_formal_cainiao_long_default_uses_requested_workload_and_window() -> None:
-    point = build_sweep_points(
-        preset="formal_cainiao_long",
-        axis="default",
-        master_seed=12,
-    )[0]
+def test_formal_cainiao_rejects_parcel_flow_override_and_removed_long_preset() -> None:
+    with pytest.raises(ValueError, match="parcel_num"):
+        build_sweep_points(preset="formal_cainiao", axis="parcel_num")
+    with pytest.raises(ValueError, match="parcel_num"):
+        build_sweep_points(
+            preset="formal_cainiao", axis="default", overrides={"parcel_num": 10}
+        )
+    with pytest.raises(ValueError, match="unknown experiment preset"):
+        get_preset("formal_cainiao_long")
 
-    assert point.parcel_num == 10_000
-    assert point.ev_num == 200
-    assert point.capacity == 50
-    assert point.platform_num == 4
-    assert point.serving_range_km == 4.0
-    assert point.window_start_s == 8 * 60 * 60
-    assert point.window_end_s == 22 * 60 * 60
-    assert get_preset("formal_cainiao_long").pickup_deadline_s == 600
+
+def test_formal_profiles_are_preset_owned_and_resolve_alias() -> None:
+    chengdu = get_formal_data_profile("formal_cd")
+    assert get_formal_data_profile("formal") is chengdu
+    assert chengdu.profile_id == "chengdu_formal"
+    assert chengdu.allowed_split is DatasetSplit.TEST
+    assert chengdu.source_groups == (
+        "order_20161121",
+        "order_20161122",
+        "order_20161123",
+        "order_20161124",
+    )
+    assert chengdu.window_start_s == 13 * 60 * 60
+    assert chengdu.window_end_s == 14 * 60 * 60
+    assert chengdu.pickup_deadline_s == 720
+    assert chengdu.station_bounds_inset_ratio == 0.415
+    assert chengdu.source_crs == "GCJ-02"
+    assert chengdu.coordinate_transform == "gcj02_to_wgs84"
+    assert chengdu.road_parser == "legacy-chengdu-v1"
+
+    shanghai = get_formal_data_profile("formal_cainiao")
+    assert shanghai.profile_id == "shanghai_cainiao"
+    assert shanghai.allowed_split is DatasetSplit.TEST
+    assert shanghai.source_groups == (
+        "order_20260619",
+        "order_20260621",
+        "order_20260625",
+        "order_20260626",
+    )
+    assert shanghai.window_start_s == 9 * 60 * 60
+    assert shanghai.window_end_s == 10 * 60 * 60
+    assert shanghai.pickup_deadline_s == 600
+    assert shanghai.station_bounds_inset_ratio == 0.275
+    assert shanghai.source_crs == "EPSG:4326"
+    assert shanghai.coordinate_transform == "identity"
+    assert shanghai.road_parser == "osm-shanghai-v1"
 
 
 def test_formal_has_no_parcel_quota_axis() -> None:
@@ -249,13 +283,13 @@ def test_runner_deadline_is_formal_fixed_and_small_inherits_base(
             4320 / formal.simulation.step_size_s
         )
 
-    cainiao_point = build_sweep_points(
-        preset="formal_cainiao", axis="default", master_seed=12
-    )[0]
-    cainiao = runner._config_for_point(cainiao_point)
+    cainiao = config_for_data_profile("formal_cainiao")
+    assert cainiao.dataset.schema_name == "lade_shanghai_parcel_v2"
+    assert cainiao.dataset.arrival_window_start_s == 9 * 60 * 60
+    assert cainiao.dataset.arrival_window_end_s == 10 * 60 * 60
     assert cainiao.parcel.pickup_deadline_min_s == 600
     assert cainiao.parcel.pickup_deadline_max_s == 600
-    assert cainiao.simulation.end_time_s == 14 * 60 * 60 + 600
+    assert cainiao.simulation.end_time_s == 10 * 60 * 60 + 600
 
     small_point = build_sweep_points(
         preset="small", axis="default", master_seed=12

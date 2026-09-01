@@ -266,9 +266,13 @@ class DatasetConfig:
     """Explicit platform source ownership and sparse-demand settings."""
 
     name: str = arguments.DATASET_NAME
+    # Both real parcel-v2 schemas use the existing Chengdu reader seam.  The
+    # data profile selects the road parser and coordinate transform; no second
+    # environment adapter is needed for Shanghai input.
     adapter: Literal["chengdu", "synthetic"] = arguments.DATASET_ADAPTER
     schema_name: Literal[
         "didi_chengdu_parcel_v2",
+        "lade_shanghai_parcel_v2",
         "synthetic_order_v1",
     ] = arguments.DATASET_SCHEMA_NAME
     train_source_files: tuple[str, ...] = arguments.TRAIN_SOURCE_FILES
@@ -288,9 +292,14 @@ class DatasetConfig:
             test_source_files,
         ) in arguments.PLATFORM_SOURCE_FILE_MAPPINGS
     )
-    source_crs: Literal["GCJ-02"] = arguments.SOURCE_CRS
+    source_crs: Literal["GCJ-02", "EPSG:4326"] = arguments.SOURCE_CRS
     graph_crs: Literal["EPSG:4326"] = arguments.GRAPH_CRS
-    coordinate_transform: Literal["gcj02_to_wgs84"] = arguments.COORDINATE_TRANSFORM
+    coordinate_transform: Literal[
+        "gcj02_to_wgs84", "identity"
+    ] = arguments.COORDINATE_TRANSFORM
+    road_parser: Literal["legacy-chengdu-v1", "osm-shanghai-v1"] = (
+        "legacy-chengdu-v1"
+    )
     max_map_match_distance_m: float = arguments.MAX_MAP_MATCH_DISTANCE_M
     pickup_count_per_platform: int = arguments.PICKUP_COUNT_PER_PLATFORM
     dropoff_count_per_platform: int = arguments.DROPOFF_COUNT_PER_PLATFORM
@@ -389,16 +398,36 @@ class DatasetConfig:
             self.schema_name,
         ) not in {
             ("chengdu", "didi_chengdu_parcel_v2"),
+            ("chengdu", "lade_shanghai_parcel_v2"),
             ("synthetic", "synthetic_order_v1"),
         }:
             raise ValueError(
                 "dataset adapter and schema are incompatible"
             )
-        if self.adapter == "chengdu" and (
-            self.source_crs,
-            self.graph_crs,
-            self.coordinate_transform,
-        ) != ("GCJ-02", "EPSG:4326", "gcj02_to_wgs84"):
+        expected_coordinate_contract = {
+            "didi_chengdu_parcel_v2": (
+                "GCJ-02",
+                "EPSG:4326",
+                "gcj02_to_wgs84",
+                "legacy-chengdu-v1",
+            ),
+            "lade_shanghai_parcel_v2": (
+                "EPSG:4326",
+                "EPSG:4326",
+                "identity",
+                "osm-shanghai-v1",
+            ),
+        }
+        if (
+            self.adapter == "chengdu"
+            and self.schema_name in expected_coordinate_contract
+            and (
+                self.source_crs,
+                self.graph_crs,
+                self.coordinate_transform,
+                self.road_parser,
+            ) != expected_coordinate_contract[self.schema_name]
+        ):
             raise ValueError("unsupported dataset coordinate transform")
         _require_positive(
             "dataset.max_map_match_distance_m",
@@ -455,6 +484,12 @@ class DatasetConfig:
             DatasetSplit.VALIDATION: self.validation_source_files,
             DatasetSplit.TEST: self.test_source_files,
         }[split]
+
+    @property
+    def road_parser_version(self) -> str:
+        """Return the road parser identity used by artifact fingerprints."""
+
+        return self.road_parser
 
     def source_files_for_platform(
         self,
@@ -1431,11 +1466,12 @@ class ExperimentConfig:
         ):
             raise ValueError("simulation horizon does not cover pickup deadlines")
         if (
-            self.dataset.schema_name == "didi_chengdu_parcel_v2"
+            self.dataset.schema_name
+            in {"didi_chengdu_parcel_v2", "lade_shanghai_parcel_v2"}
             and self.parcel.fare_normalization_scale < 15.0
         ):
             raise ValueError(
-                "parcel.fare_normalization_scale must cover Chengdu v2 fares"
+                "parcel.fare_normalization_scale must cover parcel-v2 fares"
             )
         if self.federated.participant_platform_ids != self.platform_ids:
             raise ValueError("federated participant set must match platform IDs")
@@ -1805,6 +1841,121 @@ def load_experiment_config(path: str | Path) -> LoadedExperimentConfig:
         source_path=source_path,
         source_sha256=sha256(source_bytes).hexdigest(),
     )
+
+
+def config_for_data_profile(
+    profile: object | str,
+    *,
+    base_config: ExperimentConfig | None = None,
+    output_root: Path | None = None,
+) -> ExperimentConfig:
+    """Derive a real-data config from one immutable formal data profile.
+
+    The helper only resolves config-owned values.  Profile-specific canonical
+    selection remains at the experiment preparation boundary.
+    """
+
+    from experiments.data_profiles import (
+        FormalDataProfile,
+        get_formal_data_profile,
+    )
+
+    selected = (
+        get_formal_data_profile(profile)
+        if isinstance(profile, str)
+        else profile
+    )
+    if not isinstance(selected, FormalDataProfile):
+        raise TypeError("profile must be a formal data profile or name")
+    base = ExperimentConfig() if base_config is None else base_config
+    if not isinstance(base, ExperimentConfig):
+        raise TypeError("base_config must be an ExperimentConfig")
+
+    base_mappings = {
+        mapping.platform_id: mapping
+        for mapping in base.dataset.platform_source_files
+    }
+    fallback_mapping = next(iter(base_mappings.values()), None)
+    if fallback_mapping is None:
+        raise ValueError(
+            "base config must define at least one platform source mapping"
+        )
+
+    profile_mappings: list[PlatformSourceFiles] = []
+    for index, source_file in enumerate(selected.source_groups, start=1):
+        platform_id = f"P{index}"
+        base_platform_id = f"P{(index - 1) % 4 + 1}"
+        mapping = base_mappings.get(base_platform_id, fallback_mapping)
+        profile_mappings.append(
+            PlatformSourceFiles(
+                platform_id=platform_id,
+                train_source_files=mapping.train_source_files,
+                validation_source_files=mapping.validation_source_files,
+                test_source_files=(source_file,),
+            )
+        )
+
+    paths = replace(
+        base.paths,
+        dataset_root=selected.dataset_root,
+        graph_path=selected.road_path,
+    )
+    if output_root is not None:
+        resolved_output_root = Path(output_root).resolve()
+        paths = replace(
+            paths,
+            output_root=resolved_output_root,
+            checkpoint_dir=resolved_output_root / "checkpoints",
+            manifest_dir=resolved_output_root / "manifests",
+            training_log_path=(
+                resolved_output_root / "logs" / "training.jsonl"
+            ),
+            tensorboard_log_dir=resolved_output_root / "tensorboard",
+        )
+
+    dataset = replace(
+        base.dataset,
+        name=selected.dataset_name,
+        # The existing parcel-v2 preparation reader is shared by both real
+        # schemas; the profile supplies parser and coordinate semantics.
+        adapter="chengdu",
+        schema_name=selected.schema_name,
+        test_source_files=selected.source_groups,
+        platform_source_files=tuple(profile_mappings),
+        source_crs=selected.source_crs,
+        graph_crs=selected.graph_crs,
+        coordinate_transform=selected.coordinate_transform,
+        road_parser=selected.road_parser,
+        max_map_match_distance_m=selected.max_map_match_distance_m,
+        arrival_window_start_s=selected.window_start_s,
+        arrival_window_end_s=selected.window_end_s,
+        timezone=selected.timezone,
+    )
+    config = replace(
+        base,
+        paths=paths,
+        stations=replace(
+            base.stations,
+            station_bounds_inset_ratio=selected.station_bounds_inset_ratio,
+            reference_source_file=selected.source_groups[0],
+        ),
+        dataset=dataset,
+        parcel=replace(
+            base.parcel,
+            pickup_deadline_policy="fixed",
+            pickup_deadline_min_s=selected.pickup_deadline_s,
+            pickup_deadline_max_s=selected.pickup_deadline_s,
+        ),
+        simulation=replace(
+            base.simulation,
+            start_time_s=selected.window_start_s,
+            end_time_s=selected.window_end_s + selected.pickup_deadline_s,
+        ),
+    )
+    return config
+
+
+formal_profile_config = config_for_data_profile
 
 
 def smoke_experiment_config(

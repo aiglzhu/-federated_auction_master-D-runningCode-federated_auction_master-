@@ -1,14 +1,21 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
+import json
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from config import DatasetConfig, DatasetSplit, PlatformSourceFiles
+from config import (
+    DatasetConfig,
+    DatasetSplit,
+    PlatformSourceFiles,
+    config_for_data_profile,
+)
 from env.Domain import GeoPoint
-from env.Preparation import _combine_platform_pools
+from env.Preparation import _combine_platform_pools, _validate_parcel_v2_metadata
 from env.utils.GraphUtils import Region, RegionIndex
 from env.utils.TaskUtils import (
     assign_formal_window_orders,
@@ -17,6 +24,123 @@ from env.utils.TaskUtils import (
 )
 
 _TIMEZONE = ZoneInfo("Asia/Shanghai")
+
+
+def test_formal_cainiao_profile_derives_explicit_shanghai_reader_config() -> None:
+    config = config_for_data_profile("formal_cainiao")
+
+    assert config.dataset.schema_name == "lade_shanghai_parcel_v2"
+    assert config.dataset.source_crs == "EPSG:4326"
+    assert config.dataset.graph_crs == "EPSG:4326"
+    assert config.dataset.coordinate_transform == "identity"
+    assert config.dataset.road_parser == "osm-shanghai-v1"
+    assert config.dataset.test_source_files == (
+        "order_20260619",
+        "order_20260621",
+        "order_20260625",
+        "order_20260626",
+    )
+    assert tuple(
+        config.dataset.source_files_for_platform(platform, DatasetSplit.TEST)
+        for platform in ("P1", "P2", "P3", "P4")
+    ) == (
+        ("order_20260619",),
+        ("order_20260621",),
+        ("order_20260625",),
+        ("order_20260626",),
+    )
+    config.dataset.validate()
+
+
+def test_shanghai_parcel_v2_reader_uses_identity_coordinates(tmp_path: Path) -> None:
+    source = tmp_path / "order_20260619"
+    source.write_text(
+        "pickup,1781831700,1781831700,121.5,31.2,121.5,31.2,0,12,2\n",
+        encoding="utf-8",
+    )
+    config = replace(
+        DatasetConfig(
+            train_source_files=("train",),
+            validation_source_files=("validation",),
+            test_source_files=("order_20260619",),
+            platform_source_files=(
+                PlatformSourceFiles(
+                    platform_id="P1",
+                    train_source_files=("train",),
+                    validation_source_files=("validation",),
+                    test_source_files=("order_20260619",),
+                ),
+            ),
+            max_source_records=10,
+            arrival_window_start_s=0,
+            arrival_window_end_s=24 * 60 * 60,
+        ),
+        schema_name="lade_shanghai_parcel_v2",
+        source_crs="EPSG:4326",
+        graph_crs="EPSG:4326",
+        coordinate_transform="identity",
+        road_parser="osm-shanghai-v1",
+    )
+    from env.utils.TaskUtils import read_canonical_orders
+
+    order = read_canonical_orders((source,), config)[0]
+    assert order.pickup_location == GeoPoint(
+        longitude_deg=121.5,
+        latitude_deg=31.2,
+    )
+
+
+def test_shanghai_parcel_v2_metadata_contract_is_validated(tmp_path: Path) -> None:
+    config = config_for_data_profile("formal_cainiao")
+    config = replace(
+        config,
+        paths=replace(config.paths, dataset_root=tmp_path),
+    )
+    metadata = {
+        "schema_name": "lade_shanghai_parcel_v2",
+        "schema_version": 1,
+        "reference_year": 2026,
+        "timezone": "Asia/Shanghai",
+        "crs": "EPSG:4326",
+        "selected_ds": ["0619", "0621", "0625", "0626"],
+        "output_columns": [
+            "id",
+            "start_epoch_s",
+            "end_epoch_s",
+            "pickup_lng",
+            "pickup_lat",
+            "dropoff_lng",
+            "dropoff_lat",
+            "tag",
+            "fare",
+            "capacity",
+        ],
+        "rules": {
+            "fare": {
+                "pickup": "deterministic integer in [10, 15]",
+                "delivery": 0,
+            },
+            "capacity": "deterministic integer in [2, 10]",
+            "coordinates": "WGS84 / EPSG:4326 without coordinate transform",
+        },
+        "sources": {
+            "pickup": {"source_file": "pickup_sh.csv", "source_sha256": "0" * 64},
+            "delivery": {"source_file": "delivery_sh.csv", "source_sha256": "1" * 64},
+        },
+    }
+    (tmp_path / "metadata.json").write_text(
+        json.dumps(metadata),
+        encoding="utf-8",
+    )
+
+    _validate_parcel_v2_metadata(config)
+    metadata["crs"] = "GCJ-02"
+    (tmp_path / "metadata.json").write_text(
+        json.dumps(metadata),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="metadata contract"):
+        _validate_parcel_v2_metadata(config)
 
 
 def _epoch(second: int) -> int:

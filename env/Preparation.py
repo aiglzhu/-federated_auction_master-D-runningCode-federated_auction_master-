@@ -34,6 +34,7 @@ from env.utils.GraphUtils import (
     StationIndex,
     build_legacy_station_grid,
     load_legacy_chengdu_road_graph,
+    load_osm_shanghai_road_graph,
 )
 from env.utils.TaskUtils import (
     CanonicalOrder,
@@ -124,7 +125,7 @@ class ChengduPreparationAdapter:
                     station_index,
                 )
             with _stage(stage_reporter, "dataset_parse"):
-                _validate_chengdu_parcel_metadata(config)
+                _validate_parcel_v2_metadata(config)
                 pools = load_platform_order_splits(
                     config.paths.dataset_root,
                     config.dataset,
@@ -196,7 +197,7 @@ class ChengduPreparationAdapter:
             ):
                 _validate_index_sizes(config, region_index, station_index)
             with _stage(stage_reporter, "dataset_parse", split=split.value):
-                _validate_chengdu_parcel_metadata(config)
+                _validate_parcel_v2_metadata(config)
                 pools = load_platform_order_split(
                     config.paths.dataset_root,
                     config.dataset,
@@ -221,7 +222,19 @@ class ChengduPreparationAdapter:
             raise
 
 
+def _validate_parcel_v2_metadata(config: ExperimentConfig) -> None:
+    """Validate metadata for whichever explicit parcel-v2 schema is active."""
+
+    schema_name = config.dataset.schema_name
+    if schema_name == "didi_chengdu_parcel_v2":
+        _validate_chengdu_parcel_metadata(config)
+    elif schema_name == "lade_shanghai_parcel_v2":
+        _validate_shanghai_parcel_metadata(config)
+
+
 def _validate_chengdu_parcel_metadata(config: ExperimentConfig) -> None:
+    """Validate the existing Chengdu parcel-v2 metadata contract."""
+
     if config.dataset.schema_name != "didi_chengdu_parcel_v2":
         return
     metadata_path = config.paths.dataset_root / "metadata.json"
@@ -257,6 +270,79 @@ def _validate_chengdu_parcel_metadata(config: ExperimentConfig) -> None:
     }
     if not configured_sources.issubset(metadata_sources):
         raise ValueError("Chengdu parcel-v2 metadata omits configured sources")
+
+
+def _validate_shanghai_parcel_metadata(config: ExperimentConfig) -> None:
+    """Validate metadata emitted by the deterministic LaDe converter."""
+
+    if config.dataset.schema_name != "lade_shanghai_parcel_v2":
+        return
+    metadata_path = config.paths.dataset_root / "metadata.json"
+    if not metadata_path.is_file():
+        raise FileNotFoundError(
+            f"Shanghai parcel-v2 metadata is missing: {metadata_path}"
+        )
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError("Shanghai parcel-v2 metadata is invalid") from error
+
+    expected_days = tuple(
+        sorted(
+            source_file.removeprefix("order_")[-4:]
+            for source_file in config.dataset.test_source_files
+            if source_file.startswith("order_")
+            and source_file.removeprefix("order_").isdigit()
+        )
+    )
+    expected_contract = {
+        "schema_name": "lade_shanghai_parcel_v2",
+        "schema_version": 1,
+        "reference_year": 2026,
+        "timezone": "Asia/Shanghai",
+        "crs": "EPSG:4326",
+        "output_columns": [
+            "id",
+            "start_epoch_s",
+            "end_epoch_s",
+            "pickup_lng",
+            "pickup_lat",
+            "dropoff_lng",
+            "dropoff_lat",
+            "tag",
+            "fare",
+            "capacity",
+        ],
+    }
+    if any(metadata.get(key) != value for key, value in expected_contract.items()):
+        raise ValueError("Shanghai parcel-v2 metadata contract does not match")
+    if metadata.get("selected_ds") != list(expected_days):
+        raise ValueError("Shanghai parcel-v2 metadata selected sources do not match")
+
+    rules = metadata.get("rules")
+    if not isinstance(rules, Mapping) or rules.get("fare") != {
+        "pickup": "deterministic integer in [10, 15]",
+        "delivery": 0,
+    } or rules.get("capacity") != "deterministic integer in [2, 10]" or rules.get(
+        "coordinates"
+    ) != "WGS84 / EPSG:4326 without coordinate transform":
+        raise ValueError("Shanghai parcel-v2 metadata generation rules do not match")
+
+    sources = metadata.get("sources")
+    if not isinstance(sources, Mapping) or set(sources) != {"pickup", "delivery"}:
+        raise ValueError("Shanghai parcel-v2 metadata sources do not match")
+    for role in ("pickup", "delivery"):
+        source = sources[role]
+        if not isinstance(source, Mapping):
+            raise ValueError("Shanghai parcel-v2 metadata sources do not match")
+        digest = source.get("source_sha256")
+        if (
+            not isinstance(source.get("source_file"), str)
+            or not source["source_file"]
+            or not isinstance(digest, str)
+            or len(digest) != 64
+        ):
+            raise ValueError("Shanghai parcel-v2 metadata source identity is invalid")
 
 
 class SyntheticPreparationAdapter:
@@ -598,7 +684,17 @@ def _load_chengdu_road_network(
     *,
     road_artifact_dir: Path | None,
 ) -> tuple[RoadNetwork, dict[str, object]]:
-    """Load a worker-local road network, preferring the trusted artifact."""
+    """Load a worker-local parcel-v2 road network using its parser contract."""
+
+    parser_version = config.dataset.road_parser
+    parser_loaders = {
+        "legacy-chengdu-v1": load_legacy_chengdu_road_graph,
+        "osm-shanghai-v1": load_osm_shanghai_road_graph,
+    }
+    try:
+        parser_loader = parser_loaders[parser_version]
+    except KeyError as error:
+        raise ValueError(f"unsupported road parser: {parser_version}") from error
 
     if road_artifact_dir is not None:
         from env.utils.RoadArtifact import (
@@ -613,7 +709,11 @@ def _load_chengdu_road_network(
                 source_cache_size=config.graph.shortest_path_source_cache_size,
             )
         except (FileNotFoundError, OSError, TypeError, ValueError):
-            compile_road_artifact(config.paths.graph_path, artifact_dir)
+            compile_road_artifact(
+                config.paths.graph_path,
+                artifact_dir,
+                parser_version=parser_version,
+            )
             road_network = load_road_network_artifact(
                 artifact_dir,
                 source_cache_size=config.graph.shortest_path_source_cache_size,
@@ -625,7 +725,7 @@ def _load_chengdu_road_network(
             graph_audit = {}
         return road_network, dict(graph_audit)
 
-    loaded = load_legacy_chengdu_road_graph(config.paths.graph_path)
+    loaded = parser_loader(config.paths.graph_path)
     return (
         RoadNetwork(
             loaded.graph,
