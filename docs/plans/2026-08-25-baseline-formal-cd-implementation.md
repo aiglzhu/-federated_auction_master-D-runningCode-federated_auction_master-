@@ -1,5 +1,7 @@
 # Baseline and `formal_cd` corrections Implementation Plan
 
+> **Superseded for formal_cd workload/data semantics by docs/plans/2026-09-01-formal-cd-window-all-design.md; other baseline decisions remain historical/current as applicable.**
+
 > **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
 
 **Goal:** Align the six-method baseline suite with the approved cross-pool state machine, corrected economic metrics, and bounded `formal_cd` experiment lifecycle.

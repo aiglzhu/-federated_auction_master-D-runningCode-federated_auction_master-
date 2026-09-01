@@ -1,5 +1,7 @@
 # Baseline and `formal_cd` correction design
 
+> **Superseded for formal_cd workload/data semantics by docs/plans/2026-09-01-formal-cd-window-all-design.md; other baseline decisions remain historical/current as applicable.**
+
 **Status:** approved by the user on 2026-08-25.
 
 ## Scope
