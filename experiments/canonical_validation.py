@@ -236,13 +236,16 @@ def _validate_formal_report(
         raise ValueError("canonical report has no context manifest")
     if context_manifest.get("workload_policy") != WINDOW_ALL_WORKLOAD:
         raise ValueError("canonical context is not a window-all manifest")
-    if profile is not None and "profile_id" in context_manifest:
+    if profile is not None:
         if context_manifest.get("profile_id") != profile.profile_id:
             raise ValueError("canonical context profile does not match points")
         profile_metadata = context_manifest.get("profile_metadata")
         if not isinstance(profile_metadata, Mapping):
             raise ValueError("canonical context profile metadata is missing")
-        if profile_metadata.get("schema_name") != profile.schema_name:
+        if (
+            profile_metadata.get("profile_id") != profile.profile_id
+            or profile_metadata.get("schema_name") != profile.schema_name
+        ):
             raise ValueError("canonical context profile schema is not exact")
     _validate_report_metadata(report, len(points))
 

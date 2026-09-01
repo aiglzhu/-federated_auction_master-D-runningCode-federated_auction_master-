@@ -288,9 +288,6 @@ def run(request_path: Path) -> int:
         if cache_status is None:
             raise ValueError("canonical cache status was not reported")
         context_manifest = context.manifest.to_dict()
-        cache_identity = context_cache_manifest.get("cache_identity", {})
-        if not isinstance(cache_identity, Mapping):
-            raise ValueError("canonical cache identity is missing")
         manifest = {
             "version": PROTOCOL_VERSION,
             "status": "success",
@@ -311,7 +308,6 @@ def run(request_path: Path) -> int:
             ),
             "profile_id": context_manifest.get("profile_id", ""),
             "profile_metadata": context_manifest.get("profile_metadata", {}),
-            "cache_identity": dict(cache_identity),
             "required_counts_by_platform": required_counts,
             "available_counts_by_platform": available_counts,
             "point_prefix_counts": point_prefix_counts,

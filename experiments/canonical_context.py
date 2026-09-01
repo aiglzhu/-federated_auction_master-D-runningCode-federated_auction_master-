@@ -133,12 +133,14 @@ def _validate_profile_split(
 def _profile_metadata(
     profile: FormalDataProfile | None,
     config: Any,
+    *,
+    metadata_identity: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Encode profile-owned inputs for cache and manifest identities."""
 
     if profile is None:
         return {}
-    return {
+    metadata = {
         "profile_id": profile.profile_id,
         "preset": profile.preset,
         "dataset_name": profile.dataset_name,
@@ -159,6 +161,76 @@ def _profile_metadata(
         "station_bounds_inset_ratio": profile.station_bounds_inset_ratio,
         "max_map_match_distance_m": profile.max_map_match_distance_m,
         "station_grid_parts": profile.station_grid_parts,
+    }
+    if metadata_identity is not None:
+        metadata.update(metadata_identity)
+    return metadata
+
+
+def _validated_profile_metadata(
+    profile: FormalDataProfile | None,
+    config: Any,
+) -> dict[str, object]:
+    """Validate and summarize the profile's parcel-v2 metadata identity.
+
+    The schema-specific contract remains owned by ``Preparation``.  This
+    boundary only records the small identity subset needed to reject a cache
+    built from different conversion inputs.
+    """
+
+    if profile is None:
+        return {}
+
+    from env.Preparation import _validate_parcel_v2_metadata
+
+    _validate_parcel_v2_metadata(config)
+    metadata_path = Path(config.paths.dataset_root) / "metadata.json"
+    try:
+        metadata_bytes = metadata_path.read_bytes()
+        metadata = json.loads(metadata_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("formal profile parcel-v2 metadata is invalid") from error
+    if not isinstance(metadata, Mapping):
+        raise TypeError("formal profile parcel-v2 metadata must be an object")
+    if metadata.get("schema_name") != profile.schema_name:
+        raise ValueError("formal profile parcel-v2 metadata schema is not exact")
+
+    schema_version = metadata.get("schema_version")
+    seed = metadata.get("seed")
+    if type(schema_version) is not int or schema_version <= 0:
+        raise ValueError("formal profile parcel-v2 metadata schema version is invalid")
+    if type(seed) is not int or seed < 0:
+        raise ValueError("formal profile parcel-v2 metadata seed is invalid")
+
+    def _profile_or_metadata(key: str, fallback: object) -> object:
+        value = metadata.get(key)
+        return fallback if value is None else value
+
+    reference_year = _profile_or_metadata(
+        "reference_year", profile.reference_year
+    )
+    timezone = _profile_or_metadata("timezone", profile.timezone)
+    crs = _profile_or_metadata("crs", profile.source_crs)
+    selected_ds = _profile_or_metadata("selected_ds", list(profile.source_groups))
+    if type(reference_year) is not int or reference_year <= 0:
+        raise ValueError("formal profile parcel-v2 metadata reference year is invalid")
+    if type(timezone) is not str or not timezone:
+        raise ValueError("formal profile parcel-v2 metadata timezone is invalid")
+    if type(crs) is not str or not crs:
+        raise ValueError("formal profile parcel-v2 metadata CRS is invalid")
+    if not isinstance(selected_ds, (list, tuple)) or any(
+        type(day) is not str or not day for day in selected_ds
+    ):
+        raise ValueError("formal profile parcel-v2 metadata selected sources are invalid")
+
+    return {
+        "metadata_sha256": sha256(metadata_bytes).hexdigest(),
+        "schema_version": schema_version,
+        "seed": seed,
+        "reference_year": reference_year,
+        "timezone": timezone,
+        "crs": crs,
+        "selected_ds": list(selected_ds),
     }
 
 
@@ -1383,6 +1455,7 @@ def _canonical_cache_identity(
     dropoff_counts: Mapping[str, int],
     ev_counts: Mapping[str, int],
     profile: FormalDataProfile | None = None,
+    profile_metadata: Mapping[str, object] | None = None,
 ) -> tuple[str, dict[str, object]]:
     first = points[0]
     deadline_s = float(
@@ -1390,12 +1463,15 @@ def _canonical_cache_identity(
         if profile is not None
         else _canonical_pickup_deadline_s(first.preset)
     )
-    profile_metadata = _profile_metadata(profile, config)
+    profile_metadata = (
+        dict(profile_metadata)
+        if profile_metadata is not None
+        else _profile_metadata(profile, config)
+    )
     payload: dict[str, object] = {
         "cache_schema": _CANONICAL_CACHE_SCHEMA,
         "dataset_split": split.value,
         "preset": _canonical_preset_name(first.preset),
-        "profile_id": profile_metadata.get("profile_id", ""),
         "profile": profile_metadata,
         "workload_policy": get_preset(first.preset).workload_policy,
         "axis_name": first.axis_name,
@@ -1410,31 +1486,9 @@ def _canonical_cache_identity(
             for key, value in sorted(source_ids_by_platform.items())
         },
         "source_schema": config.dataset.schema_name,
-        "dataset_name": config.dataset.name,
-        "dataset_root": str(Path(config.paths.dataset_root).resolve()),
-        "source_groups": list(
-            profile.source_groups
-            if profile is not None
-            else tuple(
-                sorted(
-                    {
-                        source_id
-                        for values in source_ids_by_platform.values()
-                        for source_id in values
-                    }
-                )
-            )
-        ),
         "timezone": config.dataset.timezone,
-        "reference_year": (
-            profile.reference_year if profile is not None else None
-        ),
-        "source_crs": config.dataset.source_crs,
-        "graph_crs": config.dataset.graph_crs,
-        "coordinate_transform": config.dataset.coordinate_transform,
         "adapter": config.dataset.adapter,
         "parser_version": parser_version,
-        "road_input_path": str(Path(config.paths.graph_path).resolve()),
         "formal_window_scan_version": _FORMAL_WINDOW_SCAN_VERSION,
         "formal_allocation_version": _FORMAL_ALLOCATION_VERSION,
         "road_fingerprint": road_fingerprint,
@@ -1466,23 +1520,6 @@ def _canonical_cache_identity(
             }
             for point in points
         ],
-        "allocation": {
-            "version": _FORMAL_ALLOCATION_VERSION,
-            "membership": "accepted-window-union",
-            "ownership": "stable-source-group-modulo-four",
-            "seed_independent": True,
-        },
-        "audit_fields": (
-            (
-                "raw_in_window",
-                "duplicate",
-                "outside_service_region",
-                "unmappable",
-                "accepted",
-            )
-            if get_preset(first.preset).workload_policy == WINDOW_ALL_WORKLOAD
-            else ()
-        ),
     }
     return sha256(_canonical_json(payload).encode("utf-8")).hexdigest(), payload
 
@@ -1685,6 +1722,11 @@ def _build_or_load_canonical_context_unlocked(
             f"preset={profile.preset!r}, profile={profile.profile_id!r}, "
             f"window=[{profile.window_start_s},{profile.window_end_s})"
         )
+    profile_metadata = _profile_metadata(
+        profile,
+        effective_config,
+        metadata_identity=_validated_profile_metadata(profile, effective_config),
+    )
     if first.axis_name == "default":
         axis_name = "default"
     else:
@@ -1742,6 +1784,7 @@ def _build_or_load_canonical_context_unlocked(
         dropoff_counts=dropoff_counts,
         ev_counts=ev_counts,
         profile=profile,
+        profile_metadata=profile_metadata,
     )
     cache_path = _canonical_cache_directory(Path(cache_dir))
     if cache_status_reporter is not None and not callable(cache_status_reporter):
@@ -1937,7 +1980,9 @@ def _build_or_load_canonical_context_unlocked(
                 reference_bounds=scan.reference_bounds,
                 parts=effective_config.stations.station_grid_parts,
                 inset_ratio=effective_config.stations.station_bounds_inset_ratio,
-                max_station_map_distance_m=None,
+                max_station_map_distance_m=(
+                    effective_config.dataset.max_map_match_distance_m
+                ),
             )
             with _stage_context(stage_reporter, "dataset_parse", split=split.value):
                 if workload_policy == WINDOW_ALL_WORKLOAD:
@@ -2055,6 +2100,7 @@ def _build_or_load_canonical_context_unlocked(
             workload_policy=workload_policy,
             window_audit=window_audit,
             profile=profile,
+            profile_metadata=profile_metadata,
         )
     finally:
         # This function owns the loaded road network until context publication
@@ -2090,6 +2136,7 @@ def _materialize_canonical_context(
     workload_policy: str = FIXED_QUOTA_WORKLOAD,
     window_audit: Mapping[str, object] | None = None,
     profile: FormalDataProfile | None = None,
+    profile_metadata: Mapping[str, object] | None = None,
 ) -> CanonicalAxisContext:
     """Materialize snapshots and publish a canonical context cache.
 
@@ -2104,7 +2151,11 @@ def _materialize_canonical_context(
         if profile is not None
         else _canonical_pickup_deadline_s(first.preset)
     )
-    profile_metadata = _profile_metadata(profile, base_config)
+    profile_metadata = (
+        dict(profile_metadata)
+        if profile_metadata is not None
+        else _profile_metadata(profile, base_config)
+    )
 
     original_by_id = {
         order.canonical_order_id: order
@@ -2261,30 +2312,11 @@ def _materialize_canonical_context(
         regions=tuple(region_index.regions),
         stations=tuple(station_index.stations),
     )
-    published_cache_identity = dict(cache_identity)
-    published_cache_identity.update(
-        {
-            "window_audit": dict(window_audit or {}),
-            "workload_audit": {
-                "accepted_entries": len(partition_manifest.entries),
-                "accepted_pickups": sum(
-                    count[ParcelType.PICKUP]
-                    for count in selected_type_counts.values()
-                ),
-                "accepted_dropoffs": sum(
-                    count[ParcelType.DROPOFF]
-                    for count in selected_type_counts.values()
-                ),
-                "allocation_version": _FORMAL_ALLOCATION_VERSION,
-                "seed_independent": workload_policy == WINDOW_ALL_WORKLOAD,
-            },
-        }
-    )
     _write_canonical_cache(
         cache_path,
         context,
         cache_fingerprint=cache_fingerprint,
-        cache_identity=published_cache_identity,
+        cache_identity=cache_identity,
         grid_audit=grid_audit,
     )
     return context

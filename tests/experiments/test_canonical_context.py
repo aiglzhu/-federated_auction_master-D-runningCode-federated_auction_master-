@@ -468,6 +468,116 @@ def test_formal_split_is_rejected_before_road_identity(
     assert calls == []
 
 
+def test_formal_metadata_is_validated_before_road_identity(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile = canonical_context_module._formal_profile_for_preset(
+        "formal_cainiao"
+    )
+    assert profile is not None
+    point = build_sweep_points(
+        preset="formal_cainiao",
+        axis="default",
+        master_seed=7,
+    )[0]
+    config = synthetic_experiment_config(output_root=tmp_path / "run")
+    calls: list[str] = []
+
+    monkeypatch.setattr(
+        canonical_context_module,
+        "_profile_config_for_preset",
+        lambda _config, _preset: (config, profile),
+    )
+
+    def reject_invalid_metadata(_config):
+        calls.append("metadata")
+        raise ValueError("invalid profile metadata")
+
+    import env.Preparation as preparation
+
+    monkeypatch.setattr(
+        preparation,
+        "_validate_parcel_v2_metadata",
+        reject_invalid_metadata,
+    )
+    monkeypatch.setattr(
+        canonical_context_module,
+        "_road_identity",
+        lambda _config: (_ for _ in ()).throw(
+            AssertionError("road identity must not run")
+        ),
+    )
+
+    with pytest.raises(ValueError, match="invalid profile metadata"):
+        build_or_load_canonical_context(
+            config,
+            (point,),
+            DatasetSplit.TEST,
+            tmp_path / "canonical",
+            trusted_root=tmp_path,
+        )
+    assert calls == ["metadata"]
+
+
+def test_profile_metadata_records_conversion_identity(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import env.Preparation as preparation
+
+    monkeypatch.setattr(
+        preparation,
+        "_validate_parcel_v2_metadata",
+        lambda _config: None,
+    )
+    profile = canonical_context_module._formal_profile_for_preset(
+        "formal_cainiao"
+    )
+    assert profile is not None
+    dataset_root = tmp_path / "parcel-v2"
+    dataset_root.mkdir()
+    metadata_bytes = json.dumps(
+        {
+            "schema_name": profile.schema_name,
+            "schema_version": 1,
+            "seed": 37,
+            "reference_year": 2026,
+            "timezone": "Asia/Shanghai",
+            "crs": "EPSG:4326",
+            "selected_ds": ["0619", "0621", "0625", "0626"],
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    (dataset_root / "metadata.json").write_bytes(metadata_bytes)
+    config = SimpleNamespace(
+        paths=SimpleNamespace(
+            dataset_root=dataset_root,
+            graph_path=tmp_path / "road.graphml",
+        )
+    )
+
+    identity = canonical_context_module._validated_profile_metadata(
+        profile,
+        config,
+    )
+    metadata = canonical_context_module._profile_metadata(
+        profile,
+        config,
+        metadata_identity=identity,
+    )
+
+    assert metadata["metadata_sha256"] == canonical_context_module.sha256(
+        metadata_bytes
+    ).hexdigest()
+    assert metadata["schema_version"] == 1
+    assert metadata["seed"] == 37
+    assert metadata["reference_year"] == 2026
+    assert metadata["timezone"] == "Asia/Shanghai"
+    assert metadata["crs"] == "EPSG:4326"
+    assert metadata["selected_ds"] == ["0619", "0621", "0625", "0626"]
+
+
 def test_road_identity_uses_configured_parser(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
@@ -860,7 +970,22 @@ def test_formal_canonical_context_rejects_non_10_by_10_grid(tmp_path) -> None:
 
 def test_tiny_chengdu_canonical_materialize_uses_real_sources_and_road(
     tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import env.utils.GraphUtils as graph_utils
+
+    station_thresholds: list[float | None] = []
+    original_build_grid = graph_utils.build_legacy_station_grid
+
+    def record_grid_threshold(**kwargs):
+        station_thresholds.append(kwargs["max_station_map_distance_m"])
+        return original_build_grid(**kwargs)
+
+    monkeypatch.setattr(
+        graph_utils,
+        "build_legacy_station_grid",
+        record_grid_threshold,
+    )
     graph_path = tmp_path / "tiny.osm"
     graph_path.write_text(
         """<osm>
@@ -998,6 +1123,7 @@ def test_tiny_chengdu_canonical_materialize_uses_real_sources_and_road(
         for dataset in prepared.task_partition.datasets.values()
         for parcel in dataset.pickup_parcels
     )
+    assert station_thresholds == [1000.0]
 
 
 def test_formal_window_location_audit_separates_region_and_map_rejections() -> None:

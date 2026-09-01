@@ -132,6 +132,81 @@ def test_preflight_cli_accepts_formal_cainiao_long(tmp_path: Path) -> None:
     assert args.preset == "formal_cainiao_long"
 
 
+def test_preflight_rejects_formal_report_without_profile_id() -> None:
+    spec = build_sweep_points(
+        preset="formal_cd",
+        axis="default",
+        master_seed=7,
+    )[0]
+    platform_ids = tuple(f"P{index}" for index in range(1, spec.platform_num + 1))
+    resolved = ExperimentPoint(
+        preset=spec.preset,
+        axis_name=spec.axis_name,
+        axis_value=spec.axis_value,
+        seed=spec.seed,
+        parcel_num=spec.platform_num,
+        ev_num=spec.ev_num,
+        platform_num=spec.platform_num,
+        capacity=spec.capacity,
+        serving_range_km=spec.serving_range_km,
+        window_start_s=spec.window_start_s,
+        window_end_s=spec.window_end_s,
+        pickup_counts_by_platform={platform_id: 1 for platform_id in platform_ids},
+        dropoff_counts_by_platform={platform_id: 0 for platform_id in platform_ids},
+        ev_counts_by_platform={
+            platform_id: spec.ev_num for platform_id in platform_ids
+        },
+    )
+    counts = {
+        platform_id: {
+            "pickup": 1,
+            "dropoff": 0,
+            "ev": spec.ev_num,
+        }
+        for platform_id in platform_ids
+    }
+    report = {
+        "status": "success",
+        "dataset_split": "test",
+        "resolved_points": [resolved.to_dict()],
+        "required_counts_by_platform": counts,
+        "available_counts_by_platform": counts,
+        "point_prefix_counts": [
+            {
+                "point_id": resolved.point_id,
+                "pickup_counts_by_platform": dict(
+                    resolved.pickup_counts_by_platform
+                ),
+                "dropoff_counts_by_platform": dict(
+                    resolved.dropoff_counts_by_platform
+                ),
+                "ev_counts_by_platform": dict(resolved.ev_counts_by_platform),
+                "pickup_total": resolved.pickup_total,
+                "dropoff_total": resolved.dropoff_total,
+                "ev_total": resolved.ev_total,
+            }
+        ],
+        "window_audit": {},
+        "workload_policy": "window_all",
+        "context_manifest": {
+            "workload_policy": "window_all",
+            "profile_metadata": {"schema_name": "didi_chengdu_parcel_v2"},
+        },
+        "validated_points": 1,
+        "canonical_context_fingerprint": "context-fingerprint",
+        "road_artifact_fingerprint": "road-fingerprint",
+        "region_station_fingerprint": "region-station-fingerprint",
+        "canonical_context_path": "/tmp/context",
+        "road_artifact_path": "/tmp/road",
+        "station_max_snap_distance_m": 0.0,
+        "cache_status": "hit",
+        "cache_hit": True,
+    }
+
+    with pytest.raises(ValueError, match="profile"):
+        preflight.validate_axis_report((spec,), report)
+
+
 def test_preflight_rejects_zero_available_and_non_exact_prefixes() -> None:
     points = build_sweep_points(preset="small", axis="default", master_seed=7)
     manifest = _worker_manifest(points, available=0)
