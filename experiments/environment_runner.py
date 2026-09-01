@@ -15,6 +15,7 @@ from config import (
     DatasetSplit,
     ExperimentConfig,
     PlatformEVConfig,
+    config_for_data_profile,
 )
 from env.Domain import (
     DecisionOutcomeCode,
@@ -37,6 +38,8 @@ from training.Experiment import (
 )
 
 from .canonical_context import (
+    _formal_profile_for_preset,
+    _validate_profile_split,
     build_or_load_canonical_context,
     derive_point_selection,
     load_canonical_context,
@@ -172,6 +175,8 @@ class ChengduPointRunner:
             )
 
     def prepare(self, point: ExperimentPoint) -> PreparedExperimentPoint:
+        profile = _formal_profile_for_preset(point.preset)
+        _validate_profile_split(profile, self.dataset_split)
         config = self._config_for_point(point)
         use_canonical_context = (
             get_preset(point.preset).pickup_deadline_s is not None
@@ -327,12 +332,25 @@ class ChengduPointRunner:
         )
 
     def _config_for_point(self, point: ExperimentPoint) -> ExperimentConfig:
-        base = self.base_config
+        profile = _formal_profile_for_preset(point.preset)
+        _validate_profile_split(profile, self.dataset_split)
+        base = (
+            self.base_config
+            if profile is None
+            else config_for_data_profile(
+                profile,
+                base_config=self.base_config,
+            )
+        )
         preset = get_preset(point.preset)
         pickup_deadline_s = (
             base.parcel.pickup_deadline_max_s
-            if preset.pickup_deadline_s is None
-            else preset.pickup_deadline_s
+            if profile is None and preset.pickup_deadline_s is None
+            else (
+                profile.pickup_deadline_s
+                if profile is not None
+                else preset.pickup_deadline_s
+            )
         )
         parcel = (
             replace(
@@ -401,15 +419,31 @@ class ChengduPointRunner:
                     ),
                 )
             ),
-            arrival_window_start_s=point.window_start_s,
-            arrival_window_end_s=point.window_end_s,
+            arrival_window_start_s=(
+                profile.window_start_s
+                if profile is not None
+                else point.window_start_s
+            ),
+            arrival_window_end_s=(
+                profile.window_end_s
+                if profile is not None
+                else point.window_end_s
+            ),
         )
         simulation = replace(
             base.simulation,
             platform_num=point.platform_num,
-            start_time_s=point.window_start_s,
+            start_time_s=(
+                profile.window_start_s
+                if profile is not None
+                else point.window_start_s
+            ),
             end_time_s=(
-                point.window_end_s
+                (
+                    profile.window_end_s
+                    if profile is not None
+                    else point.window_end_s
+                )
                 + pickup_deadline_s
             ),
         )

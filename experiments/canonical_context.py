@@ -7,20 +7,20 @@ window union. Point seeds are intentionally not consulted for either selection.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import json
+import os
+import pickle
+import shutil
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from enum import Enum
 from hashlib import blake2b, sha256
-import json
 from math import floor, isfinite, nextafter
 from numbers import Real
 from pathlib import Path
-import os
-import pickle
 from random import Random
-import shutil
-import tempfile
-from typing import Any, Callable
+from typing import Any
 from uuid import uuid4
 
 from env.Domain import ParcelType, Station, VehicleSnapshot
@@ -32,11 +32,13 @@ from env.utils.TaskUtils import (
     PartitionManifest,
     assign_formal_window_orders,
 )
-from experiments.specs import ExperimentPoint, get_preset
+from experiments.data_profiles import FormalDataProfile, get_formal_data_profile
 from experiments.specs import (
     FIXED_QUOTA_WORKLOAD,
     WINDOW_ALL_WORKLOAD,
+    ExperimentPoint,
     ExperimentPointSpec,
+    get_preset,
 )
 
 _SECONDS_PER_DAY = 86_400.0
@@ -50,6 +52,7 @@ _FORMAL_ALLOCATION_VERSION = "formal-source-rotation-v1"
 _CANONICAL_PAYLOAD_FILENAME = "context.pkl"
 _CANONICAL_MANIFEST_FILENAME = "manifest.json"
 _CANONICAL_MARKER = "trusted-local-canonical-context"
+_FORMAL_PROFILE_PRESETS = frozenset({"formal_cd", "formal_cainiao"})
 
 
 class _FrozenDict(dict):
@@ -80,6 +83,83 @@ def _canonical_preset_name(preset: str) -> str:
     if type(preset) is not str or not preset:
         raise ValueError("preset must be a non-empty string")
     return get_preset(preset).name
+
+
+def _formal_profile_for_preset(
+    preset: str,
+) -> FormalDataProfile | None:
+    """Return the registered profile for a built-in formal preset."""
+
+    canonical_preset = _canonical_preset_name(preset)
+    if canonical_preset not in _FORMAL_PROFILE_PRESETS:
+        return None
+    return get_formal_data_profile(canonical_preset)
+
+
+def _profile_config_for_preset(
+    base_config: Any,
+    preset: str,
+) -> tuple[Any, FormalDataProfile | None]:
+    """Resolve one formal profile and derive its complete input config."""
+
+    profile = _formal_profile_for_preset(preset)
+    if profile is None:
+        return base_config, None
+    from config import config_for_data_profile
+
+    return (
+        config_for_data_profile(profile, base_config=base_config),
+        profile,
+    )
+
+
+def _validate_profile_split(
+    profile: FormalDataProfile | None,
+    split: Any,
+) -> None:
+    """Reject disallowed formal splits before any source or road access."""
+
+    if profile is None:
+        return
+    if split is not profile.allowed_split:
+        raise ValueError(
+            "formal data profile split is not allowed: "
+            f"preset={profile.preset!r}, profile={profile.profile_id!r}, "
+            f"allowed_split={profile.allowed_split.value!r}, "
+            f"requested_split={getattr(split, 'value', split)!r}"
+        )
+
+
+def _profile_metadata(
+    profile: FormalDataProfile | None,
+    config: Any,
+) -> dict[str, object]:
+    """Encode profile-owned inputs for cache and manifest identities."""
+
+    if profile is None:
+        return {}
+    return {
+        "profile_id": profile.profile_id,
+        "preset": profile.preset,
+        "dataset_name": profile.dataset_name,
+        "dataset_root": str(Path(config.paths.dataset_root).resolve()),
+        "schema_name": profile.schema_name,
+        "source_groups": list(profile.source_groups),
+        "allowed_split": profile.allowed_split.value,
+        "reference_year": profile.reference_year,
+        "timezone": profile.timezone,
+        "source_crs": profile.source_crs,
+        "graph_crs": profile.graph_crs,
+        "coordinate_transform": profile.coordinate_transform,
+        "road_path": str(Path(config.paths.graph_path).resolve()),
+        "road_parser": profile.road_parser,
+        "window_start_s": profile.window_start_s,
+        "window_end_s": profile.window_end_s,
+        "pickup_deadline_s": profile.pickup_deadline_s,
+        "station_bounds_inset_ratio": profile.station_bounds_inset_ratio,
+        "max_map_match_distance_m": profile.max_map_match_distance_m,
+        "station_grid_parts": profile.station_grid_parts,
+    }
 
 
 def _canonical_pickup_deadline_s(preset: str) -> float:
@@ -258,6 +338,8 @@ def _manifest_payload(
     grid_inset_ratio: float = 0.0,
     workload_policy: str = FIXED_QUOTA_WORKLOAD,
     window_audit: Mapping[str, object] | None = None,
+    profile_id: str = "",
+    profile_metadata: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     return {
         "preset": _canonical_preset_name(preset),
@@ -295,6 +377,8 @@ def _manifest_payload(
         "grid_inset_ratio": float(grid_inset_ratio),
         "workload_policy": workload_policy,
         "window_audit": dict(window_audit or {}),
+        "profile_id": profile_id,
+        "profile_metadata": dict(profile_metadata or {}),
     }
 
 
@@ -377,6 +461,8 @@ def canonical_manifest_fingerprint(
     grid_inset_ratio: float = 0.0,
     workload_policy: str = FIXED_QUOTA_WORKLOAD,
     window_audit: Mapping[str, object] | None = None,
+    profile_id: str = "",
+    profile_metadata: Mapping[str, object] | None = None,
 ) -> str:
     """Return the SHA-256 identity for a manifest's non-fingerprint fields."""
 
@@ -402,6 +488,8 @@ def canonical_manifest_fingerprint(
         grid_inset_ratio=grid_inset_ratio,
         workload_policy=workload_policy,
         window_audit=window_audit,
+        profile_id=profile_id,
+        profile_metadata=profile_metadata,
     )
     return sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
 
@@ -436,6 +524,8 @@ class CanonicalContextManifest:
     grid_inset_ratio: float = 0.0
     workload_policy: str = FIXED_QUOTA_WORKLOAD
     window_audit: Mapping[str, object] = field(default_factory=dict)
+    profile_id: str = ""
+    profile_metadata: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if type(self.fingerprint) is not str or not self.fingerprint:
@@ -529,6 +619,11 @@ class CanonicalContextManifest:
         if not isinstance(self.window_audit, Mapping):
             raise TypeError("manifest window_audit must be a mapping")
         window_audit = dict(self.window_audit)
+        if type(self.profile_id) is not str:
+            raise TypeError("manifest profile_id must be a string")
+        if not isinstance(self.profile_metadata, Mapping):
+            raise TypeError("manifest profile_metadata must be a mapping")
+        profile_metadata = dict(self.profile_metadata)
         if (
             not isfinite(float(self.map_match_distance_m))
             or self.map_match_distance_m <= 0
@@ -546,6 +641,8 @@ class CanonicalContextManifest:
         object.__setattr__(self, "ev_counts_by_platform", ev_counts)
         object.__setattr__(self, "time_mapping", time_mapping)
         object.__setattr__(self, "window_audit", _FrozenDict(window_audit))
+        object.__setattr__(self, "profile_id", self.profile_id)
+        object.__setattr__(self, "profile_metadata", _FrozenDict(profile_metadata))
         object.__setattr__(self, "source_identities", _FrozenDict(
             (key, _FrozenDict(value))
             for key, value in sorted(source_identities.items())
@@ -583,6 +680,8 @@ class CanonicalContextManifest:
             grid_inset_ratio=self.grid_inset_ratio,
             workload_policy=self.workload_policy,
             window_audit=window_audit,
+            profile_id=self.profile_id,
+            profile_metadata=profile_metadata,
         )
         if self.fingerprint != expected:
             raise ValueError("manifest fingerprint does not match SHA-256 payload")
@@ -617,6 +716,8 @@ class CanonicalContextManifest:
             "grid_inset_ratio": self.grid_inset_ratio,
             "workload_policy": self.workload_policy,
             "window_audit": dict(self.window_audit),
+            "profile_id": self.profile_id,
+            "profile_metadata": dict(self.profile_metadata),
         }
 
 
@@ -1194,11 +1295,10 @@ def _formal_platform_ids(points: Sequence[ExperimentPoint | ExperimentPointSpec]
 def _road_identity(config: Any) -> tuple[str, str]:
     """Return a stat/parser identity without parsing the XML source."""
 
-    from env.utils.GraphUtils import LEGACY_CHENGDU_PARSER_VERSION
     from env.utils.RoadArtifact import road_artifact_fingerprint
 
     if config.dataset.adapter == "chengdu":
-        parser_version = LEGACY_CHENGDU_PARSER_VERSION
+        parser_version = config.dataset.road_parser
         return (
             road_artifact_fingerprint(config.paths.graph_path, parser_version),
             parser_version,
@@ -1282,13 +1382,21 @@ def _canonical_cache_identity(
     pickup_counts: Mapping[str, int],
     dropoff_counts: Mapping[str, int],
     ev_counts: Mapping[str, int],
+    profile: FormalDataProfile | None = None,
 ) -> tuple[str, dict[str, object]]:
     first = points[0]
-    deadline_s = _canonical_pickup_deadline_s(first.preset)
+    deadline_s = float(
+        profile.pickup_deadline_s
+        if profile is not None
+        else _canonical_pickup_deadline_s(first.preset)
+    )
+    profile_metadata = _profile_metadata(profile, config)
     payload: dict[str, object] = {
         "cache_schema": _CANONICAL_CACHE_SCHEMA,
         "dataset_split": split.value,
         "preset": _canonical_preset_name(first.preset),
+        "profile_id": profile_metadata.get("profile_id", ""),
+        "profile": profile_metadata,
         "workload_policy": get_preset(first.preset).workload_policy,
         "axis_name": first.axis_name,
         "canonical_seed": canonical_seed,
@@ -1302,9 +1410,31 @@ def _canonical_cache_identity(
             for key, value in sorted(source_ids_by_platform.items())
         },
         "source_schema": config.dataset.schema_name,
+        "dataset_name": config.dataset.name,
+        "dataset_root": str(Path(config.paths.dataset_root).resolve()),
+        "source_groups": list(
+            profile.source_groups
+            if profile is not None
+            else tuple(
+                sorted(
+                    {
+                        source_id
+                        for values in source_ids_by_platform.values()
+                        for source_id in values
+                    }
+                )
+            )
+        ),
         "timezone": config.dataset.timezone,
+        "reference_year": (
+            profile.reference_year if profile is not None else None
+        ),
+        "source_crs": config.dataset.source_crs,
+        "graph_crs": config.dataset.graph_crs,
+        "coordinate_transform": config.dataset.coordinate_transform,
         "adapter": config.dataset.adapter,
         "parser_version": parser_version,
+        "road_input_path": str(Path(config.paths.graph_path).resolve()),
         "formal_window_scan_version": _FORMAL_WINDOW_SCAN_VERSION,
         "formal_allocation_version": _FORMAL_ALLOCATION_VERSION,
         "road_fingerprint": road_fingerprint,
@@ -1336,6 +1466,23 @@ def _canonical_cache_identity(
             }
             for point in points
         ],
+        "allocation": {
+            "version": _FORMAL_ALLOCATION_VERSION,
+            "membership": "accepted-window-union",
+            "ownership": "stable-source-group-modulo-four",
+            "seed_independent": True,
+        },
+        "audit_fields": (
+            (
+                "raw_in_window",
+                "duplicate",
+                "outside_service_region",
+                "unmappable",
+                "accepted",
+            )
+            if get_preset(first.preset).workload_policy == WINDOW_ALL_WORKLOAD
+            else ()
+        ),
     }
     return sha256(_canonical_json(payload).encode("utf-8")).hexdigest(), payload
 
@@ -1465,9 +1612,7 @@ def _build_or_load_canonical_context_unlocked(
         RegionIndex,
         StationIndex,
         build_legacy_station_grid,
-        load_legacy_chengdu_road_graph,
     )
-    from env.utils.RoadNetwork import RoadNetwork
     from env.utils.TaskUtils import (
         TaskPartitioner,
         build_formal_window_partition_manifest,
@@ -1489,6 +1634,15 @@ def _build_or_load_canonical_context_unlocked(
             "canonical axis points must be non-empty ExperimentPoints or specs"
         )
     first = normalised_points[0]
+    for point in normalised_points:
+        _validate_profile_split(
+            _formal_profile_for_preset(point.preset),
+            split,
+        )
+    effective_config, profile = _profile_config_for_preset(
+        base_config,
+        first.preset,
+    )
     workload_policy = get_preset(first.preset).workload_policy
     if any(
         get_preset(point.preset).workload_policy != workload_policy
@@ -1502,7 +1656,11 @@ def _build_or_load_canonical_context_unlocked(
         for point in normalised_points
     ):
         raise ValueError("formal window-all points cannot use parcel_num")
-    deadline_s = _canonical_pickup_deadline_s(first.preset)
+    deadline_s = float(
+        profile.pickup_deadline_s
+        if profile is not None
+        else _canonical_pickup_deadline_s(first.preset)
+    )
     if any(
         _canonical_preset_name(point.preset) != _canonical_preset_name(first.preset)
         or point.axis_name != first.axis_name
@@ -1510,18 +1668,29 @@ def _build_or_load_canonical_context_unlocked(
     ):
         raise ValueError("canonical points must share one preset and axis")
     if (
-        get_preset(first.preset).pickup_deadline_s is not None
-        and base_config.stations.station_grid_parts != 11
+        profile is not None
+        and effective_config.stations.station_grid_parts != profile.station_grid_parts
     ):
         raise ValueError(
-            "formal canonical context requires station_grid_parts=11"
+            "formal canonical context requires "
+            f"station_grid_parts={profile.station_grid_parts}"
+        )
+    if profile is not None and any(
+        point.window_start_s != profile.window_start_s
+        or point.window_end_s != profile.window_end_s
+        for point in normalised_points
+    ):
+        raise ValueError(
+            "formal point window does not match data profile: "
+            f"preset={profile.preset!r}, profile={profile.profile_id!r}, "
+            f"window=[{profile.window_start_s},{profile.window_end_s})"
         )
     if first.axis_name == "default":
         axis_name = "default"
     else:
         axis_name = first.axis_name
     canonical_seed = derive_axis_seed(
-        base_config.master_seed,
+        effective_config.master_seed,
         first.preset,
         axis_name,
     )
@@ -1532,7 +1701,7 @@ def _build_or_load_canonical_context_unlocked(
         maximum_ev = max(point.ev_num for point in normalised_points)
         ev_counts = {platform_id: maximum_ev for platform_id in platform_ids}
         source_ids_by_platform = _formal_source_ids_by_platform(
-            base_config,
+            effective_config,
             split,
             platform_ids,
         )
@@ -1541,7 +1710,7 @@ def _build_or_load_canonical_context_unlocked(
             tuple(point for point in normalised_points if isinstance(point, ExperimentPoint))
         )
         source_ids_by_platform = _source_ids_by_platform(
-            base_config,
+            effective_config,
             split,
             platform_ids,
         )
@@ -1555,13 +1724,13 @@ def _build_or_load_canonical_context_unlocked(
         )
     )
     source_identities = _source_file_identities(
-        base_config,
+        effective_config,
         split,
         source_ids,
     )
-    road_fingerprint, parser_version = _road_identity(base_config)
+    road_fingerprint, parser_version = _road_identity(effective_config)
     cache_fingerprint, cache_identity = _canonical_cache_identity(
-        config=base_config,
+        config=effective_config,
         split=split,
         points=normalised_points,
         canonical_seed=canonical_seed,
@@ -1572,6 +1741,7 @@ def _build_or_load_canonical_context_unlocked(
         pickup_counts=pickup_counts,
         dropoff_counts=dropoff_counts,
         ev_counts=ev_counts,
+        profile=profile,
     )
     cache_path = _canonical_cache_directory(Path(cache_dir))
     if cache_status_reporter is not None and not callable(cache_status_reporter):
@@ -1609,7 +1779,7 @@ def _build_or_load_canonical_context_unlocked(
         report_cache_status("miss")
 
     full_day_dataset = replace(
-        base_config.dataset,
+        effective_config.dataset,
         pickup_count_per_platform=max(pickup_counts.values()),
         dropoff_count_per_platform=max(dropoff_counts.values()),
         pickup_counts_per_platform=tuple(
@@ -1619,7 +1789,7 @@ def _build_or_load_canonical_context_unlocked(
             dropoff_counts[platform_id] for platform_id in platform_ids
         ),
         max_source_records=max(
-            base_config.dataset.max_source_records,
+            effective_config.dataset.max_source_records,
             max(
                 pickup_counts[platform_id] + dropoff_counts[platform_id]
                 for platform_id in platform_ids
@@ -1629,7 +1799,7 @@ def _build_or_load_canonical_context_unlocked(
         arrival_window_end_s=int(_SECONDS_PER_DAY),
     )
     window_dataset = replace(
-        base_config.dataset,
+        effective_config.dataset,
         arrival_window_start_s=first.window_start_s,
         arrival_window_end_s=first.window_end_s,
     )
@@ -1637,54 +1807,51 @@ def _build_or_load_canonical_context_unlocked(
         PlatformEVConfig(
             platform_id=platform_id,
             vehicles_per_platform=ev_counts[platform_id],
-            speed_km_per_s=base_config.ev.for_platform(platform_id).speed_km_per_s,
-            vehicle_capacity=base_config.ev.for_platform(platform_id).vehicle_capacity,
-            service_radius_km=base_config.ev.for_platform(platform_id).service_radius_km,
-            dropoff_load_target=base_config.ev.for_platform(platform_id).dropoff_load_target,
+            speed_km_per_s=effective_config.ev.for_platform(platform_id).speed_km_per_s,
+            vehicle_capacity=effective_config.ev.for_platform(platform_id).vehicle_capacity,
+            service_radius_km=effective_config.ev.for_platform(platform_id).service_radius_km,
+            dropoff_load_target=effective_config.ev.for_platform(platform_id).dropoff_load_target,
         )
         for platform_id in platform_ids
     )
     canonical_config = replace(
-        base_config,
+        effective_config,
         master_seed=canonical_seed,
         dataset=full_day_dataset,
         simulation=replace(
-            base_config.simulation,
+            effective_config.simulation,
             platform_num=len(platform_ids),
         ),
-        ev=replace(base_config.ev, platform_overrides=ev_overrides),
+        ev=replace(effective_config.ev, platform_overrides=ev_overrides),
         parcel=replace(
-            base_config.parcel,
+            effective_config.parcel,
             pickup_deadline_policy="fixed",
             pickup_deadline_min_s=int(deadline_s),
             pickup_deadline_max_s=int(deadline_s),
         ),
     )
-    if base_config.dataset.adapter == "chengdu":
-        if road_artifact_dir is not None:
-            from env.utils.RoadArtifact import (
-                compile_road_artifact,
-                load_road_network_artifact,
-            )
+    if effective_config.dataset.adapter == "chengdu":
+        # Preparation owns parser selection and artifact loading.  Keeping the
+        # canonical boundary on that dispatch avoids a second road loader and
+        # makes Shanghai and Chengdu obey the same artifact contract.
+        from env.Preparation import _load_chengdu_road_network
 
-            artifact_dir = Path(road_artifact_dir)
-            try:
-                road_network = load_road_network_artifact(
-                    artifact_dir,
-                    source_cache_size=base_config.graph.shortest_path_source_cache_size,
-                )
-            except (FileNotFoundError, OSError, TypeError, ValueError):
-                compile_road_artifact(base_config.paths.graph_path, artifact_dir)
-                road_network = load_road_network_artifact(
-                    artifact_dir,
-                    source_cache_size=base_config.graph.shortest_path_source_cache_size,
-                )
-        else:
-            loaded = load_legacy_chengdu_road_graph(base_config.paths.graph_path)
-            road_network = RoadNetwork(
-                loaded.graph,
-                source_cache_size=base_config.graph.shortest_path_source_cache_size,
+        if road_artifact_dir is not None:
+            # ``Preparation`` can load a structurally valid artifact without
+            # knowing which source/parser it was compiled from.  Compile's
+            # existing identity check first, with the configured parser, so a
+            # stale artifact cannot be paired with this canonical identity.
+            from env.utils.RoadArtifact import compile_road_artifact
+
+            compile_road_artifact(
+                canonical_config.paths.graph_path,
+                Path(road_artifact_dir),
+                parser_version=canonical_config.dataset.road_parser,
             )
+        road_network, _ = _load_chengdu_road_network(
+            canonical_config,
+            road_artifact_dir=road_artifact_dir,
+        )
     else:
         from env.Preparation import _synthetic_road_network
 
@@ -1693,16 +1860,16 @@ def _build_or_load_canonical_context_unlocked(
     try:
         scan = None
         window_audit: Mapping[str, object] = {}
-        if base_config.dataset.adapter != "synthetic":
+        if effective_config.dataset.adapter != "synthetic":
             reference_point_bounds = _road_reference_point_bounds(
                 road_network,
                 max_map_match_distance_m=(
-                    base_config.dataset.max_map_match_distance_m
+                    effective_config.dataset.max_map_match_distance_m
                 ),
             )
             with _stage_context(stage_reporter, "dataset_scan", split=split.value):
                 scan = scan_platform_order_split_bounds(
-                    base_config.paths.dataset_root,
+                    effective_config.paths.dataset_root,
                     full_day_dataset,
                     split=split,
                     platform_ids=(
@@ -1712,13 +1879,14 @@ def _build_or_load_canonical_context_unlocked(
                     ),
                     point_bounds=reference_point_bounds,
                 )
-        if base_config.dataset.adapter == "synthetic":
+        if effective_config.dataset.adapter == "synthetic":
             if workload_policy == WINDOW_ALL_WORKLOAD:
                 raise ValueError(
-                    "formal window-all canonical preparation requires Chengdu data"
+                    "formal window-all canonical preparation requires "
+                    "a profile-backed parcel-v2 dataset"
                 )
-            from env.Preparation import _synthetic_pool
             from env.Domain import Station
+            from env.Preparation import _synthetic_pool
             from env.utils.GraphUtils import Region
 
             with _stage_context(stage_reporter, "dataset_parse", split=split.value):
@@ -1738,7 +1906,7 @@ def _build_or_load_canonical_context_unlocked(
                         region_id=f"R{index + 1}",
                         node_ids=frozenset((f"n{index}",)),
                     )
-                    for index in range(base_config.regions.region_count)
+                    for index in range(effective_config.regions.region_count)
                 ),
                 graph_node_ids=road_network.node_ids,
             )
@@ -1750,7 +1918,7 @@ def _build_or_load_canonical_context_unlocked(
                         road_node_id=f"n{index}",
                         location=road_network.location(f"n{index}"),
                     )
-                    for index in range(base_config.regions.region_count)
+                    for index in range(effective_config.regions.region_count)
                 ),
                 road_network=road_network,
             )
@@ -1767,8 +1935,8 @@ def _build_or_load_canonical_context_unlocked(
             region_index, station_index, grid_audit = build_legacy_station_grid(
                 road_network=road_network,
                 reference_bounds=scan.reference_bounds,
-                parts=base_config.stations.station_grid_parts,
-                inset_ratio=base_config.stations.station_bounds_inset_ratio,
+                parts=effective_config.stations.station_grid_parts,
+                inset_ratio=effective_config.stations.station_bounds_inset_ratio,
                 max_station_map_distance_m=None,
             )
             with _stage_context(stage_reporter, "dataset_parse", split=split.value):
@@ -1776,7 +1944,7 @@ def _build_or_load_canonical_context_unlocked(
                     partition, window_audit, accepted_orders = (
                         build_formal_window_partition_manifest(
                             scan=scan_formal_window_order_split(
-                                base_config.paths.dataset_root,
+                                effective_config.paths.dataset_root,
                                 window_dataset,
                                 split=split,
                             ),
@@ -1798,7 +1966,7 @@ def _build_or_load_canonical_context_unlocked(
                     }
                 else:
                     raw_pools = load_platform_order_split(
-                        base_config.paths.dataset_root,
+                        effective_config.paths.dataset_root,
                         full_day_dataset,
                         split=split,
                         platform_ids=platform_ids,
@@ -1861,7 +2029,7 @@ def _build_or_load_canonical_context_unlocked(
 
     try:
         return _materialize_canonical_context(
-            base_config=base_config,
+            base_config=effective_config,
             first=first,
             split=split,
             canonical_seed=canonical_seed,
@@ -1886,6 +2054,7 @@ def _build_or_load_canonical_context_unlocked(
             grid_audit=grid_audit,
             workload_policy=workload_policy,
             window_audit=window_audit,
+            profile=profile,
         )
     finally:
         # This function owns the loaded road network until context publication
@@ -1920,6 +2089,7 @@ def _materialize_canonical_context(
     grid_audit: object,
     workload_policy: str = FIXED_QUOTA_WORKLOAD,
     window_audit: Mapping[str, object] | None = None,
+    profile: FormalDataProfile | None = None,
 ) -> CanonicalAxisContext:
     """Materialize snapshots and publish a canonical context cache.
 
@@ -1929,7 +2099,12 @@ def _materialize_canonical_context(
 
     from env.Environment import _fleet_seeds_for_split, _generate_initial_vehicles
 
-    deadline_s = _canonical_pickup_deadline_s(first.preset)
+    deadline_s = float(
+        profile.pickup_deadline_s
+        if profile is not None
+        else _canonical_pickup_deadline_s(first.preset)
+    )
+    profile_metadata = _profile_metadata(profile, base_config)
 
     original_by_id = {
         order.canonical_order_id: order
@@ -2069,6 +2244,8 @@ def _materialize_canonical_context(
         "grid_inset_ratio": base_config.stations.station_bounds_inset_ratio,
         "workload_policy": workload_policy,
         "window_audit": window_audit or {},
+        "profile_id": profile.profile_id if profile is not None else "",
+        "profile_metadata": profile_metadata,
     }
     context_manifest = CanonicalContextManifest(
         fingerprint=canonical_manifest_fingerprint(**manifest_values),
@@ -2084,11 +2261,30 @@ def _materialize_canonical_context(
         regions=tuple(region_index.regions),
         stations=tuple(station_index.stations),
     )
+    published_cache_identity = dict(cache_identity)
+    published_cache_identity.update(
+        {
+            "window_audit": dict(window_audit or {}),
+            "workload_audit": {
+                "accepted_entries": len(partition_manifest.entries),
+                "accepted_pickups": sum(
+                    count[ParcelType.PICKUP]
+                    for count in selected_type_counts.values()
+                ),
+                "accepted_dropoffs": sum(
+                    count[ParcelType.DROPOFF]
+                    for count in selected_type_counts.values()
+                ),
+                "allocation_version": _FORMAL_ALLOCATION_VERSION,
+                "seed_independent": workload_policy == WINDOW_ALL_WORKLOAD,
+            },
+        }
+    )
     _write_canonical_cache(
         cache_path,
         context,
         cache_fingerprint=cache_fingerprint,
-        cache_identity=cache_identity,
+        cache_identity=published_cache_identity,
         grid_audit=grid_audit,
     )
     return context

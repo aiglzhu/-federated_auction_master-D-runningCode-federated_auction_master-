@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 import math
+from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .specs import ExperimentPoint, ExperimentPointSpec, WINDOW_ALL_WORKLOAD
+from .canonical_context import _formal_profile_for_preset
+from .specs import WINDOW_ALL_WORKLOAD, ExperimentPoint, ExperimentPointSpec
 
 
 def _expected_counts(points: Sequence[ExperimentPoint]) -> dict[str, dict[str, int]]:
@@ -82,6 +83,15 @@ def _validate_report_metadata(report: Mapping[str, Any], point_count: int) -> No
 def _validate_formal_report(
     points: Sequence[ExperimentPointSpec], report: Mapping[str, Any]
 ) -> None:
+    profile = _formal_profile_for_preset(points[0].preset)
+    if profile is not None:
+        if report.get("dataset_split") != profile.allowed_split.value:
+            raise ValueError(
+                "formal axis report split is not allowed: "
+                f"preset={profile.preset!r}, profile={profile.profile_id!r}, "
+                f"allowed_split={profile.allowed_split.value!r}, "
+                f"reported_split={report.get('dataset_split')!r}"
+            )
     resolved_payload = report.get("resolved_points")
     if not isinstance(resolved_payload, list) or len(resolved_payload) != len(points):
         raise ValueError("canonical resolved point list does not cover every point")
@@ -226,6 +236,14 @@ def _validate_formal_report(
         raise ValueError("canonical report has no context manifest")
     if context_manifest.get("workload_policy") != WINDOW_ALL_WORKLOAD:
         raise ValueError("canonical context is not a window-all manifest")
+    if profile is not None and "profile_id" in context_manifest:
+        if context_manifest.get("profile_id") != profile.profile_id:
+            raise ValueError("canonical context profile does not match points")
+        profile_metadata = context_manifest.get("profile_metadata")
+        if not isinstance(profile_metadata, Mapping):
+            raise ValueError("canonical context profile metadata is missing")
+        if profile_metadata.get("schema_name") != profile.schema_name:
+            raise ValueError("canonical context profile schema is not exact")
     _validate_report_metadata(report, len(points))
 
 

@@ -5,9 +5,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from baseline.Greedy import GreedyLocalMatcher
-from config import DatasetSplit, ExperimentConfig, synthetic_experiment_config
 import env.Preparation as preparation_module
+from baseline.Greedy import GreedyLocalMatcher
+from config import (
+    DatasetSplit,
+    PlatformSourceFiles,
+    synthetic_experiment_config,
+)
 from env.Domain import (
     DecisionOutcomeCode,
     ParcelAction,
@@ -24,14 +28,14 @@ from experiments.environment_runner import (
     _empty_episode_accumulators,
 )
 from experiments.metrics import AlgorithmResult
-from experiments.specs import ExperimentPoint, build_sweep_points
+from experiments.specs import ExperimentPoint
 from training.Experiment import (
     CheckpointCompatibilityError,
     ExperimentMethod,
     RunMode,
-    _execute_flta,
     _build_environment_services,
     _build_runtime_randomness,
+    _execute_flta,
     build_experiment_runtime,
     execute_experiment,
 )
@@ -146,14 +150,48 @@ def _build_synthetic_baseline_environment(config):
     )
 
 
-def test_runtime_randomness_supports_double_digit_platform_ids() -> None:
-    point = build_sweep_points(
+def test_runtime_randomness_supports_double_digit_platform_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    platform_ids = tuple(f"P{index}" for index in range(1, 17))
+    point = ExperimentPoint(
         preset="formal_cainiao",
-        axis="platform_num",
-    )[-1]
-    config = ChengduPointRunner(
-        base_config=ExperimentConfig(),
-    )._config_for_point(point)
+        axis_name="platform_num",
+        axis_value=16,
+        seed=19,
+        parcel_num=32,
+        ev_num=2,
+        platform_num=16,
+        capacity=20,
+        serving_range_km=1.0,
+        window_start_s=9 * 60 * 60,
+        window_end_s=10 * 60 * 60,
+        pickup_counts_by_platform={platform_id: 2 for platform_id in platform_ids},
+        dropoff_counts_by_platform={platform_id: 1 for platform_id in platform_ids},
+        ev_counts_by_platform={platform_id: 2 for platform_id in platform_ids},
+    )
+    base_config = synthetic_experiment_config()
+    source_templates = base_config.dataset.platform_source_files
+    base_config = replace(
+        base_config,
+        dataset=replace(
+            base_config.dataset,
+            platform_source_files=tuple(
+                PlatformSourceFiles(
+                    platform_id=f"P{index}",
+                    train_source_files=source_templates[(index - 1) % 2].train_source_files,
+                    validation_source_files=source_templates[(index - 1) % 2].validation_source_files,
+                    test_source_files=source_templates[(index - 1) % 2].test_source_files,
+                )
+                for index in range(1, 17)
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        "experiments.environment_runner.config_for_data_profile",
+        lambda profile, *, base_config, output_root=None: base_config,
+    )
+    config = ChengduPointRunner(base_config=base_config)._config_for_point(point)
 
     randomness = _build_runtime_randomness(config)
 
@@ -178,6 +216,88 @@ def test_runtime_randomness_supports_double_digit_platform_ids() -> None:
                 **context,
             )
             assert left_mask.equal(right_mask)
+
+
+def test_formal_runner_derives_profile_config_before_point_overrides(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import experiments.environment_runner as environment_runner_module
+
+    point = ExperimentPoint(
+        preset="formal_cainiao",
+        axis_name="default",
+        axis_value=None,
+        seed=19,
+        parcel_num=4,
+        ev_num=2,
+        platform_num=2,
+        capacity=20,
+        serving_range_km=1.0,
+        window_start_s=9 * 60 * 60,
+        window_end_s=10 * 60 * 60,
+        pickup_counts_by_platform={"P1": 2, "P2": 2},
+        dropoff_counts_by_platform={"P1": 1, "P2": 1},
+        ev_counts_by_platform={"P1": 2, "P2": 2},
+    )
+    base = synthetic_experiment_config(output_root=tmp_path / "run")
+    (tmp_path / "profile-data").mkdir()
+    (tmp_path / "profile-road.graphml").write_text("graph", encoding="utf-8")
+    profile_config = replace(
+        base,
+        paths=replace(
+            base.paths,
+            dataset_root=tmp_path / "profile-data",
+            graph_path=tmp_path / "profile-road.graphml",
+        ),
+        dataset=replace(
+            base.dataset,
+            adapter="chengdu",
+            schema_name="lade_shanghai_parcel_v2",
+            source_crs="EPSG:4326",
+            graph_crs="EPSG:4326",
+            coordinate_transform="identity",
+            road_parser="osm-shanghai-v1",
+            arrival_window_start_s=9 * 60 * 60,
+            arrival_window_end_s=10 * 60 * 60,
+        ),
+        stations=replace(
+            base.stations,
+            station_count=100,
+            station_bounds_inset_ratio=0.275,
+        ),
+        regions=replace(base.regions, region_count=100),
+        privacy=replace(base.privacy, location_landmark_count=100),
+    )
+    calls: list[tuple[object, object]] = []
+
+    def fake_config_for_profile(profile, *, base_config, output_root=None):
+        calls.append((profile, base_config))
+        return profile_config
+
+    monkeypatch.setattr(
+        environment_runner_module,
+        "config_for_data_profile",
+        fake_config_for_profile,
+    )
+    runner = ChengduPointRunner(
+        base_config=base,
+        output_root=tmp_path / "run",
+        dataset_split=DatasetSplit.TEST,
+    )
+
+    config = runner._config_for_point(point)
+
+    assert len(calls) == 1
+    assert config.paths.dataset_root == tmp_path / "profile-data"
+    assert config.paths.graph_path == tmp_path / "profile-road.graphml"
+    assert config.dataset.schema_name == "lade_shanghai_parcel_v2"
+    assert config.dataset.road_parser == "osm-shanghai-v1"
+    assert config.dataset.coordinate_transform == "identity"
+    assert config.stations.station_bounds_inset_ratio == pytest.approx(0.275)
+    assert config.dataset.arrival_window_start_s == 9 * 60 * 60
+    assert config.dataset.arrival_window_end_s == 10 * 60 * 60
+    assert config.parcel.pickup_deadline_min_s == 600
 
 
 @dataclass(frozen=True)
@@ -309,6 +429,11 @@ def test_formal_runner_preparation_uses_redistributed_selection(monkeypatch, tmp
     )
     monkeypatch.setattr(preparation_module, "CanonicalOrderPool", fake_pool)
     monkeypatch.setattr(preparation_module, "_prepare_one_split", fake_prepare_one_split)
+    monkeypatch.setattr(
+        environment_runner_module,
+        "config_for_data_profile",
+        lambda profile, *, base_config, output_root=None: base_config,
+    )
 
     runner = ChengduPointRunner(
         base_config=synthetic_experiment_config(output_root=tmp_path / "run"),

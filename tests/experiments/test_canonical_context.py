@@ -1,13 +1,14 @@
 from __future__ import annotations
 
-from dataclasses import replace
 import json
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from math import isfinite, nextafter
 from types import SimpleNamespace
 
 import pytest
 
+import experiments.canonical_context as canonical_context_module
 from config import (
     DatasetSplit,
     PlatformSourceFiles,
@@ -20,26 +21,30 @@ from env.Domain import (
     VehicleSnapshot,
     VehicleStatus,
 )
+from env.Environment import Environment
 from env.utils.GraphUtils import Region
 from env.utils.TaskUtils import (
     CanonicalOrder,
     FormalWindowOrderScan,
     build_formal_window_partition_manifest,
 )
-from env.Environment import Environment
 from experiments.canonical_context import (
     CanonicalAxisContext,
     CanonicalContextManifest,
+    build_or_load_canonical_context,
     canonical_manifest_fingerprint,
     compress_seconds_of_day,
     derive_axis_seed,
     derive_point_selection,
-    build_or_load_canonical_context,
     pickup_deadline_s,
     resolve_point_from_context,
 )
-import experiments.canonical_context as canonical_context_module
-from experiments.specs import ExperimentPoint, ExperimentPointSpec, derive_point_seed
+from experiments.specs import (
+    ExperimentPoint,
+    ExperimentPointSpec,
+    build_sweep_points,
+    derive_point_seed,
+)
 
 
 def _order(platform: str, index: int, parcel_type: ParcelType) -> CanonicalOrder:
@@ -427,6 +432,78 @@ def test_unknown_preset_is_rejected() -> None:
         derive_axis_seed(17, "not-a-preset", "parcel_num")
 
 
+def test_formal_split_is_rejected_before_road_identity(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Built-in formal profiles may only prepare their registered test split."""
+
+    point = build_sweep_points(
+        preset="formal_cainiao",
+        axis="default",
+        master_seed=7,
+    )[0]
+    calls: list[object] = []
+
+    def unexpected_road_identity(config):
+        calls.append(config)
+        raise AssertionError("road identity must not run for a disallowed split")
+
+    monkeypatch.setattr(
+        canonical_context_module,
+        "_road_identity",
+        unexpected_road_identity,
+    )
+    with pytest.raises(
+        ValueError,
+        match="formal_cainiao.*shanghai_cainiao.*train",
+    ):
+        build_or_load_canonical_context(
+            synthetic_experiment_config(output_root=tmp_path / "run"),
+            (point,),
+            DatasetSplit.TRAIN,
+            tmp_path / "canonical",
+            trusted_root=tmp_path,
+        )
+    assert calls == []
+
+
+def test_road_identity_uses_configured_parser(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import env.utils.RoadArtifact as road_artifact_module
+
+    graph_path = tmp_path / "shanghai.graphml"
+    graph_path.write_text("graph", encoding="utf-8")
+    observed: dict[str, object] = {}
+
+    def fake_fingerprint(source_path, parser_version):
+        observed["source_path"] = source_path
+        observed["parser_version"] = parser_version
+        return "f" * 64
+
+    monkeypatch.setattr(
+        road_artifact_module,
+        "road_artifact_fingerprint",
+        fake_fingerprint,
+    )
+    config = SimpleNamespace(
+        dataset=SimpleNamespace(
+            adapter="chengdu",
+            road_parser="osm-shanghai-v1",
+        ),
+        paths=SimpleNamespace(graph_path=graph_path),
+    )
+
+    assert canonical_context_module._road_identity(config) == (
+        "f" * 64,
+        "osm-shanghai-v1",
+    )
+    assert observed["source_path"] == graph_path
+    assert observed["parser_version"] == "osm-shanghai-v1"
+
+
 def test_canonical_cache_hit_force_and_corruption_rebuild(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
@@ -633,7 +710,7 @@ def test_canonical_cache_publish_restore_error_keeps_uuid_backup(
 
 @pytest.mark.parametrize(
     ("preset", "expected_deadline_s"),
-    (("small", 720), ("formal_cainiao", 600)),
+    (("small", 720),),
 )
 def test_canonical_prepare_materializes_integer_time_and_fixed_deadline(
     tmp_path,

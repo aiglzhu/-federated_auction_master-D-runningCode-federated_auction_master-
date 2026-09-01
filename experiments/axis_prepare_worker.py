@@ -17,11 +17,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from math import isfinite
 from pathlib import Path
-from config import DatasetSplit, ExperimentConfig, load_experiment_config
 
+from config import DatasetSplit, ExperimentConfig, load_experiment_config
 from env.Domain import ParcelType
 
 from .canonical_context import (
+    _formal_profile_for_preset,
+    _validate_profile_split,
     build_or_load_canonical_context,
     derive_point_selection,
     resolve_point_from_context,
@@ -165,6 +167,9 @@ def run(request_path: Path) -> int:
         )
         if point.seed != expected:
             raise ValueError(f"point seed does not match master_seed: {point.point_id}")
+    split = DatasetSplit(request.get("dataset_split"))
+    for point in points:
+        _validate_profile_split(_formal_profile_for_preset(point.preset), split)
     config_path = request.get("base_config_path")
     config = (
         replace(ExperimentConfig(), master_seed=master_seed)
@@ -173,7 +178,6 @@ def run(request_path: Path) -> int:
     )
     if config.master_seed != master_seed:
         raise ValueError("base config master_seed does not match axis master_seed")
-    split = DatasetSplit(request.get("dataset_split"))
     context_path = Path(request["canonical_context_path"])
     road_path = Path(request["road_artifact_path"])
     trusted_root = Path(request["trusted_root_path"])
@@ -284,6 +288,9 @@ def run(request_path: Path) -> int:
         if cache_status is None:
             raise ValueError("canonical cache status was not reported")
         context_manifest = context.manifest.to_dict()
+        cache_identity = context_cache_manifest.get("cache_identity", {})
+        if not isinstance(cache_identity, Mapping):
+            raise ValueError("canonical cache identity is missing")
         manifest = {
             "version": PROTOCOL_VERSION,
             "status": "success",
@@ -302,6 +309,9 @@ def run(request_path: Path) -> int:
             "workload_policy": context_manifest.get(
                 "workload_policy", resolved_points[0].workload_policy
             ),
+            "profile_id": context_manifest.get("profile_id", ""),
+            "profile_metadata": context_manifest.get("profile_metadata", {}),
+            "cache_identity": dict(cache_identity),
             "required_counts_by_platform": required_counts,
             "available_counts_by_platform": available_counts,
             "point_prefix_counts": point_prefix_counts,
