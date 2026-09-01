@@ -216,8 +216,8 @@ def test_cli_accepts_formal_cd_and_formal_alias(tmp_path: Path) -> None:
         assert point["preset"] == "formal_cd"
         assert point["workload_policy"] == "window_all"
         assert point["parcel_num"] is None
-        assert point["ev_num"] == 2_000
-        assert point["ev_total"] == 8_000
+        assert point["ev_num"] == 1_000
+        assert point["ev_total"] == 4_000
         assert point["capacity"] == 50.0
         assert point["platform_num"] == 4
         assert point["serving_range_km"] == 5.0
@@ -247,8 +247,8 @@ def test_cli_accepts_formal_cainiao(tmp_path: Path) -> None:
     assert point["preset"] == "formal_cainiao"
     assert point["workload_policy"] == "window_all"
     assert point["parcel_num"] is None
-    assert point["ev_num"] == 200
-    assert point["ev_total"] == 800
+    assert point["ev_num"] == 100
+    assert point["ev_total"] == 400
     assert point["serving_range_km"] == 4.0
     assert point["window_start_s"] == 9 * 60 * 60
     assert point["window_end_s"] == 10 * 60 * 60

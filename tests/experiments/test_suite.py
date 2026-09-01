@@ -59,7 +59,7 @@ def test_small_default_uses_four_platforms() -> None:
 
 def test_formal_cd_axes_default_and_alias_are_canonical() -> None:
     expected = {
-        "ev_num": (1000, 2000, 3000, 4000, 5000),
+        "ev_num": (200, 500, 1000, 2000, 3000),
         "capacity": (20, 30, 50, 80, 100),
         "platform_num": (2, 4, 8, 12, 16),
         "serving_range": (1, 2, 5, 10, 20),
@@ -85,8 +85,8 @@ def test_formal_cd_default_is_an_unresolved_window_all_spec() -> None:
     assert point.parcel_num is None
     assert point.window_start_s == 13 * 60 * 60
     assert point.window_end_s == 14 * 60 * 60
-    assert point.ev_num == 2_000
-    assert point.ev_total == 2_000 * point.platform_num
+    assert point.ev_num == 1_000
+    assert point.ev_total == 1_000 * point.platform_num
 
 
 def test_formal_cd_rejects_parcel_flow_and_override() -> None:
@@ -100,7 +100,7 @@ def test_formal_cd_rejects_parcel_flow_and_override() -> None:
 
 def test_formal_cainiao_axes_defaults_window_and_deadline() -> None:
     expected = {
-        "ev_num": (100, 150, 200, 300, 500),
+        "ev_num": (20, 50, 100, 200, 300),
         "capacity": (20, 30, 50, 80, 100),
         "platform_num": (2, 4, 8, 12, 16),
         "serving_range": (1, 2, 4, 8, 10),
@@ -117,8 +117,8 @@ def test_formal_cainiao_axes_defaults_window_and_deadline() -> None:
     )[0]
     assert point.workload_policy == "window_all"
     assert point.parcel_num is None
-    assert point.ev_num == 200
-    assert point.ev_total == 200 * point.platform_num
+    assert point.ev_num == 100
+    assert point.ev_total == 100 * point.platform_num
     assert point.capacity == 50
     assert point.platform_num == 4
     assert point.serving_range_km == 4
