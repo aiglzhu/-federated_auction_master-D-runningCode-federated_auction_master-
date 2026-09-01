@@ -23,6 +23,7 @@ dataset/Didichuxing/Chengdu/dataset/
 dataset/Didichuxing/Chengdu/parcel_v2/
 dataset/LaDe/Shanghai/pickup/
 dataset/LaDe/Shanghai/delivery/
+dataset/LaDe/Shanghai/parcel_v2/
 dataset/LaDe/Shanghai/*.csv
 dataset/LaDe/Shanghai/roadnetwork/osm_shanghai_drive.graphml
 dataset/Didichuxing/Chengdu/roadnetwork/osm_download/
