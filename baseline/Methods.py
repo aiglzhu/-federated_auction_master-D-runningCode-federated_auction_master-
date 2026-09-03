@@ -34,7 +34,6 @@ from env.Domain import (
     ParcelDecisionObservation,
     PlatformActionBatch,
     PlatformLocalActionView,
-    PlatformObservation,
     PlatformPlanningSnapshot,
     PolicyDecisionContext,
     PublicParcelDescriptor,
@@ -105,6 +104,9 @@ class BaselineConfig:
     travel_cost_per_km: float = 0.05
     random_seed: int = 0
     insertion_candidate_limit: int | None = None
+    shortcut_mode: str = "exact"
+    shortcut_candidate_ev_limit: int | None = 64
+    shortcut_rescue_ev_limit: int | None = 128
 
     def __post_init__(self) -> None:
         for name in (
@@ -130,6 +132,30 @@ class BaselineConfig:
             raise ValueError("random_seed must be non-negative")
         if self.insertion_candidate_limit is not None and self.insertion_candidate_limit <= 0:
             raise ValueError("insertion_candidate_limit must be positive")
+        if self.shortcut_mode not in {"exact", "balanced-shortcut-v1"}:
+            raise ValueError(
+                "shortcut_mode must be 'exact' or 'balanced-shortcut-v1'"
+            )
+        for name, value in (
+            ("shortcut_candidate_ev_limit", self.shortcut_candidate_ev_limit),
+            ("shortcut_rescue_ev_limit", self.shortcut_rescue_ev_limit),
+        ):
+            if value is not None and (
+                type(value) is not int
+                or value <= 0
+            ):
+                raise ValueError(
+                    f"{name} must be a positive integer or null"
+                )
+        if (
+            self.shortcut_candidate_ev_limit is not None
+            and self.shortcut_rescue_ev_limit is not None
+            and self.shortcut_rescue_ev_limit < self.shortcut_candidate_ev_limit
+        ):
+            raise ValueError(
+                "shortcut_rescue_ev_limit must be at least "
+                "shortcut_candidate_ev_limit"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +237,21 @@ def _method_config(config: Any, *, seed: int = 0) -> BaselineConfig:
             getattr(routing, "insertion_candidate_limit", None)
             if routing is not None
             else None
+        ),
+        shortcut_mode=_config_value(
+            config,
+            "routing.shortcut_mode",
+            "exact",
+        ),
+        shortcut_candidate_ev_limit=_config_value(
+            config,
+            "routing.shortcut_candidate_ev_limit",
+            64,
+        ),
+        shortcut_rescue_ev_limit=_config_value(
+            config,
+            "routing.shortcut_rescue_ev_limit",
+            128,
         ),
     )
 
@@ -371,6 +412,9 @@ class _LocalAlgorithm:
             self.platform_id,
             self.road_network,
             insertion_candidate_limit=self.config.insertion_candidate_limit,
+            shortcut_mode=self.config.shortcut_mode,
+            shortcut_candidate_ev_limit=self.config.shortcut_candidate_ev_limit,
+            shortcut_rescue_ev_limit=self.config.shortcut_rescue_ev_limit,
         )
         state = PlatformPlanningSnapshot(
             frame=observation.frame,

@@ -479,6 +479,9 @@ class SettlementEngine:
         auction_config: AuctionConfig,
         economics_config: EconomicsConfig | None = None,
         insertion_candidate_limit: int | None = None,
+        shortcut_mode: str = "exact",
+        shortcut_candidate_ev_limit: int | None = 64,
+        shortcut_rescue_ev_limit: int | None = 128,
     ) -> None:
         reward_config.validate()
         auction_config.validate()
@@ -490,6 +493,9 @@ class SettlementEngine:
         self._planner = InsertionPlanner(
             road_network,
             insertion_candidate_limit=insertion_candidate_limit,
+            shortcut_mode=shortcut_mode,
+            shortcut_candidate_ev_limit=shortcut_candidate_ev_limit,
+            shortcut_rescue_ev_limit=shortcut_rescue_ev_limit,
         )
         self._checker = FeasibilityChecker(road_network)
         self._projector = RouteProjector(road_network)
@@ -1296,18 +1302,18 @@ class SettlementEngine:
         parcel: PickupPlanningRequest,
         current_time_s: int,
     ) -> RouteInsertionOption | None:
-        options = tuple(
-            option
+        candidate_vehicles = tuple(
+            vehicles[vehicle_id]
             for vehicle_id in sorted(vehicle_ids)
             if (
                 vehicle_id in vehicles
                 and vehicles[vehicle_id].platform_id == bidder_platform_id
             )
-            for option in self._planner.enumerate_feasible(
-                parcel=parcel,
-                vehicle=vehicles[vehicle_id],
-                current_time_s=current_time_s,
-            )
+        )
+        options = self._planner.feasible_insertions(
+            parcel=parcel,
+            vehicles=candidate_vehicles,
+            current_time_s=current_time_s,
         )
         return self._best_option(options)
 

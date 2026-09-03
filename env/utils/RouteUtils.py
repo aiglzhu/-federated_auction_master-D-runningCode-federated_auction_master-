@@ -948,6 +948,7 @@ class InsertionPlanner:
         "_insertion_candidate_limit",
         "_projector",
         "_reuse_checker_evidence",
+        "_selector",
     )
 
     def __init__(
@@ -956,6 +957,9 @@ class InsertionPlanner:
         *,
         insertion_candidate_limit: int | None = None,
         _reuse_checker_evidence: bool = True,
+        shortcut_mode: str = "exact",
+        shortcut_candidate_ev_limit: int | None = 64,
+        shortcut_rescue_ev_limit: int | None = 128,
     ) -> None:
         if (
             insertion_candidate_limit is not None
@@ -976,6 +980,12 @@ class InsertionPlanner:
         # Internal benchmark seam: choose between public full recomputation
         # and same-frame planner evidence; callers cannot inject evidence.
         self._reuse_checker_evidence = _reuse_checker_evidence
+        self._selector = CandidateVehicleSelector(
+            road_network,
+            shortcut_mode=shortcut_mode,
+            shortcut_candidate_ev_limit=shortcut_candidate_ev_limit,
+            shortcut_rescue_ev_limit=shortcut_rescue_ev_limit,
+        )
         self._base_projection_by_key: dict[
             str,
             tuple[VehicleSnapshot, RouteProjection | None],
@@ -1116,6 +1126,64 @@ class InsertionPlanner:
             ]
         )
 
+    def feasible_insertions(
+        self,
+        *,
+        parcel: PickupPlanningRequest,
+        vehicles: Sequence[VehicleSnapshot],
+        current_time_s: int,
+    ) -> tuple[RouteInsertionOption, ...]:
+        """Enumerate exact options through the shared EV candidate shortcut.
+
+        The selector is owned by this planner instance, so one planning
+        service reuses its snapshot index across parcel queries.  Rescue EVs
+        are evaluated only when the complete first exact pass has no option.
+        """
+
+        selection = self._selector.select(
+            parcel=parcel,
+            vehicles=vehicles,
+            current_time_s=current_time_s,
+        )
+        first_pass_options = tuple(
+            option
+            for vehicle in self._selector.exact_candidates(selection)
+            for option in self.enumerate_feasible(
+                parcel=parcel,
+                vehicle=vehicle,
+                current_time_s=current_time_s,
+            )
+        )
+        options = first_pass_options
+        if not options and selection.rescue:
+            options = tuple(
+                option
+                for vehicle in self._selector.exact_candidates(
+                    selection,
+                    rescue=True,
+                )
+                for option in self.enumerate_feasible(
+                    parcel=parcel,
+                    vehicle=vehicle,
+                    current_time_s=current_time_s,
+                )
+            )
+        if self._insertion_candidate_limit is None:
+            return tuple(
+                sorted(
+                    options,
+                    key=lambda item: (
+                        item.vehicle_id,
+                        item.insertion_index,
+                    ),
+                )
+            )
+        return tuple(
+            sorted(options, key=_insertion_priority)[
+                : self._insertion_candidate_limit
+            ]
+        )
+
     def _base_projection(
         self,
         *,
@@ -1150,6 +1218,9 @@ class RoutePlanningServiceImpl:
         road_network: RoadNetwork,
         *,
         insertion_candidate_limit: int | None = None,
+        shortcut_mode: str = "exact",
+        shortcut_candidate_ev_limit: int | None = 64,
+        shortcut_rescue_ev_limit: int | None = 128,
     ) -> None:
         if not platform_id:
             raise ValueError("platform_id must be non-empty")
@@ -1158,6 +1229,9 @@ class RoutePlanningServiceImpl:
         self._planner = InsertionPlanner(
             road_network,
             insertion_candidate_limit=insertion_candidate_limit,
+            shortcut_mode=shortcut_mode,
+            shortcut_candidate_ev_limit=shortcut_candidate_ev_limit,
+            shortcut_rescue_ev_limit=shortcut_rescue_ev_limit,
         )
 
     def feasible_insertions(
@@ -1167,30 +1241,11 @@ class RoutePlanningServiceImpl:
     ) -> tuple[RouteInsertionOption, ...]:
         if own_planning_state.platform_id != self.platform_id:
             raise ValueError("planning state belongs to another platform")
-        options = [
-            option
-            for vehicle in sorted(
-                own_planning_state.vehicles,
-                key=lambda item: item.vehicle_id,
-            )
-            for option in self._planner.enumerate_feasible(
-                parcel=parcel,
-                vehicle=vehicle,
-                current_time_s=own_planning_state.frame.current_time_s,
-            )
-        ]
-        ordered = tuple(sorted(options, key=_insertion_priority))
-        if self._insertion_candidate_limit is None:
-            return tuple(
-                sorted(
-                    options,
-                    key=lambda item: (
-                        item.vehicle_id,
-                        item.insertion_index,
-                    ),
-                )
-            )
-        return ordered[: self._insertion_candidate_limit]
+        return self._planner.feasible_insertions(
+            parcel=parcel,
+            vehicles=own_planning_state.vehicles,
+            current_time_s=own_planning_state.frame.current_time_s,
+        )
 
 
 def _insertion_priority(

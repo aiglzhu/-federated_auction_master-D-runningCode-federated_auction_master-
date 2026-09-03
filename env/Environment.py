@@ -744,7 +744,7 @@ class GlobalClock:
 
 
 class _PlatformPlanningService(RoutePlanningService):
-    """Exact private insertion service bound to one frozen planning state."""
+    """Private insertion service bound to one frozen planning state."""
 
     __slots__ = ("_frame", "_planner", "_vehicles", "platform_id")
 
@@ -756,6 +756,9 @@ class _PlatformPlanningService(RoutePlanningService):
         vehicles: tuple[VehicleSnapshot, ...],
         road_network: RoadNetwork,
         insertion_candidate_limit: int | None,
+        shortcut_mode: str = "exact",
+        shortcut_candidate_ev_limit: int | None = 64,
+        shortcut_rescue_ev_limit: int | None = 128,
     ) -> None:
         self.platform_id = platform_id
         self._frame = frame
@@ -763,6 +766,9 @@ class _PlatformPlanningService(RoutePlanningService):
         self._planner = InsertionPlanner(
             road_network,
             insertion_candidate_limit=insertion_candidate_limit,
+            shortcut_mode=shortcut_mode,
+            shortcut_candidate_ev_limit=shortcut_candidate_ev_limit,
+            shortcut_rescue_ev_limit=shortcut_rescue_ev_limit,
         )
 
     @property
@@ -789,14 +795,10 @@ class _PlatformPlanningService(RoutePlanningService):
             raise ValueError("matcher supplied a foreign planning snapshot")
         if getattr(parcel, "origin_platform_id", None) != self.platform_id:
             raise ValueError("local planning request belongs to another platform")
-        options = tuple(
-            option
-            for vehicle in own_planning_state.vehicles
-            for option in self._planner.enumerate_feasible(
-                parcel=parcel,
-                vehicle=vehicle,
-                current_time_s=self._frame.current_time_s,
-            )
+        options = self._planner.feasible_insertions(
+            parcel=parcel,
+            vehicles=own_planning_state.vehicles,
+            current_time_s=self._frame.current_time_s,
         )
         return tuple(
             sorted(
@@ -1083,6 +1085,13 @@ class Environment:
             economics_config=config.economics,
             insertion_candidate_limit=(
                 config.routing.insertion_candidate_limit
+            ),
+            shortcut_mode=config.routing.shortcut_mode,
+            shortcut_candidate_ev_limit=(
+                config.routing.shortcut_candidate_ev_limit
+            ),
+            shortcut_rescue_ev_limit=(
+                config.routing.shortcut_rescue_ev_limit
             ),
         )
         self._dynamics = VehicleDynamics(
@@ -2190,6 +2199,13 @@ class Environment:
                 road_network=self._road_network,
                 insertion_candidate_limit=(
                     self._config.routing.insertion_candidate_limit
+                ),
+                shortcut_mode=self._config.routing.shortcut_mode,
+                shortcut_candidate_ev_limit=(
+                    self._config.routing.shortcut_candidate_ev_limit
+                ),
+                shortcut_rescue_ev_limit=(
+                    self._config.routing.shortcut_rescue_ev_limit
                 ),
             )
             local_view = PlatformLocalActionView(

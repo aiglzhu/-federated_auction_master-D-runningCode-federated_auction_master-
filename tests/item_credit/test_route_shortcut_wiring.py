@@ -1,0 +1,403 @@
+"""Production wiring contracts for the shared private route shortcut."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from types import SimpleNamespace
+
+import networkx as nx
+import pytest
+
+from baseline.Greedy import GreedyParcelPolicy
+from baseline.Methods import BaselineMethod, build_baseline_components
+from config import (
+    AuctionConfig,
+    ExperimentConfig,
+    GreedyConfig,
+    RewardConfig,
+    RoutingConfig,
+)
+from env.Domain import (
+    DecisionFrameRef,
+    GeoPoint,
+    ParcelAction,
+    ParcelDecisionObservation,
+    ParcelStatus,
+    PickupPlanningRequest,
+    PlatformObservation,
+    PlatformPlanningSnapshot,
+    RouteStop,
+    StopType,
+    VehicleSnapshot,
+    VehicleStatus,
+)
+from env.Environment import _PlatformPlanningService
+from env.utils.GraphUtils import Region, RegionIndex
+from env.utils.RoadNetwork import RoadNetwork
+from env.utils.RouteUtils import (
+    InsertionPlanner,
+    RoutePlanningServiceImpl,
+    RouteProjector,
+)
+from env.utils.SettlementUtils import SettlementEngine
+from flta.FLTA import ConfiguredLocalObservationEncoder
+from performance import PerformanceProfiler
+
+
+def _request(*, deadline_s: int = 10_000) -> PickupPlanningRequest:
+    return PickupPlanningRequest(
+        parcel_id="new",
+        origin_platform_id="P1",
+        road_node_id="pickup",
+        arrival_time_s=0,
+        deadline_s=deadline_s,
+        capacity_units=1,
+    )
+
+
+def _road(*, profiler: PerformanceProfiler | None = None) -> RoadNetwork:
+    graph = nx.Graph()
+    for node_id, longitude in (
+        ("v1", 0.0),
+        ("v2", 0.001),
+        ("v3", 0.002),
+        ("pickup", 0.003),
+    ):
+        graph.add_node(node_id, x=longitude, y=30.0)
+    graph.add_edge("v1", "v2", length_m=100.0)
+    graph.add_edge("v2", "v3", length_m=100.0)
+    graph.add_edge("v3", "pickup", length_m=100.0)
+    return RoadNetwork(graph, source_cache_size=8, profiler=profiler)
+
+
+def _vehicle(
+    vehicle_id: str,
+    *,
+    current_node: str,
+    route_stops: tuple[RouteStop, ...] = (),
+    load_count: int = 0,
+    status: VehicleStatus = VehicleStatus.IDLE,
+) -> VehicleSnapshot:
+    road = {
+        "v1": GeoPoint(longitude_deg=0.0, latitude_deg=30.0),
+        "v2": GeoPoint(longitude_deg=0.001, latitude_deg=30.0),
+        "v3": GeoPoint(longitude_deg=0.002, latitude_deg=30.0),
+        "pickup": GeoPoint(longitude_deg=0.003, latitude_deg=30.0),
+    }
+    return VehicleSnapshot(
+        vehicle_id=vehicle_id,
+        platform_id="P1",
+        current_road_node_id=current_node,
+        current_location=road[current_node],
+        status=status,
+        max_capacity=2,
+        speed_km_per_s=0.01,
+        service_radius_km=10.0,
+        load_count=load_count,
+        route_version=0,
+        route_stops=route_stops,
+        onboard_parcel_ids=("old",) if load_count else (),
+        active_leg_target_stop_id=None,
+        active_leg_remaining_distance_km=0.0,
+    )
+
+
+def _frame() -> DecisionFrameRef:
+    return DecisionFrameRef(
+        environment_id="env-1",
+        episode_id="episode-1",
+        decision_frame_id="frame-1",
+        current_time_s=0,
+    )
+
+
+def _rescue_vehicles() -> tuple[VehicleSnapshot, ...]:
+    delayed_pickup = RouteStop(
+        stop_id="pickup:old",
+        stop_type=StopType.PICKUP,
+        road_node_id="v1",
+        parcel_id="old",
+        station_id=None,
+        deadline_s=15,
+        load_delta=1,
+    )
+    # EV ``a`` is geometrically ranked first, but its route reaches the
+    # pickup too late. EV ``b`` is the rescue tail and remains feasible.
+    return (
+        _vehicle(
+            "a",
+            current_node="v3",
+            route_stops=(delayed_pickup,),
+            load_count=0,
+            status=VehicleStatus.EN_ROUTE,
+        ),
+        _vehicle("b", current_node="v2"),
+    )
+
+
+def test_aggregate_planner_evaluates_rescue_only_after_empty_first_pass() -> None:
+    profiler = PerformanceProfiler(enabled=True)
+    road = _road(profiler=profiler)
+    planner = InsertionPlanner(
+        road,
+        shortcut_mode="balanced-shortcut-v1",
+        shortcut_candidate_ev_limit=1,
+        shortcut_rescue_ev_limit=2,
+    )
+
+    options = planner.feasible_insertions(
+        parcel=_request(deadline_s=25),
+        vehicles=_rescue_vehicles(),
+        current_time_s=0,
+    )
+
+    assert tuple(option.vehicle_id for option in options) == ("b",)
+    counts = profiler.snapshot()["counts"]
+    assert counts["shortcut_exact_evaluated"] == 2
+
+
+def test_route_services_forward_shortcut_and_exact_modes() -> None:
+    profiler = PerformanceProfiler(enabled=True)
+    road = _road(profiler=profiler)
+    vehicles = tuple(
+        _vehicle(vehicle_id, current_node=node)
+        for vehicle_id, node in (("a", "v1"), ("b", "v2"), ("c", "v3"))
+    )
+    state = PlatformPlanningSnapshot(
+        frame=_frame(),
+        platform_id="P1",
+        vehicles=vehicles,
+    )
+
+    RoutePlanningServiceImpl(
+        "P1",
+        road,
+        shortcut_mode="balanced-shortcut-v1",
+        shortcut_candidate_ev_limit=1,
+        shortcut_rescue_ev_limit=3,
+    ).feasible_insertions(_request(), state)
+    balanced_counts = profiler.snapshot()["counts"]
+    assert balanced_counts["shortcut_exact_evaluated"] == 1
+
+    profiler.reset()
+    RoutePlanningServiceImpl(
+        "P1",
+        road,
+        shortcut_mode="exact",
+        shortcut_candidate_ev_limit=1,
+        shortcut_rescue_ev_limit=3,
+    ).feasible_insertions(_request(), state)
+    exact_counts = profiler.snapshot()["counts"]
+    assert exact_counts["shortcut_exact_evaluated"] == 3
+
+
+def test_environment_owned_planning_service_uses_shared_aggregate() -> None:
+    profiler = PerformanceProfiler(enabled=True)
+    road = _road(profiler=profiler)
+    vehicles = tuple(
+        _vehicle(vehicle_id, current_node=node)
+        for vehicle_id, node in (("a", "v1"), ("b", "v2"), ("c", "v3"))
+    )
+    service = _PlatformPlanningService(
+        platform_id="P1",
+        frame=_frame(),
+        vehicles=vehicles,
+        road_network=road,
+        insertion_candidate_limit=None,
+        shortcut_mode="balanced-shortcut-v1",
+        shortcut_candidate_ev_limit=1,
+        shortcut_rescue_ev_limit=3,
+    )
+
+    service.feasible_insertions(
+        _request(),
+        PlatformPlanningSnapshot(
+            frame=_frame(),
+            platform_id="P1",
+            vehicles=vehicles,
+        ),
+    )
+
+    assert profiler.snapshot()["counts"]["shortcut_exact_evaluated"] == 1
+
+
+def test_settlement_cross_candidate_search_uses_shared_aggregate() -> None:
+    profiler = PerformanceProfiler(enabled=True)
+    road = _road(profiler=profiler)
+    engine = SettlementEngine(
+        road_network=road,
+        reward_config=RewardConfig(),
+        auction_config=AuctionConfig(),
+        shortcut_mode="balanced-shortcut-v1",
+        shortcut_candidate_ev_limit=1,
+        shortcut_rescue_ev_limit=2,
+    )
+    vehicles = {
+        vehicle.vehicle_id: vehicle
+        for vehicle in _rescue_vehicles()
+    }
+
+    option = engine._best_option_across_vehicles(
+        vehicles=vehicles,
+        vehicle_ids=tuple(vehicles),
+        bidder_platform_id="P1",
+        parcel=_request(deadline_s=25),
+        current_time_s=0,
+    )
+
+    assert option is not None
+    assert option.vehicle_id == "b"
+    assert profiler.snapshot()["counts"]["shortcut_exact_evaluated"] == 2
+
+
+def test_baseline_config_forwards_shared_shortcut_fields() -> None:
+    road = _road()
+    prepared = SimpleNamespace(
+        road_network=road,
+        region_index=RegionIndex(
+            regions=(
+                Region(
+                    region_id="R1",
+                    node_ids=frozenset(road.node_id_set),
+                    bounds=(-1.0, 29.0, 1.0, 31.0),
+                ),
+            ),
+            graph_node_ids=road.node_id_set,
+        ),
+        station_index=None,
+        platform_ids=("P1",),
+    )
+    config = SimpleNamespace(
+        platform_ids=("P1",),
+        master_seed=17,
+        reward=SimpleNamespace(travel_cost_per_km=0.05),
+        routing=SimpleNamespace(
+            insertion_candidate_limit=None,
+            shortcut_mode="balanced-shortcut-v1",
+            shortcut_candidate_ev_limit=7,
+            shortcut_rescue_ev_limit=11,
+        ),
+        auction=SimpleNamespace(sharing_rate=0.3, static_service_quality=0.5),
+    )
+
+    # Supplying tiny neutral components keeps this test at the config seam.
+    components = build_baseline_components(
+        BaselineMethod.LOCALSUM,
+        config,
+        prepared,
+        release_sanitizers={"P1": object()},
+        serving_quality_provider=object(),
+    )
+
+    baseline_config = components.policies["P1"]._algorithm.config
+    assert baseline_config.shortcut_mode == "balanced-shortcut-v1"
+    assert baseline_config.shortcut_candidate_ev_limit == 7
+    assert baseline_config.shortcut_rescue_ev_limit == 11
+
+
+def test_flta_initial_edges_use_shared_shortcut_aggregate() -> None:
+    profiler = PerformanceProfiler(enabled=True)
+    road = _road(profiler=profiler)
+    base_config = ExperimentConfig()
+    config = replace(
+        base_config,
+        dataset=replace(
+            base_config.dataset,
+            name="synthetic",
+            adapter="synthetic",
+            schema_name="synthetic_order_v1",
+        ),
+        routing=replace(
+            base_config.routing,
+            shortcut_mode="balanced-shortcut-v1",
+            shortcut_candidate_ev_limit=1,
+            shortcut_rescue_ev_limit=3,
+        ),
+    )
+    encoder = ConfiguredLocalObservationEncoder(
+        platform_id="P1",
+        config=config,
+        road_network=road,
+    )
+    now = config.simulation.start_time_s
+    pickup = ParcelDecisionObservation(
+        parcel_id="new",
+        origin_platform_id="P1",
+        road_node_id="pickup",
+        location=road.location("pickup"),
+        region_id="R1",
+        arrival_time_s=now,
+        deadline_s=now + 1_000,
+        fare_amount=10.0,
+        status=ParcelStatus.WAITING,
+    )
+    observation = PlatformObservation(
+        frame=DecisionFrameRef(
+            environment_id="env-1",
+            episode_id="episode-1",
+            decision_frame_id="frame-1",
+            current_time_s=now,
+        ),
+        platform_id="P1",
+        waiting_pickups=(pickup,),
+        vehicles=tuple(
+            _vehicle(vehicle_id, current_node=node)
+            for vehicle_id, node in (("a", "v1"), ("b", "v2"), ("c", "v3"))
+        ),
+        station_queues=(),
+    )
+
+    sequential = encoder.begin_sequential_batch(observation)
+
+    assert sequential.options_for("new")
+    assert profiler.snapshot()["counts"]["shortcut_exact_evaluated"] == 1
+
+
+def test_greedy_does_not_precompute_exact_distances_for_vehicle_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    road = _road()
+    policy = GreedyParcelPolicy(
+        platform_id="P1",
+        road_network=road,
+        greedy_config=GreedyConfig(),
+        routing_config=RoutingConfig(
+            shortcut_mode="balanced-shortcut-v1",
+            shortcut_candidate_ev_limit=1,
+            shortcut_rescue_ev_limit=2,
+        ),
+        travel_cost_per_km=0.05,
+    )
+    pickup = ParcelDecisionObservation(
+        parcel_id="new",
+        origin_platform_id="P1",
+        road_node_id="pickup",
+        location=road.location("pickup"),
+        region_id="R1",
+        arrival_time_s=0,
+        deadline_s=1_000,
+        fare_amount=10.0,
+        status=ParcelStatus.WAITING,
+    )
+    observation = PlatformObservation(
+        frame=_frame(),
+        platform_id="P1",
+        waiting_pickups=(pickup,),
+        vehicles=(_vehicle("a", current_node="v1"),),
+        station_queues=(),
+    )
+
+    def unexpected_distance(*_args: object, **_kwargs: object) -> float:
+        raise AssertionError(
+            "greedy must not pre-sort vehicles by exact distance"
+        )
+
+    monkeypatch.setattr(
+        RouteProjector,
+        "current_to_node_distance_km",
+        unexpected_distance,
+    )
+
+    batch = policy.decide(SimpleNamespace(raw_environment_observation=observation))
+
+    assert batch.decisions[0].action is ParcelAction.LOCAL

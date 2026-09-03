@@ -180,6 +180,13 @@ class ConfiguredLocalObservationEncoder:
             insertion_candidate_limit=(
                 config.routing.insertion_candidate_limit
             ),
+            shortcut_mode=config.routing.shortcut_mode,
+            shortcut_candidate_ev_limit=(
+                config.routing.shortcut_candidate_ev_limit
+            ),
+            shortcut_rescue_ev_limit=(
+                config.routing.shortcut_rescue_ev_limit
+            ),
         )
         self._road_node_ids = road_network.node_id_set
 
@@ -424,17 +431,42 @@ class _SequentialDecisionBatch:
         self,
         pickup: ParcelDecisionObservation,
     ) -> dict[str, RouteInsertionOption]:
-        return {
-            vehicle_id: option
-            for vehicle_id, vehicle in self._vehicles_by_id.items()
+        if pickup.road_node_id not in self._road_node_ids:
+            return {}
+        vehicles = tuple(
+            vehicle
+            for vehicle in self._vehicles_by_id.values()
             if (
-                option := self._best_option(
-                    pickup=pickup,
-                    vehicle=vehicle,
+                vehicle.current_road_node_id in self._road_node_ids
+                and all(
+                    stop.road_node_id in self._road_node_ids
+                    for stop in vehicle.route_stops
                 )
             )
-            is not None
-        }
+        )
+        request = PickupPlanningRequest(
+            parcel_id=pickup.parcel_id,
+            origin_platform_id=pickup.origin_platform_id,
+            road_node_id=pickup.road_node_id,
+            arrival_time_s=pickup.arrival_time_s,
+            deadline_s=pickup.deadline_s,
+            capacity_units=pickup.capacity_units,
+        )
+        self._profiler.count("route_planning")
+        options = self._planner.feasible_insertions(
+            parcel=request,
+            vehicles=vehicles,
+            current_time_s=self._observation.frame.current_time_s,
+        )
+        best_by_vehicle: dict[str, RouteInsertionOption] = {}
+        for option in options:
+            current = best_by_vehicle.get(option.vehicle_id)
+            if (
+                current is None
+                or _insertion_priority(option) < _insertion_priority(current)
+            ):
+                best_by_vehicle[option.vehicle_id] = option
+        return best_by_vehicle
 
     def _best_option(
         self,
@@ -460,9 +492,9 @@ class _SequentialDecisionBatch:
             capacity_units=pickup.capacity_units,
         )
         self._profiler.count("route_planning")
-        options = self._planner.enumerate_feasible(
+        options = self._planner.feasible_insertions(
             parcel=request,
-            vehicle=vehicle,
+            vehicles=(vehicle,),
             current_time_s=self._observation.frame.current_time_s,
         )
         return min(options, key=_insertion_priority) if options else None

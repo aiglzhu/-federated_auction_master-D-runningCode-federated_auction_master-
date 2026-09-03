@@ -26,7 +26,7 @@ from env.Domain import (
     VehicleStatus,
 )
 from env.utils.GraphUtils import RoadNetwork
-from env.utils.RouteUtils import InsertionPlanner, RouteProjector
+from env.utils.RouteUtils import InsertionPlanner
 from utility import local_net_utility
 
 
@@ -43,7 +43,6 @@ class GreedyParcelPolicy:
         "_candidate_ev_limit",
         "_greedy_config",
         "_planner",
-        "_projector",
         "_road_node_ids",
         "_travel_cost_per_km",
         "platform_id",
@@ -76,8 +75,14 @@ class GreedyParcelPolicy:
             insertion_candidate_limit=(
                 routing_config.insertion_candidate_limit
             ),
+            shortcut_mode=routing_config.shortcut_mode,
+            shortcut_candidate_ev_limit=(
+                routing_config.shortcut_candidate_ev_limit
+            ),
+            shortcut_rescue_ev_limit=(
+                routing_config.shortcut_rescue_ev_limit
+            ),
         )
-        self._projector = RouteProjector(road_network)
         self._road_node_ids = road_network.node_id_set
 
     def decide(
@@ -147,45 +152,35 @@ class GreedyParcelPolicy:
         observation: PlatformObservation,
     ) -> RouteInsertionOption | None:
         request = _planning_request(pickup)
-        ranked_vehicles = []
-        for vehicle in observation.vehicles:
+        vehicles = tuple(
+            vehicle
+            for vehicle in observation.vehicles
             if (
-                vehicle.current_road_node_id not in self._road_node_ids
-                or any(
-                    stop.road_node_id not in self._road_node_ids
+                vehicle.current_road_node_id in self._road_node_ids
+                and all(
+                    stop.road_node_id in self._road_node_ids
                     for stop in vehicle.route_stops
                 )
-            ):
-                continue
-            distance_km = (
-                self._projector.current_to_node_distance_km(
-                    vehicle=vehicle,
-                    target_node_id=pickup.road_node_id,
-                )
             )
-            if distance_km is not None:
-                ranked_vehicles.append(
-                    (distance_km, vehicle.vehicle_id, vehicle)
-                )
-        ranked_vehicles.sort(key=lambda item: (item[0], item[1]))
-        shortlisted = (
-            ranked_vehicles
-            if self._candidate_ev_limit is None
-            else ranked_vehicles[: self._candidate_ev_limit]
         )
-        return min(
-            (
+        options = self._planner.feasible_insertions(
+            parcel=request,
+            vehicles=vehicles,
+            current_time_s=observation.frame.current_time_s,
+        )
+        if self._candidate_ev_limit is not None:
+            allowed_vehicle_ids: list[str] = []
+            for option in sorted(options, key=_option_priority):
+                if option.vehicle_id not in allowed_vehicle_ids:
+                    allowed_vehicle_ids.append(option.vehicle_id)
+                if len(allowed_vehicle_ids) >= self._candidate_ev_limit:
+                    break
+            options = tuple(
                 option
-                for _, _, vehicle in shortlisted
-                for option in self._planner.enumerate_feasible(
-                    parcel=request,
-                    vehicle=vehicle,
-                    current_time_s=observation.frame.current_time_s,
-                )
-            ),
-            key=_option_priority,
-            default=None,
-        )
+                for option in options
+                if option.vehicle_id in allowed_vehicle_ids
+            )
+        return min(options, key=_option_priority, default=None)
 
 
 class GreedyLocalMatcher(LocalMatcher):
