@@ -6,6 +6,7 @@ from typing import ClassVar
 
 import pytest
 
+import env.Environment as environment_module
 import env.Preparation as preparation_module
 import experiments.environment_runner as environment_runner_module
 from baseline.Greedy import GreedyLocalMatcher
@@ -210,6 +211,114 @@ def test_baseline_policy_runner_cancels_pending_futures_on_error(
     assert futures["P2"].cancelled is False
     assert futures["P3"].cancelled is False
     assert FakeExecutor.instance.shutdown_args == (True, True)
+
+
+class _DeferredPlatformFuture:
+    def __init__(self, task, platform_id: str) -> None:
+        self._task = task
+        self.platform_id = platform_id
+        self.cancelled = False
+        self._finished = False
+
+    def result(self):
+        self._finished = True
+        return self._task(self.platform_id)
+
+    def cancel(self) -> bool:
+        if self._finished:
+            return False
+        self.cancelled = True
+        self._finished = True
+        return True
+
+
+class _RecordingPlatformExecutor:
+    instance: ClassVar[_RecordingPlatformExecutor | None] = None
+
+    def __init__(self, *, max_workers: int = 0, thread_name_prefix: str = ""):
+        self.max_workers = max_workers
+        self.thread_name_prefix = thread_name_prefix
+        self.submitted: list[str] = []
+        self.futures: list[_DeferredPlatformFuture] = []
+        self.shutdown_args: tuple[bool, bool] | None = None
+        type(self).instance = self
+
+    def submit(self, task, platform_id: str) -> _DeferredPlatformFuture:
+        self.submitted.append(platform_id)
+        future = _DeferredPlatformFuture(task, platform_id)
+        self.futures.append(future)
+        return future
+
+    def shutdown(self, *, wait: bool, cancel_futures: bool) -> None:
+        self.shutdown_args = (wait, cancel_futures)
+
+
+def test_environment_local_planning_reuses_executor_and_canonicalizes_results(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = synthetic_experiment_config(output_root=tmp_path / "run")
+    config = replace(
+        config,
+        training=replace(config.training, cpu_workers=2),
+    )
+    monkeypatch.setattr(environment_module, "ThreadPoolExecutor", _RecordingPlatformExecutor)
+    monkeypatch.setattr(
+        environment_module,
+        "as_completed",
+        lambda futures: reversed(tuple(futures)),
+    )
+    environment = _build_synthetic_baseline_environment(config)
+    planned_platforms: list[str] = []
+
+    class Matcher:
+        def __init__(self, platform_id: str) -> None:
+            self.platform_id = platform_id
+
+        def plan(self, local_actions, own_shadow_state, planning):
+            assert local_actions.frame == own_shadow_state.frame
+            assert planning.platform_id == self.platform_id
+            planned_platforms.append(self.platform_id)
+            return tuple(
+                SimpleNamespace(parcel_id=item.parcel_id)
+                for item in local_actions.local_pickups
+            )
+
+    environment._local_matchers = {
+        platform_id: Matcher(platform_id)
+        for platform_id in config.platform_ids
+    }
+    try:
+        environment.reset(seed=config.master_seed)
+        parcel_ids = tuple(
+            next(
+                parcel.parcel_id
+                for parcel in environment._parcels
+                if (
+                    parcel.origin_platform_id == platform_id
+                    and parcel.parcel_type is ParcelType.PICKUP
+                )
+            )
+            for platform_id in config.platform_ids
+        )
+        proposals = environment._collect_local_proposals(
+            world=environment._world,
+            local_parcel_ids=set(parcel_ids),
+        )
+        cross_results = environment._collect_platform_results(
+            lambda platform_id: f"cross:{platform_id}"
+        )
+    finally:
+        environment.close()
+
+    assert tuple(item.parcel_id for item in proposals) == parcel_ids
+    assert planned_platforms == ["P2", "P1"]
+    assert cross_results == {"P1": "cross:P1", "P2": "cross:P2"}
+    assert _RecordingPlatformExecutor.instance is not None
+    executor = _RecordingPlatformExecutor.instance
+    assert executor.max_workers == 2
+    assert executor.submitted == ["P1", "P2", "P1", "P2"]
+    assert executor.shutdown_args == (True, True)
 
 
 def _step_result(*outcomes: tuple[str, DecisionOutcomeCode], timestamp: int):

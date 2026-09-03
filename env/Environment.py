@@ -10,7 +10,7 @@ canonical state only after the complete working-copy step succeeds.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, replace
 from hashlib import blake2b, sha256
@@ -20,6 +20,7 @@ import random
 from math import ceil, fsum, isfinite
 from pathlib import Path
 from types import MappingProxyType
+from typing import TypeVar
 
 import numpy as np
 
@@ -135,6 +136,8 @@ _PICKUP_ASSIGNED_STATUSES = frozenset(
         ParcelStatus.UNLOADED,
     }
 )
+
+_PlatformTaskResult = TypeVar("_PlatformTaskResult")
 
 
 @dataclass(frozen=True, slots=True)
@@ -887,7 +890,7 @@ class Environment:
         "_config",
         "_cross_completed_by_platform",
         "_cross_failed_attempts",
-        "_cross_intent_executor",
+        "_platform_planning_executor",
         "_cross_bidders",
         "_current_observations",
         "_done",
@@ -1041,13 +1044,13 @@ class Environment:
         self._cross_bidders = MappingProxyType(
             dict(sorted(cross_bidders.items()))
         )
-        self._cross_intent_executor = (
+        self._platform_planning_executor = (
             ThreadPoolExecutor(
                 max_workers=min(
                     config.training.cpu_workers,
                     len(platform_ids),
                 ),
-                thread_name_prefix="flta-cross-bid",
+                thread_name_prefix="flta-platform-plan",
             )
             if config.training.cpu_workers > 1
             else None
@@ -1422,12 +1425,12 @@ class Environment:
         return self._serving_quality
 
     def close(self) -> None:
-        """Release environment-owned cross-bid workers exactly once."""
+        """Release environment-owned platform planning workers exactly once."""
         if self._is_closed:
             return
         self._is_closed = True
-        executor = self._cross_intent_executor
-        self._cross_intent_executor = None
+        executor = self._platform_planning_executor
+        self._platform_planning_executor = None
         if executor is not None:
             executor.shutdown(wait=True, cancel_futures=True)
 
@@ -2152,15 +2155,59 @@ class Environment:
             )
         return MappingProxyType(ordered)
 
+    def _collect_platform_results(
+        self,
+        task: Callable[[str], _PlatformTaskResult],
+        *,
+        platform_ids: Sequence[str] | None = None,
+    ) -> Mapping[str, _PlatformTaskResult]:
+        """Run private platform work and return results in canonical order."""
+
+        ordered_platform_ids = (
+            self._platform_ids
+            if platform_ids is None
+            else tuple(platform_ids)
+        )
+        if not ordered_platform_ids:
+            return {}
+        executor = self._platform_planning_executor
+        if executor is None:
+            return {
+                platform_id: task(platform_id)
+                for platform_id in ordered_platform_ids
+            }
+
+        futures = {}
+        try:
+            for platform_id in ordered_platform_ids:
+                futures[platform_id] = executor.submit(task, platform_id)
+            platform_by_future = {
+                future: platform_id
+                for platform_id, future in futures.items()
+            }
+            produced_by_platform = {}
+            for future in as_completed(futures.values()):
+                produced_by_platform[platform_by_future[future]] = (
+                    future.result()
+                )
+        except BaseException:
+            for future in futures.values():
+                future.cancel()
+            raise
+
+        return {
+            platform_id: produced_by_platform[platform_id]
+            for platform_id in ordered_platform_ids
+        }
+
     def _collect_local_proposals(
         self,
         *,
         world: SettlementWorldState,
         local_parcel_ids: set[str],
     ) -> tuple[LocalAssignmentProposal, ...]:
-        proposals: list[LocalAssignmentProposal] = []
-        for platform_id in self._platform_ids:
-            parcel_ids = tuple(
+        parcel_ids_by_platform = {
+            platform_id: tuple(
                 sorted(
                     (
                         parcel_id
@@ -2175,8 +2222,18 @@ class Environment:
                     ),
                 )
             )
-            if not parcel_ids:
-                continue
+            for platform_id in self._platform_ids
+        }
+        active_platform_ids = tuple(
+            platform_id
+            for platform_id in self._platform_ids
+            if parcel_ids_by_platform[platform_id]
+        )
+
+        def build_for_platform(
+            platform_id: str,
+        ) -> tuple[LocalAssignmentProposal, ...]:
+            parcel_ids = parcel_ids_by_platform[platform_id]
             vehicles = tuple(
                 sorted(
                     (
@@ -2235,7 +2292,15 @@ class Environment:
                 raise ValueError(
                     "local matcher returned duplicate or unrequested parcel"
                 )
-            proposals.extend(planned)
+            return planned
+
+        produced_by_platform = self._collect_platform_results(
+            build_for_platform,
+            platform_ids=active_platform_ids,
+        )
+        proposals: list[LocalAssignmentProposal] = []
+        for platform_id in active_platform_ids:
+            proposals.extend(produced_by_platform[platform_id])
         return tuple(proposals)
 
     def _sanitize_cross_pool(
@@ -2415,34 +2480,9 @@ class Environment:
                 )
             )
 
-        executor = self._cross_intent_executor
-        if executor is None:
-            produced_by_platform = {
-                platform_id: build_for_platform(platform_id)
-                for platform_id in self._platform_ids
-            }
-        else:
-            futures = {
-                platform_id: executor.submit(
-                    build_for_platform,
-                    platform_id,
-                )
-                for platform_id in self._platform_ids
-            }
-            try:
-                platform_by_future = {
-                    future: platform_id
-                    for platform_id, future in futures.items()
-                }
-                produced_by_platform = {}
-                for future in as_completed(futures.values()):
-                    produced_by_platform[platform_by_future[future]] = (
-                        future.result()
-                    )
-            except BaseException:
-                for future in futures.values():
-                    future.cancel()
-                raise
+        produced_by_platform = self._collect_platform_results(
+            build_for_platform,
+        )
 
         bundles: list[CandidateIntentBundle] = []
         for platform_id in self._platform_ids:
