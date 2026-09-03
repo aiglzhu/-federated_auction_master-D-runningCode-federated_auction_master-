@@ -15,6 +15,7 @@ from config import (
     DatasetSplit,
     ExperimentConfig,
     PlatformEVConfig,
+    ResolvedExperimentConfig,
     config_for_data_profile,
 )
 from env.Domain import (
@@ -121,6 +122,7 @@ class ChengduPointRunner:
         self,
         *,
         base_config: ExperimentConfig | None = None,
+        config_resolution: ResolvedExperimentConfig | None = None,
         checkpoint_path: Path | None = None,
         output_root: Path = Path("output/baseline_experiments/runtime"),
         dataset_split: DatasetSplit = DatasetSplit.TEST,
@@ -131,7 +133,26 @@ class ChengduPointRunner:
         road_artifact_fingerprint: str | None = None,
         comparison_dataset_split: DatasetSplit | None = None,
     ) -> None:
-        self.base_config = base_config or ExperimentConfig()
+        if config_resolution is not None:
+            if not isinstance(config_resolution, ResolvedExperimentConfig):
+                raise TypeError(
+                    "config_resolution must be a ResolvedExperimentConfig"
+                )
+            config_resolution.validate()
+            if (
+                base_config is not None
+                and base_config != config_resolution.config
+            ):
+                raise ValueError(
+                    "base_config must match config_resolution.config"
+                )
+            self.base_config = config_resolution.config
+            self.base_config_source = config_resolution.source
+            self.base_config_overrides = config_resolution.overrides
+        else:
+            self.base_config = base_config or ExperimentConfig()
+            self.base_config_source = None
+            self.base_config_overrides = ()
         self.checkpoint_path = (
             None if checkpoint_path is None else Path(checkpoint_path)
         )
@@ -334,14 +355,27 @@ class ChengduPointRunner:
     def _config_for_point(self, point: ExperimentPoint) -> ExperimentConfig:
         profile = _formal_profile_for_preset(point.preset)
         _validate_profile_split(profile, self.dataset_split)
-        base = (
-            self.base_config
-            if profile is None
-            else config_for_data_profile(
-                profile,
-                base_config=self.base_config,
+        if profile is None:
+            base = self.base_config
+        else:
+            explicit_routing = (
+                self.base_config.routing
+                if self.base_config_source is not None
+                and self.base_config_source.kind in {"json", "programmatic"}
+                else None
             )
-        )
+            if explicit_routing is None and not self.base_config_overrides:
+                base = config_for_data_profile(
+                    profile,
+                    base_config=self.base_config,
+                )
+            else:
+                base = config_for_data_profile(
+                    profile,
+                    base_config=self.base_config,
+                    explicit_routing=explicit_routing,
+                    explicit_overrides=self.base_config_overrides,
+                )
         preset = get_preset(point.preset)
         pickup_deadline_s = (
             base.parcel.pickup_deadline_max_s

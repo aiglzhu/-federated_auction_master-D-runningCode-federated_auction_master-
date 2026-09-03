@@ -20,7 +20,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path, PureWindowsPath
 
-from config import DatasetSplit, ExperimentConfig, load_experiment_config
+from config import (
+    DatasetSplit,
+    ExperimentConfig,
+    ResolvedExperimentConfig,
+    load_experiment_config,
+)
 
 from .metrics import AlgorithmResult, aggregate_algorithm_result
 from .data_profiles import get_formal_data_profile
@@ -826,12 +831,26 @@ def run_point_worker(request: PointWorkerRequest) -> int:
         writer.update("starting", event="started")
         writer.update("initializing", event="initializing", point_id=point.point_id)
         _validate_runtime_inputs(request, point)
-        base_config = _load_config(
-            request.base_config_path,
-            master_seed=(request.master_seed if request.base_config_path is None else None),
-        )
-        if request.master_seed is not None and base_config.master_seed != request.master_seed:
-            raise ValueError("base config master_seed does not match request master_seed")
+        if request.base_config_path is None:
+            base_config = _load_config(
+                None,
+                master_seed=request.master_seed,
+            )
+            base_config_resolution = None
+        else:
+            loaded_config = load_experiment_config(request.base_config_path)
+            base_config = loaded_config.config
+            base_config_resolution = ResolvedExperimentConfig(
+                config=base_config,
+                source=loaded_config.to_config_source(),
+            )
+        if (
+            request.master_seed is not None
+            and base_config.master_seed != request.master_seed
+        ):
+            raise ValueError(
+                "base config master_seed does not match request master_seed"
+            )
         dataset_split = DatasetSplit(request.dataset_split)
         # Import lazily so request validation remains usable in tooling that
         # does not have to import the simulator/baseline stack.
@@ -839,6 +858,7 @@ def run_point_worker(request: PointWorkerRequest) -> int:
 
         runner = ChengduPointRunner(
             base_config=base_config,
+            config_resolution=base_config_resolution,
             checkpoint_path=(
                 None
                 if request.checkpoint_path is None

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from math import cos, isclose, isfinite, pi, radians, sin
+from math import cos, isclose, isfinite, radians, sin, sqrt
 
 from scipy.spatial import cKDTree
 
@@ -635,12 +635,13 @@ class CandidateVehicleSelector:
         self._prepare_spatial_index(ordered_vehicles)
         assert self._spatial_tree is not None
         assert self._spatial_anchor_locations is not None
-        # The tree stores Earth-centered coordinates, so the chord radius is
-        # a safe superset of the requested great-circle serving range.
+        # The tree stores Earth-centered coordinates in kilometres.  A chord
+        # is no longer than the corresponding route/geodesic distance, so the
+        # effective service radius is a safe spatial-query upper bound.
         spatial_target = self._spatial_coordinates(target_location)
         spatial_order = self._spatial_tree.query_ball_point(
             spatial_target,
-            r=_arc_to_chord_km(max_effective_radius),
+            r=min(max_effective_radius, 2.0 * _EARTH_RADIUS_KM),
         )
         spatial_order = sorted(
             (
@@ -735,7 +736,7 @@ class CandidateVehicleSelector:
         ):
             return None
         anchor_location = self._query_anchor(vehicle)
-        service_distance_km = _geometric_distance_km(
+        service_distance_km = _spherical_chord_distance_km(
             anchor_location,
             target_location,
         )
@@ -875,13 +876,7 @@ class CandidateVehicleSelector:
         )
 
     def _spatial_coordinates(self, point: GeoPoint) -> tuple[float, float, float]:
-        latitude = radians(point.latitude_deg)
-        longitude = radians(point.longitude_deg)
-        return (
-            _EARTH_RADIUS_KM * cos(latitude) * cos(longitude),
-            _EARTH_RADIUS_KM * cos(latitude) * sin(longitude),
-            _EARTH_RADIUS_KM * sin(latitude),
-        )
+        return _earth_centered_coordinates(point)
 
     def _count(self, name: str, amount: int = 1) -> None:
         if self._profiler is not None and self._profiler.enabled:
@@ -889,7 +884,7 @@ class CandidateVehicleSelector:
 
 
 def _geometric_distance_km(left: GeoPoint, right: GeoPoint) -> float:
-    """Return an optimistic straight-line distance lower bound."""
+    """Return a local equirectangular distance for deterministic ordering."""
 
     mean_latitude = radians(
         (left.latitude_deg + right.latitude_deg) / 2.0
@@ -905,13 +900,32 @@ def _geometric_distance_km(left: GeoPoint, right: GeoPoint) -> float:
     return (east_west_delta_km**2 + north_south_delta_km**2) ** 0.5
 
 
-def _arc_to_chord_km(distance_km: float) -> float:
-    """Convert a great-circle radius to a safe Earth-chord query radius."""
+def _earth_centered_coordinates(
+    point: GeoPoint,
+) -> tuple[float, float, float]:
+    latitude = radians(point.latitude_deg)
+    longitude = radians(point.longitude_deg)
+    return (
+        _EARTH_RADIUS_KM * cos(latitude) * cos(longitude),
+        _EARTH_RADIUS_KM * cos(latitude) * sin(longitude),
+        _EARTH_RADIUS_KM * sin(latitude),
+    )
 
-    if distance_km >= pi * _EARTH_RADIUS_KM:
-        return 2.0 * _EARTH_RADIUS_KM
-    return 2.0 * _EARTH_RADIUS_KM * sin(
-        distance_km / (2.0 * _EARTH_RADIUS_KM)
+
+def _spherical_chord_distance_km(left: GeoPoint, right: GeoPoint) -> float:
+    """Return a strict spherical-chord lower bound for travel distance."""
+
+    left_coordinates = _earth_centered_coordinates(left)
+    right_coordinates = _earth_centered_coordinates(right)
+    return sqrt(
+        sum(
+            (left_coordinate - right_coordinate) ** 2
+            for left_coordinate, right_coordinate in zip(
+                left_coordinates,
+                right_coordinates,
+                strict=True,
+            )
+        )
     )
 
 

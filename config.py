@@ -1888,11 +1888,14 @@ def config_for_data_profile(
     *,
     base_config: ExperimentConfig | None = None,
     output_root: Path | None = None,
+    explicit_routing: RoutingConfig | None = None,
+    explicit_overrides: tuple[ConfigOverride, ...] = (),
 ) -> ExperimentConfig:
     """Derive a real-data config from one immutable formal data profile.
 
     This is the single formal-profile boundary for the canonical shared
-    Shortcut defaults; ordinary and synthetic configs retain exact routing.
+    Shortcut defaults; explicit routing and override metadata are applied
+    afterward, while ordinary and synthetic configs retain exact routing.
     """
 
     from experiments.data_profiles import (
@@ -1910,6 +1913,19 @@ def config_for_data_profile(
     base = ExperimentConfig() if base_config is None else base_config
     if not isinstance(base, ExperimentConfig):
         raise TypeError("base_config must be an ExperimentConfig")
+    if explicit_routing is not None:
+        if not isinstance(explicit_routing, RoutingConfig):
+            raise TypeError("explicit_routing must be a RoutingConfig")
+        explicit_routing.validate()
+    if type(explicit_overrides) is not tuple or any(
+        not isinstance(override, ConfigOverride)
+        for override in explicit_overrides
+    ):
+        raise TypeError(
+            "explicit_overrides must contain ConfigOverride values"
+        )
+    for override in explicit_overrides:
+        override.validate()
 
     base_mappings = {
         mapping.platform_id: mapping
@@ -1998,6 +2014,25 @@ def config_for_data_profile(
             end_time_s=selected.window_end_s + selected.pickup_deadline_s,
         ),
     )
+    if explicit_routing is not None:
+        config = replace(config, routing=explicit_routing)
+    routing_overrides = {
+        override.field_path: override.resolved_value
+        for override in explicit_overrides
+        if override.field_path in {
+            "routing.shortcut_mode",
+            "routing.shortcut_candidate_ev_limit",
+            "routing.shortcut_rescue_ev_limit",
+        }
+    }
+    if routing_overrides:
+        config = replace(
+            config,
+            routing=replace(config.routing, **{
+                field_path.removeprefix("routing."): value
+                for field_path, value in routing_overrides.items()
+            }),
+        )
     return config
 
 def smoke_experiment_config(

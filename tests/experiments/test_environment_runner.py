@@ -8,8 +8,11 @@ import pytest
 import env.Preparation as preparation_module
 from baseline.Greedy import GreedyLocalMatcher
 from config import (
+    ConfigSource,
     DatasetSplit,
+    ExperimentConfig,
     PlatformSourceFiles,
+    ResolvedExperimentConfig,
     synthetic_experiment_config,
 )
 from env.Domain import (
@@ -39,6 +42,7 @@ from training.Experiment import (
     build_experiment_runtime,
     execute_experiment,
 )
+from run_experiment import build_parser as build_config_parser, resolve_cli_config
 
 
 def _step_result(*outcomes: tuple[str, DecisionOutcomeCode], timestamp: int):
@@ -298,6 +302,92 @@ def test_formal_runner_derives_profile_config_before_point_overrides(
     assert config.dataset.arrival_window_start_s == 9 * 60 * 60
     assert config.dataset.arrival_window_end_s == 10 * 60 * 60
     assert config.parcel.pickup_deadline_min_s == 600
+
+
+def test_formal_runner_preserves_explicit_shortcut_resolution(tmp_path) -> None:
+    point = ExperimentPoint(
+        preset="formal_cd",
+        axis_name="default",
+        axis_value=None,
+        seed=19,
+        parcel_num=4,
+        ev_num=1_000,
+        platform_num=4,
+        capacity=50,
+        serving_range_km=5.0,
+        window_start_s=13 * 60 * 60,
+        window_end_s=14 * 60 * 60,
+        pickup_counts_by_platform={
+            platform_id: 1 for platform_id in ("P1", "P2", "P3", "P4")
+        },
+        dropoff_counts_by_platform={
+            platform_id: 0 for platform_id in ("P1", "P2", "P3", "P4")
+        },
+        ev_counts_by_platform={
+            platform_id: 1_000
+            for platform_id in ("P1", "P2", "P3", "P4")
+        },
+    )
+
+    default_runner = ChengduPointRunner(
+        output_root=tmp_path / "default",
+        dataset_split=DatasetSplit.TEST,
+    )
+    default_config = default_runner._config_for_point(point)
+    assert default_config.routing.shortcut_mode == "balanced-shortcut-v1"
+    assert default_config.routing.shortcut_candidate_ev_limit == 64
+    assert default_config.routing.shortcut_rescue_ev_limit == 128
+
+    resolution = resolve_cli_config(
+        build_config_parser().parse_args(
+            [
+                "--mode",
+                "train",
+                "--method",
+                "greedy",
+                "--set",
+                'routing.shortcut_mode="exact"',
+                "--set",
+                "routing.shortcut_candidate_ev_limit=4",
+                "--set",
+                "routing.shortcut_rescue_ev_limit=8",
+            ]
+        )
+    )
+    explicit_runner = ChengduPointRunner(
+        config_resolution=resolution,
+        output_root=tmp_path / "explicit",
+        dataset_split=DatasetSplit.TEST,
+    )
+    explicit_config = explicit_runner._config_for_point(point)
+    assert explicit_config.routing.shortcut_mode == "exact"
+    assert explicit_config.routing.shortcut_candidate_ev_limit == 4
+    assert explicit_config.routing.shortcut_rescue_ev_limit == 8
+
+    json_base = replace(
+        ExperimentConfig(),
+        routing=replace(
+            ExperimentConfig().routing,
+            shortcut_mode="exact",
+            shortcut_candidate_ev_limit=4,
+            shortcut_rescue_ev_limit=8,
+        ),
+    )
+    json_runner = ChengduPointRunner(
+        config_resolution=ResolvedExperimentConfig(
+            config=json_base,
+            source=ConfigSource(
+                kind="json",
+                content_sha256="a" * 64,
+            ),
+        ),
+        output_root=tmp_path / "json",
+        dataset_split=DatasetSplit.TEST,
+    )
+    json_config = json_runner._config_for_point(point)
+    assert json_config.routing.shortcut_mode == "exact"
+    assert json_config.routing.shortcut_candidate_ev_limit == 4
+    assert json_config.routing.shortcut_rescue_ev_limit == 8
 
 
 @dataclass(frozen=True)

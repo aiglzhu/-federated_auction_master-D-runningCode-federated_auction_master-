@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from math import cos, radians, sin, sqrt
 
 import networkx as nx
 import pytest
@@ -55,6 +56,8 @@ def _vehicle(
     current_location: GeoPoint | None = None,
     status: VehicleStatus = VehicleStatus.IDLE,
     max_capacity: int = 2,
+    service_radius_km: float = 10.0,
+    speed_km_per_s: float = 0.01,
 ) -> VehicleSnapshot:
     locations = {
         "v1": GeoPoint(longitude_deg=0.0, latitude_deg=30.0),
@@ -78,8 +81,8 @@ def _vehicle(
         current_location=location,
         status=status,
         max_capacity=max_capacity,
-        speed_km_per_s=0.01,
-        service_radius_km=10.0,
+        speed_km_per_s=speed_km_per_s,
+        service_radius_km=service_radius_km,
         load_count=load_count,
         route_version=0,
         route_stops=route_stops,
@@ -89,14 +92,47 @@ def _vehicle(
     )
 
 
-def _request(*, capacity_units: int = 1) -> PickupPlanningRequest:
+def _request(
+    *,
+    capacity_units: int = 1,
+    road_node_id: str = "pickup",
+    deadline_s: int = 10_000,
+) -> PickupPlanningRequest:
     return PickupPlanningRequest(
         parcel_id="new",
         origin_platform_id="P1",
-        road_node_id="pickup",
+        road_node_id=road_node_id,
         arrival_time_s=0,
-        deadline_s=10_000,
+        deadline_s=deadline_s,
         capacity_units=capacity_units,
+    )
+
+
+def _earth_chord_km(left: GeoPoint, right: GeoPoint) -> float:
+    radius_km = 6_371.0088
+    left_latitude = radians(left.latitude_deg)
+    right_latitude = radians(right.latitude_deg)
+    left_longitude = radians(left.longitude_deg)
+    right_longitude = radians(right.longitude_deg)
+    left_vector = (
+        cos(left_latitude) * cos(left_longitude),
+        cos(left_latitude) * sin(left_longitude),
+        sin(left_latitude),
+    )
+    right_vector = (
+        cos(right_latitude) * cos(right_longitude),
+        cos(right_latitude) * sin(right_longitude),
+        sin(right_latitude),
+    )
+    return radius_km * sqrt(
+        sum(
+            (left_coordinate - right_coordinate) ** 2
+            for left_coordinate, right_coordinate in zip(
+                left_vector,
+                right_vector,
+                strict=True,
+            )
+        )
     )
 
 
@@ -260,6 +296,51 @@ def test_active_leg_shortcut_uses_locked_stop_for_geometry_bounds() -> None:
     )
 
     assert selection.shortlist == (vehicle,)
+
+
+def test_shortcut_spherical_chord_does_not_delete_direct_edge_boundaries() -> None:
+    origin = GeoPoint(longitude_deg=0.0, latitude_deg=0.0)
+    pickup = GeoPoint(longitude_deg=60.0, latitude_deg=60.0)
+    chord_km = _earth_chord_km(origin, pickup)
+    speed_km_per_s = 0.01
+    graph = nx.Graph()
+    graph.add_node("origin", x=origin.longitude_deg, y=origin.latitude_deg)
+    graph.add_node("pickup", x=pickup.longitude_deg, y=pickup.latitude_deg)
+    graph.add_edge("origin", "pickup", length_m=chord_km * 1_000.0)
+    road = RoadNetwork(graph, source_cache_size=8)
+
+    for service_radius_km, deadline_s in (
+        (chord_km + 0.001, 2_000_000),
+        (20_000.0, int(chord_km / speed_km_per_s) + 1),
+    ):
+        vehicle = _vehicle(
+            "v1",
+            current_road_node_id="origin",
+            current_location=origin,
+            service_radius_km=service_radius_km,
+            speed_km_per_s=speed_km_per_s,
+        )
+        parcel = _request(
+            road_node_id="pickup",
+            deadline_s=deadline_s,
+        )
+        selection = CandidateVehicleSelector(
+            road,
+            shortcut_mode="balanced-shortcut-v1",
+            shortcut_candidate_ev_limit=1,
+            shortcut_rescue_ev_limit=1,
+        ).select(
+            parcel=parcel,
+            vehicles=(vehicle,),
+            current_time_s=0,
+        )
+
+        assert selection.shortlist == (vehicle,)
+        assert InsertionPlanner(road).enumerate_feasible(
+            parcel=parcel,
+            vehicle=vehicle,
+            current_time_s=0,
+        )
 
 
 def test_shortcut_kd_tree_bounds_route_prefix_scans() -> None:
