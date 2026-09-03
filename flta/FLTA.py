@@ -503,6 +503,8 @@ class _SequentialDecisionBatch:
         vehicle = self._vehicles_by_id[vehicle_id]
         for parcel_id, pickup in self._pending_by_parcel_id.items():
             options = self._edges_by_parcel_id[parcel_id]
+            if vehicle_id not in options:
+                continue
             option = self._best_option(pickup=pickup, vehicle=vehicle)
             if option is None:
                 options.pop(vehicle_id, None)

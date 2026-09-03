@@ -446,6 +446,158 @@ def test_flta_refresh_rescans_all_shadow_vehicles_when_edges_empty() -> None:
     )
 
 
+def test_flta_refresh_does_not_add_non_shortlist_vehicle() -> None:
+    base_config = ExperimentConfig()
+    config = replace(
+        base_config,
+        dataset=replace(
+            base_config.dataset,
+            name="synthetic",
+            adapter="synthetic",
+            schema_name="synthetic_order_v1",
+        ),
+        routing=replace(
+            base_config.routing,
+            shortcut_mode="balanced-shortcut-v1",
+            shortcut_candidate_ev_limit=1,
+            shortcut_rescue_ev_limit=2,
+        ),
+    )
+    road = _road()
+    now = config.simulation.start_time_s
+    pickup = ParcelDecisionObservation(
+        parcel_id="new",
+        origin_platform_id="P1",
+        road_node_id="pickup",
+        location=road.location("pickup"),
+        region_id="R1",
+        arrival_time_s=now,
+        deadline_s=now + 1_000,
+        fare_amount=10.0,
+        status=ParcelStatus.WAITING,
+    )
+    observation = PlatformObservation(
+        frame=DecisionFrameRef(
+            environment_id="env-1",
+            episode_id="episode-1",
+            decision_frame_id="frame-1",
+            current_time_s=now,
+        ),
+        platform_id="P1",
+        waiting_pickups=(pickup,),
+        vehicles=(
+            _vehicle("a", current_node="v1"),
+            _vehicle("b", current_node="v2"),
+        ),
+        station_queues=(),
+    )
+    sequential = ConfiguredLocalObservationEncoder(
+        platform_id="P1",
+        config=config,
+        road_network=road,
+    ).begin_sequential_batch(observation)
+    frozen_vehicle_ids = tuple(sequential.options_for("new"))
+    non_shortlist_vehicle_id = next(
+        vehicle.vehicle_id
+        for vehicle in observation.vehicles
+        if vehicle.vehicle_id not in frozen_vehicle_ids
+    )
+
+    sequential._refresh_edges_for_vehicle(non_shortlist_vehicle_id)
+
+    assert tuple(sequential.options_for("new")) == frozen_vehicle_ids
+
+
+def test_flta_failed_rescue_is_not_repeated_after_unrelated_local() -> None:
+    profiler = PerformanceProfiler(enabled=True)
+    base_config = ExperimentConfig()
+    config = replace(
+        base_config,
+        dataset=replace(
+            base_config.dataset,
+            name="synthetic",
+            adapter="synthetic",
+            schema_name="synthetic_order_v1",
+        ),
+        routing=replace(
+            base_config.routing,
+            shortcut_mode="balanced-shortcut-v1",
+            shortcut_candidate_ev_limit=1,
+            shortcut_rescue_ev_limit=2,
+        ),
+    )
+    road = _road(profiler=profiler)
+    now = config.simulation.start_time_s
+    pickups = tuple(
+        ParcelDecisionObservation(
+            parcel_id=parcel_id,
+            origin_platform_id="P1",
+            road_node_id="pickup",
+            location=road.location("pickup"),
+            region_id="R1",
+            arrival_time_s=now,
+            deadline_s=now + 1_000,
+            capacity_units=capacity_units,
+            fare_amount=10.0,
+            status=ParcelStatus.WAITING,
+        )
+        for parcel_id, capacity_units in (
+            ("consume", 1),
+            ("blocked", 2),
+            ("followup", 1),
+        )
+    )
+    observation = PlatformObservation(
+        frame=DecisionFrameRef(
+            environment_id="env-1",
+            episode_id="episode-1",
+            decision_frame_id="frame-1",
+            current_time_s=now,
+        ),
+        platform_id="P1",
+        waiting_pickups=pickups,
+        vehicles=(
+            _vehicle("a", current_node="v2", max_capacity=2),
+            _vehicle("b", current_node="v1", max_capacity=1),
+        ),
+        station_queues=(),
+    )
+    sequential = ConfiguredLocalObservationEncoder(
+        platform_id="P1",
+        config=config,
+        road_network=road,
+    ).begin_sequential_batch(observation, profiler=profiler)
+    consume = next(
+        pickup
+        for pickup in observation.waiting_pickups
+        if pickup.parcel_id == "consume"
+    )
+    blocked = next(
+        pickup
+        for pickup in observation.waiting_pickups
+        if pickup.parcel_id == "blocked"
+    )
+    followup = next(
+        pickup
+        for pickup in observation.waiting_pickups
+        if pickup.parcel_id == "followup"
+    )
+
+    sequential.apply(pickup=consume, action=ParcelAction.LOCAL)
+    assert not sequential.options_for(blocked.parcel_id)
+    count_after_failed_rescue = profiler.snapshot()["counts"][
+        "shortcut_candidates_considered"
+    ]
+
+    sequential.apply(pickup=followup, action=ParcelAction.LOCAL)
+
+    assert not sequential.options_for(blocked.parcel_id)
+    assert (
+        profiler.snapshot()["counts"]["shortcut_candidates_considered"]
+        == count_after_failed_rescue
+    )
+
+
 def test_flta_insertion_limit_is_applied_per_vehicle() -> None:
     base_config = ExperimentConfig()
     config = replace(
