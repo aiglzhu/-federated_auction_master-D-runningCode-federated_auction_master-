@@ -128,6 +128,10 @@ _Avoid_: Per-sample logging, wall-clock-driven learning behavior
 当前平台的精确可行 parcel--EV 二分图中包含待决策包裹的连通分量；七维 DDQN 状态中的平均紧迫度、资源压力和私有本地边际净收益随 batch 内顺序动作更新。
 _Avoid_: Whole-batch aggregate, cross-platform fleet
 
+**Shortcut Candidate Set（捷径候选集）**:
+在固定 physical Batch frame 和当前平台私有 `PlatformPlanningSnapshot` 中，通过服务范围空间索引、车辆状态与重复包裹、route-prefix capacity、直线距离 deadline lower bound 粗筛后形成的 EV 候选集合；formal balanced mode 每个平台每个包裹 first K=64，首轮精确插入无可行项时确定性扩到 rescue K=128。候选内仍做精确路网、完整路线投影和 route version/evidence 校验，不向公开 `Public Lot Descriptor` 暴露。
+_Avoid_: approximate route evidence, public candidate list
+
 **Station（站点）**:
 所有平台采用同一组静态位置定义、但动态队列和占用状态由各平台分别持有的物流位置。
 _Avoid_: Shared station inventory

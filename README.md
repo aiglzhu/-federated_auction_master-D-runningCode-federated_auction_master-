@@ -187,7 +187,7 @@ conda run -n flta python run_experiment.py `
   --set training.total_episodes=50 `
   --set training.tensorboard_enabled=false `
   --set 'training.device="cpu"' `
-  --set routing.candidate_ev_limit=null `
+  --set 'routing.shortcut_mode="exact"' `
   --print-resolved-config
 ```
 
@@ -202,8 +202,8 @@ conda run -n flta python run_experiment.py `
 | 修改到达窗口 | `--set dataset.arrival_window_start_s=...`、`--set dataset.arrival_window_end_s=...` |
 | 修改仿真终点 | `--set simulation.end_time_s=...` |
 | 修改车辆数 | `--set ev.vehicles_per_platform=...` |
-| 精确枚举全部候选 EV | `--set routing.candidate_ev_limit=null` |
-| 限制候选 EV 数 | `--set routing.candidate_ev_limit=10` |
+| formal 全车精确候选审计 | 完整 config 中设置 `routing.shortcut_mode="exact"`（候选上限字段仍保留） |
+| baseline 的旧候选上限 | `--set routing.candidate_ev_limit=10`；该字段只影响 greedy baseline，不替代 formal shared shortcut |
 
 `--output-root`、`--master-seed`、`--tensorboard/--no-tensorboard` 已是专用覆盖项，
 不要再用 `--set` 重复覆盖对应路径。
@@ -400,6 +400,24 @@ default preflight 实测审计基线为：
 parcel sampling 输入；未来 raw data 或 parser 变化时，仍以当次 runtime preflight
 manifest 为权威。
 
+正式 preset 的 routing profile 与数据契约分开记录；下表不改变上面的日期、窗口、实际
+包裹数量、EV/flow 轴或地图中央 inset：
+
+| preset | `routing.shortcut_mode` | 首轮候选 K | rescue/total K |
+|---|---|---:|---:|
+| ordinary / synthetic | `exact` | 全部 EV | — |
+| `formal_cd` / `formal_cainiao` | `balanced-shortcut-v1` | 64（每 Platform/每包裹） | 128 |
+
+每个 private parcel query 先经过服务范围空间索引、车辆状态/重复包裹、route-prefix
+capacity 和直线距离 deadline lower bound 粗筛，再确定性排序候选；首轮 64 个 EV 的
+精确插入全部失败时才一次性扩到 128。shortlist 内仍使用精确路网和完整路线投影，最终
+commit 仍校验 route version 与 evidence。FLTA 在一个 physical Batch 内固定 shortlist，
+只刷新 shortlist 内发生 shadow-route 变化的 EV；边从非空变空时至多一次 rescue。
+
+成都与上海 formal 图均为无向图，精确插入距离复用 pickup-source exact tree；有向图保持
+有向最短路语义，不作对称假设。该机制的范围与边界见
+[ADR-0011](docs/adr/0011-environment-owned-approximate-route-shortcut.md)。
+
 ### 9.2 命令
 
 先查看真实 CLI 参数（不会启动仿真）：
@@ -453,6 +471,20 @@ formal 全量比较（WSL/Linux，一行；checkpoint 必须是已经验证过�
 python -m experiments.run_suite --preset formal_cd --experiment all --dataset-split test --output-dir output/baseline-experiments/formal-full --max-workers 4 --flta-max-workers 1 --checkpoint model/flta-episode-000200.pt
 python -m experiments.run_suite --preset formal_cainiao --experiment all --dataset-split test --output-dir output/baseline-experiments/formal-cainiao-full --max-workers 4 --flta-max-workers 1 --checkpoint model/flta-episode-000200.pt
 ```
+
+需要全车精确候选召回的 formal audit，应传入一份完整、当前 schema 的 `--base-config`，
+其中 `routing.shortcut_mode` 显式为 `"exact"`；`routing.shortcut_candidate_ev_limit` 和
+`routing.shortcut_rescue_ev_limit` 仍须保留为 schema 字段，exact mode 不用它们限制候选：
+
+```bash
+python -m experiments.run_suite --preset formal_cd --experiment all --dataset-split test \
+  --base-config path/to/complete-formal-exact-config.json \
+  --output-dir output/baseline-experiments/formal-exact-audit --max-workers 2 --flta-max-workers 1 \
+  --checkpoint model/flta-episode-000200.pt
+```
+
+`--base-config` 路径必须指向完整的严格 schema-versioned JSON；不要只提供一个含
+`shortcut_mode` 的片段。
 
 Windows PowerShell 对应的一行命令：
 
@@ -517,7 +549,7 @@ FLTA summary 只写 `status=unavailable` 和 reason。
 | `--master-seed` | 单个 master seed（默认 `20260717`）；决定可复现的点 seed 与算法内部随机性；formal_cd 的订单读取/平台分配不依赖它 |
 | `--master-seeds` | 空格分隔的多个 master seed；用于独立重复运行并生成跨 seed 均值/CI |
 | `--checkpoint` | FLTA 显式 weights-only checkpoint 的绝对/相对路径；缺失、不兼容或省略都标记 unavailable。当前 CLI 没有 `--checkpoint-episode` 参数；请传入解析后的 checkpoint 文件或目录路径 |
-| `--max-workers` | 同一 axis 内并行点位数，默认 `2`；每个点位只准备/加载一次环境，点内算法保持串行，并为每个算法隔离 runtime cache。64 GB 主机建议从 `4` 开始，观察单点峰值后最多提高到 `5` |
+| `--max-workers` | 同一 axis 内并行点位进程数，默认 `2`；每个点位只准备/加载一次环境，各方法按点内顺序运行并为每个算法隔离 runtime cache；它不控制点内 Platform policy 并行。64 GB 主机建议从 `4` 开始，观察单点峰值后最多提高到 `5` |
 | `--flta-max-workers` | 同时加载 FLTA checkpoint 的上限，默认 `1`；有足够 GPU/显存时可显式提高，但不能超过 `--max-workers` |
 | `--rebuild-data-pool` | 忽略有效 canonical cache，重新建立当前 selected split 的 axis maximum pool |
 | `--output-dir` | 必填；写 summary、CSV、raw seed 目录、aggregate 结果和 plots |
@@ -526,11 +558,23 @@ FLTA summary 只写 `status=unavailable` 和 reason。
 | `--base-config` | 可选的已验证实验 config 路径；未传时使用 runner 默认配置 |
 | `--dataset-split` | built-in process 仅支持 `validation`、`test`（默认 `test`）；两个 formal preset 只支持 `test`，并在 CLI/preflight/process/worker 边界拒绝 train/validation；custom runner 可保留既有 split 行为 |
 
+点位进程并行与点内平台并行是两个独立层次：完整 config 的
+`training.cpu_workers`（默认 `4`）限制同一点位内各 Platform 的私有 policy planning；
+baseline 各 Platform policy 使用该上限，FLTA 原有的平台并行路径也使用同一配置。所有
+平台结果在 physical Batch barrier 后按 canonical platform order 合并，settlement 与
+clock advancement 不在 worker 中执行。`--max-workers` 只决定同时运行多少个点位进程，
+不会改变 `training.cpu_workers` 或 shortcut 的 K；`--flta-max-workers` 只控制同时加载
+FLTA checkpoint 的数量。
+
 preflight 使用同样的 `--preset`、`--experiment`、`--dataset-split`、
 `--output-dir`、`--master-seed`、`--base-config` 和 `--rebuild-data-pool` 参数，
 但没有 `--methods`、`--checkpoint` 或算法运行阶段。固定配额 preset 验证 exact
 pickup/drop-off/EV prefix；两个 formal preset 额外输出真实窗口的 accepted totals、每
 平台 counts 和逐类型 audit。运行时 manifest 是 formal 实际数量的权威来源。
+
+运行时 resolved config/manifest 同时记录 `routing.shortcut_mode`、
+`routing.shortcut_candidate_ev_limit` 和 `routing.shortcut_rescue_ev_limit`；检查 formal
+结果时应以这些字段确认使用的是 balanced 默认还是 exact audit。
 
 baseline 内部 `BaselineConfig` 默认值不是 CLI 独立参数：
 `utility_balance_gamma=0.5`、`omega=0.7`、`sharing_rate=0.3`、
