@@ -21,6 +21,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PureWindowsPath
 
 from config import (
+    ConfigOverride,
+    ConfigSource,
     DatasetSplit,
     ExperimentConfig,
     ResolvedExperimentConfig,
@@ -836,7 +838,22 @@ def run_point_worker(request: PointWorkerRequest) -> int:
                 None,
                 master_seed=request.master_seed,
             )
-            base_config_resolution = None
+            default_config = ExperimentConfig()
+            overrides: tuple[ConfigOverride, ...] = ()
+            if base_config.master_seed != default_config.master_seed:
+                overrides = (
+                    ConfigOverride(
+                        option="--master-seed",
+                        field_path="master_seed",
+                        previous_value=default_config.master_seed,
+                        resolved_value=base_config.master_seed,
+                    ),
+                )
+            base_config_resolution = ResolvedExperimentConfig(
+                config=base_config,
+                source=ConfigSource(kind="default"),
+                overrides=overrides,
+            )
         else:
             loaded_config = load_experiment_config(request.base_config_path)
             base_config = loaded_config.config

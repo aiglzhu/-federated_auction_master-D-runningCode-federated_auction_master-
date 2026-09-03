@@ -8,7 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from config import DatasetSplit, synthetic_experiment_config
+from config import (
+    DatasetSplit,
+    ExperimentConfig,
+    ResolvedExperimentConfig,
+    synthetic_experiment_config,
+)
 from env.Environment import Environment
 from experiments.environment_runner import (
     ChengduPointRunner,
@@ -211,6 +216,70 @@ def test_formal_worker_rejects_non_test_split_before_artifacts(
     request_payload["road_artifact_fingerprint"] = "b" * 64
     with pytest.raises(ValueError, match="test"):
         PointWorkerRequest.from_dict(request_payload)
+
+
+def test_point_worker_default_resolution_keeps_formal_shortcut_defaults(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import experiments.environment_runner as environment_runner_module
+    import experiments.point_worker as point_worker_module
+
+    point = replace(
+        _tiny_point(),
+        preset="formal_cd",
+        window_start_s=13 * 60 * 60,
+        window_end_s=14 * 60 * 60,
+        ev_counts_by_platform={"P1": 4, "P2": 4},
+    )
+    request = replace(
+        _request(tmp_path, methods=("localsum",)),
+        point=point.to_dict(),
+        base_config_path=None,
+        canonical_context_fingerprint="a" * 64,
+        road_artifact_fingerprint="b" * 64,
+    )
+    observed: dict[str, object] = {}
+    real_runner = ChengduPointRunner
+
+    class ProbeRunner:
+        def __init__(self, **kwargs):
+            observed["resolution"] = kwargs["config_resolution"]
+            observed["base_config"] = kwargs["base_config"]
+            self.delegate = real_runner(**kwargs)
+
+        def prepare(self, point):
+            prepared_config = self.delegate._config_for_point(point)
+            observed["prepared_config"] = prepared_config
+            return object()
+
+        def run_algorithm(self, method, *_args, **_kwargs):
+            return AlgorithmResult(method=method)
+
+        def release(self, _prepared):
+            return None
+
+    monkeypatch.setattr(
+        environment_runner_module,
+        "ChengduPointRunner",
+        ProbeRunner,
+    )
+    monkeypatch.setattr(
+        point_worker_module,
+        "_validate_runtime_inputs",
+        lambda *_args, **_kwargs: None,
+    )
+
+    assert run_point_worker(request) == 0
+    resolution = observed["resolution"]
+    assert isinstance(resolution, ResolvedExperimentConfig)
+    assert resolution.source.kind == "default"
+    assert resolution.config is observed["base_config"]
+    prepared_config = observed["prepared_config"]
+    assert isinstance(prepared_config, ExperimentConfig)
+    assert prepared_config.routing.shortcut_mode == "balanced-shortcut-v1"
+    assert prepared_config.routing.shortcut_candidate_ev_limit == 64
+    assert prepared_config.routing.shortcut_rescue_ev_limit == 128
 
 
 def test_small_worker_rejects_context_manifest_for_a_different_split(
