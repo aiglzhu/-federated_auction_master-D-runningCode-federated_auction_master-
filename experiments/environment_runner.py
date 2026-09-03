@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from math import ceil, fsum
 from pathlib import Path
@@ -114,6 +115,80 @@ class _TimedLocalMatcher:
             )
         finally:
             self.last_elapsed_s = max(0.0, perf_counter() - started)
+
+
+class _BaselinePolicyRunner:
+    """Run independent baseline platform policies behind one run barrier."""
+
+    __slots__ = ("_closed", "_executor", "_platform_ids")
+
+    def __init__(
+        self,
+        *,
+        platform_ids: tuple[str, ...],
+        cpu_workers: int,
+    ) -> None:
+        self._platform_ids = tuple(platform_ids)
+        self._closed = False
+        self._executor = (
+            ThreadPoolExecutor(
+                max_workers=min(cpu_workers, len(self._platform_ids)),
+                thread_name_prefix="baseline-policy",
+            )
+            if cpu_workers > 1
+            else None
+        )
+
+    def __enter__(self):
+        if self._closed:
+            raise RuntimeError("baseline policy runner is closed")
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Stop the run-scoped executor, cancelling queued policy work."""
+        if self._closed:
+            return
+        self._closed = True
+        executor = self._executor
+        self._executor = None
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
+
+    def run(self, task: Callable[[str], object]) -> dict[str, object]:
+        """Return policy results in canonical platform order."""
+        if self._closed:
+            raise RuntimeError("baseline policy runner is closed")
+        executor = self._executor
+        if executor is None:
+            return {
+                platform_id: task(platform_id)
+                for platform_id in self._platform_ids
+            }
+
+        futures = {}
+        try:
+            futures = {
+                platform_id: executor.submit(task, platform_id)
+                for platform_id in self._platform_ids
+            }
+            platform_by_future = {
+                future: platform_id
+                for platform_id, future in futures.items()
+            }
+            completed: dict[str, object] = {}
+            for future in as_completed(futures.values()):
+                completed[platform_by_future[future]] = future.result()
+            return {
+                platform_id: completed[platform_id]
+                for platform_id in self._platform_ids
+            }
+        except BaseException:
+            for future in futures.values():
+                future.cancel()
+            raise
 
 
 class ChengduPointRunner:
@@ -547,7 +622,12 @@ class ChengduPointRunner:
             prepared=prepared,
             **components.environment_kwargs(),
         )
+        policy_runner = None
         try:
+            policy_runner = _BaselinePolicyRunner(
+                platform_ids=config.platform_ids,
+                cpu_workers=config.training.cpu_workers,
+            )
             if (
                 point is not None
                 and get_preset(point.preset).pickup_deadline_s is not None
@@ -567,15 +647,16 @@ class ChengduPointRunner:
                     )
                     for platform_id in config.platform_ids
                 }
-                actions = {
-                    platform_id: components.policies[platform_id].decide(
+                actions = policy_runner.run(
+                    lambda platform_id, observations=observations: components.policies[
+                        platform_id
+                    ].decide(
                         build_neutral_greedy_context(
                             observation=observations[platform_id],
                             config=config,
                         )
                     )
-                    for platform_id in config.platform_ids
-                }
+                )
                 result = environment.step(actions)
                 bpt = components.batch_processing_time_s_by_platform
                 _consume_step(
@@ -610,6 +691,8 @@ class ChengduPointRunner:
                 observations = result.next_platform_observations
                 step_index += 1
         finally:
+            if policy_runner is not None:
+                policy_runner.close()
             environment.close()
         return _algorithm_result(
             method=method,

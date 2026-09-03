@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
+from typing import ClassVar
 
 import pytest
 
 import env.Preparation as preparation_module
+import experiments.environment_runner as environment_runner_module
 from baseline.Greedy import GreedyLocalMatcher
 from config import (
     ConfigSource,
@@ -27,11 +29,14 @@ from env.Domain import (
 from env.Environment import Environment
 from experiments.environment_runner import (
     ChengduPointRunner,
+    _BaselinePolicyRunner,
     _consume_step,
     _empty_episode_accumulators,
 )
 from experiments.metrics import AlgorithmResult
 from experiments.specs import ExperimentPoint
+from run_experiment import build_parser as build_config_parser
+from run_experiment import resolve_cli_config
 from training.Experiment import (
     CheckpointCompatibilityError,
     ExperimentMethod,
@@ -42,7 +47,169 @@ from training.Experiment import (
     build_experiment_runtime,
     execute_experiment,
 )
-from run_experiment import build_parser as build_config_parser, resolve_cli_config
+
+
+def test_baseline_policy_runner_worker_one_is_synchronous(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class UnexpectedExecutor:
+        def __init__(self, *_args, **_kwargs):
+            raise AssertionError("worker=1 must not create an executor")
+
+    monkeypatch.setattr(
+        environment_runner_module,
+        "ThreadPoolExecutor",
+        UnexpectedExecutor,
+    )
+    calls: list[str] = []
+
+    with _BaselinePolicyRunner(
+        platform_ids=("P2", "P1"),
+        cpu_workers=1,
+    ) as runner:
+        actions = runner.run(
+            lambda platform_id: calls.append(platform_id) or platform_id
+        )
+
+    assert calls == ["P2", "P1"]
+    assert actions == {"P2": "P2", "P1": "P1"}
+
+
+def test_baseline_policy_runner_reuses_executor_and_returns_canonical_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeFuture:
+        def __init__(self, value: str) -> None:
+            self.value = value
+
+        def result(self) -> str:
+            return self.value
+
+        def cancel(self) -> bool:
+            return False
+
+    class FakeExecutor:
+        instances: ClassVar[list[FakeExecutor]] = []
+
+        def __init__(self, *, max_workers: int, thread_name_prefix: str):
+            self.max_workers = max_workers
+            self.thread_name_prefix = thread_name_prefix
+            self.submitted: list[str] = []
+            self.shutdown_args: tuple[bool, bool] | None = None
+            self.futures: list[FakeFuture] = []
+            self.instances.append(self)
+
+        def submit(self, task, platform_id: str) -> FakeFuture:
+            self.submitted.append(platform_id)
+            future = FakeFuture(task(platform_id))
+            self.futures.append(future)
+            return future
+
+        def shutdown(self, *, wait: bool, cancel_futures: bool) -> None:
+            self.shutdown_args = (wait, cancel_futures)
+
+    monkeypatch.setattr(environment_runner_module, "ThreadPoolExecutor", FakeExecutor)
+    monkeypatch.setattr(
+        environment_runner_module,
+        "as_completed",
+        lambda futures: reversed(tuple(futures)),
+    )
+
+    with _BaselinePolicyRunner(
+        platform_ids=("P1", "P2", "P3"),
+        cpu_workers=8,
+    ) as runner:
+        first = runner.run(lambda platform_id: f"first:{platform_id}")
+        second = runner.run(lambda platform_id: f"second:{platform_id}")
+
+    assert first == {
+        "P1": "first:P1",
+        "P2": "first:P2",
+        "P3": "first:P3",
+    }
+    assert second == {
+        "P1": "second:P1",
+        "P2": "second:P2",
+        "P3": "second:P3",
+    }
+    assert len(FakeExecutor.instances) == 1
+    executor = FakeExecutor.instances[0]
+    assert executor.max_workers == 3
+    assert executor.submitted == [
+        "P1",
+        "P2",
+        "P3",
+        "P1",
+        "P2",
+        "P3",
+    ]
+    assert executor.shutdown_args == (True, True)
+
+
+def test_baseline_policy_runner_cancels_pending_futures_on_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeFuture:
+        def __init__(self, task, platform_id: str) -> None:
+            self._task = task
+            self.platform_id = platform_id
+            self._done = False
+            self.cancelled = False
+
+        def result(self):
+            self._done = True
+            return self._task(self.platform_id)
+
+        def cancel(self) -> bool:
+            if self._done:
+                return False
+            self.cancelled = True
+            self._done = True
+            return True
+
+    class FakeExecutor:
+        instance: ClassVar[FakeExecutor | None] = None
+
+        def __init__(self, *, max_workers: int, thread_name_prefix: str):
+            self.futures: list[FakeFuture] = []
+            self.shutdown_args: tuple[bool, bool] | None = None
+            type(self).instance = self
+
+        def submit(self, task, platform_id: str) -> FakeFuture:
+            future = FakeFuture(task, platform_id)
+            self.futures.append(future)
+            return future
+
+        def shutdown(self, *, wait: bool, cancel_futures: bool) -> None:
+            self.shutdown_args = (wait, cancel_futures)
+
+    monkeypatch.setattr(environment_runner_module, "ThreadPoolExecutor", FakeExecutor)
+    monkeypatch.setattr(
+        environment_runner_module,
+        "as_completed",
+        lambda futures: reversed(tuple(futures)),
+    )
+
+    def decide(platform_id: str) -> str:
+        if platform_id == "P2":
+            raise RuntimeError("policy failed")
+        return platform_id
+
+    with pytest.raises(RuntimeError, match="policy failed"), _BaselinePolicyRunner(
+        platform_ids=("P1", "P2", "P3"),
+        cpu_workers=2,
+    ) as runner:
+        runner.run(decide)
+
+    assert FakeExecutor.instance is not None
+    futures = {
+        future.platform_id: future
+        for future in FakeExecutor.instance.futures
+    }
+    assert futures["P1"].cancelled is True
+    assert futures["P2"].cancelled is False
+    assert futures["P3"].cancelled is False
+    assert FakeExecutor.instance.shutdown_args == (True, True)
 
 
 def _step_result(*outcomes: tuple[str, DecisionOutcomeCode], timestamp: int):
