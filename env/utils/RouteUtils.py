@@ -498,22 +498,18 @@ class CandidateVehicleSelection:
             raise ValueError("shortcut selection contains duplicate vehicles")
 
     @property
-    def first_pass(self) -> tuple[VehicleSnapshot, ...]:
-        """Return the candidates evaluated before a rescue expansion."""
-
-        return self.shortlist
-
-    @property
-    def rescue_candidates(self) -> tuple[VehicleSnapshot, ...]:
-        """Return only vehicles newly added by the rescue expansion."""
-
-        return self.rescue
-
-    @property
     def expanded(self) -> tuple[VehicleSnapshot, ...]:
         """Return the deterministic candidate sequence after expansion."""
 
         return self.shortlist + self.rescue
+
+
+@dataclass(frozen=True, slots=True)
+class _InsertionSearchResult:
+    """Exact options plus whether this search evaluated the rescue tail."""
+
+    options: tuple[RouteInsertionOption, ...]
+    rescue_evaluated: bool
 
 
 class CandidateVehicleSelector:
@@ -714,8 +710,6 @@ class CandidateVehicleSelector:
             shortlist=first_pass,
             rescue=rescue,
         )
-
-    select_candidates = select
 
     def exact_candidates(
         self,
@@ -1146,13 +1140,13 @@ class InsertionPlanner:
             ]
         )
 
-    def feasible_insertions(
+    def _search_feasible_insertions(
         self,
         *,
         parcel: PickupPlanningRequest,
         vehicles: Sequence[VehicleSnapshot],
         current_time_s: int,
-    ) -> tuple[RouteInsertionOption, ...]:
+    ) -> _InsertionSearchResult:
         """Enumerate exact options through the shared EV candidate shortcut.
 
         The selector is owned by this planner instance, so one planning
@@ -1175,7 +1169,8 @@ class InsertionPlanner:
             )
         )
         options = first_pass_options
-        if not options and selection.rescue:
+        rescue_evaluated = not options and bool(selection.rescue)
+        if rescue_evaluated:
             options = tuple(
                 option
                 for vehicle in self._selector.exact_candidates(
@@ -1188,15 +1183,33 @@ class InsertionPlanner:
                     current_time_s=current_time_s,
                 )
             )
-        return tuple(
-            sorted(
-                options,
-                key=lambda item: (
-                    item.vehicle_id,
-                    item.insertion_index,
-                ),
-            )
+        return _InsertionSearchResult(
+            options=tuple(
+                sorted(
+                    options,
+                    key=lambda item: (
+                        item.vehicle_id,
+                        item.insertion_index,
+                    ),
+                )
+            ),
+            rescue_evaluated=rescue_evaluated,
         )
+
+    def feasible_insertions(
+        self,
+        *,
+        parcel: PickupPlanningRequest,
+        vehicles: Sequence[VehicleSnapshot],
+        current_time_s: int,
+    ) -> tuple[RouteInsertionOption, ...]:
+        """Return exact feasible insertion options for the supplied EVs."""
+
+        return self._search_feasible_insertions(
+            parcel=parcel,
+            vehicles=vehicles,
+            current_time_s=current_time_s,
+        ).options
 
     def _base_projection(
         self,

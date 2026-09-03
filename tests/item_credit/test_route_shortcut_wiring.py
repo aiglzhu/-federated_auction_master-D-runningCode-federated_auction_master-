@@ -157,6 +157,25 @@ def test_aggregate_planner_evaluates_rescue_only_after_empty_first_pass() -> Non
     assert counts["shortcut_exact_evaluated"] == 2
 
 
+def test_aggregate_search_reports_when_rescue_was_evaluated() -> None:
+    road = _road()
+    planner = InsertionPlanner(
+        road,
+        shortcut_mode="balanced-shortcut-v1",
+        shortcut_candidate_ev_limit=1,
+        shortcut_rescue_ev_limit=2,
+    )
+
+    result = planner._search_feasible_insertions(
+        parcel=_request(deadline_s=25),
+        vehicles=_rescue_vehicles(),
+        current_time_s=0,
+    )
+
+    assert tuple(option.vehicle_id for option in result.options) == ("b",)
+    assert result.rescue_evaluated is True
+
+
 def test_route_services_forward_shortcut_and_exact_modes() -> None:
     profiler = PerformanceProfiler(enabled=True)
     road = _road(profiler=profiler)
@@ -275,6 +294,50 @@ def test_settlement_cross_candidate_search_uses_shared_aggregate() -> None:
     assert profiler.snapshot()["counts"]["shortcut_exact_evaluated"] == 2
 
 
+def test_settlement_single_ev_replan_uses_shared_aggregate_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    road = _road()
+    engine = SettlementEngine(
+        road_network=road,
+        reward_config=RewardConfig(),
+        auction_config=AuctionConfig(),
+    )
+    vehicle = _vehicle("a", current_node="v1")
+    parcel = _request()
+    option = engine._planner.feasible_insertions(
+        parcel=parcel,
+        vehicles=(vehicle,),
+        current_time_s=0,
+    )[0]
+    stale_option = replace(option, base_route_version=1)
+    aggregate_vehicle_ids: list[tuple[str, ...]] = []
+
+    def record_aggregate(self, **kwargs):
+        del self
+        aggregate_vehicle_ids.append(
+            tuple(item.vehicle_id for item in kwargs["vehicles"])
+        )
+        return ()
+
+    monkeypatch.setattr(
+        InsertionPlanner,
+        "feasible_insertions",
+        record_aggregate,
+    )
+
+    assert (
+        engine._revalidate_or_replan(
+            parcel=parcel,
+            vehicle=vehicle,
+            supplied_option=stale_option,
+            current_time_s=0,
+        )
+        is None
+    )
+    assert aggregate_vehicle_ids == [("a",)]
+
+
 def test_baseline_config_forwards_shared_shortcut_fields() -> None:
     road = _road()
     prepared = SimpleNamespace(
@@ -378,7 +441,9 @@ def test_flta_initial_edges_use_shared_shortcut_aggregate() -> None:
     assert profiler.snapshot()["counts"]["shortcut_exact_evaluated"] == 1
 
 
-def test_flta_refresh_rescans_all_shadow_vehicles_when_edges_empty() -> None:
+def test_flta_refresh_rescans_all_shadow_vehicles_when_edges_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     road = _road()
     base_config = ExperimentConfig()
     config = replace(
@@ -444,6 +509,38 @@ def test_flta_refresh_rescans_all_shadow_vehicles_when_edges_empty() -> None:
         for vehicle in observation.vehicles
         if vehicle.vehicle_id not in first_vehicle_ids
     )
+
+    remaining_vehicle_id = next(iter(sequential.options_for(remaining.parcel_id)))
+    remaining_option = next(
+        iter(sequential.options_for(remaining.parcel_id).values())
+    )
+    refresh_calls = 0
+
+    def no_feasible_option(self, **kwargs):
+        del self, kwargs
+        return None
+
+    def first_pass_refresh(self, pickup):
+        nonlocal refresh_calls
+        del pickup
+        refresh_calls += 1
+        return {remaining_vehicle_id: remaining_option}, False
+
+    monkeypatch.setattr(
+        type(sequential),
+        "_best_option",
+        no_feasible_option,
+    )
+    monkeypatch.setattr(
+        type(sequential),
+        "_options_for_pickup",
+        first_pass_refresh,
+    )
+    sequential._rescue_consumed_by_parcel_id.discard(remaining.parcel_id)
+    sequential._refresh_edges_for_vehicle(remaining_vehicle_id)
+    sequential._refresh_edges_for_vehicle(remaining_vehicle_id)
+
+    assert refresh_calls == 1
 
 
 def test_flta_refresh_does_not_add_non_shortlist_vehicle() -> None:
@@ -595,6 +692,77 @@ def test_flta_failed_rescue_is_not_repeated_after_unrelated_local() -> None:
     assert (
         profiler.snapshot()["counts"]["shortcut_candidates_considered"]
         == count_after_failed_rescue
+    )
+
+
+def test_flta_used_rescue_is_not_repeated_after_rescue_edge_is_exhausted() -> None:
+    profiler = PerformanceProfiler(enabled=True)
+    base_config = ExperimentConfig()
+    config = replace(
+        base_config,
+        dataset=replace(
+            base_config.dataset,
+            name="synthetic",
+            adapter="synthetic",
+            schema_name="synthetic_order_v1",
+        ),
+        routing=replace(
+            base_config.routing,
+            shortcut_mode="balanced-shortcut-v1",
+            shortcut_candidate_ev_limit=1,
+            shortcut_rescue_ev_limit=2,
+        ),
+    )
+    road = _road(profiler=profiler)
+    now = config.simulation.start_time_s
+    pickups = tuple(
+        ParcelDecisionObservation(
+            parcel_id=parcel_id,
+            origin_platform_id="P1",
+            road_node_id="pickup",
+            location=road.location("pickup"),
+            region_id="R1",
+            arrival_time_s=now,
+            deadline_s=now + 25,
+            capacity_units=capacity_units,
+            fare_amount=10.0,
+            status=ParcelStatus.WAITING,
+        )
+        for parcel_id, capacity_units in (("consume", 2), ("blocked", 1))
+    )
+    observation = PlatformObservation(
+        frame=DecisionFrameRef(
+            environment_id="env-1",
+            episode_id="episode-1",
+            decision_frame_id="frame-1",
+            current_time_s=now,
+        ),
+        platform_id="P1",
+        waiting_pickups=pickups,
+        vehicles=_rescue_vehicles(),
+        station_queues=(),
+    )
+    sequential = ConfiguredLocalObservationEncoder(
+        platform_id="P1",
+        config=config,
+        road_network=road,
+    ).begin_sequential_batch(observation, profiler=profiler)
+    consume = next(
+        pickup
+        for pickup in pickups
+        if pickup.parcel_id == "consume"
+    )
+
+    count_before_local = profiler.snapshot()["counts"][
+        "shortcut_candidates_considered"
+    ]
+    assert sequential.options_for("blocked")
+    sequential.apply(pickup=consume, action=ParcelAction.LOCAL)
+
+    assert not sequential.options_for("blocked")
+    assert (
+        profiler.snapshot()["counts"]["shortcut_candidates_considered"]
+        == count_before_local + 1
     )
 
 

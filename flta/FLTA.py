@@ -259,6 +259,7 @@ class _SequentialDecisionBatch:
         "_pending_by_parcel_id",
         "_profiler",
         "_planner",
+        "_rescue_consumed_by_parcel_id",
         "_road_node_ids",
         "_vehicles_by_id",
         "platform_id",
@@ -288,10 +289,13 @@ class _SequentialDecisionBatch:
             vehicle.vehicle_id: vehicle
             for vehicle in observation.vehicles
         }
-        self._edges_by_parcel_id = {
-            parcel_id: self._options_for_pickup(pickup)
-            for parcel_id, pickup in self._pending_by_parcel_id.items()
-        }
+        self._rescue_consumed_by_parcel_id: set[str] = set()
+        self._edges_by_parcel_id = {}
+        for parcel_id, pickup in self._pending_by_parcel_id.items():
+            options, rescue_evaluated = self._options_for_pickup(pickup)
+            self._edges_by_parcel_id[parcel_id] = options
+            if rescue_evaluated:
+                self._rescue_consumed_by_parcel_id.add(parcel_id)
 
     @property
     def has_pending(self) -> bool:
@@ -430,9 +434,9 @@ class _SequentialDecisionBatch:
     def _options_for_pickup(
         self,
         pickup: ParcelDecisionObservation,
-    ) -> dict[str, RouteInsertionOption]:
+    ) -> tuple[dict[str, RouteInsertionOption], bool]:
         if pickup.road_node_id not in self._road_node_ids:
-            return {}
+            return {}, False
         vehicles = tuple(
             vehicle
             for vehicle in self._vehicles_by_id.values()
@@ -453,20 +457,20 @@ class _SequentialDecisionBatch:
             capacity_units=pickup.capacity_units,
         )
         self._profiler.count("route_planning")
-        options = self._planner.feasible_insertions(
+        search = self._planner._search_feasible_insertions(
             parcel=request,
             vehicles=vehicles,
             current_time_s=self._observation.frame.current_time_s,
         )
         best_by_vehicle: dict[str, RouteInsertionOption] = {}
-        for option in options:
+        for option in search.options:
             current = best_by_vehicle.get(option.vehicle_id)
             if (
                 current is None
                 or _insertion_priority(option) < _insertion_priority(current)
             ):
                 best_by_vehicle[option.vehicle_id] = option
-        return best_by_vehicle
+        return best_by_vehicle, search.rescue_evaluated
 
     def _best_option(
         self,
@@ -510,10 +514,13 @@ class _SequentialDecisionBatch:
                 options.pop(vehicle_id, None)
             else:
                 options[vehicle_id] = option
-            if not options:
-                self._edges_by_parcel_id[parcel_id] = (
-                    self._options_for_pickup(pickup)
-                )
+            if (
+                not options
+                and parcel_id not in self._rescue_consumed_by_parcel_id
+            ):
+                self._rescue_consumed_by_parcel_id.add(parcel_id)
+                refreshed_options, _ = self._options_for_pickup(pickup)
+                self._edges_by_parcel_id[parcel_id] = refreshed_options
 
     def _component_for(
         self,

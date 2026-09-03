@@ -1286,9 +1286,9 @@ class SettlementEngine:
         ):
             return supplied_option
         return self._best_option(
-            self._planner.enumerate_feasible(
+            self._planner.feasible_insertions(
                 parcel=parcel,
-                vehicle=vehicle,
+                vehicles=(vehicle,),
                 current_time_s=current_time_s,
             )
         )
