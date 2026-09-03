@@ -1168,20 +1168,14 @@ class InsertionPlanner:
                     current_time_s=current_time_s,
                 )
             )
-        if self._insertion_candidate_limit is None:
-            return tuple(
-                sorted(
-                    options,
-                    key=lambda item: (
-                        item.vehicle_id,
-                        item.insertion_index,
-                    ),
-                )
-            )
         return tuple(
-            sorted(options, key=_insertion_priority)[
-                : self._insertion_candidate_limit
-            ]
+            sorted(
+                options,
+                key=lambda item: (
+                    item.vehicle_id,
+                    item.insertion_index,
+                ),
+            )
         )
 
     def _base_projection(
@@ -1241,10 +1235,17 @@ class RoutePlanningServiceImpl:
     ) -> tuple[RouteInsertionOption, ...]:
         if own_planning_state.platform_id != self.platform_id:
             raise ValueError("planning state belongs to another platform")
-        return self._planner.feasible_insertions(
+        options = self._planner.feasible_insertions(
             parcel=parcel,
             vehicles=own_planning_state.vehicles,
             current_time_s=own_planning_state.frame.current_time_s,
+        )
+        if self._insertion_candidate_limit is None:
+            return options
+        return tuple(
+            sorted(options, key=_insertion_priority)[
+                : self._insertion_candidate_limit
+            ]
         )
 
 

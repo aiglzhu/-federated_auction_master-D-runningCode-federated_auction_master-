@@ -508,6 +508,10 @@ class _SequentialDecisionBatch:
                 options.pop(vehicle_id, None)
             else:
                 options[vehicle_id] = option
+            if not options:
+                self._edges_by_parcel_id[parcel_id] = (
+                    self._options_for_pickup(pickup)
+                )
 
     def _component_for(
         self,

@@ -76,6 +76,7 @@ def _vehicle(
     current_node: str,
     route_stops: tuple[RouteStop, ...] = (),
     load_count: int = 0,
+    max_capacity: int = 2,
     status: VehicleStatus = VehicleStatus.IDLE,
 ) -> VehicleSnapshot:
     road = {
@@ -90,7 +91,7 @@ def _vehicle(
         current_road_node_id=current_node,
         current_location=road[current_node],
         status=status,
-        max_capacity=2,
+        max_capacity=max_capacity,
         speed_km_per_s=0.01,
         service_radius_km=10.0,
         load_count=load_count,
@@ -189,6 +190,30 @@ def test_route_services_forward_shortcut_and_exact_modes() -> None:
     ).feasible_insertions(_request(), state)
     exact_counts = profiler.snapshot()["counts"]
     assert exact_counts["shortcut_exact_evaluated"] == 3
+
+
+def test_route_service_keeps_global_insertion_candidate_limit() -> None:
+    road = _road()
+    vehicles = tuple(
+        _vehicle(vehicle_id, current_node=node)
+        for vehicle_id, node in (("a", "v1"), ("b", "v2"), ("c", "v3"))
+    )
+    state = PlatformPlanningSnapshot(
+        frame=_frame(),
+        platform_id="P1",
+        vehicles=vehicles,
+    )
+
+    options = RoutePlanningServiceImpl(
+        "P1",
+        road,
+        insertion_candidate_limit=1,
+        shortcut_mode="balanced-shortcut-v1",
+        shortcut_candidate_ev_limit=3,
+        shortcut_rescue_ev_limit=3,
+    ).feasible_insertions(_request(), state)
+
+    assert len(options) == 1
 
 
 def test_environment_owned_planning_service_uses_shared_aggregate() -> None:
@@ -350,6 +375,180 @@ def test_flta_initial_edges_use_shared_shortcut_aggregate() -> None:
     sequential = encoder.begin_sequential_batch(observation)
 
     assert sequential.options_for("new")
+    assert profiler.snapshot()["counts"]["shortcut_exact_evaluated"] == 1
+
+
+def test_flta_refresh_rescans_all_shadow_vehicles_when_edges_empty() -> None:
+    road = _road()
+    base_config = ExperimentConfig()
+    config = replace(
+        base_config,
+        dataset=replace(
+            base_config.dataset,
+            name="synthetic",
+            adapter="synthetic",
+            schema_name="synthetic_order_v1",
+        ),
+        routing=replace(
+            base_config.routing,
+            shortcut_mode="balanced-shortcut-v1",
+            shortcut_candidate_ev_limit=1,
+            shortcut_rescue_ev_limit=2,
+        ),
+    )
+    now = config.simulation.start_time_s
+    pickups = tuple(
+        ParcelDecisionObservation(
+            parcel_id=parcel_id,
+            origin_platform_id="P1",
+            road_node_id="pickup",
+            location=road.location("pickup"),
+            region_id="R1",
+            arrival_time_s=now,
+            deadline_s=now + 1_000,
+            fare_amount=10.0,
+            status=ParcelStatus.WAITING,
+        )
+        for parcel_id in ("first", "second")
+    )
+    observation = PlatformObservation(
+        frame=DecisionFrameRef(
+            environment_id="env-1",
+            episode_id="episode-1",
+            decision_frame_id="frame-1",
+            current_time_s=now,
+        ),
+        platform_id="P1",
+        waiting_pickups=pickups,
+        vehicles=(
+            _vehicle("a", current_node="v1", max_capacity=1),
+            _vehicle("b", current_node="v2", max_capacity=1),
+        ),
+        station_queues=(),
+    )
+    sequential = ConfiguredLocalObservationEncoder(
+        platform_id="P1",
+        config=config,
+        road_network=road,
+    ).begin_sequential_batch(observation)
+
+    first = sequential.next_pickup()
+    first_vehicle_ids = tuple(sequential.options_for(first.parcel_id))
+    assert len(first_vehicle_ids) == 1
+    sequential.apply(pickup=first, action=ParcelAction.LOCAL)
+
+    remaining = sequential.next_pickup()
+    assert remaining.parcel_id != first.parcel_id
+    assert tuple(sequential.options_for(remaining.parcel_id)) == tuple(
+        vehicle.vehicle_id
+        for vehicle in observation.vehicles
+        if vehicle.vehicle_id not in first_vehicle_ids
+    )
+
+
+def test_flta_insertion_limit_is_applied_per_vehicle() -> None:
+    base_config = ExperimentConfig()
+    config = replace(
+        base_config,
+        dataset=replace(
+            base_config.dataset,
+            name="synthetic",
+            adapter="synthetic",
+            schema_name="synthetic_order_v1",
+        ),
+        routing=replace(
+            base_config.routing,
+            insertion_candidate_limit=1,
+            shortcut_mode="balanced-shortcut-v1",
+            shortcut_candidate_ev_limit=3,
+            shortcut_rescue_ev_limit=3,
+        ),
+    )
+    road = _road()
+    now = config.simulation.start_time_s
+    pickup = ParcelDecisionObservation(
+        parcel_id="new",
+        origin_platform_id="P1",
+        road_node_id="pickup",
+        location=road.location("pickup"),
+        region_id="R1",
+        arrival_time_s=now,
+        deadline_s=now + 1_000,
+        fare_amount=10.0,
+        status=ParcelStatus.WAITING,
+    )
+    observation = PlatformObservation(
+        frame=DecisionFrameRef(
+            environment_id="env-1",
+            episode_id="episode-1",
+            decision_frame_id="frame-1",
+            current_time_s=now,
+        ),
+        platform_id="P1",
+        waiting_pickups=(pickup,),
+        vehicles=tuple(
+            _vehicle(vehicle_id, current_node=node)
+            for vehicle_id, node in (
+                ("a", "v1"),
+                ("b", "v2"),
+                ("c", "v3"),
+            )
+        ),
+        station_queues=(),
+    )
+
+    sequential = ConfiguredLocalObservationEncoder(
+        platform_id="P1",
+        config=config,
+        road_network=road,
+    ).begin_sequential_batch(observation)
+
+    assert set(sequential.options_for("new")) == {"a", "b", "c"}
+
+
+def test_greedy_candidate_limit_is_shared_selector_bound() -> None:
+    profiler = PerformanceProfiler(enabled=True)
+    road = _road(profiler=profiler)
+    policy = GreedyParcelPolicy(
+        platform_id="P1",
+        road_network=road,
+        greedy_config=GreedyConfig(),
+        routing_config=RoutingConfig(
+            candidate_ev_limit=1,
+        ),
+        travel_cost_per_km=0.05,
+    )
+    pickup = ParcelDecisionObservation(
+        parcel_id="new",
+        origin_platform_id="P1",
+        road_node_id="pickup",
+        location=road.location("pickup"),
+        region_id="R1",
+        arrival_time_s=0,
+        deadline_s=1_000,
+        fare_amount=10.0,
+        status=ParcelStatus.WAITING,
+    )
+    observation = PlatformObservation(
+        frame=_frame(),
+        platform_id="P1",
+        waiting_pickups=(pickup,),
+        vehicles=tuple(
+            _vehicle(vehicle_id, current_node=node)
+            for vehicle_id, node in (
+                ("a", "v1"),
+                ("b", "v2"),
+                ("c", "v3"),
+            )
+        ),
+        station_queues=(),
+    )
+
+    batch = policy.decide(
+        SimpleNamespace(raw_environment_observation=observation)
+    )
+
+    assert batch.decisions[0].action is ParcelAction.LOCAL
     assert profiler.snapshot()["counts"]["shortcut_exact_evaluated"] == 1
 
 

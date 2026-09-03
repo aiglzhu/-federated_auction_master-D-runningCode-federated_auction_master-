@@ -40,7 +40,6 @@ class GreedyParcelPolicy:
     """
 
     __slots__ = (
-        "_candidate_ev_limit",
         "_greedy_config",
         "_planner",
         "_road_node_ids",
@@ -68,20 +67,44 @@ class GreedyParcelPolicy:
             raise ValueError("travel_cost_per_km must be finite and non-negative")
         self.platform_id = platform_id
         self._greedy_config = greedy_config
-        self._candidate_ev_limit = routing_config.candidate_ev_limit
         self._travel_cost_per_km = travel_cost_per_km
+        shortcut_mode = routing_config.shortcut_mode
+        shortcut_candidate_ev_limit = (
+            routing_config.shortcut_candidate_ev_limit
+        )
+        shortcut_rescue_ev_limit = routing_config.shortcut_rescue_ev_limit
+        if routing_config.candidate_ev_limit is not None:
+            shortcut_mode = "balanced-shortcut-v1"
+            shortcut_candidate_ev_limit = (
+                routing_config.candidate_ev_limit
+                if shortcut_candidate_ev_limit is None
+                else min(
+                    shortcut_candidate_ev_limit,
+                    routing_config.candidate_ev_limit,
+                )
+            )
+            shortcut_rescue_ev_limit = (
+                routing_config.candidate_ev_limit
+                if shortcut_rescue_ev_limit is None
+                else min(
+                    shortcut_rescue_ev_limit,
+                    routing_config.candidate_ev_limit,
+                )
+            )
+            if (
+                shortcut_candidate_ev_limit is not None
+                and shortcut_rescue_ev_limit is not None
+                and shortcut_rescue_ev_limit < shortcut_candidate_ev_limit
+            ):
+                shortcut_candidate_ev_limit = shortcut_rescue_ev_limit
         self._planner = InsertionPlanner(
             road_network,
             insertion_candidate_limit=(
                 routing_config.insertion_candidate_limit
             ),
-            shortcut_mode=routing_config.shortcut_mode,
-            shortcut_candidate_ev_limit=(
-                routing_config.shortcut_candidate_ev_limit
-            ),
-            shortcut_rescue_ev_limit=(
-                routing_config.shortcut_rescue_ev_limit
-            ),
+            shortcut_mode=shortcut_mode,
+            shortcut_candidate_ev_limit=shortcut_candidate_ev_limit,
+            shortcut_rescue_ev_limit=shortcut_rescue_ev_limit,
         )
         self._road_node_ids = road_network.node_id_set
 
@@ -168,18 +191,6 @@ class GreedyParcelPolicy:
             vehicles=vehicles,
             current_time_s=observation.frame.current_time_s,
         )
-        if self._candidate_ev_limit is not None:
-            allowed_vehicle_ids: list[str] = []
-            for option in sorted(options, key=_option_priority):
-                if option.vehicle_id not in allowed_vehicle_ids:
-                    allowed_vehicle_ids.append(option.vehicle_id)
-                if len(allowed_vehicle_ids) >= self._candidate_ev_limit:
-                    break
-            options = tuple(
-                option
-                for option in options
-                if option.vehicle_id in allowed_vehicle_ids
-            )
         return min(options, key=_option_priority, default=None)
 
 
