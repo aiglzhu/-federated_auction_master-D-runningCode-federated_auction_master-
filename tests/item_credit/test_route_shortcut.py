@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import json
+from dataclasses import replace
+
 import networkx as nx
 import pytest
 
-from config import ExperimentConfig
+from config import (
+    CONFIG_SCHEMA_VERSION,
+    ExperimentConfig,
+    config_for_data_profile,
+)
 from env.Domain import (
     GeoPoint,
     PickupPlanningRequest,
@@ -15,7 +22,7 @@ from env.Domain import (
     VehicleStatus,
 )
 from env.utils.RoadNetwork import RoadNetwork
-from env.utils.RouteUtils import CandidateVehicleSelector
+from env.utils.RouteUtils import CandidateVehicleSelector, InsertionPlanner
 from performance import PerformanceProfiler
 from run_experiment import _apply_set_overrides
 
@@ -26,12 +33,15 @@ def _road(*, profiler: PerformanceProfiler | None = None) -> RoadNetwork:
         ("v1", 0.0),
         ("v2", 0.001),
         ("v3", 0.002),
+        ("locked", 0.0025),
         ("pickup", 0.003),
+        ("far", 1.0),
     ):
         graph.add_node(node_id, x=longitude, y=30.0)
     graph.add_edge("v1", "v2", length_m=100.0)
     graph.add_edge("v2", "v3", length_m=100.0)
     graph.add_edge("v3", "pickup", length_m=100.0)
+    graph.add_edge("locked", "pickup", length_m=50.0)
     return RoadNetwork(graph, source_cache_size=8, profiler=profiler)
 
 
@@ -41,19 +51,33 @@ def _vehicle(
     load_count: int = 0,
     route_stops: tuple[RouteStop, ...] = (),
     onboard_parcel_ids: tuple[str, ...] = (),
+    current_road_node_id: str | None = None,
+    current_location: GeoPoint | None = None,
+    status: VehicleStatus = VehicleStatus.IDLE,
+    max_capacity: int = 2,
 ) -> VehicleSnapshot:
-    location = {
+    locations = {
         "v1": GeoPoint(longitude_deg=0.0, latitude_deg=30.0),
         "v2": GeoPoint(longitude_deg=0.001, latitude_deg=30.0),
         "v3": GeoPoint(longitude_deg=0.002, latitude_deg=30.0),
-    }[vehicle_id]
+    }
+    current_node = (
+        vehicle_id
+        if current_road_node_id is None
+        else current_road_node_id
+    )
+    location = (
+        locations[vehicle_id]
+        if current_location is None
+        else current_location
+    )
     return VehicleSnapshot(
         vehicle_id=vehicle_id,
         platform_id="P1",
-        current_road_node_id=vehicle_id,
+        current_road_node_id=current_node,
         current_location=location,
-        status=VehicleStatus.IDLE,
-        max_capacity=2,
+        status=status,
+        max_capacity=max_capacity,
         speed_km_per_s=0.01,
         service_radius_km=10.0,
         load_count=load_count,
@@ -108,7 +132,7 @@ def test_balanced_shortcut_is_stable_and_exposes_rescue_tail() -> None:
     road = _road()
     selector = CandidateVehicleSelector(
         road,
-        shortcut_mode="balanced",
+        shortcut_mode="balanced-shortcut-v1",
         shortcut_candidate_ev_limit=1,
         shortcut_rescue_ev_limit=2,
     )
@@ -144,7 +168,7 @@ def test_shortcut_capacity_uses_route_prefix_after_dropoff() -> None:
 
     selection = CandidateVehicleSelector(
         road,
-        shortcut_mode="balanced",
+        shortcut_mode="balanced-shortcut-v1",
         shortcut_candidate_ev_limit=1,
         shortcut_rescue_ev_limit=1,
     ).select(
@@ -154,6 +178,11 @@ def test_shortcut_capacity_uses_route_prefix_after_dropoff() -> None:
     )
 
     assert selection.shortlist == (vehicle,)
+    assert InsertionPlanner(road).enumerate_feasible(
+        parcel=_request(),
+        vehicle=vehicle,
+        current_time_s=0,
+    )
 
 
 def test_shortcut_exact_evaluation_counter_and_rescue_validation() -> None:
@@ -161,7 +190,7 @@ def test_shortcut_exact_evaluation_counter_and_rescue_validation() -> None:
     road = _road(profiler=profiler)
     selector = CandidateVehicleSelector(
         road,
-        shortcut_mode="balanced",
+        shortcut_mode="balanced-shortcut-v1",
         shortcut_candidate_ev_limit=1,
         shortcut_rescue_ev_limit=2,
     )
@@ -181,29 +210,155 @@ def test_shortcut_exact_evaluation_counter_and_rescue_validation() -> None:
     with pytest.raises(ValueError, match="candidate.*positive"):
         CandidateVehicleSelector(
             _road(),
-            shortcut_mode="balanced",
+            shortcut_mode="balanced-shortcut-v1",
             shortcut_candidate_ev_limit=0,
             shortcut_rescue_ev_limit=1,
         )
     with pytest.raises(ValueError, match="rescue.*candidate"):
         CandidateVehicleSelector(
             _road(),
-            shortcut_mode="balanced",
+            shortcut_mode="balanced-shortcut-v1",
             shortcut_candidate_ev_limit=2,
             shortcut_rescue_ev_limit=1,
         )
 
 
-def test_routing_shortcut_defaults_are_snapshot_and_override_visible() -> None:
+def test_active_leg_shortcut_uses_locked_stop_for_geometry_bounds() -> None:
+    road = _road()
+    locked_stop = RouteStop(
+        stop_id="drop:old",
+        stop_type=StopType.DROPOFF,
+        road_node_id="locked",
+        parcel_id="old",
+        station_id=None,
+        deadline_s=None,
+        load_delta=-1,
+    )
+    vehicle = replace(
+        _vehicle(
+            "v1",
+            load_count=1,
+            route_stops=(locked_stop,),
+            onboard_parcel_ids=("old",),
+            current_road_node_id="far",
+            current_location=GeoPoint(longitude_deg=1.0, latitude_deg=30.0),
+            status=VehicleStatus.EN_ROUTE,
+        ),
+        active_leg_target_stop_id=locked_stop.stop_id,
+        active_leg_remaining_distance_km=0.1,
+    )
+
+    selection = CandidateVehicleSelector(
+        road,
+        shortcut_mode="balanced-shortcut-v1",
+        shortcut_candidate_ev_limit=1,
+        shortcut_rescue_ev_limit=1,
+    ).select(
+        parcel=_request(),
+        vehicles=(vehicle,),
+        current_time_s=0,
+    )
+
+    assert selection.shortlist == (vehicle,)
+
+
+def test_shortcut_kd_tree_bounds_route_prefix_scans() -> None:
+    profiler = PerformanceProfiler(enabled=True)
+    graph = nx.Graph()
+    graph.add_node("pickup", x=0.0, y=30.0)
+    vehicles = []
+    for index in range(200):
+        vehicle_id = f"ev-{index:03d}"
+        longitude = index * 0.001
+        graph.add_node(vehicle_id, x=longitude, y=30.0)
+        vehicles.append(
+            _vehicle(
+                vehicle_id,
+                current_road_node_id=vehicle_id,
+                current_location=GeoPoint(
+                    longitude_deg=longitude,
+                    latitude_deg=30.0,
+                ),
+            )
+        )
+    road = RoadNetwork(graph, source_cache_size=8, profiler=profiler)
+
+    selection = CandidateVehicleSelector(
+        road,
+        shortcut_mode="balanced-shortcut-v1",
+        shortcut_candidate_ev_limit=64,
+        shortcut_rescue_ev_limit=128,
+    ).select(
+        parcel=_request(),
+        vehicles=tuple(vehicles),
+        current_time_s=0,
+    )
+
+    counts = profiler.snapshot()["counts"]
+    assert 0 < len(selection.expanded) < 128
+    assert counts["shortcut_spatial_candidates"] < len(vehicles)
+    assert (
+        counts["shortcut_route_prefix_score_calls"]
+        == len(selection.expanded)
+    )
+    assert counts["shortcut_route_prefix_score_calls"] < len(vehicles)
+
+
+def test_shortcut_skips_near_capacity_invalids_before_rescue_survivor() -> None:
+    road = _road()
+    invalid_nearby = (
+        _vehicle("v1", max_capacity=1),
+        _vehicle("v2", max_capacity=1),
+    )
+    valid_after_invalids = _vehicle("v3", max_capacity=2)
+
+    selection = CandidateVehicleSelector(
+        road,
+        shortcut_mode="balanced-shortcut-v1",
+        shortcut_candidate_ev_limit=1,
+        shortcut_rescue_ev_limit=1,
+    ).select(
+        parcel=_request(capacity_units=2),
+        vehicles=invalid_nearby + (valid_after_invalids,),
+        current_time_s=0,
+    )
+
+    assert selection.shortlist == (valid_after_invalids,)
+    assert selection.rescue == ()
+
+
+def test_routing_shortcut_defaults_are_profile_specific_and_snapshot_strict(
+) -> None:
     config = ExperimentConfig()
-    assert config.routing.shortcut_mode == "balanced"
+    assert config.routing.shortcut_mode == "exact"
     assert config.routing.shortcut_candidate_ev_limit == 64
     assert config.routing.shortcut_rescue_ev_limit == 128
 
+    for profile_name in ("formal_cd", "formal_cainiao"):
+        formal_config = config_for_data_profile(profile_name)
+        assert formal_config.routing.shortcut_mode == "balanced-shortcut-v1"
+        assert formal_config.routing.shortcut_candidate_ev_limit == 64
+        assert formal_config.routing.shortcut_rescue_ev_limit == 128
+
     snapshot = config.to_snapshot_dict()
-    assert snapshot["routing"]["shortcut_mode"] == "balanced"
+    assert snapshot["routing"]["shortcut_mode"] == "exact"
     restored = ExperimentConfig.from_snapshot_dict(snapshot)
     assert restored.routing == config.routing
+
+    incomplete_snapshot = json.loads(config.to_json())
+    del incomplete_snapshot["routing"]["shortcut_mode"]
+    with pytest.raises(ValueError, match="shortcut_mode"):
+        ExperimentConfig.from_snapshot_dict(incomplete_snapshot)
+    with pytest.raises(ValueError, match="missing configuration fields"):
+        ExperimentConfig.from_external_json(json.dumps(incomplete_snapshot))
+
+    old_snapshot = config.to_snapshot_dict()
+    old_snapshot["schema_version"] = CONFIG_SCHEMA_VERSION - 1
+    with pytest.raises(ValueError, match="unsupported config schema version"):
+        ExperimentConfig.from_json(json.dumps(old_snapshot))
+
+    with pytest.raises(ValueError, match="shortcut_mode"):
+        CandidateVehicleSelector(_road(), shortcut_mode="balanced")
 
     resolved, overrides = _apply_set_overrides(
         config,

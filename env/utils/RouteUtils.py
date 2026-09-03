@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from math import cos, isclose, isfinite, radians
+from math import cos, isclose, isfinite, pi, radians, sin
 
 from scipy.spatial import cKDTree
 
@@ -514,13 +514,13 @@ class CandidateVehicleSelector:
     """
 
     __slots__ = (
-        "_indexed_vehicles",
+        "_indexed_snapshot_key",
         "_profiler",
         "_road_network",
         "_shortcut_candidate_ev_limit",
         "_shortcut_mode",
         "_shortcut_rescue_ev_limit",
-        "_spatial_scale",
+        "_spatial_anchor_locations",
         "_spatial_tree",
     )
 
@@ -528,7 +528,7 @@ class CandidateVehicleSelector:
         self,
         road_network: RoadNetwork,
         *,
-        shortcut_mode: str = "balanced",
+        shortcut_mode: str = "exact",
         shortcut_candidate_ev_limit: int | None = 64,
         shortcut_rescue_ev_limit: int | None = 128,
     ) -> None:
@@ -536,12 +536,11 @@ class CandidateVehicleSelector:
             raise TypeError("road_network must be a RoadNetwork")
         if type(shortcut_mode) is not str or shortcut_mode not in {
             "exact",
-            "balanced",
             "balanced-shortcut-v1",
         }:
             raise ValueError(
-                "shortcut_mode must be 'exact', 'balanced', "
-                "or 'balanced-shortcut-v1'"
+                "shortcut_mode must be 'exact' or "
+                "'balanced-shortcut-v1'"
             )
         for name, value in (
             ("shortcut_candidate_ev_limit", shortcut_candidate_ev_limit),
@@ -568,9 +567,9 @@ class CandidateVehicleSelector:
         self._shortcut_mode = shortcut_mode
         self._shortcut_candidate_ev_limit = shortcut_candidate_ev_limit
         self._shortcut_rescue_ev_limit = shortcut_rescue_ev_limit
-        self._indexed_vehicles = None
+        self._indexed_snapshot_key = None
+        self._spatial_anchor_locations = None
         self._spatial_tree = None
-        self._spatial_scale = 1.0
 
     def select(
         self,
@@ -620,17 +619,44 @@ class CandidateVehicleSelector:
             return CandidateVehicleSelection(shortlist=(), rescue=())
 
         target_location = self._road_network.location(parcel.road_node_id)
+        first_limit = self._shortcut_candidate_ev_limit
+        rescue_limit = self._shortcut_rescue_ev_limit
+        effective_radii = tuple(
+            self._effective_service_radius(vehicle)
+            for vehicle in ordered_vehicles
+        )
+        max_effective_radius = max(effective_radii, default=0.0)
+        if max_effective_radius <= _NUMERIC_TOLERANCE:
+            self._count("shortcut_spatial_candidates", 0)
+            self._count("shortcut_candidates_shortlisted", 0)
+            self._count("shortcut_rescue_candidates", 0)
+            return CandidateVehicleSelection(shortlist=(), rescue=())
+
         self._prepare_spatial_index(ordered_vehicles)
         assert self._spatial_tree is not None
-        # Build/query one snapshot-local KD-tree.  Final ordering remains the
-        # route-insertion lower bound followed by vehicle ID.
+        assert self._spatial_anchor_locations is not None
+        # The tree stores Earth-centered coordinates, so the chord radius is
+        # a safe superset of the requested great-circle serving range.
         spatial_target = self._spatial_coordinates(target_location)
-        _, spatial_order = self._spatial_tree.query(
+        spatial_order = self._spatial_tree.query_ball_point(
             spatial_target,
-            k=len(ordered_vehicles),
+            r=_arc_to_chord_km(max_effective_radius),
         )
-        if len(ordered_vehicles) == 1:
-            spatial_order = (spatial_order,)
+        spatial_order = sorted(
+            (
+                int(position)
+                for position in spatial_order
+                if effective_radii[int(position)] > _NUMERIC_TOLERANCE
+            ),
+            key=lambda position: (
+                _geometric_distance_km(
+                    self._spatial_anchor_locations[position],
+                    target_location,
+                ),
+                ordered_vehicles[position].vehicle_id,
+            ),
+        )
+        self._count("shortcut_spatial_candidates", len(spatial_order))
         ranked: list[tuple[float, str, VehicleSnapshot]] = []
         for vehicle_position in spatial_order:
             vehicle = ordered_vehicles[int(vehicle_position)]
@@ -646,10 +672,14 @@ class CandidateVehicleSelector:
                 self._count("shortcut_candidates_coarse_rejected")
                 continue
             ranked.append((score, vehicle.vehicle_id, vehicle))
+            if (
+                first_limit is not None
+                and rescue_limit is not None
+                and len(ranked) >= rescue_limit
+            ):
+                break
         ranked.sort(key=lambda item: (item[0], item[1]))
         candidates = tuple(item[2] for item in ranked)
-        first_limit = self._shortcut_candidate_ev_limit
-        rescue_limit = self._shortcut_rescue_ev_limit
         first_pass = (
             candidates
             if first_limit is None
@@ -704,14 +734,21 @@ class CandidateVehicleSelector:
             )
         ):
             return None
+        anchor_location = self._query_anchor(vehicle)
         service_distance_km = _geometric_distance_km(
-            vehicle.current_location,
+            anchor_location,
             target_location,
         )
+        effective_radius_km = self._effective_service_radius(vehicle)
         if (
             service_distance_km
-            > vehicle.service_radius_km + _NUMERIC_TOLERANCE
-            or current_time_s + service_distance_km / vehicle.speed_km_per_s
+            > effective_radius_km + _NUMERIC_TOLERANCE
+            or current_time_s
+            + (
+                vehicle.active_leg_remaining_distance_km
+                + service_distance_km
+            )
+            / vehicle.speed_km_per_s
             > parcel.deadline_s + _NUMERIC_TOLERANCE
         ):
             return None
@@ -731,6 +768,7 @@ class CandidateVehicleSelector:
         parcel: PickupPlanningRequest,
         target_location: GeoPoint,
     ) -> float | None:
+        self._count("shortcut_route_prefix_score_calls")
         route_stops = vehicle.route_stops
         first_insertion_index = (
             1 if vehicle.active_leg_target_stop_id is not None else 0
@@ -795,24 +833,54 @@ class CandidateVehicleSelector:
         self,
         vehicles: tuple[VehicleSnapshot, ...],
     ) -> None:
-        if self._indexed_vehicles == vehicles:
-            return
-        mean_latitude = sum(
-            vehicle.current_location.latitude_deg
-            for vehicle in vehicles
-        ) / len(vehicles)
-        self._spatial_scale = cos(radians(mean_latitude))
-        coordinates = tuple(
-            self._spatial_coordinates(vehicle.current_location)
+        snapshot_key = tuple(
+            (
+                vehicle.vehicle_id,
+                vehicle.current_road_node_id,
+                vehicle.current_location.longitude_deg,
+                vehicle.current_location.latitude_deg,
+                vehicle.active_leg_target_stop_id,
+                vehicle.active_leg_remaining_distance_km,
+                (
+                    vehicle.route_stops[0].road_node_id
+                    if vehicle.active_leg_target_stop_id is not None
+                    else None
+                ),
+            )
             for vehicle in vehicles
         )
+        if self._indexed_snapshot_key == snapshot_key:
+            return
+        anchor_locations = tuple(
+            self._query_anchor(vehicle) for vehicle in vehicles
+        )
+        coordinates = tuple(
+            self._spatial_coordinates(anchor) for anchor in anchor_locations
+        )
         self._spatial_tree = cKDTree(coordinates)
-        self._indexed_vehicles = vehicles
+        self._spatial_anchor_locations = anchor_locations
+        self._indexed_snapshot_key = snapshot_key
 
-    def _spatial_coordinates(self, point: GeoPoint) -> tuple[float, float]:
+    def _query_anchor(self, vehicle: VehicleSnapshot) -> GeoPoint:
+        if vehicle.active_leg_target_stop_id is None:
+            return vehicle.current_location
+        return self._road_network.location(vehicle.route_stops[0].road_node_id)
+
+    def _effective_service_radius(self, vehicle: VehicleSnapshot) -> float:
+        if vehicle.active_leg_target_stop_id is None:
+            return vehicle.service_radius_km
         return (
-            point.longitude_deg * self._spatial_scale,
-            point.latitude_deg,
+            vehicle.service_radius_km
+            - vehicle.active_leg_remaining_distance_km
+        )
+
+    def _spatial_coordinates(self, point: GeoPoint) -> tuple[float, float, float]:
+        latitude = radians(point.latitude_deg)
+        longitude = radians(point.longitude_deg)
+        return (
+            _EARTH_RADIUS_KM * cos(latitude) * cos(longitude),
+            _EARTH_RADIUS_KM * cos(latitude) * sin(longitude),
+            _EARTH_RADIUS_KM * sin(latitude),
         )
 
     def _count(self, name: str, amount: int = 1) -> None:
@@ -835,6 +903,16 @@ def _geometric_distance_km(left: GeoPoint, right: GeoPoint) -> float:
     )
     north_south_delta_km = _EARTH_RADIUS_KM * latitude_delta
     return (east_west_delta_km**2 + north_south_delta_km**2) ** 0.5
+
+
+def _arc_to_chord_km(distance_km: float) -> float:
+    """Convert a great-circle radius to a safe Earth-chord query radius."""
+
+    if distance_km >= pi * _EARTH_RADIUS_KM:
+        return 2.0 * _EARTH_RADIUS_KM
+    return 2.0 * _EARTH_RADIUS_KM * sin(
+        distance_km / (2.0 * _EARTH_RADIUS_KM)
+    )
 
 
 class InsertionPlanner:

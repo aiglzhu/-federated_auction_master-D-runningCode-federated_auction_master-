@@ -140,7 +140,7 @@ def test_opportunity_loss_lineage_and_checkpoint_schema_reject_old_state() -> No
     assert MECHANISM_LINEAGE == "v5-mixed-attribution-expiry-fare"
     assert DDQN_CHECKPOINT_SCHEMA_VERSION == 13
     assert CHECKPOINT_CONFIG_SCHEMA_VERSION == 13
-    assert CONFIG_SCHEMA_VERSION == 31
+    assert CONFIG_SCHEMA_VERSION == 32
     agent = PrivateDDQNAgent(
         platform_id="P1",
         config=DDQNConfig(),

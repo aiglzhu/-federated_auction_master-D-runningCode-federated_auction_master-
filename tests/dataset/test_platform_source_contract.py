@@ -402,7 +402,7 @@ def test_explicit_p1_to_p4_mappings_remain_unchanged() -> None:
     } == {platform_id: expected[platform_id] for platform_id in ("P1", "P2", "P3", "P4")}
 
 
-def test_old_schema_v31_snapshot_defaults_new_quotas_to_uniform() -> None:
+def test_current_schema_snapshot_defaults_new_quotas_to_uniform() -> None:
     from config import ExperimentConfig
 
     snapshot = ExperimentConfig().to_snapshot_dict()

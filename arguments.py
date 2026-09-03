@@ -107,7 +107,7 @@ EV_PLATFORM_OVERRIDES = ()  # 平台级完整车队覆盖。
 # 路线、贪心与仿真
 CANDIDATE_EV_LIMIT = None  # 候选车辆上限；None 为精确全量，正整数启用近似预筛选。
 INSERTION_CANDIDATE_LIMIT = None  # 插入位置上限；None 为精确全量，正整数启用近似预筛选。
-SHORTCUT_MODE = "balanced"  # 共享 EV Shortcut；exact 用于精确审计。
+SHORTCUT_MODE = "exact"  # 默认保持精确；正式 profile 显式启用 Shortcut。
 SHORTCUT_CANDIDATE_EV_LIMIT = 64  # Shortcut 首轮 EV 上限。
 SHORTCUT_RESCUE_EV_LIMIT = 128  # 首轮无精确项时的确定性救援上限。
 MIN_LOCAL_NET_UTILITY_AMOUNT = 0.0  # 本地贪心接受的最小净效用。

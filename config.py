@@ -21,7 +21,7 @@ import arguments
 from artifact_schema import MECHANISM_LINEAGE
 
 PROJECT_ROOT = arguments.PROJECT_ROOT
-CONFIG_SCHEMA_VERSION = 31
+CONFIG_SCHEMA_VERSION = 32
 CHECKPOINT_CONFIG_SCHEMA_VERSION = 13
 CONFIG_RESOLUTION_SCHEMA_VERSION = 1
 
@@ -719,9 +719,9 @@ class RoutingConfig:
 
     candidate_ev_limit: int | None = arguments.CANDIDATE_EV_LIMIT
     insertion_candidate_limit: int | None = arguments.INSERTION_CANDIDATE_LIMIT
-    shortcut_mode: Literal[
-        "exact", "balanced", "balanced-shortcut-v1"
-    ] = arguments.SHORTCUT_MODE
+    shortcut_mode: Literal["exact", "balanced-shortcut-v1"] = (
+        arguments.SHORTCUT_MODE
+    )
     shortcut_candidate_ev_limit: int | None = (
         arguments.SHORTCUT_CANDIDATE_EV_LIMIT
     )
@@ -736,12 +736,11 @@ class RoutingConfig:
                 _require_positive(f"routing.{name}", value)
         if type(self.shortcut_mode) is not str or self.shortcut_mode not in {
             "exact",
-            "balanced",
             "balanced-shortcut-v1",
         }:
             raise ValueError(
-                "routing.shortcut_mode must be 'exact', 'balanced', "
-                "or 'balanced-shortcut-v1'"
+                "routing.shortcut_mode must be 'exact' or "
+                "'balanced-shortcut-v1'"
             )
         for name, value in (
             ("shortcut_candidate_ev_limit", self.shortcut_candidate_ev_limit),
@@ -1732,6 +1731,18 @@ class ExperimentConfig:
             for item in dataset["platform_source_files"]
         )
 
+        routing = dict(_require_mapping(payload.pop("routing"), "routing"))
+        for field_name in (
+            "shortcut_mode",
+            "shortcut_candidate_ev_limit",
+            "shortcut_rescue_ev_limit",
+        ):
+            if field_name not in routing:
+                raise ValueError(
+                    "routing snapshot is missing required field: "
+                    f"{field_name}"
+                )
+
         auction = dict(
             _require_mapping(payload.pop("auction"), "auction")
         )
@@ -1768,9 +1779,7 @@ class ExperimentConfig:
             ev=_ev_config_from_snapshot(
                 _require_mapping(payload.pop("ev"), "ev")
             ),
-            routing=RoutingConfig(
-                **_require_mapping(payload.pop("routing"), "routing")
-            ),
+            routing=RoutingConfig(**routing),
             greedy=GreedyConfig(
                 **_require_mapping(payload.pop("greedy"), "greedy")
             ),
@@ -1882,8 +1891,8 @@ def config_for_data_profile(
 ) -> ExperimentConfig:
     """Derive a real-data config from one immutable formal data profile.
 
-    The helper only resolves config-owned values.  Profile-specific canonical
-    selection remains at the experiment preparation boundary.
+    This is the single formal-profile boundary for the canonical shared
+    Shortcut defaults; ordinary and synthetic configs retain exact routing.
     """
 
     from experiments.data_profiles import (
@@ -1964,6 +1973,12 @@ def config_for_data_profile(
     )
     config = replace(
         base,
+        routing=replace(
+            base.routing,
+            shortcut_mode="balanced-shortcut-v1",
+            shortcut_candidate_ev_limit=64,
+            shortcut_rescue_ev_limit=128,
+        ),
         paths=paths,
         stations=replace(
             base.stations,
