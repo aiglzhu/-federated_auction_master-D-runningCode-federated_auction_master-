@@ -715,10 +715,17 @@ class EVConfig:
 
 @dataclass(frozen=True, slots=True)
 class RoutingConfig:
-    """Exact insertion search and safe shortlist bounds."""
+    """Exact insertion search and shared private EV Shortcut bounds."""
 
     candidate_ev_limit: int | None = arguments.CANDIDATE_EV_LIMIT
     insertion_candidate_limit: int | None = arguments.INSERTION_CANDIDATE_LIMIT
+    shortcut_mode: Literal[
+        "exact", "balanced", "balanced-shortcut-v1"
+    ] = arguments.SHORTCUT_MODE
+    shortcut_candidate_ev_limit: int | None = (
+        arguments.SHORTCUT_CANDIDATE_EV_LIMIT
+    )
+    shortcut_rescue_ev_limit: int | None = arguments.SHORTCUT_RESCUE_EV_LIMIT
 
     def validate(self) -> None:
         for name, value in (
@@ -727,6 +734,36 @@ class RoutingConfig:
         ):
             if value is not None:
                 _require_positive(f"routing.{name}", value)
+        if type(self.shortcut_mode) is not str or self.shortcut_mode not in {
+            "exact",
+            "balanced",
+            "balanced-shortcut-v1",
+        }:
+            raise ValueError(
+                "routing.shortcut_mode must be 'exact', 'balanced', "
+                "or 'balanced-shortcut-v1'"
+            )
+        for name, value in (
+            ("shortcut_candidate_ev_limit", self.shortcut_candidate_ev_limit),
+            ("shortcut_rescue_ev_limit", self.shortcut_rescue_ev_limit),
+        ):
+            if value is not None and (
+                type(value) is not int
+                or value <= 0
+            ):
+                raise ValueError(
+                    f"routing.{name} must be a positive integer or null"
+                )
+        if (
+            self.shortcut_candidate_ev_limit is not None
+            and self.shortcut_rescue_ev_limit is not None
+            and self.shortcut_rescue_ev_limit
+            < self.shortcut_candidate_ev_limit
+        ):
+            raise ValueError(
+                "routing.shortcut_rescue_ev_limit must be at least "
+                "routing.shortcut_candidate_ev_limit"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -2311,6 +2348,8 @@ def _validate_external_snapshot(
     if path in {
         "routing.candidate_ev_limit",
         "routing.insertion_candidate_limit",
+        "routing.shortcut_candidate_ev_limit",
+        "routing.shortcut_rescue_ev_limit",
     }:
         if value is None:
             return

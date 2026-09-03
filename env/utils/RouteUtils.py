@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from math import isclose, isfinite
+from math import cos, isclose, isfinite, radians
+
+from scipy.spatial import cKDTree
 
 from env.Domain import (
+    GeoPoint,
     PickupPlanningRequest,
     PlatformPlanningSnapshot,
     RouteInsertionOption,
@@ -17,6 +21,7 @@ from env.Domain import (
 from env.utils.GraphUtils import RoadNetwork
 
 _NUMERIC_TOLERANCE = 1e-12
+_EARTH_RADIUS_KM = 6_371.0088
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -461,6 +466,375 @@ class FeasibilityChecker:
                 return False
             previous_load = load_count
         return True
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateVehicleSelection:
+    """Stable first-pass and rescue candidates for one private parcel query."""
+
+    shortlist: tuple[VehicleSnapshot, ...]
+    rescue: tuple[VehicleSnapshot, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "shortlist", tuple(self.shortlist))
+        object.__setattr__(self, "rescue", tuple(self.rescue))
+        vehicle_ids = tuple(
+            vehicle.vehicle_id
+            for vehicle in self.shortlist + self.rescue
+        )
+        if len(vehicle_ids) != len(set(vehicle_ids)):
+            raise ValueError("shortcut selection contains duplicate vehicles")
+
+    @property
+    def first_pass(self) -> tuple[VehicleSnapshot, ...]:
+        """Return the candidates evaluated before a rescue expansion."""
+
+        return self.shortlist
+
+    @property
+    def rescue_candidates(self) -> tuple[VehicleSnapshot, ...]:
+        """Return only vehicles newly added by the rescue expansion."""
+
+        return self.rescue
+
+    @property
+    def expanded(self) -> tuple[VehicleSnapshot, ...]:
+        """Return the deterministic candidate sequence after expansion."""
+
+        return self.shortlist + self.rescue
+
+
+class CandidateVehicleSelector:
+    """Select a deterministic private EV shortlist before exact insertion.
+
+    ``rescue`` is the additional tail between the first-pass and rescue caps;
+    callers can evaluate it only when the first exact pass has no option.
+    Exact mode bypasses every coarse predicate and returns every input vehicle
+    in vehicle-ID order.
+    """
+
+    __slots__ = (
+        "_indexed_vehicles",
+        "_profiler",
+        "_road_network",
+        "_shortcut_candidate_ev_limit",
+        "_shortcut_mode",
+        "_shortcut_rescue_ev_limit",
+        "_spatial_scale",
+        "_spatial_tree",
+    )
+
+    def __init__(
+        self,
+        road_network: RoadNetwork,
+        *,
+        shortcut_mode: str = "balanced",
+        shortcut_candidate_ev_limit: int | None = 64,
+        shortcut_rescue_ev_limit: int | None = 128,
+    ) -> None:
+        if not isinstance(road_network, RoadNetwork):
+            raise TypeError("road_network must be a RoadNetwork")
+        if type(shortcut_mode) is not str or shortcut_mode not in {
+            "exact",
+            "balanced",
+            "balanced-shortcut-v1",
+        }:
+            raise ValueError(
+                "shortcut_mode must be 'exact', 'balanced', "
+                "or 'balanced-shortcut-v1'"
+            )
+        for name, value in (
+            ("shortcut_candidate_ev_limit", shortcut_candidate_ev_limit),
+            ("shortcut_rescue_ev_limit", shortcut_rescue_ev_limit),
+        ):
+            if value is not None and (
+                type(value) is not int
+                or value <= 0
+            ):
+                raise ValueError(
+                    f"{name} must be a positive integer or null"
+                )
+        if (
+            shortcut_candidate_ev_limit is not None
+            and shortcut_rescue_ev_limit is not None
+            and shortcut_rescue_ev_limit < shortcut_candidate_ev_limit
+        ):
+            raise ValueError(
+                "shortcut_rescue_ev_limit must be at least "
+                "shortcut_candidate_ev_limit"
+            )
+        self._road_network = road_network
+        self._profiler = road_network.profiler
+        self._shortcut_mode = shortcut_mode
+        self._shortcut_candidate_ev_limit = shortcut_candidate_ev_limit
+        self._shortcut_rescue_ev_limit = shortcut_rescue_ev_limit
+        self._indexed_vehicles = None
+        self._spatial_tree = None
+        self._spatial_scale = 1.0
+
+    def select(
+        self,
+        *,
+        parcel: PickupPlanningRequest,
+        vehicles: Sequence[VehicleSnapshot],
+        current_time_s: int,
+    ) -> CandidateVehicleSelection:
+        """Return first-pass and additional rescue EVs for one parcel."""
+
+        if not isinstance(parcel, PickupPlanningRequest):
+            raise TypeError("parcel must be a PickupPlanningRequest")
+        if (
+            not isinstance(current_time_s, int)
+            or isinstance(current_time_s, bool)
+            or current_time_s < 0
+        ):
+            raise ValueError("current_time_s must be a non-negative integer")
+        vehicle_tuple = tuple(vehicles)
+        if any(
+            not isinstance(vehicle, VehicleSnapshot)
+            for vehicle in vehicle_tuple
+        ):
+            raise TypeError("vehicles must contain VehicleSnapshot values")
+        if len({vehicle.vehicle_id for vehicle in vehicle_tuple}) != len(
+            vehicle_tuple
+        ):
+            raise ValueError("vehicles must have unique IDs")
+        ordered_vehicles = tuple(
+            sorted(vehicle_tuple, key=lambda vehicle: vehicle.vehicle_id)
+        )
+        self._count("shortcut_candidates_considered", len(ordered_vehicles))
+
+        if self._shortcut_mode == "exact":
+            self._count(
+                "shortcut_candidates_shortlisted",
+                len(ordered_vehicles),
+            )
+            self._count("shortcut_rescue_candidates", 0)
+            return CandidateVehicleSelection(
+                shortlist=ordered_vehicles,
+                rescue=(),
+            )
+        if not ordered_vehicles:
+            self._count("shortcut_candidates_shortlisted", 0)
+            self._count("shortcut_rescue_candidates", 0)
+            return CandidateVehicleSelection(shortlist=(), rescue=())
+
+        target_location = self._road_network.location(parcel.road_node_id)
+        self._prepare_spatial_index(ordered_vehicles)
+        assert self._spatial_tree is not None
+        # Build/query one snapshot-local KD-tree.  Final ordering remains the
+        # route-insertion lower bound followed by vehicle ID.
+        spatial_target = self._spatial_coordinates(target_location)
+        _, spatial_order = self._spatial_tree.query(
+            spatial_target,
+            k=len(ordered_vehicles),
+        )
+        if len(ordered_vehicles) == 1:
+            spatial_order = (spatial_order,)
+        ranked: list[tuple[float, str, VehicleSnapshot]] = []
+        for vehicle_position in spatial_order:
+            vehicle = ordered_vehicles[int(vehicle_position)]
+            if vehicle.status is not VehicleStatus.RETURNING:
+                self._validate_vehicle_nodes(vehicle)
+            score = self._coarse_score(
+                vehicle=vehicle,
+                parcel=parcel,
+                target_location=target_location,
+                current_time_s=current_time_s,
+            )
+            if score is None:
+                self._count("shortcut_candidates_coarse_rejected")
+                continue
+            ranked.append((score, vehicle.vehicle_id, vehicle))
+        ranked.sort(key=lambda item: (item[0], item[1]))
+        candidates = tuple(item[2] for item in ranked)
+        first_limit = self._shortcut_candidate_ev_limit
+        rescue_limit = self._shortcut_rescue_ev_limit
+        first_pass = (
+            candidates
+            if first_limit is None
+            else candidates[:first_limit]
+        )
+        expanded = (
+            candidates
+            if rescue_limit is None
+            else candidates[:rescue_limit]
+        )
+        rescue = expanded[len(first_pass):]
+        self._count("shortcut_candidates_shortlisted", len(first_pass))
+        self._count("shortcut_rescue_candidates", len(rescue))
+        return CandidateVehicleSelection(
+            shortlist=first_pass,
+            rescue=rescue,
+        )
+
+    select_candidates = select
+
+    def exact_candidates(
+        self,
+        selection: CandidateVehicleSelection,
+        *,
+        rescue: bool = False,
+    ) -> tuple[VehicleSnapshot, ...]:
+        """Return one exact-evaluation pass and count its actual candidates."""
+
+        if not isinstance(selection, CandidateVehicleSelection):
+            raise TypeError("selection must be a CandidateVehicleSelection")
+        if type(rescue) is not bool:
+            raise TypeError("rescue must be a bool")
+        candidates = selection.rescue if rescue else selection.shortlist
+        self._count("shortcut_exact_evaluated", len(candidates))
+        return candidates
+
+    def _coarse_score(
+        self,
+        *,
+        vehicle: VehicleSnapshot,
+        parcel: PickupPlanningRequest,
+        target_location: GeoPoint,
+        current_time_s: int,
+    ) -> float | None:
+        if (
+            vehicle.status is VehicleStatus.RETURNING
+            or parcel.arrival_time_s > current_time_s
+            or parcel.capacity_units > vehicle.max_capacity
+            or any(
+                stop.parcel_id == parcel.parcel_id
+                for stop in vehicle.route_stops
+            )
+        ):
+            return None
+        service_distance_km = _geometric_distance_km(
+            vehicle.current_location,
+            target_location,
+        )
+        if (
+            service_distance_km
+            > vehicle.service_radius_km + _NUMERIC_TOLERANCE
+            or current_time_s + service_distance_km / vehicle.speed_km_per_s
+            > parcel.deadline_s + _NUMERIC_TOLERANCE
+        ):
+            return None
+        insertion_score = self._geometric_insertion_score(
+            vehicle=vehicle,
+            parcel=parcel,
+            target_location=target_location,
+        )
+        if insertion_score is None:
+            return None
+        return insertion_score
+
+    def _geometric_insertion_score(
+        self,
+        *,
+        vehicle: VehicleSnapshot,
+        parcel: PickupPlanningRequest,
+        target_location: GeoPoint,
+    ) -> float | None:
+        route_stops = vehicle.route_stops
+        first_insertion_index = (
+            1 if vehicle.active_leg_target_stop_id is not None else 0
+        )
+        final_insertion_index = len(route_stops)
+        if (
+            route_stops
+            and route_stops[-1].stop_type is StopType.STATION_RETURN
+        ):
+            final_insertion_index -= 1
+        if first_insertion_index > final_insertion_index:
+            return None
+
+        best_score: float | None = None
+        prefix_load = vehicle.load_count
+        for insertion_index in range(final_insertion_index + 1):
+            if (
+                insertion_index >= first_insertion_index
+                and prefix_load + parcel.capacity_units
+                <= vehicle.max_capacity
+            ):
+                previous_location = (
+                    vehicle.current_location
+                    if insertion_index == 0
+                    else self._road_network.location(
+                        route_stops[insertion_index - 1].road_node_id
+                    )
+                )
+                next_location = (
+                    self._road_network.location(
+                        route_stops[insertion_index].road_node_id
+                    )
+                    if insertion_index < len(route_stops)
+                    else None
+                )
+                score = _geometric_distance_km(
+                    previous_location,
+                    target_location,
+                )
+                if next_location is not None:
+                    score += _geometric_distance_km(
+                        target_location,
+                        next_location,
+                    )
+                    score -= _geometric_distance_km(
+                        previous_location,
+                        next_location,
+                    )
+                score = max(0.0, score)
+                if best_score is None or score < best_score:
+                    best_score = score
+            if insertion_index < len(route_stops):
+                prefix_load += route_stops[insertion_index].load_delta
+        return best_score
+
+    def _validate_vehicle_nodes(self, vehicle: VehicleSnapshot) -> None:
+        self._road_network.location(vehicle.current_road_node_id)
+        for stop in vehicle.route_stops:
+            self._road_network.location(stop.road_node_id)
+
+    def _prepare_spatial_index(
+        self,
+        vehicles: tuple[VehicleSnapshot, ...],
+    ) -> None:
+        if self._indexed_vehicles == vehicles:
+            return
+        mean_latitude = sum(
+            vehicle.current_location.latitude_deg
+            for vehicle in vehicles
+        ) / len(vehicles)
+        self._spatial_scale = cos(radians(mean_latitude))
+        coordinates = tuple(
+            self._spatial_coordinates(vehicle.current_location)
+            for vehicle in vehicles
+        )
+        self._spatial_tree = cKDTree(coordinates)
+        self._indexed_vehicles = vehicles
+
+    def _spatial_coordinates(self, point: GeoPoint) -> tuple[float, float]:
+        return (
+            point.longitude_deg * self._spatial_scale,
+            point.latitude_deg,
+        )
+
+    def _count(self, name: str, amount: int = 1) -> None:
+        if self._profiler is not None and self._profiler.enabled:
+            self._profiler.count(name, amount)
+
+
+def _geometric_distance_km(left: GeoPoint, right: GeoPoint) -> float:
+    """Return an optimistic straight-line distance lower bound."""
+
+    mean_latitude = radians(
+        (left.latitude_deg + right.latitude_deg) / 2.0
+    )
+    longitude_delta = radians(right.longitude_deg - left.longitude_deg)
+    latitude_delta = radians(right.latitude_deg - left.latitude_deg)
+    east_west_delta_km = (
+        _EARTH_RADIUS_KM
+        * longitude_delta
+        * cos(mean_latitude)
+    )
+    north_south_delta_km = _EARTH_RADIUS_KM * latitude_delta
+    return (east_west_delta_km**2 + north_south_delta_km**2) ** 0.5
 
 
 class InsertionPlanner:
