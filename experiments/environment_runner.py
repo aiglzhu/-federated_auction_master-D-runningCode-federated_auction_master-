@@ -12,6 +12,7 @@ from types import MappingProxyType
 from baseline import BaselineMethod, build_baseline_components
 from baseline.Greedy import build_neutral_greedy_context
 from config import (
+    ConfigSource,
     DatasetSplit,
     ExperimentConfig,
     PlatformEVConfig,
@@ -150,8 +151,14 @@ class ChengduPointRunner:
             self.base_config_source = config_resolution.source
             self.base_config_overrides = config_resolution.overrides
         else:
-            self.base_config = base_config or ExperimentConfig()
-            self.base_config_source = None
+            self.base_config = (
+                ExperimentConfig() if base_config is None else base_config
+            )
+            self.base_config_source = (
+                ConfigSource(kind="programmatic")
+                if base_config is not None
+                else None
+            )
             self.base_config_overrides = ()
         self.checkpoint_path = (
             None if checkpoint_path is None else Path(checkpoint_path)

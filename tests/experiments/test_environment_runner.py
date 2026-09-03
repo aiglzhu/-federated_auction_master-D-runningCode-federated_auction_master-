@@ -193,7 +193,9 @@ def test_runtime_randomness_supports_double_digit_platform_ids(
     )
     monkeypatch.setattr(
         "experiments.environment_runner.config_for_data_profile",
-        lambda profile, *, base_config, output_root=None: base_config,
+        lambda profile, *, base_config, output_root=None, **_kwargs: (
+            base_config
+        ),
     )
     config = ChengduPointRunner(base_config=base_config)._config_for_point(point)
 
@@ -275,7 +277,13 @@ def test_formal_runner_derives_profile_config_before_point_overrides(
     )
     calls: list[tuple[object, object]] = []
 
-    def fake_config_for_profile(profile, *, base_config, output_root=None):
+    def fake_config_for_profile(
+        profile,
+        *,
+        base_config,
+        output_root=None,
+        **_kwargs,
+    ):
         calls.append((profile, base_config))
         return profile_config
 
@@ -373,6 +381,16 @@ def test_formal_runner_preserves_explicit_shortcut_resolution(tmp_path) -> None:
             shortcut_rescue_ev_limit=8,
         ),
     )
+    programmatic_runner = ChengduPointRunner(
+        base_config=json_base,
+        output_root=tmp_path / "programmatic",
+        dataset_split=DatasetSplit.TEST,
+    )
+    programmatic_config = programmatic_runner._config_for_point(point)
+    assert programmatic_config.routing.shortcut_mode == "exact"
+    assert programmatic_config.routing.shortcut_candidate_ev_limit == 4
+    assert programmatic_config.routing.shortcut_rescue_ev_limit == 8
+
     json_runner = ChengduPointRunner(
         config_resolution=ResolvedExperimentConfig(
             config=json_base,
@@ -522,7 +540,9 @@ def test_formal_runner_preparation_uses_redistributed_selection(monkeypatch, tmp
     monkeypatch.setattr(
         environment_runner_module,
         "config_for_data_profile",
-        lambda profile, *, base_config, output_root=None: base_config,
+        lambda profile, *, base_config, output_root=None, **_kwargs: (
+            base_config
+        ),
     )
 
     runner = ChengduPointRunner(
