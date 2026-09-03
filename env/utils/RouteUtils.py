@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from math import cos, isclose, isfinite, radians, sin, sqrt
 
@@ -22,6 +22,7 @@ from env.utils.GraphUtils import RoadNetwork
 
 _NUMERIC_TOLERANCE = 1e-12
 _EARTH_RADIUS_KM = 6_371.0088
+_DistanceOverrides = Mapping[tuple[str, str], float]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -92,11 +93,13 @@ class RouteProjector:
         vehicle: VehicleSnapshot,
         target_node_id: str,
         current_time_s: int,
+        _distance_overrides: _DistanceOverrides | None = None,
     ) -> tuple[float | None, float | None]:
         if vehicle.active_leg_target_stop_id is None:
             distance_km = self._distance_km(
                 vehicle.current_road_node_id,
                 target_node_id,
+                _distance_overrides=_distance_overrides,
             )
             if distance_km is None:
                 return None, None
@@ -108,6 +111,7 @@ class RouteProjector:
         suffix_distance_km = self._distance_km(
             locked_stop.road_node_id,
             target_node_id,
+            _distance_overrides=_distance_overrides,
         )
         if suffix_distance_km is None:
             return None, None
@@ -128,6 +132,7 @@ class RouteProjector:
         vehicle: VehicleSnapshot,
         route_stops: tuple[RouteStop, ...],
         current_time_s: int,
+        _distance_overrides: _DistanceOverrides | None = None,
     ) -> RouteProjection | None:
         profiler = self._road_network.profiler
         if profiler is not None and profiler.enabled:
@@ -171,6 +176,7 @@ class RouteProjector:
                 segment_distance_km = self._distance_km(
                     previous_node_id,
                     stop.road_node_id,
+                    _distance_overrides=_distance_overrides,
                 )
                 if segment_distance_km is None:
                     return None
@@ -193,7 +199,13 @@ class RouteProjector:
         self,
         source_node_id: str,
         target_node_id: str,
+        *,
+        _distance_overrides: _DistanceOverrides | None = None,
     ) -> float | None:
+        if _distance_overrides is not None:
+            override = _distance_overrides.get((source_node_id, target_node_id))
+            if override is not None:
+                return None if not isfinite(override) else override / 1_000.0
         distance_m = self._road_network.shortest_distance_m(
             source_node_id,
             target_node_id,
@@ -947,6 +959,7 @@ class InsertionPlanner:
         "_checker",
         "_insertion_candidate_limit",
         "_projector",
+        "_road_network",
         "_reuse_checker_evidence",
         "_selector",
     )
@@ -974,6 +987,7 @@ class InsertionPlanner:
             )
         if type(_reuse_checker_evidence) is not bool:
             raise ValueError("_reuse_checker_evidence must be a bool")
+        self._road_network = road_network
         self._projector = RouteProjector(road_network)
         self._checker = FeasibilityChecker(road_network)
         self._insertion_candidate_limit = insertion_candidate_limit
@@ -1023,11 +1037,16 @@ class InsertionPlanner:
         )
         if base_projection is None:
             raise ValueError("canonical vehicle route is unreachable")
+        distance_overrides = self._parcel_distance_overrides(
+            parcel=parcel,
+            vehicle=vehicle,
+        )
         service_distance_km, earliest_pickup_time_s = (
             self._projector._current_to_node_facts(
                 vehicle=vehicle,
                 target_node_id=parcel.road_node_id,
                 current_time_s=current_time_s,
+                _distance_overrides=distance_overrides,
             )
         )
         if (
@@ -1085,6 +1104,7 @@ class InsertionPlanner:
                 vehicle=vehicle,
                 route_stops=proposed_route,
                 current_time_s=current_time_s,
+                _distance_overrides=distance_overrides,
             )
             if projection is None:
                 continue
@@ -1195,6 +1215,36 @@ class InsertionPlanner:
         )
         self._base_projection_by_key[key] = (vehicle, projection)
         return projection
+
+    def _parcel_distance_overrides(
+        self,
+        *,
+        parcel: PickupPlanningRequest,
+        vehicle: VehicleSnapshot,
+    ) -> _DistanceOverrides | None:
+        if self._road_network.graph_is_directed:
+            return None
+        anchor_node_id = (
+            vehicle.current_road_node_id
+            if vehicle.active_leg_target_stop_id is None
+            else vehicle.route_stops[0].road_node_id
+        )
+        target_node_ids = (anchor_node_id,) + tuple(
+            stop.road_node_id for stop in vehicle.route_stops
+        )
+        distances_m = self._road_network.shortest_distances_m(
+            parcel.road_node_id,
+            target_node_ids,
+        )
+        overrides: dict[tuple[str, str], float] = {}
+        for target_node_id, distance_m in zip(
+            target_node_ids,
+            distances_m,
+            strict=True,
+        ):
+            overrides[(parcel.road_node_id, target_node_id)] = distance_m
+            overrides[(target_node_id, parcel.road_node_id)] = distance_m
+        return overrides
 
 
 class RoutePlanningServiceImpl:

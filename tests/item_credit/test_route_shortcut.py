@@ -221,6 +221,116 @@ def test_shortcut_capacity_uses_route_prefix_after_dropoff() -> None:
     )
 
 
+def test_undirected_insertion_batches_parcel_adjacent_distances() -> None:
+    route_stops = (
+        RouteStop(
+            stop_id="pickup:old-a",
+            stop_type=StopType.PICKUP,
+            road_node_id="v2",
+            parcel_id="old-a",
+            station_id=None,
+            deadline_s=10_000,
+            load_delta=1,
+        ),
+        RouteStop(
+            stop_id="drop:old-a",
+            stop_type=StopType.DROPOFF,
+            road_node_id="v3",
+            parcel_id="old-a",
+            station_id=None,
+            deadline_s=None,
+            load_delta=-1,
+        ),
+        RouteStop(
+            stop_id="pickup:old-b",
+            stop_type=StopType.PICKUP,
+            road_node_id="locked",
+            parcel_id="old-b",
+            station_id=None,
+            deadline_s=10_000,
+            load_delta=1,
+        ),
+    )
+    vehicle = _vehicle(
+        "v1",
+        max_capacity=3,
+        route_stops=route_stops,
+    )
+    optimized_profiler = PerformanceProfiler(enabled=True)
+    reference_profiler = PerformanceProfiler(enabled=True)
+    optimized_road = _road(profiler=optimized_profiler)
+    reference_road = _road(profiler=reference_profiler)
+
+    optimized_options = InsertionPlanner(optimized_road).enumerate_feasible(
+        parcel=_request(),
+        vehicle=vehicle,
+        current_time_s=0,
+    )
+    reference_options = InsertionPlanner(
+        reference_road,
+        _reuse_checker_evidence=False,
+    ).enumerate_feasible(
+        parcel=_request(),
+        vehicle=vehicle,
+        current_time_s=0,
+    )
+
+    assert optimized_options == reference_options
+    optimized_counts = optimized_profiler.snapshot()["counts"]
+    reference_counts = reference_profiler.snapshot()["counts"]
+    assert optimized_counts["shortest_distances_api_calls"] == 1
+    assert (
+        optimized_counts["shortest_distance_api_calls"]
+        < reference_counts["shortest_distance_api_calls"]
+    )
+    assert optimized_road.cache_info().misses == 4
+
+
+def test_directed_insertion_keeps_one_way_distance_semantics() -> None:
+    profiler = PerformanceProfiler(enabled=True)
+    graph = nx.DiGraph()
+    for node_id, longitude in (
+        ("v1", 0.0),
+        ("v3", 0.002),
+        ("pickup", 0.003),
+    ):
+        graph.add_node(node_id, x=longitude, y=30.0)
+    graph.add_edge("v1", "v3", length_m=10.0)
+    graph.add_edge("v1", "pickup", length_m=20.0)
+    graph.add_edge("pickup", "v3", length_m=30.0)
+    road = RoadNetwork(graph, source_cache_size=8, profiler=profiler)
+    vehicle = _vehicle(
+        "v1",
+        load_count=1,
+        route_stops=(
+            RouteStop(
+                stop_id="drop:old",
+                stop_type=StopType.DROPOFF,
+                road_node_id="v3",
+                parcel_id="old",
+                station_id=None,
+                deadline_s=None,
+                load_delta=-1,
+            ),
+        ),
+    )
+
+    options = InsertionPlanner(road).enumerate_feasible(
+        parcel=_request(),
+        vehicle=vehicle,
+        current_time_s=0,
+    )
+
+    assert tuple(option.insertion_index for option in options) == (0,)
+    assert (
+        profiler.snapshot()["counts"].get(
+            "shortest_distances_api_calls",
+            0,
+        )
+        == 0
+    )
+
+
 def test_shortcut_exact_evaluation_counter_and_rescue_validation() -> None:
     profiler = PerformanceProfiler(enabled=True)
     road = _road(profiler=profiler)

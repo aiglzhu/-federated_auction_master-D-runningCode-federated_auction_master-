@@ -611,6 +611,27 @@ class RoadNetwork:
             profiler.count("pair_cache_evictions")
         return distance_m
 
+    def shortest_distances_m(
+        self,
+        source_node_id: str,
+        target_node_ids: Sequence[str],
+    ) -> tuple[float, ...]:
+        """Return exact distances from one source in target order."""
+
+        self._ensure_open()
+        profiler = self._profiler
+        if profiler is not None and profiler.enabled:
+            profiler.count("shortest_distances_api_calls")
+        self._node_position(source_node_id)
+        target_positions = tuple(
+            self._node_position(target_node_id)
+            for target_node_id in target_node_ids
+        )
+        if not target_positions:
+            return ()
+        distances_m = self._source_tree(source_node_id).distances_m
+        return tuple(float(distances_m[position]) for position in target_positions)
+
     def shortest_path(
         self,
         source_node_id: str,

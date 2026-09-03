@@ -221,6 +221,26 @@ def test_pair_cache_reuses_finite_and_unreachable_exact_distances() -> None:
     assert not hasattr(road, "distance_cache_info")
 
 
+def test_batch_distances_preserve_target_order_duplicates_and_unreachable() -> None:
+    profiler = PerformanceProfiler(enabled=True)
+    road = RoadNetwork(_disconnected_graph(), source_cache_size=2, profiler=profiler)
+
+    assert road.shortest_distances_m("a", ("c", "a", "c", "d")) == (
+        2_000.0,
+        0.0,
+        2_000.0,
+        float("inf"),
+    )
+    assert road.shortest_distances_m("a", ()) == ()
+    assert road.cache_info().misses == 1
+    assert profiler.snapshot()["counts"]["shortest_distances_api_calls"] == 2
+
+    with pytest.raises(KeyError, match="unknown road node"):
+        road.shortest_distances_m("a", ("missing",))
+    with pytest.raises(KeyError, match="unknown road node"):
+        road.shortest_distances_m("missing", ())
+
+
 def test_pair_cache_can_be_disabled_validates_capacity_and_is_thread_safe() -> None:
     graph = _disconnected_graph()
     for invalid in (True, -1):
