@@ -298,6 +298,46 @@ def test_active_leg_shortcut_uses_locked_stop_for_geometry_bounds() -> None:
     assert selection.shortlist == (vehicle,)
 
 
+def test_active_leg_zero_effective_radius_keeps_locked_stop_candidate() -> None:
+    road = _road()
+    locked_stop = RouteStop(
+        stop_id="drop:old",
+        stop_type=StopType.DROPOFF,
+        road_node_id="locked",
+        parcel_id="old",
+        station_id=None,
+        deadline_s=None,
+        load_delta=-1,
+    )
+    vehicle = replace(
+        _vehicle(
+            "v1",
+            load_count=1,
+            route_stops=(locked_stop,),
+            onboard_parcel_ids=("old",),
+            current_road_node_id="far",
+            current_location=GeoPoint(longitude_deg=1.0, latitude_deg=30.0),
+            status=VehicleStatus.EN_ROUTE,
+            service_radius_km=0.1,
+        ),
+        active_leg_target_stop_id=locked_stop.stop_id,
+        active_leg_remaining_distance_km=0.1,
+    )
+
+    selection = CandidateVehicleSelector(
+        road,
+        shortcut_mode="balanced-shortcut-v1",
+        shortcut_candidate_ev_limit=1,
+        shortcut_rescue_ev_limit=1,
+    ).select(
+        parcel=_request(road_node_id="locked", deadline_s=100),
+        vehicles=(vehicle,),
+        current_time_s=0,
+    )
+
+    assert selection.shortlist == (vehicle,)
+
+
 def test_shortcut_spherical_chord_does_not_delete_direct_edge_boundaries() -> None:
     origin = GeoPoint(longitude_deg=0.0, latitude_deg=0.0)
     pickup = GeoPoint(longitude_deg=60.0, latitude_deg=60.0)
@@ -341,6 +381,42 @@ def test_shortcut_spherical_chord_does_not_delete_direct_edge_boundaries() -> No
             vehicle=vehicle,
             current_time_s=0,
         )
+
+
+def test_shortcut_query_tolerance_keeps_physical_boundary_candidate() -> None:
+    origin = GeoPoint(longitude_deg=0.0, latitude_deg=0.0)
+    pickup = GeoPoint(longitude_deg=0.003, latitude_deg=0.0)
+    chord_km = _earth_chord_km(origin, pickup)
+    speed_km_per_s = 0.01
+    graph = nx.Graph()
+    graph.add_node("origin", x=origin.longitude_deg, y=origin.latitude_deg)
+    graph.add_node("pickup", x=pickup.longitude_deg, y=pickup.latitude_deg)
+    graph.add_edge("origin", "pickup", length_m=chord_km * 1_000.0)
+    road = RoadNetwork(graph, source_cache_size=8)
+    vehicle = _vehicle(
+        "v1",
+        current_road_node_id="origin",
+        current_location=origin,
+        service_radius_km=chord_km - 5e-13,
+        speed_km_per_s=speed_km_per_s,
+    )
+    parcel = _request(
+        road_node_id="pickup",
+        deadline_s=int(chord_km / speed_km_per_s) + 1,
+    )
+
+    selection = CandidateVehicleSelector(
+        road,
+        shortcut_mode="balanced-shortcut-v1",
+        shortcut_candidate_ev_limit=1,
+        shortcut_rescue_ev_limit=1,
+    ).select(
+        parcel=parcel,
+        vehicles=(vehicle,),
+        current_time_s=0,
+    )
+
+    assert selection.shortlist == (vehicle,)
 
 
 def test_shortcut_kd_tree_bounds_route_prefix_scans() -> None:

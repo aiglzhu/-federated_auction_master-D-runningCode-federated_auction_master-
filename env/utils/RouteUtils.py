@@ -626,7 +626,7 @@ class CandidateVehicleSelector:
             for vehicle in ordered_vehicles
         )
         max_effective_radius = max(effective_radii, default=0.0)
-        if max_effective_radius <= _NUMERIC_TOLERANCE:
+        if max_effective_radius < -_NUMERIC_TOLERANCE:
             self._count("shortcut_spatial_candidates", 0)
             self._count("shortcut_candidates_shortlisted", 0)
             self._count("shortcut_rescue_candidates", 0)
@@ -639,15 +639,19 @@ class CandidateVehicleSelector:
         # is no longer than the corresponding route/geodesic distance, so the
         # effective service radius is a safe spatial-query upper bound.
         spatial_target = self._spatial_coordinates(target_location)
+        query_radius_km = min(
+            max(0.0, max_effective_radius) + _NUMERIC_TOLERANCE,
+            2.0 * _EARTH_RADIUS_KM + _NUMERIC_TOLERANCE,
+        )
         spatial_order = self._spatial_tree.query_ball_point(
             spatial_target,
-            r=min(max_effective_radius, 2.0 * _EARTH_RADIUS_KM),
+            r=query_radius_km,
         )
         spatial_order = sorted(
             (
                 int(position)
                 for position in spatial_order
-                if effective_radii[int(position)] > _NUMERIC_TOLERANCE
+                if effective_radii[int(position)] >= -_NUMERIC_TOLERANCE
             ),
             key=lambda position: (
                 _geometric_distance_km(
