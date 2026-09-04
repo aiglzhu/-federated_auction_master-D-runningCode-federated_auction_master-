@@ -82,13 +82,13 @@ assumed for it.
 
 ### Frame and parallelism
 
-Platform-private policy planning may run concurrently, bounded by
-`training.cpu_workers` (default `4`). Baseline policies are executed per
-`Platform` under that bound, and FLTA's existing platform-parallel path uses
-the same bound. Completion order is not a result: all work joins the
-physical-`Batch` barrier and is merged in canonical platform order. Shared
-clock advancement, settlement, and auction decisions happen after the
-barrier against the frozen frame.
+Platform-private policy and local matcher planning may run concurrently,
+bounded by `training.cpu_workers` (default `4`). Baseline and FLTA policies
+are executed per `Platform` under that bound; the Environment uses the same
+bound for each Platform's local matcher. Completion order is not a result:
+all work joins the physical-`Batch` barrier and is merged in canonical
+platform order. Shared clock advancement, settlement, and auction decisions
+happen after the barrier against the frozen frame.
 
 ## Consequences
 

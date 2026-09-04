@@ -559,12 +559,12 @@ FLTA summary 只写 `status=unavailable` 和 reason。
 | `--dataset-split` | built-in process 仅支持 `validation`、`test`（默认 `test`）；两个 formal preset 只支持 `test`，并在 CLI/preflight/process/worker 边界拒绝 train/validation；custom runner 可保留既有 split 行为 |
 
 点位进程并行与点内平台并行是两个独立层次：完整 config 的
-`training.cpu_workers`（默认 `4`）限制同一点位内各 Platform 的私有 policy planning；
-baseline 各 Platform policy 使用该上限，FLTA 原有的平台并行路径也使用同一配置。所有
-平台结果在 physical Batch barrier 后按 canonical platform order 合并，settlement 与
-clock advancement 不在 worker 中执行。`--max-workers` 只决定同时运行多少个点位进程，
-不会改变 `training.cpu_workers` 或 shortcut 的 K；`--flta-max-workers` 只控制同时加载
-FLTA checkpoint 的数量。
+`training.cpu_workers`（默认 `4`）限制同一点位内各 Platform 的私有 policy 与 local
+matcher planning；baseline policy、FLTA policy 和 Environment 内的 local matcher 都使用
+该上限。所有平台结果在 physical Batch barrier 后按 canonical platform order 合并，
+settlement 与 clock advancement 不在 worker 中执行。`--max-workers` 只决定同时运行
+多少个点位进程，不会改变 `training.cpu_workers` 或 shortcut 的 K；
+`--flta-max-workers` 只控制同时加载 FLTA checkpoint 的数量。
 
 preflight 使用同样的 `--preset`、`--experiment`、`--dataset-split`、
 `--output-dir`、`--master-seed`、`--base-config` 和 `--rebuild-data-pool` 参数，
