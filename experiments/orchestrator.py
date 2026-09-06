@@ -310,6 +310,12 @@ class ExperimentOrchestrator:
                     include_platform_plots=(
                         result.axis_name == DEFAULT_COMPARISON_AXIS
                     ),
+                    profit_interval_s=(
+                        60
+                        if result.preset == "formal_cd"
+                        and result.axis_name == DEFAULT_COMPARISON_AXIS
+                        else None
+                    ),
                 )
             point_summaries.append(
                 PointSummary(
@@ -367,6 +373,7 @@ def _write_metrics_csv_file(
         "status",
         "reason",
         "overall_profit",
+        "avg_op",
         "answer_rate",
         "batch_processing_time_s",
         "batch_processing_time_sum_ms",
@@ -398,6 +405,7 @@ def _write_metrics_csv_file(
                         "overall_profit": (
                             None if unavailable else metrics.overall_profit
                         ),
+                        "avg_op": None if unavailable else metrics.avg_op,
                         "answer_rate": None if unavailable else metrics.answer_rate,
                         "batch_processing_time_s": (
                             None
@@ -524,6 +532,12 @@ def _write_aggregate_outputs(
                 seed=point_summary.point.seed,
                 include_platform_plots=(
                     result.axis_name == DEFAULT_COMPARISON_AXIS
+                ),
+                profit_interval_s=(
+                    60
+                    if result.preset == "formal_cd"
+                    and result.axis_name == DEFAULT_COMPARISON_AXIS
+                    else None
                 ),
             )
         point_summaries.append(

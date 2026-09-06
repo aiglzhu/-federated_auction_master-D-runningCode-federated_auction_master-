@@ -57,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="named flow; --axis remains a backward-compatible alias",
     )
     parser.add_argument("--axis", default=None)
-    parser.add_argument("--methods", nargs="+", default=list(ALGORITHM_METHODS))
+    parser.add_argument("--methods", nargs="+", default=None)
     parser.add_argument(
         "--master-seed",
         "--seed",
@@ -154,23 +154,32 @@ def _validate_cli_args(
                 "built-in process runs do not support "
                 "--dataset-split train; choose validation or test"
             )
+    if args.experiment == "all":
+        if args.axis is not None:
+            parser.error("--axis cannot be combined with --experiment all")
+        selected = None
+    else:
+        try:
+            selected = resolve_experiment(
+                args.experiment,
+                axis=args.axis,
+                preset=args.preset,
+            )
+        except ValueError as error:
+            parser.error(str(error))
+    if args.methods is None:
+        methods = (
+            ("localsum", "flta")
+            if args.preset in {"formal", "formal_cd"}
+            and selected == DEFAULT_COMPARISON_AXIS
+            else ALGORITHM_METHODS
+        )
+        args.methods = list(methods)
     try:
         _validate_methods(args.methods)
     except (TypeError, ValueError) as error:
         parser.error(str(error))
-    if args.experiment == "all":
-        if args.axis is not None:
-            parser.error("--axis cannot be combined with --experiment all")
-        return None
-    try:
-        return resolve_experiment(
-            args.experiment,
-            axis=args.axis,
-            preset=args.preset,
-        )
-    except ValueError as error:
-        parser.error(str(error))
-    return None  # pragma: no cover - argparse.error always exits
+    return selected
 
 
 def _status_failed(result: Any) -> bool:

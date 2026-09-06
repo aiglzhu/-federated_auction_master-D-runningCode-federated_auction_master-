@@ -501,6 +501,14 @@ class AggregatedAlgorithmResult:
         """Return the canonical serialized availability value."""
         return _algorithm_status(self.status).value
 
+    @property
+    def avg_op(self) -> float:
+        """Return the arithmetic mean of final platform profits."""
+
+        if not self.platform_aggregates:
+            return 0.0
+        return float(self.overall_profit) / len(self.platform_aggregates)
+
     def to_dict(
         self,
         *,
@@ -517,6 +525,7 @@ class AggregatedAlgorithmResult:
         payload.update(
             {
                 "overall_profit": float(self.overall_profit),
+                "avg_op": self.avg_op,
                 "answer_rate": float(self.answer_rate),
                 "batch_processing_time_s": float(self.batch_processing_time_s),
                 "batch_processing_time_sum_ms": float(
@@ -1060,6 +1069,9 @@ def aggregate_algorithm_results(
         aggregate_metadata["confidence_intervals"] = {
             "overall_profit": confidence_interval(
                 [result.overall_profit for result in resolved]
+            ),
+            "avg_op": confidence_interval(
+                [result.avg_op for result in resolved]
             ),
             "answer_rate": confidence_interval(
                 [result.answer_rate for result in resolved]

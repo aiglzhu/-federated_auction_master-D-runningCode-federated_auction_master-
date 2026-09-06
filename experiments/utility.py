@@ -838,8 +838,6 @@ _RATE_FIELDS: tuple[tuple[str, str], ...] = (
     ("origin_cross_profit_rate", "Origin cross-profit rate"),
     ("serving_cross_profit_rate", "Serving cross-profit rate"),
 )
-_PROFIT_INTERVAL_STEPS = PROFIT_INTERVAL_S // SIMULATION_STEP_SIZE_S
-_PROFIT_INTERVAL_MINUTES = PROFIT_INTERVAL_S // 60
 _PROFIT_TIMESERIES_FIELDS = (
     "master_seed",
     "seed",
@@ -852,6 +850,7 @@ _PROFIT_TIMESERIES_FIELDS = (
     "origin_cross_profit",
     "serving_cross_profit",
     "op",
+    "avg_op",
     "origin_op",
     "local_profit_rate",
     "origin_cross_profit_rate",
@@ -869,11 +868,23 @@ def _safe_profit_rate(profit: float, op: float) -> float:
     return 0.0 if op == 0.0 else profit / op
 
 
+def _profit_interval_config(interval_s: int | None) -> tuple[int, int, int]:
+    resolved = PROFIT_INTERVAL_S if interval_s is None else interval_s
+    if type(resolved) is not int or resolved <= 0:
+        raise ValueError("profit interval must be a positive integer")
+    if resolved % SIMULATION_STEP_SIZE_S:
+        raise ValueError("profit interval must be divisible by simulation step")
+    return resolved, resolved // SIMULATION_STEP_SIZE_S, resolved // 60
+
+
 def _interval_profit_rows(
     result: AggregatedAlgorithmResult,
+    *,
+    interval_s: int | None = None,
 ) -> dict[str, tuple[dict[str, Any], ...]]:
     """Project cumulative samples into fixed-width profit intervals."""
 
+    resolved_interval_s, interval_steps, _ = _profit_interval_config(interval_s)
     platform_rows: dict[str, tuple[dict[str, Any], ...]] = {}
     all_rows: dict[int, dict[str, Any]] = {}
     component_fields = (
@@ -887,7 +898,7 @@ def _interval_profit_rows(
             continue
         endpoints: dict[int, Any] = {}
         for sample in ordered:
-            interval_index = int(sample.step_index) // _PROFIT_INTERVAL_STEPS
+            interval_index = int(sample.step_index) // interval_steps
             endpoints[interval_index] = sample
         previous_cumulative = {field: 0.0 for field in component_fields}
         previous_cumulative_total = 0.0
@@ -901,10 +912,11 @@ def _interval_profit_rows(
             row = {
                 "platform_id": str(platform_id),
                 "interval_index": interval_index,
-                "interval_start_s": float(sample.timestamp_s) - PROFIT_INTERVAL_S,
+                "interval_start_s": float(sample.timestamp_s) - resolved_interval_s,
                 "interval_end_s": float(sample.timestamp_s),
                 **components,
                 "op": op,
+                "avg_op": None,
                 "origin_op": op - components["serving_cross_profit"],
             }
             row.update(
@@ -964,6 +976,7 @@ def _interval_profit_rows(
                 / len(aggregate["interval_end_s"]),
                 **components,
                 "op": op,
+                "avg_op": op / len(platform_rows),
                 "origin_op": op - components["serving_cross_profit"],
             }
             row.update(
@@ -981,6 +994,45 @@ def _interval_profit_rows(
             )
             rows.append(row)
         platform_rows["ALL"] = tuple(rows)
+        average_rows = []
+        for interval_index, aggregate in sorted(all_rows.items()):
+            platform_count = len(aggregate["interval_start_s"])
+            components = {
+                field: float(aggregate[field]) / platform_count
+                for field in (
+                    "local_profit",
+                    "origin_cross_profit",
+                    "serving_cross_profit",
+                )
+            }
+            avg_op = fsum(components.values())
+            row = {
+                "platform_id": "AVG",
+                "interval_index": interval_index,
+                "interval_start_s": fsum(aggregate["interval_start_s"])
+                / platform_count,
+                "interval_end_s": fsum(aggregate["interval_end_s"])
+                / platform_count,
+                **components,
+                "op": avg_op,
+                "avg_op": avg_op,
+                "origin_op": avg_op - components["serving_cross_profit"],
+            }
+            row.update(
+                {
+                    field: _safe_profit_rate(
+                        float(row[profit_field]),
+                        avg_op,
+                    )
+                    for field, profit_field in (
+                        ("local_profit_rate", "local_profit"),
+                        ("origin_cross_profit_rate", "origin_cross_profit"),
+                        ("serving_cross_profit_rate", "serving_cross_profit"),
+                    )
+                }
+            )
+            average_rows.append(row)
+        platform_rows["AVG"] = tuple(average_rows)
     return platform_rows
 
 
@@ -990,11 +1042,12 @@ def write_profit_timeseries_csv(
     *,
     seed: int | None = None,
     master_seed: int | None = None,
+    interval_s: int | None = None,
 ) -> Path:
     """Write fixed-interval component profits, OP, and profit rates."""
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    rows_by_platform = _interval_profit_rows(result)
+    rows_by_platform = _interval_profit_rows(result, interval_s=interval_s)
     with output_path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=_PROFIT_TIMESERIES_FIELDS)
         writer.writeheader()
@@ -1183,6 +1236,8 @@ def _style_plot_axis(axis: Any) -> None:
 def _platform_field_series(
     result: AggregatedAlgorithmResult,
     field: str,
+    *,
+    interval_s: int | None = None,
 ) -> tuple[dict[str, tuple[list[float], list[float]]], list[float], list[float]]:
     """Convert cumulative samples into same-window platform profit curves."""
 
@@ -1190,7 +1245,7 @@ def _platform_field_series(
         raise ValueError(f"unsupported platform profit field: {field}")
 
     interval_field = "op" if field == "total_profit" else field
-    rows_by_platform = _interval_profit_rows(result)
+    rows_by_platform = _interval_profit_rows(result, interval_s=interval_s)
     platform_curves: dict[str, tuple[list[float], list[float]]] = {}
     values_by_window: dict[str, dict[int, tuple[float, float]]] = {}
     for platform_id in result.platform_series:
@@ -1232,6 +1287,7 @@ def plot_platform_series(
     output_path: Path,
     *,
     field: str = "total_profit",
+    interval_s: int | None = None,
 ) -> Path | None:
     """Plot one profit component for all platforms plus their average."""
 
@@ -1245,7 +1301,9 @@ def plot_platform_series(
     platform_curves, average_timestamps, average_values = _platform_field_series(
         result,
         field,
+        interval_s=interval_s,
     )
+    resolved_interval_s, _, interval_minutes = _profit_interval_config(interval_s)
     figure, axis = plt.subplots(figsize=(11, 5.8), facecolor="#F8FAFC")
     _style_plot_axis(axis)
     for index, (platform_id, (timestamps, values)) in enumerate(
@@ -1310,20 +1368,83 @@ def plot_platform_series(
             solid_capstyle="round",
         )
     axis.set_title(
-        f"{result.method.upper()}  ·  {title} per {_PROFIT_INTERVAL_MINUTES} min",
+        f"{result.method.upper()}  ·  {title} per {interval_minutes} min",
         loc="left",
         fontsize=15,
         fontweight="bold",
         color="#111827",
     )
-    axis.set_ylabel(f"profit per {_PROFIT_INTERVAL_MINUTES} min")
+    axis.set_ylabel(f"profit per {interval_minutes} min")
     x_values = [
         timestamp
         for timestamps, _values in platform_curves.values()
         for timestamp in timestamps
     ]
     if x_values:
-        axis.set_xlim(min(x_values) - PROFIT_INTERVAL_S, max(x_values))
+        axis.set_xlim(min(x_values) - resolved_interval_s, max(x_values))
+    _set_clock_x_axis(axis)
+    _deduplicate_legend(axis)
+    figure.tight_layout(rect=(0.0, 0.0, 0.84, 1.0))
+    figure.savefig(output_path, dpi=180)
+    plt.close(figure)
+    return output_path
+
+
+def plot_average_profit_series(
+    result: AggregatedAlgorithmResult,
+    output_path: Path,
+    *,
+    interval_s: int | None = None,
+) -> Path | None:
+    """Plot the unweighted per-platform average profit over time."""
+
+    plt = _matplotlib()
+    if plt is None:
+        return None
+    resolved_interval_s, _, interval_minutes = _profit_interval_config(interval_s)
+    rows = _interval_profit_rows(result, interval_s=interval_s).get("AVG", ())
+    if not rows:
+        return None
+    timestamps = [float(row["interval_end_s"]) for row in rows]
+    values = [float(row["avg_op"]) for row in rows]
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    figure, axis = plt.subplots(figsize=(11, 5.8), facecolor="#F8FAFC")
+    _style_plot_axis(axis)
+    raw_line = axis.plot(
+        timestamps,
+        values,
+        label="avg_op",
+        marker="o",
+        linestyle="None",
+        markersize=3.5,
+        markevery=_sparse_markevery(len(timestamps)),
+        color="#111827",
+        alpha=0.35,
+    )[0]
+    display_timestamps, display_values = _smooth_display_curve(
+        timestamps,
+        values,
+        sigma=5.0,
+        lower=0.0,
+    )
+    axis.plot(
+        display_timestamps,
+        display_values,
+        label="avg_op",
+        color=raw_line.get_color(),
+        linewidth=2.6,
+        alpha=0.95,
+        solid_capstyle="round",
+    )
+    axis.set_title(
+        f"{result.method.upper()}  ·  avg_op per {interval_minutes} min",
+        loc="left",
+        fontsize=15,
+        fontweight="bold",
+        color="#111827",
+    )
+    axis.set_ylabel(f"avg_op per {interval_minutes} min")
+    axis.set_xlim(min(timestamps) - resolved_interval_s, max(timestamps))
     _set_clock_x_axis(axis)
     _deduplicate_legend(axis)
     figure.tight_layout(rect=(0.0, 0.0, 0.84, 1.0))
@@ -1366,6 +1487,8 @@ def _average_interval_series(
 def plot_profit_rates(
     result: AggregatedAlgorithmResult,
     output_path: Path,
+    *,
+    interval_s: int | None = None,
 ) -> Path | None:
     """Plot local, origin-cross, and serving-cross profit rates."""
 
@@ -1373,7 +1496,8 @@ def plot_profit_rates(
     if plt is None:
         return None
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    rows_by_platform = _interval_profit_rows(result)
+    resolved_interval_s, _, _ = _profit_interval_config(interval_s)
+    rows_by_platform = _interval_profit_rows(result, interval_s=interval_s)
     platform_ids = tuple(
         str(platform_id)
         for platform_id in result.platform_series
@@ -1503,7 +1627,7 @@ def plot_profit_rates(
         for row in rows
     ]
     if x_values:
-        axes[-1].set_xlim(min(x_values) - PROFIT_INTERVAL_S, max(x_values))
+        axes[-1].set_xlim(min(x_values) - resolved_interval_s, max(x_values))
     _set_clock_x_axis(axes[-1])
     _deduplicate_legend(axes[0])
     figure.suptitle(
@@ -1568,8 +1692,17 @@ def plot_sweep_comparison(
         index if point.point.axis_value is None else point.point.axis_value
         for index, point in enumerate(point_summaries)
     ]
+    formal_cd = bool(point_summaries) and all(
+        point.point.preset == "formal_cd" for point in point_summaries
+    )
     metrics = (
-        ("overall_profit", "Overall profit (OP)", "overall_profit"),
+        (
+            "avg_op" if formal_cd else "overall_profit",
+            "Average platform profit (avg_op)"
+            if formal_cd
+            else "Overall profit (OP)",
+            "avg_op" if formal_cd else "overall_profit",
+        ),
         ("answer_rate", "Answer rate (AR)", "answer_rate"),
         (
             "batch_processing_time_mean_ms",
@@ -1651,6 +1784,7 @@ def write_algorithm_artifacts(
     seed: int | None = None,
     master_seed: int | None = None,
     include_platform_plots: bool = False,
+    profit_interval_s: int | None = None,
 ) -> dict[str, str]:
     """Write one algorithm's normalized JSON/CSV and optional profit figures."""
 
@@ -1683,6 +1817,7 @@ def write_algorithm_artifacts(
             output_dir / "profit_timeseries.csv",
             seed=seed,
             master_seed=master_seed,
+            interval_s=profit_interval_s,
         )
         artifacts["profit_timeseries_csv"] = str(profit_csv_path)
         for field, _title in _PROFIT_FIELDS:
@@ -1690,13 +1825,23 @@ def write_algorithm_artifacts(
                 result,
                 output_dir / f"platform_{field}.png",
                 field=field,
+                interval_s=profit_interval_s,
             )
             if plot_path is not None:
                 artifacts[f"platform_{field}_png"] = str(plot_path)
         rate_path = plot_profit_rates(
             result,
             output_dir / "platform_profit_rates.png",
+            interval_s=profit_interval_s,
         )
         if rate_path is not None:
             artifacts["platform_profit_rates_png"] = str(rate_path)
+        if profit_interval_s is not None:
+            average_path = plot_average_profit_series(
+                result,
+                output_dir / "avg_op_timeseries.png",
+                interval_s=profit_interval_s,
+            )
+            if average_path is not None:
+                artifacts["avg_op_timeseries_png"] = str(average_path)
     return artifacts

@@ -1211,6 +1211,12 @@ class ProcessOrchestrator:
                     include_platform_plots=(
                         result.axis_name == DEFAULT_COMPARISON_AXIS
                     ),
+                    profit_interval_s=(
+                        60
+                        if result.preset == "formal_cd"
+                        and result.axis_name == DEFAULT_COMPARISON_AXIS
+                        else None
+                    ),
                 )
             point_summaries.append(
                 PointSummary(

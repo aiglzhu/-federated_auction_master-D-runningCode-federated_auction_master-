@@ -52,10 +52,10 @@ _AXIS_VALUES: Mapping[str, Mapping[str, tuple[int | float, ...]]] = {
     ),
     "formal_cd": MappingProxyType(
         {
-            "ev_num": (200, 500, 1000, 2000, 3000),
-            "capacity": (20, 30, 50, 80, 100),
+            "ev_num": (100, 200, 300, 400, 500),
+            "capacity": (10, 20, 30, 40, 50),
             "platform_num": (2, 4, 8, 12, 16),
-            "serving_range": (1, 2, 5, 10, 20),
+            "serving_range": (2, 3, 4, 5, 6),
         }
     ),
     "formal_cainiao": MappingProxyType(
@@ -172,10 +172,10 @@ PRESETS: Mapping[str, PresetSpec] = MappingProxyType(
             name="formal_cd",
             axis_values=_AXIS_VALUES["formal_cd"],
             defaults={
-                "ev_num": 1_000,
-                "capacity": 50,
+                "ev_num": 300,
+                "capacity": 30,
                 "platform_num": 4,
-                "serving_range": 5,
+                "serving_range": 4,
             },
             window_start_s=FORMAL_WINDOW_START_S,
             window_end_s=FORMAL_WINDOW_END_S,

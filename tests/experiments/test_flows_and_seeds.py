@@ -216,11 +216,11 @@ def test_cli_accepts_formal_cd_and_formal_alias(tmp_path: Path) -> None:
         assert point["preset"] == "formal_cd"
         assert point["workload_policy"] == "window_all"
         assert point["parcel_num"] is None
-        assert point["ev_num"] == 1_000
-        assert point["ev_total"] == 4_000
-        assert point["capacity"] == 50.0
+        assert point["ev_num"] == 300
+        assert point["ev_total"] == 1_200
+        assert point["capacity"] == 30.0
         assert point["platform_num"] == 4
-        assert point["serving_range_km"] == 5.0
+        assert point["serving_range_km"] == 4.0
         assert point["window_start_s"] == 13 * 60 * 60
         assert point["window_end_s"] == 14 * 60 * 60
 
@@ -562,6 +562,99 @@ def test_profit_timeseries_csv_contains_op_origin_op_and_rates(tmp_path) -> None
     assert float(second_p1["serving_cross_profit_rate"]) == pytest.approx(0.0)
 
 
+def test_formal_default_cli_selects_local_sum_and_flta(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    def process_run(**kwargs):
+        captured.update(kwargs)
+        return type("Result", (), {"status": "succeeded", "to_dict": lambda self, **_: {}})()
+
+    monkeypatch.setattr("experiments.run_suite.run_process_experiment", process_run)
+    assert (
+        run_suite_main(
+            [
+                "--preset",
+                "formal_cd",
+                "--experiment",
+                "default",
+                "--output-dir",
+                str(tmp_path),
+            ]
+        )
+        == 0
+    )
+    assert captured["methods"] == ("localsum", "flta")
+
+
+def test_profit_timeseries_supports_three_batch_minute_intervals(tmp_path) -> None:
+    start = 8 * 60 * 60
+    result = aggregate_algorithm_result(
+        AlgorithmResult(
+            method="flta",
+            platform_series={
+                "P1": [
+                    {
+                        "timestamp_s": start + 60,
+                        "step_index": 2,
+                        "local_profit": 6,
+                        "origin_cross_profit": 2,
+                        "serving_cross_profit": 2,
+                        "total_profit": 10,
+                    },
+                    {
+                        "timestamp_s": start + 120,
+                        "step_index": 5,
+                        "local_profit": 8,
+                        "origin_cross_profit": 3,
+                        "serving_cross_profit": 3,
+                        "total_profit": 14,
+                    },
+                ]
+            },
+        )
+    )
+    output_path = utility.write_profit_timeseries_csv(
+        result,
+        tmp_path / "minute-profit-timeseries.csv",
+        interval_s=60,
+    )
+    with output_path.open(encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    first_p1 = next(
+        row
+        for row in rows
+        if row["platform_id"] == "P1" and row["interval_index"] == "0"
+    )
+    assert float(first_p1["interval_end_s"]) == pytest.approx(8 * 60 * 60 + 60)
+    assert "avg_op" in first_p1
+
+
+def test_formal_default_artifacts_write_avg_op_plot_and_rows(tmp_path: Path) -> None:
+    result = _multi_platform_result()
+    artifacts = utility.write_algorithm_artifacts(
+        result,
+        tmp_path,
+        include_platform_plots=True,
+        profit_interval_s=60,
+    )
+
+    assert "avg_op_timeseries_png" in artifacts
+    with (tmp_path / "profit_timeseries.csv").open(
+        encoding="utf-8",
+        newline="",
+    ) as handle:
+        rows = list(csv.DictReader(handle))
+    average_row = next(
+        row
+        for row in rows
+        if row["platform_id"] == "AVG" and row["interval_index"] == "0"
+    )
+    assert float(average_row["avg_op"]) == pytest.approx(9.0)
+
+
 def test_cumulative_matched_orders_must_not_decrease() -> None:
     with pytest.raises(ValueError, match="non-decreasing"):
         AlgorithmResult(
@@ -818,6 +911,42 @@ def test_sweep_comparison_writes_three_independent_figures(
         tmp_path / "default.png",
         axis_name="default",
     ) == {}
+
+
+def test_formal_sweep_uses_avg_op_comparison_figure(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg", force=True)
+    from matplotlib import pyplot as real_pyplot
+
+    class _PyplotProxy:
+        def __getattr__(self, name):
+            return getattr(real_pyplot, name)
+
+        def close(self, figure):
+            real_pyplot.close(figure)
+
+    monkeypatch.setattr(utility, "_matplotlib", lambda: _PyplotProxy())
+    points = build_sweep_points(preset="formal_cd", axis="capacity", master_seed=5)
+    summaries = tuple(
+        PointSummary(
+            point=point,
+            algorithms={"localsum": aggregate_algorithm_result(_result("localsum", point))},
+        )
+        for point in points
+    )
+
+    paths = utility.plot_sweep_comparison(
+        summaries,
+        tmp_path,
+        axis_name="capacity",
+    )
+
+    assert set(paths) == {"avg_op", "answer_rate", "batch_processing_time"}
+    assert (tmp_path / "avg_op_vs_capacity.png").exists()
 
 
 def test_sweep_comparison_draws_ci_only_when_metadata_has_multiple_seeds(

@@ -59,10 +59,10 @@ def test_small_default_uses_four_platforms() -> None:
 
 def test_formal_cd_axes_default_and_alias_are_canonical() -> None:
     expected = {
-        "ev_num": (200, 500, 1000, 2000, 3000),
-        "capacity": (20, 30, 50, 80, 100),
+        "ev_num": (100, 200, 300, 400, 500),
+        "capacity": (10, 20, 30, 40, 50),
         "platform_num": (2, 4, 8, 12, 16),
-        "serving_range": (1, 2, 5, 10, 20),
+        "serving_range": (2, 3, 4, 5, 6),
     }
     for axis, values in expected.items():
         points = build_sweep_points(preset="formal_cd", axis=axis, master_seed=12)
@@ -85,8 +85,8 @@ def test_formal_cd_default_is_an_unresolved_window_all_spec() -> None:
     assert point.parcel_num is None
     assert point.window_start_s == 13 * 60 * 60
     assert point.window_end_s == 14 * 60 * 60
-    assert point.ev_num == 1_000
-    assert point.ev_total == 1_000 * point.platform_num
+    assert point.ev_num == 300
+    assert point.ev_total == 300 * point.platform_num
 
 
 def test_formal_cd_rejects_parcel_flow_and_override() -> None:
@@ -144,6 +144,9 @@ def test_formal_profiles_are_preset_owned_and_resolve_alias() -> None:
         "order_20161122",
         "order_20161123",
         "order_20161124",
+    )
+    assert chengdu.platform_day_source_groups == tuple(
+        f"order_201611{day:02d}" for day in range(1, 17)
     )
     assert chengdu.window_start_s == 13 * 60 * 60
     assert chengdu.window_end_s == 14 * 60 * 60
@@ -351,6 +354,7 @@ def test_metrics_use_component_sum_for_op_and_explicit_ar_bpt() -> None:
     )
     metrics = aggregate_algorithm_result(result)
     assert metrics.overall_profit == pytest.approx(18)
+    assert metrics.avg_op == pytest.approx(9)
     assert metrics.answer_rate == pytest.approx(0.4)
     assert metrics.batch_processing_time_s == pytest.approx(3.0)
     assert metrics.batch_processing_time_sum_ms == pytest.approx(6000)
