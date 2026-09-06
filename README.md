@@ -361,12 +361,13 @@ Batch 按该方法重新抽样/竞价；同一 Batch 不换 EV、不 fallback，
 不做 parcel sampling，不接受 `parcel_num` flow 或 override；`ev_num` 始终表示每个
 Platform 的 EV 数，联邦总数是 `ev_num × platform_num`。
 
-正式数据契约如下。P1--P4 分别绑定一组完整日期；8/12/16 Platform 在同一 modulo-4
-source family 内按稳定 canonical ID 分配，保持 accepted union 不变且平台间不重复。
+正式数据契约如下。`default`、`ev_num`、`capacity`、`serving_range` 使用四个平台的
+21–24 日基线；`platform_num` 使用独立平台日，P1--P16 依次绑定 1–16 日，每个平台
+只读取自己的一天，不复用日期。
 
-| preset | P1--P4 source mapping | demand window / deadline tail | service inset | road / CRS / parser |
+| preset | source mapping | demand window / deadline tail | service inset | road / CRS / parser |
 |---|---|---|---:|---|
-| `formal_cd`（`formal` 别名） | `order_20161121`、`22`、`23`、`24` | `[13:00,14:00)` / `14:12`（720 s） | 0.415 | `map_ChengDu`；GCJ-02→WGS84；`legacy-chengdu-v1` |
+| `formal_cd`（`formal` 别名） | baseline=`order_20161121`–`24`；`platform_num`=`order_20161101`–`16`（P1–P16 一日一平台） | `[13:00,14:00)` / `14:12`（720 s） | 0.415 | `map_ChengDu`；GCJ-02→WGS84；`legacy-chengdu-v1` |
 | `formal_cainiao` | `order_20260619`、`21`、`25`、`26` | `[09:00,10:00)` / `10:10`（600 s） | 0.275 | `osm_shanghai_drive.graphml`；WGS84 `EPSG:4326` identity；`osm-shanghai-v1` |
 
 两者均以全天数据边界建立 11 个 grid 分界点（10×10 cells），再取中央 inset；pickup
@@ -380,10 +381,10 @@ source family 内按稳定 canonical ID 分配，保持 accepted union 不变且
 
 | 轴 | `formal_cd` | `formal_cainiao` |
 |---|---|---|
-| `ev_num`（每平台） | 200 / 500 / 1,000 / 2,000 / 3,000；默认 1,000 | 20 / 50 / 100 / 200 / 300；默认 100 |
-| `capacity` | 20 / 30 / 50 / 80 / 100；默认 50 | 20 / 30 / 50 / 80 / 100；默认 50 |
+| `ev_num`（每平台） | 100 / 200 / 300 / 400 / 500；默认 300 | 20 / 50 / 100 / 200 / 300；默认 100 |
+| `capacity` | 10 / 20 / 30 / 40 / 50；默认 30 | 20 / 30 / 50 / 80 / 100；默认 50 |
 | `platform_num` | 2 / 4 / 8 / 12 / 16；默认 4 | 2 / 4 / 8 / 12 / 16；默认 4 |
-| `serving_range` (km) | 1 / 2 / 5 / 10 / 20；默认 5 | 1 / 2 / 4 / 8 / 10；默认 4 |
+| `serving_range` (km) | 2 / 3 / 4 / 5 / 6；默认 4 | 1 / 2 / 4 / 8 / 10；默认 4 |
 
 `parcel_num` 仅在 resolved output 中作为兼容字段，等于实际 `pickup_total`，不是
 输入配额。`pickup_total`、`dropoff_total`、`parcel_total`、各 Platform counts、
@@ -391,8 +392,14 @@ source family 内按稳定 canonical ID 分配，保持 accepted union 不变且
 manifest/preflight 为准。当前 raw inputs、解析器和 inset 下，最终代码的 cold-cache
 default preflight 实测审计基线为：
 
-- `formal_cd`：`37,962 pickup + 16,547 dropoff = 54,509`；P1/P2/P3/P4 分别为
+- `formal_cd` baseline：`37,962 pickup + 16,547 dropoff = 54,509`；P1/P2/P3/P4 分别为
   `9,454+4,100`、`9,393+4,007`、`9,542+4,129`、`9,573+4,311`。
+- `formal_cd/platform_num` 的 16 日最大点：`149,484 pickup + 66,015 dropoff = 215,499`；
+  P1–P16 分别为 `8,548+3,733`、`8,852+3,954`、`9,474+4,224`、
+  `9,270+4,039`、`9,795+4,444`、`9,377+4,127`、`9,344+4,218`、
+  `9,141+4,045`、`9,198+4,106`、`9,064+3,925`、`9,822+4,329`、
+  `9,646+4,320`、`9,211+4,109`、`9,313+4,026`、`9,530+4,093`、
+  `9,899+4,323`。
 - `formal_cainiao`：`4,486 pickup + 676 dropoff = 5,162`；P1/P2/P3/P4 分别为
   `984+141`、`1,139+75`、`1,170+220`、`1,193+240`。
 
@@ -516,6 +523,14 @@ python -m experiments.run_suite --preset formal_cd --experiment default \
   --output-dir output/baseline-experiments/formal-logic --max-workers 2
 ```
 
+`formal_cd/default` 未显式传入 `--methods` 时只运行 `localsum` 和 `flta`；显式传入
+`--methods` 仍按调用者选择的方法运行。默认点的收益按每 3 个 Batch（60 s）汇总，
+并额外生成 `AVG` 平台平均收益行和 `avg_op_timeseries.png`：
+
+```bash
+python -m experiments.run_suite --preset formal_cd --experiment default --dataset-split test --methods localsum flta --output-dir output/baseline-experiments/formal-cd-default-local-flta --max-workers 2 --flta-max-workers 1 --checkpoint model/flta-episode-000200.pt
+```
+
 formal 六方法数值运行必须显式传入已经验证过的 weights-only checkpoint：
 
 ```bash
@@ -545,7 +560,7 @@ FLTA summary 只写 `status=unavailable` 和 reason。
 |---|---|
 | `--preset` | `small`、`formal_cd`、`formal_cainiao`（`formal` 是 `formal_cd` 的兼容别名）；决定点位、时间与 deadline 契约 |
 | `--experiment` / `--axis` | named flow：`default`、`parcel_num`、`ev_num`、`capacity`、`platform_num`、`serving_range` 或 `all`；两个 formal preset 仅支持 `default`、`ev_num`、`capacity`、`platform_num`、`serving_range`；`--axis` 只兼容单 flow |
-| `--methods` | 一个或多个 `localsum rl-capa mra impgta fed-ltd flta`；默认全部六个 |
+| `--methods` | 一个或多个 `localsum rl-capa mra impgta fed-ltd flta`；默认 formal_cd/default 为 `localsum flta`，其他 flow 为全部六个 |
 | `--master-seed` | 单个 master seed（默认 `20260717`）；决定可复现的点 seed 与算法内部随机性；formal_cd 的订单读取/平台分配不依赖它 |
 | `--master-seeds` | 空格分隔的多个 master seed；用于独立重复运行并生成跨 seed 均值/CI |
 | `--checkpoint` | FLTA 显式 weights-only checkpoint 的绝对/相对路径；缺失、不兼容或省略都标记 unavailable。当前 CLI 没有 `--checkpoint-episode` 参数；请传入解析后的 checkpoint 文件或目录路径 |
@@ -590,6 +605,8 @@ baseline 内部 `BaselineConfig` 默认值不是 CLI 独立参数：
 
 - **OP**：authoritative ledger 中 LOCAL `fare-cost`、origin CROSS
   `fare-payment`、serving CROSS `payment-cost` 三部分之和。
+- **avg_op**：`overall_profit / platform_count`，表示所有平台的平均收益；`ALL` 行的
+  `op` 仍是联邦总收益，`AVG` 行的 `op`/`avg_op` 是平台平均收益。
 - **AR**：唯一 pickup 进入 `LOCAL_COMMITTED` 或 `CROSS_COMMITTED` 的次数除以所选
   demand window 内的实际 pickup 总数（成都 `[13:00, 14:00)`、Cainiao `[09:00, 10:00)`）；
   重试、release 和重复事件不会重复计数。
@@ -615,10 +632,13 @@ output-dir/
 `metrics.csv`、`platform_timeseries.csv`、`profit_timeseries.csv` 和每个 raw seed 的原始
 数值永不平滑或重写。两个 formal preset 的 default 点会额外输出：
 
-- `profit_timeseries.csv`：按 120 s（2 min）窗口的每个平台和 `ALL` 行；包含
-  `local_profit`、`origin_cross_profit`、`serving_cross_profit`、`op`、
+- `profit_timeseries.csv`：`formal_cd` 按 60 s（每 3 个 Batch）窗口、Cainiao 按默认
+  120 s（2 min）窗口输出每个平台和 `ALL` 行；formal_cd 另外输出 `AVG` 行。包含
+  `local_profit`、`origin_cross_profit`、`serving_cross_profit`、`op`、`avg_op`、
   `origin_op` 以及三个对应的 rate。每个平台的 rate 分母是本行 `op`；`ALL` 先
-  汇总三个利润分量，再计算 OP 和 rate；`op=0` 时 rate 为 0。
+  汇总三个利润分量，再计算 OP 和 rate；`AVG` 的 `op`/`avg_op` 是平台平均收益；
+  `op=0` 时 rate 为 0。
+- `avg_op_timeseries.png`：formal_cd 的 `AVG` 平台平均收益随时间变化曲线。
 - `platform_origin_op.png`：不含 serving profit 的 origin OP 曲线。
 - `platform_profit_rates.png`：local、origin-cross、serving-cross 三个 rate 的三联图。
 

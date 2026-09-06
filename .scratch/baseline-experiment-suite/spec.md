@@ -25,8 +25,13 @@ cross-platform strategy.
   `600 s` tail to `10:10`; its source dates are 2026-06-19, 21, 25, and 26.
   The Chengdu source dates are 2016-11-21, 22, 23, and 24.
 - Chengdu converts GCJ-02 to WGS84 for the legacy parser; Cainiao is WGS84
-  `EPSG:4326` identity. P1--P4 map to the complete source-date groups, with
-  stable modulo-4 family assignment for larger platform counts.
+  `EPSG:4326` identity. For `formal_cd` `default`, `ev_num`, `capacity`, and
+  `serving_range`, P1--P4 use the complete Chengdu source dates 2016-11-21
+  through 2016-11-24, with stable modulo-4 family assignment for larger
+  platform counts. For `platform_num`, P1--P16 instead use independent
+  one-day sources `order_20161101` through `order_20161116`; the maximum
+  16-platform point therefore consumes 16 distinct days, with actual
+  pickup/drop-off counts retained per platform.
 - Both formal profiles are test-only, window-all workloads. They read all
   schema-valid records in the selected window, globally deduplicate
   semantic/canonical IDs, and accept points only inside the profile's central
@@ -37,16 +42,18 @@ cross-platform strategy.
 - Both formal profiles have exactly five flows: `default`, `ev_num`,
   `capacity`, `platform_num`, and `serving_range`, for 21 points in `all`.
   `ev_num` is per platform, so federation EVs equal `ev_num * platform_num`.
-  Defaults are Chengdu 2,000 EV/platform, capacity 50, four platforms, 5 km;
-  Cainiao 200 EV/platform, capacity 50, four platforms, 4 km.
-- Axis values are Chengdu `ev_num` 1,000/2,000/3,000/4,000/5,000, capacity
-  20/30/50/80/100, platforms 2/4/8/12/16, range 1/2/5/10/20; Cainiao uses
-  `ev_num` 100/150/200/300/500 and range 1/2/4/8/10, with the same capacity
-  and platform axes. The default values above are selected from these lists.
-- Formal source ownership preserves the complete accepted-order union. With
-  two platforms, group 1+3 goes to P1 and group 2+4 to P2; four platforms keep
-  P1--P4. At 8/12/16 platforms, each modulo-4 source family is assigned by
-  stable canonical-ID round-robin with no duplicate order.
+  Defaults are Chengdu 300 EV/platform, capacity 30, four platforms, 4 km;
+  Cainiao 100 EV/platform, capacity 50, four platforms, 4 km.
+- Axis values are Chengdu `ev_num` 100/200/300/400/500, capacity
+  10/20/30/40/50, platforms 2/4/8/12/16, range 2/3/4/5/6; Cainiao uses
+  `ev_num` 20/50/100/200/300 and range 1/2/4/8/10, with its existing
+  capacity 20/30/50/80/100 and platform axes. The default values above are
+  selected from these lists.
+- Formal source ownership preserves the complete accepted-order union for the
+  baseline four-day context. The `platform_num` Chengdu context uses direct
+  one-day ownership instead: P1 gets 2016-11-01, P2 gets 2016-11-02, and so
+  on through P16/2016-11-16, with no modulo rotation or cross-platform
+  duplicate order.
 - Formal outputs report actual pickup/drop-off/parcel totals, per-platform
   counts, source mappings, fingerprints, and the typed window audit. `parcel_num`
   is only a compatibility field equal to actual accepted pickups. Runtime
@@ -92,6 +99,9 @@ current default `sharing_rate=0.3`.
 
 - **OP:** authoritative ledger sum of LOCAL `fare-cost`, origin CROSS
   `fare-payment`, and serving CROSS `payment-cost`.
+- **avg_op:** arithmetic mean of platform OP, computed as
+  `overall_profit / platform_count`; it is the comparison metric for the
+  formal Chengdu sweep.
 - **AR:** unique pickup transitions into `LOCAL_COMMITTED` or
   `CROSS_COMMITTED`, divided by the actual accepted pickup total in the
   selected demand window; the profile's runtime manifest is authoritative.
@@ -114,6 +124,10 @@ current default `sharing_rate=0.3`.
   aggregate while `platform mean` is the unweighted platform mean.
   Multi-seed metadata contains the mean and `1.96 * sample_std / sqrt(n)` 95%
   CI for OP/AR/BPT; a single seed has no CI metadata or band.
+- The `formal_cd` default flow runs `localsum` and `flta` when methods are not
+  explicitly supplied. Its profit artifacts aggregate every three Batches
+  (60 seconds), retain federation `ALL` totals, and add `AVG` rows plus an
+  `avg_op_timeseries.png` curve for average platform profit.
 - Cumulative matched/AR inputs must be naturally non-decreasing. A decrease or
   an invalid matched-above-total value is an explicit error, never a clamp or
   repair. AR need not be monotone across different sweep axes.
