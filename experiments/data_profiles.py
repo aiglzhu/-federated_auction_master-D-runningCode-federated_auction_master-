@@ -51,6 +51,7 @@ class FormalDataProfile:
     timezone: str = "Asia/Shanghai"
     max_map_match_distance_m: float = 1_000.0
     station_grid_parts: int = 11
+    platform_day_source_groups: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.preset not in _FORMAL_PRESETS:
@@ -73,6 +74,29 @@ class FormalDataProfile:
         ):
             raise ValueError("formal source groups must be safe non-empty basenames")
         object.__setattr__(self, "source_groups", source_groups)
+        platform_day_source_groups = tuple(self.platform_day_source_groups)
+        if platform_day_source_groups and (
+            len(platform_day_source_groups) < 16
+            or len(set(platform_day_source_groups)) != len(platform_day_source_groups)
+        ):
+            raise ValueError(
+                "independent platform-day sources must contain at least 16 unique files"
+            )
+        if any(
+            type(source_id) is not str
+            or not source_id
+            or "/" in source_id
+            or "\\" in source_id
+            for source_id in platform_day_source_groups
+        ):
+            raise ValueError(
+                "independent platform-day sources must be safe non-empty basenames"
+            )
+        object.__setattr__(
+            self,
+            "platform_day_source_groups",
+            platform_day_source_groups,
+        )
         if self.window_start_s < 0 or self.window_end_s <= self.window_start_s:
             raise ValueError("formal profile window must be a positive interval")
         if type(self.pickup_deadline_s) is not int or self.pickup_deadline_s <= 0:
@@ -122,6 +146,24 @@ class FormalDataProfile:
         index = (int(suffix) - 1) % len(self.source_groups)
         return self.source_groups[index]
 
+    def platform_day_source_for_platform(self, platform_id: str) -> str:
+        """Resolve an independent platform-day source by numeric platform ID."""
+
+        if not self.platform_day_source_groups:
+            raise KeyError(
+                f"profile {self.profile_id!r} has no independent platform-day sources"
+            )
+        if not isinstance(platform_id, str) or not platform_id.startswith("P"):
+            raise KeyError(f"invalid platform ID: {platform_id}")
+        suffix = platform_id[1:]
+        if not suffix.isdigit() or int(suffix) <= 0:
+            raise KeyError(f"invalid platform ID: {platform_id}")
+        index = int(suffix) - 1
+        try:
+            return self.platform_day_source_groups[index]
+        except IndexError as error:
+            raise KeyError(f"platform-day source is unavailable for {platform_id}") from error
+
 FORMAL_DATA_PROFILES: Mapping[str, FormalDataProfile] = MappingProxyType(
     {
         "formal_cd": FormalDataProfile(
@@ -135,6 +177,9 @@ FORMAL_DATA_PROFILES: Mapping[str, FormalDataProfile] = MappingProxyType(
                 "order_20161122",
                 "order_20161123",
                 "order_20161124",
+            ),
+            platform_day_source_groups=tuple(
+                f"order_201611{day:02d}" for day in range(1, 17)
             ),
             allowed_split=DatasetSplit.TEST,
             window_start_s=13 * 60 * 60,

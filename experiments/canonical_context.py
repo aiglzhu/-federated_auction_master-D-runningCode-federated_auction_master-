@@ -31,6 +31,8 @@ from env.utils.TaskUtils import (
     CanonicalOrderPool,
     PartitionManifest,
     assign_formal_window_orders,
+    build_independent_formal_window_partition_manifest,
+    scan_independent_formal_window_order_split,
 )
 from experiments.data_profiles import FormalDataProfile, get_formal_data_profile
 from experiments.specs import (
@@ -48,7 +50,7 @@ _CANONICAL_CACHE_SCHEMA = "canonical-context-v3"
 _CANONICAL_CONTEXT_SCHEMA_VERSION = "canonical-order-v3"
 _CANONICAL_ADAPTER_VERSION = "canonical-adapter-v3"
 _FORMAL_WINDOW_SCAN_VERSION = "formal-window-v1"
-_FORMAL_ALLOCATION_VERSION = "formal-source-rotation-v1"
+_FORMAL_ALLOCATION_VERSION = "formal-source-allocation-v2"
 _CANONICAL_PAYLOAD_FILENAME = "context.pkl"
 _CANONICAL_MANIFEST_FILENAME = "manifest.json"
 _CANONICAL_MARKER = "trusted-local-canonical-context"
@@ -147,6 +149,7 @@ def _profile_metadata(
         "dataset_root": str(Path(config.paths.dataset_root).resolve()),
         "schema_name": profile.schema_name,
         "source_groups": list(profile.source_groups),
+        "platform_day_source_groups": list(profile.platform_day_source_groups),
         "allowed_split": profile.allowed_split.value,
         "reference_year": profile.reference_year,
         "timezone": profile.timezone,
@@ -1159,7 +1162,12 @@ def _derive_formal_point_selection(
             key=_stable_identifier_key,
         )
         raise ValueError(f"point requests unknown context platform(s): {missing}")
-    if len(context_platforms) == 2:
+    if _uses_independent_platform_days(context):
+        allocated = {
+            platform_id: context.orders_by_platform[platform_id]
+            for platform_id in point_platforms
+        }
+    elif len(context_platforms) == 2:
         if platform_count != 2:
             raise ValueError("two-platform formal context cannot serve this point")
         allocated = {
@@ -1332,16 +1340,21 @@ def _formal_source_ids_by_platform(
     config: Any,
     split: Any,
     platform_ids: Sequence[str],
+    *,
+    independent_platform_days: bool = False,
 ) -> dict[str, tuple[str, ...]]:
     """Expand the four Chengdu source groups over a formal platform axis."""
+
+    ordered_platform_ids = tuple(
+        sorted(platform_ids, key=_stable_identifier_key)
+    )
+    if independent_platform_days:
+        return _source_ids_by_platform(config, split, ordered_platform_ids)
 
     base = _source_ids_by_platform(
         config,
         split,
         tuple(f"P{index}" for index in range(1, 5)),
-    )
-    ordered_platform_ids = tuple(
-        sorted(platform_ids, key=_stable_identifier_key)
     )
     if len(ordered_platform_ids) == 2:
         return {
@@ -1354,6 +1367,74 @@ def _formal_source_ids_by_platform(
         ]
         for platform_id in ordered_platform_ids
     }
+
+
+def _formal_platform_day_config(
+    config: Any,
+    profile: FormalDataProfile,
+    platform_ids: Sequence[str],
+) -> Any:
+    """Derive a test config that gives each platform one selected source day."""
+
+    from config import PlatformSourceFiles
+
+    ordered_platform_ids = tuple(
+        sorted(platform_ids, key=_stable_identifier_key)
+    )
+    source_ids = tuple(
+        profile.platform_day_source_for_platform(platform_id)
+        for platform_id in ordered_platform_ids
+    )
+    train_sources = tuple(config.dataset.test_source_files)
+    validation_sources = tuple(
+        source_id
+        for source_id in config.dataset.validation_source_files
+        if source_id not in source_ids
+    )
+    if not validation_sources:
+        validation_sources = tuple(
+            source_id
+            for source_id in config.dataset.train_source_files
+            if source_id not in source_ids
+        )
+    if not train_sources or not validation_sources:
+        raise ValueError(
+            "formal platform-day config requires non-overlapping auxiliary splits"
+        )
+    if not config.dataset.platform_source_files:
+        raise ValueError("formal platform-day config requires source mappings")
+    mappings = [
+        PlatformSourceFiles(
+            platform_id=platform_id,
+            train_source_files=train_sources,
+            validation_source_files=validation_sources,
+            test_source_files=(source_id,),
+        )
+        for platform_id, source_id in zip(ordered_platform_ids, source_ids)
+    ]
+    dataset = replace(
+        config.dataset,
+        train_source_files=train_sources,
+        validation_source_files=validation_sources,
+        test_source_files=source_ids,
+        platform_source_files=tuple(mappings),
+    )
+    return replace(config, dataset=dataset)
+
+
+def _uses_independent_platform_days(
+    context: CanonicalAxisContext,
+) -> bool:
+    """Identify the Chengdu platform-day context from its manifest mapping."""
+
+    if context.manifest.preset != "formal_cd":
+        return False
+    if context.manifest.axis_name != "platform_num":
+        return False
+    source_groups = tuple(context.manifest.source_ids_by_platform.values())
+    return bool(source_groups) and all(len(values) == 1 for values in source_groups) and (
+        len({values[0] for values in source_groups}) == len(source_groups)
+    )
 
 
 def _formal_platform_ids(points: Sequence[ExperimentPoint | ExperimentPointSpec]) -> tuple[str, ...]:
@@ -1652,8 +1733,10 @@ def _build_or_load_canonical_context_unlocked(
     )
     from env.utils.TaskUtils import (
         TaskPartitioner,
+        build_independent_formal_window_partition_manifest,
         build_formal_window_partition_manifest,
         load_platform_order_split,
+        scan_independent_formal_window_order_split,
         scan_formal_window_order_split,
         scan_platform_order_split_bounds,
     )
@@ -1736,8 +1819,20 @@ def _build_or_load_canonical_context_unlocked(
         first.preset,
         axis_name,
     )
+    independent_platform_days = bool(
+        workload_policy == WINDOW_ALL_WORKLOAD
+        and first.axis_name == "platform_num"
+        and profile is not None
+        and profile.platform_day_source_groups
+    )
     if workload_policy == WINDOW_ALL_WORKLOAD:
         platform_ids = _formal_platform_ids(normalised_points)
+        if independent_platform_days:
+            effective_config = _formal_platform_day_config(
+                effective_config,
+                profile,
+                platform_ids,
+            )
         pickup_counts = {platform_id: 0 for platform_id in platform_ids}
         dropoff_counts = {platform_id: 0 for platform_id in platform_ids}
         maximum_ev = max(point.ev_num for point in normalised_points)
@@ -1746,6 +1841,7 @@ def _build_or_load_canonical_context_unlocked(
             effective_config,
             split,
             platform_ids,
+            independent_platform_days=independent_platform_days,
         )
     else:
         pickup_counts, dropoff_counts, ev_counts, platform_ids = _axis_maxima(
@@ -1916,9 +2012,13 @@ def _build_or_load_canonical_context_unlocked(
                     full_day_dataset,
                     split=split,
                     platform_ids=(
-                        tuple(f"P{index}" for index in range(1, 5))
-                        if workload_policy == WINDOW_ALL_WORKLOAD
-                        else platform_ids
+                        platform_ids
+                        if independent_platform_days
+                        else (
+                            tuple(f"P{index}" for index in range(1, 5))
+                            if workload_policy == WINDOW_ALL_WORKLOAD
+                            else platform_ids
+                        )
                     ),
                     point_bounds=reference_point_bounds,
                 )
@@ -1986,21 +2086,34 @@ def _build_or_load_canonical_context_unlocked(
             )
             with _stage_context(stage_reporter, "dataset_parse", split=split.value):
                 if workload_policy == WINDOW_ALL_WORKLOAD:
-                    partition, window_audit, accepted_orders = (
-                        build_formal_window_partition_manifest(
-                            scan=scan_formal_window_order_split(
-                                effective_config.paths.dataset_root,
-                                window_dataset,
-                                split=split,
-                            ),
+                    window_scan = (
+                        scan_independent_formal_window_order_split(
+                            effective_config.paths.dataset_root,
+                            window_dataset,
+                            split=split,
                             platform_ids=platform_ids,
-                            source_ids_by_platform=source_ids_by_platform,
-                            road_network=road_network,
-                            region_index=region_index,
-                            station_index=station_index,
-                            dataset_config=window_dataset,
-                            master_seed=canonical_seed,
                         )
+                        if independent_platform_days
+                        else scan_formal_window_order_split(
+                            effective_config.paths.dataset_root,
+                            window_dataset,
+                            split=split,
+                        )
+                    )
+                    partition_builder = (
+                        build_independent_formal_window_partition_manifest
+                        if independent_platform_days
+                        else build_formal_window_partition_manifest
+                    )
+                    partition, window_audit, accepted_orders = partition_builder(
+                        scan=window_scan,
+                        platform_ids=platform_ids,
+                        source_ids_by_platform=source_ids_by_platform,
+                        road_network=road_network,
+                        region_index=region_index,
+                        station_index=station_index,
+                        dataset_config=window_dataset,
+                        master_seed=canonical_seed,
                     )
                     raw_pools = {
                         "formal-window": CanonicalOrderPool(

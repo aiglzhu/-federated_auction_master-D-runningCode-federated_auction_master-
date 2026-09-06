@@ -20,6 +20,7 @@ from env.utils.GraphUtils import Region, RegionIndex
 from env.utils.TaskUtils import (
     assign_formal_window_orders,
     load_platform_order_splits,
+    scan_independent_formal_window_order_split,
     scan_formal_window_order_split,
 )
 
@@ -258,6 +259,52 @@ def test_chengdu_platform_mapping_reuses_p1_to_p4_by_modulo() -> None:
             platform_id,
             DatasetSplit.TRAIN,
         ) == config.source_files_for_platform(base_id, DatasetSplit.TRAIN)
+
+
+def test_independent_formal_window_scan_keeps_one_source_day_per_platform(
+    tmp_path: Path,
+) -> None:
+    train_source = "train-independent"
+    validation_source = "validation-independent"
+    test_sources = ("test-independent-p1", "test-independent-p2")
+    config = DatasetConfig(
+        train_source_files=(train_source,),
+        validation_source_files=(validation_source,),
+        test_source_files=test_sources,
+        platform_source_files=(
+            PlatformSourceFiles(
+                platform_id="P1",
+                train_source_files=(train_source,),
+                validation_source_files=(validation_source,),
+                test_source_files=(test_sources[0],),
+            ),
+            PlatformSourceFiles(
+                platform_id="P2",
+                train_source_files=(train_source,),
+                validation_source_files=(validation_source,),
+                test_source_files=(test_sources[1],),
+            ),
+        ),
+        arrival_window_start_s=0,
+        arrival_window_end_s=24 * 60 * 60,
+    )
+    _write_v2_source(tmp_path / test_sources[0], "day-1")
+    _write_v2_source(tmp_path / test_sources[1], "day-2")
+
+    scan = scan_independent_formal_window_order_split(
+        tmp_path,
+        config,
+        split=DatasetSplit.TEST,
+        platform_ids=("P1", "P2"),
+    )
+
+    assert scan.source_ids_by_group == {
+        "P1": (test_sources[0],),
+        "P2": (test_sources[1],),
+    }
+    assert set(scan.orders_by_group) == {"P1", "P2"}
+    assert scan.raw_in_window == {"P1": 8, "P2": 8}
+    assert scan.duplicate == {"P1": 0, "P2": 0}
 
 
 def test_shared_source_group_is_exclusive_reproducible_and_honors_platform_quota(
