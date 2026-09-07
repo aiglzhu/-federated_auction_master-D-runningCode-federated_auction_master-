@@ -629,20 +629,23 @@ output-dir/
 └── *.png                              # sweep OP/AR/BPT PNG
 ```
 
-`metrics.csv`、`platform_timeseries.csv`、`profit_timeseries.csv` 和每个 raw seed 的原始
-数值永不平滑或重写。两个 formal preset 的 default 点会额外输出：
+`metrics.csv`、`platform_timeseries.csv`、`platform_metrics.csv`、`profit_timeseries.csv` 和每个 raw seed 的原始
+数值永不平滑或重写。`formal_cd` 的 default 点会额外输出：
 
 - `profit_timeseries.csv`：`formal_cd` 按 60 s（每 3 个 Batch）窗口、Cainiao 按默认
   120 s（2 min）窗口输出每个平台和 `ALL` 行；formal_cd 另外输出 `AVG` 行。包含
   `local_profit`、`origin_cross_profit`、`serving_cross_profit`、`op`、`avg_op`、
-  `origin_op` 以及三个对应的 rate。每个平台的 rate 分母是本行 `op`；`ALL` 先
+  `origin_op`、`matched_success_fare`、`profit_upper_bound` 以及三个对应的 rate。每个平台的 rate 分母是本行 `op`；`ALL` 先
   汇总三个利润分量，再计算 OP 和 rate；`AVG` 的 `op`/`avg_op` 是平台平均收益；
   `op=0` 时 rate 为 0。
+- `platform_metrics.csv`：记录每个平台最终的 `op`、`ar`、`bpt` 和成功匹配包裹的
+  `matched_success_fare`，并附加 `AVG` 行；`AVG` 对平台指标做算术平均。
 - `avg_op_timeseries.png`：formal_cd 的 `AVG` 平台平均收益随时间变化曲线。
 - `platform_origin_op.png`：不含 serving profit 的 origin OP 曲线。
 - `platform_profit_rates.png`：local、origin-cross、serving-cross 三个 rate 的三联图。
 
-`platform_timeseries.csv` 仍保留原有累计 20 s 样本；上述 2 min 数据是独立派生产物。
+`platform_timeseries.csv` 仍保留原有累计 20 s 样本，并增加累计成功匹配 fare 以及
+每个平台的 `op`、`ar`、`bpt` 字段；上述窗口数据是独立派生产物。
 平台图只以稀疏淡色 marker 标出 raw 观测值，主曲线先做展示专用的高斯平滑，再用
 SciPy PCHIP 连接平滑点；图例中的 `platform mean` 是不加权的平台均值，rate 图的
 `ALL (federation)` 是联邦 aggregate。原始点值和 CSV 不会被改写。点数不足或 SciPy
