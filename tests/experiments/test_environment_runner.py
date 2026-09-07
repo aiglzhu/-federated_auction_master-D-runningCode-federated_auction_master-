@@ -50,6 +50,66 @@ from training.Experiment import (
 )
 
 
+def test_consume_step_records_cumulative_successful_pickup_fare() -> None:
+    prepared = SimpleNamespace(
+        task_partition=SimpleNamespace(
+            datasets={
+                "P1": SimpleNamespace(
+                    pickup_parcels=(
+                        SimpleNamespace(parcel_id="p1", fare_amount=12.5),
+                    )
+                )
+            }
+        )
+    )
+    platform_result = SimpleNamespace(
+        ledger_delta=SimpleNamespace(
+                local_utility_amount=4.0,
+                origin_cross_utility_amount=0.0,
+                serving_cross_utility_amount=0.0,
+        ),
+        decision_outcomes=(
+            SimpleNamespace(
+                parcel_id="p1",
+                outcome_code=DecisionOutcomeCode.LOCAL_COMMITTED,
+            ),
+        ),
+        next_observation=SimpleNamespace(
+            frame=SimpleNamespace(current_time_s=20.0)
+        ),
+    )
+    series = {"P1": []}
+    matched = {"P1": 0}
+    matched_parcel_ids = {"P1": set()}
+
+    _consume_step(
+        result=SimpleNamespace(platform_results={"P1": platform_result}),
+        prepared=prepared,
+        series=series,
+        matched=matched,
+        matched_parcel_ids=matched_parcel_ids,
+        step_index=0,
+        bpt_by_platform={"P1": 0.2},
+    )
+
+    sample = series["P1"][0]
+    assert sample.matched_orders == 1
+    assert sample.matched_success_fare == 12.5
+
+    _consume_step(
+        result=SimpleNamespace(platform_results={"P1": platform_result}),
+        prepared=prepared,
+        series=series,
+        matched=matched,
+        matched_parcel_ids=matched_parcel_ids,
+        step_index=1,
+        bpt_by_platform={"P1": None},
+    )
+
+    assert series["P1"][-1].matched_orders == 1
+    assert series["P1"][-1].matched_success_fare == 12.5
+
+
 def test_baseline_policy_runner_worker_one_is_synchronous(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

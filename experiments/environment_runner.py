@@ -976,6 +976,7 @@ def _consume_step(
 ) -> None:
     for platform_id, platform_result in result.platform_results.items():
         previous = series[platform_id][-1] if series[platform_id] else None
+        current_fare = 0.0 if previous is None else previous.matched_success_fare
         ledger = platform_result.ledger_delta
         local = (0.0 if previous is None else previous.local_profit) + (
             ledger.local_utility_amount
@@ -986,6 +987,14 @@ def _consume_step(
         serving = (
             0.0 if previous is None else previous.serving_cross_profit
         ) + ledger.serving_cross_utility_amount
+        fare_by_parcel_id = {
+            getattr(parcel, "parcel_id", parcel): float(
+                getattr(parcel, "fare_amount", 0.0)
+            )
+            for parcel in prepared.task_partition.datasets[
+                platform_id
+            ].pickup_parcels
+        }
         for outcome in platform_result.decision_outcomes:
             if (
                 outcome.outcome_code
@@ -997,6 +1006,7 @@ def _consume_step(
             ):
                 matched_parcel_ids[platform_id].add(outcome.parcel_id)
                 matched[platform_id] += 1
+                current_fare += fare_by_parcel_id.get(outcome.parcel_id, 0.0)
         total_orders = len(
             prepared.task_partition.datasets[platform_id].pickup_parcels
         )
@@ -1013,6 +1023,7 @@ def _consume_step(
                 matched_orders=matched[platform_id],
                 total_orders=total_orders,
                 batch_processing_time_s=bpt_by_platform[platform_id],
+                matched_success_fare=current_fare,
             )
         )
 

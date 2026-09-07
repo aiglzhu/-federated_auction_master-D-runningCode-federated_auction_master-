@@ -53,6 +53,7 @@ class PlatformMetricSample:
     matched_orders: int | None = None
     total_orders: int | None = None
     batch_processing_time_s: float | None = None
+    matched_success_fare: float = 0.0
 
     def __post_init__(self) -> None:
         if _finite("timestamp_s", self.timestamp_s) < 0:
@@ -77,6 +78,8 @@ class PlatformMetricSample:
         if self.batch_processing_time_s is not None:
             if _finite("batch_processing_time_s", self.batch_processing_time_s) < 0:
                 raise ValueError("batch_processing_time_s must be non-negative")
+        if _finite("matched_success_fare", self.matched_success_fare) < 0:
+            raise ValueError("matched_success_fare must be non-negative")
 
     @classmethod
     def from_mapping(
@@ -130,6 +133,14 @@ class PlatformMetricSample:
         bpt_ms = first("batch_processing_time_ms", "decision_time_ms", default=None)
         if bpt is None and bpt_ms is not None:
             bpt = float(bpt_ms) / 1000.0
+        matched_success_fare = first(
+            "matched_success_fare",
+            "matched_fare",
+            "successful_fare",
+            default=0.0,
+        )
+        if matched_success_fare is None:
+            matched_success_fare = 0.0
         return cls(
             timestamp_s=float(timestamp),
             step_index=int(first("step_index", "step", default=step_index)),
@@ -150,6 +161,31 @@ class PlatformMetricSample:
                 default=None,
             ),
             batch_processing_time_s=None if bpt is None else float(bpt),
+            matched_success_fare=float(matched_success_fare),
+        )
+
+    @property
+    def op(self) -> float:
+        """Return the cumulative platform profit."""
+
+        return float(self.total_profit)
+
+    @property
+    def ar(self) -> float:
+        """Return the cumulative platform answer rate."""
+
+        if self.matched_orders is None or not self.total_orders:
+            return 0.0
+        return float(self.matched_orders) / float(self.total_orders)
+
+    @property
+    def bpt(self) -> float:
+        """Return batch processing time in seconds, or zero when absent."""
+
+        return (
+            0.0
+            if self.batch_processing_time_s is None
+            else float(self.batch_processing_time_s)
         )
 
     def to_dict(self) -> dict[str, float | int | None]:
@@ -167,6 +203,10 @@ class PlatformMetricSample:
                 if self.batch_processing_time_s is None
                 else float(self.batch_processing_time_s)
             ),
+            "matched_success_fare": float(self.matched_success_fare),
+            "op": self.op,
+            "ar": self.ar,
+            "bpt": self.bpt,
         }
 
 
@@ -265,7 +305,11 @@ class AlgorithmResult:
                 for left, right in zip(samples, samples[1:])
             ):
                 raise ValueError("platform samples must be ordered by step_index")
-            for field in ("matched_orders", "total_orders"):
+            for field in (
+                "matched_orders",
+                "total_orders",
+                "matched_success_fare",
+            ):
                 cumulative_values = [
                     getattr(sample, field)
                     for sample in samples
@@ -451,6 +495,23 @@ class PlatformAggregate:
     batch_processing_time_median_ms: float = 0.0
     batch_processing_time_p95_ms: float = 0.0
     batch_processing_time_count: int = 0
+    matched_orders: int = 0
+    total_orders: int = 0
+    matched_success_fare: float = 0.0
+
+    @property
+    def op(self) -> float:
+        return float(self.total_profit)
+
+    @property
+    def ar(self) -> float:
+        if not self.total_orders:
+            return 0.0
+        return float(self.matched_orders) / float(self.total_orders)
+
+    @property
+    def bpt(self) -> float:
+        return float(self.batch_processing_time_s)
 
     def to_dict(self) -> dict[str, float | str]:
         return {
@@ -467,6 +528,12 @@ class PlatformAggregate:
             ),
             "batch_processing_time_p95_ms": float(self.batch_processing_time_p95_ms),
             "batch_processing_time_count": self.batch_processing_time_count,
+            "matched_orders": self.matched_orders,
+            "total_orders": self.total_orders,
+            "matched_success_fare": float(self.matched_success_fare),
+            "op": self.op,
+            "ar": self.ar,
+            "bpt": self.bpt,
         }
 
 
@@ -684,6 +751,11 @@ class AggregatedAlgorithmResult:
                 batch_processing_time_count=int(
                     value["batch_processing_time_count"]
                 ),
+                matched_orders=int(value.get("matched_orders", 0)),
+                total_orders=int(value.get("total_orders", 0)),
+                matched_success_fare=float(
+                    value.get("matched_success_fare", 0.0)
+                ),
             )
 
         series_payload = payload.get("platform_series", {})
@@ -785,6 +857,13 @@ def aggregate_algorithm_result(result: AlgorithmResult) -> AggregatedAlgorithmRe
             batch_processing_time_median_ms=platform_bpt.median_ms,
             batch_processing_time_p95_ms=platform_bpt.p95_ms,
             batch_processing_time_count=platform_bpt.count,
+            matched_orders=(
+                0 if final.matched_orders is None else final.matched_orders
+            ),
+            total_orders=(
+                0 if final.total_orders is None else final.total_orders
+            ),
+            matched_success_fare=final.matched_success_fare,
         )
         if final.matched_orders is not None:
             matched_values.append(final.matched_orders)
@@ -953,6 +1032,9 @@ def aggregate_algorithm_results(
             local = mean([sample.local_profit for sample in aligned])
             origin = mean([sample.origin_cross_profit for sample in aligned])
             serving = mean([sample.serving_cross_profit for sample in aligned])
+            matched_success_fare = mean(
+                [sample.matched_success_fare for sample in aligned]
+            )
             samples.append(
                 PlatformMetricSample(
                     timestamp_s=mean([sample.timestamp_s for sample in aligned]),
@@ -966,6 +1048,7 @@ def aggregate_algorithm_results(
                     batch_processing_time_s=(
                         None if not bpt_values else mean(bpt_values)
                     ),
+                    matched_success_fare=matched_success_fare,
                 )
             )
         platform_series[platform_id] = tuple(samples)
@@ -1035,6 +1118,32 @@ def aggregate_algorithm_results(
                             ]
                         )
                     )
+                ),
+                matched_orders=int(
+                    round(
+                        mean(
+                            [
+                                aggregate.matched_orders
+                                for aggregate in source_aggregates
+                            ]
+                        )
+                    )
+                ),
+                total_orders=int(
+                    round(
+                        mean(
+                            [
+                                aggregate.total_orders
+                                for aggregate in source_aggregates
+                            ]
+                        )
+                    )
+                ),
+                matched_success_fare=mean(
+                    [
+                        aggregate.matched_success_fare
+                        for aggregate in source_aggregates
+                    ]
                 ),
             )
 
