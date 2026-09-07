@@ -489,6 +489,7 @@ def _fixed_profit_interval_result():
                         "origin_cross_profit": 2,
                         "serving_cross_profit": 2,
                         "total_profit": 10,
+                        "matched_success_fare": 10,
                     },
                     {
                         "timestamp_s": start + 240,
@@ -497,6 +498,7 @@ def _fixed_profit_interval_result():
                         "origin_cross_profit": 2,
                         "serving_cross_profit": 2,
                         "total_profit": 10,
+                        "matched_success_fare": 10,
                     },
                 ],
                 "P2": [
@@ -507,6 +509,7 @@ def _fixed_profit_interval_result():
                         "origin_cross_profit": 1,
                         "serving_cross_profit": 1,
                         "total_profit": 6,
+                        "matched_success_fare": 6,
                     },
                     {
                         "timestamp_s": start + 240,
@@ -515,6 +518,7 @@ def _fixed_profit_interval_result():
                         "origin_cross_profit": 1,
                         "serving_cross_profit": 1,
                         "total_profit": 7,
+                        "matched_success_fare": 8,
                     },
                 ],
             },
@@ -543,6 +547,8 @@ def test_profit_timeseries_csv_contains_op_origin_op_and_rates(tmp_path) -> None
     assert float(first_p1["local_profit_rate"]) == pytest.approx(6 / 10)
     assert float(first_p1["origin_cross_profit_rate"]) == pytest.approx(2 / 10)
     assert float(first_p1["serving_cross_profit_rate"]) == pytest.approx(2 / 10)
+    assert float(first_p1["matched_success_fare"]) == pytest.approx(10.0)
+    assert float(first_p1["profit_upper_bound"]) == pytest.approx(10.0)
 
     first_all = by_key[("ALL", 0)]
     assert float(first_all["local_profit"]) == pytest.approx(10.0)
@@ -553,6 +559,8 @@ def test_profit_timeseries_csv_contains_op_origin_op_and_rates(tmp_path) -> None
     assert float(first_all["local_profit_rate"]) == pytest.approx(10 / 16)
     assert float(first_all["origin_cross_profit_rate"]) == pytest.approx(3 / 16)
     assert float(first_all["serving_cross_profit_rate"]) == pytest.approx(3 / 16)
+    assert float(first_all["matched_success_fare"]) == pytest.approx(16.0)
+    assert float(first_all["profit_upper_bound"]) == pytest.approx(16.0)
 
     second_p1 = by_key[("P1", 1)]
     assert float(second_p1["op"]) == pytest.approx(0.0)
@@ -560,6 +568,59 @@ def test_profit_timeseries_csv_contains_op_origin_op_and_rates(tmp_path) -> None
     assert float(second_p1["local_profit_rate"]) == pytest.approx(0.0)
     assert float(second_p1["origin_cross_profit_rate"]) == pytest.approx(0.0)
     assert float(second_p1["serving_cross_profit_rate"]) == pytest.approx(0.0)
+    assert float(second_p1["matched_success_fare"]) == pytest.approx(0.0)
+    assert float(second_p1["profit_upper_bound"]) == pytest.approx(0.0)
+
+
+def test_platform_metrics_csv_contains_platform_and_average_op_ar_bpt(
+    tmp_path: Path,
+) -> None:
+    result = aggregate_algorithm_result(
+        AlgorithmResult(
+            method="flta",
+            platform_series={
+                "P1": [
+                    {
+                        "timestamp_s": 60,
+                        "step_index": 2,
+                        "total_profit": 10,
+                        "matched_orders": 2,
+                        "total_orders": 4,
+                        "matched_success_fare": 15,
+                        "batch_processing_time_s": 0.1,
+                    }
+                ],
+                "P2": [
+                    {
+                        "timestamp_s": 60,
+                        "step_index": 2,
+                        "total_profit": 20,
+                        "matched_orders": 1,
+                        "total_orders": 2,
+                        "matched_success_fare": 11,
+                        "batch_processing_time_s": 0.3,
+                    }
+                ],
+            },
+        )
+    )
+    output_path = utility.write_platform_metrics_csv(
+        result,
+        tmp_path / "platform_metrics.csv",
+    )
+
+    with output_path.open(encoding="utf-8", newline="") as handle:
+        rows = {row["platform_id"]: row for row in csv.DictReader(handle)}
+
+    assert float(rows["P1"]["op"]) == pytest.approx(10.0)
+    assert float(rows["P1"]["ar"]) == pytest.approx(0.5)
+    assert float(rows["P1"]["bpt"]) == pytest.approx(0.1)
+    assert float(rows["P1"]["matched_success_fare"]) == pytest.approx(15.0)
+    assert float(rows["P2"]["op"]) == pytest.approx(20.0)
+    assert float(rows["AVG"]["op"]) == pytest.approx(15.0)
+    assert float(rows["AVG"]["ar"]) == pytest.approx(0.5)
+    assert float(rows["AVG"]["bpt"]) == pytest.approx(0.2)
+    assert float(rows["AVG"]["matched_success_fare"]) == pytest.approx(13.0)
 
 
 def test_formal_default_cli_selects_local_sum_and_flta(
@@ -642,6 +703,8 @@ def test_formal_default_artifacts_write_avg_op_plot_and_rows(tmp_path: Path) -> 
     )
 
     assert "avg_op_timeseries_png" in artifacts
+    assert "platform_metrics_csv" in artifacts
+    assert (tmp_path / "platform_metrics.csv").exists()
     with (tmp_path / "profit_timeseries.csv").open(
         encoding="utf-8",
         newline="",

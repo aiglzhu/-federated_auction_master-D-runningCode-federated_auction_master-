@@ -787,6 +787,10 @@ def write_platform_series_csv(
         "matched_orders",
         "total_orders",
         "batch_processing_time_s",
+        "matched_success_fare",
+        "op",
+        "ar",
+        "bpt",
         "batch_processing_time_sum_ms",
         "batch_processing_time_mean_ms",
         "batch_processing_time_median_ms",
@@ -826,6 +830,133 @@ def write_platform_series_csv(
     return output_path
 
 
+_PLATFORM_METRICS_FIELDS = (
+    "master_seed",
+    "seed",
+    "method",
+    "platform_id",
+    "op",
+    "ar",
+    "bpt",
+    "matched_orders",
+    "total_orders",
+    "matched_success_fare",
+    "batch_processing_time_s",
+    "batch_processing_time_sum_ms",
+    "batch_processing_time_mean_ms",
+    "batch_processing_time_median_ms",
+    "batch_processing_time_p95_ms",
+    "batch_processing_time_count",
+)
+
+
+def write_platform_metrics_csv(
+    result: AggregatedAlgorithmResult,
+    output_path: Path,
+    *,
+    seed: int | None = None,
+    master_seed: int | None = None,
+) -> Path:
+    """Write final OP/AR/BPT/fare for every platform and their mean row."""
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    rows: list[dict[str, Any]] = []
+    for platform_id in sorted(result.platform_aggregates):
+        aggregate = result.platform_aggregates[platform_id]
+        samples = result.platform_series.get(platform_id, ())
+        final = samples[-1] if samples else None
+        matched_orders = (
+            aggregate.matched_orders
+            if final is None or final.matched_orders is None
+            else final.matched_orders
+        )
+        total_orders = (
+            aggregate.total_orders
+            if final is None or final.total_orders is None
+            else final.total_orders
+        )
+        matched_success_fare = (
+            aggregate.matched_success_fare
+            if final is None
+            else final.matched_success_fare
+        )
+        rows.append(
+            {
+                "platform_id": str(platform_id),
+                "op": aggregate.op,
+                "ar": (
+                    aggregate.ar
+                    if final is None
+                    else final.ar
+                ),
+                "bpt": aggregate.bpt,
+                "matched_orders": matched_orders,
+                "total_orders": total_orders,
+                "matched_success_fare": matched_success_fare,
+                "batch_processing_time_s": aggregate.batch_processing_time_s,
+                "batch_processing_time_sum_ms": (
+                    aggregate.batch_processing_time_sum_ms
+                ),
+                "batch_processing_time_mean_ms": (
+                    aggregate.batch_processing_time_mean_ms
+                ),
+                "batch_processing_time_median_ms": (
+                    aggregate.batch_processing_time_median_ms
+                ),
+                "batch_processing_time_p95_ms": (
+                    aggregate.batch_processing_time_p95_ms
+                ),
+                "batch_processing_time_count": aggregate.batch_processing_time_count,
+            }
+        )
+
+    if rows:
+        def mean(name: str) -> float:
+            return fsum(float(row[name]) for row in rows) / len(rows)
+
+        rows.append(
+            {
+                "platform_id": "AVG",
+                "op": mean("op"),
+                "ar": mean("ar"),
+                "bpt": mean("bpt"),
+                "matched_orders": mean("matched_orders"),
+                "total_orders": mean("total_orders"),
+                "matched_success_fare": mean("matched_success_fare"),
+                "batch_processing_time_s": mean("batch_processing_time_s"),
+                "batch_processing_time_sum_ms": mean(
+                    "batch_processing_time_sum_ms"
+                ),
+                "batch_processing_time_mean_ms": mean(
+                    "batch_processing_time_mean_ms"
+                ),
+                "batch_processing_time_median_ms": mean(
+                    "batch_processing_time_median_ms"
+                ),
+                "batch_processing_time_p95_ms": mean(
+                    "batch_processing_time_p95_ms"
+                ),
+                "batch_processing_time_count": mean(
+                    "batch_processing_time_count"
+                ),
+            }
+        )
+
+    with output_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=_PLATFORM_METRICS_FIELDS)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(
+                {
+                    "master_seed": master_seed,
+                    "seed": seed,
+                    "method": result.method,
+                    **row,
+                }
+            )
+    return output_path
+
+
 _PROFIT_FIELDS: tuple[tuple[str, str], ...] = (
     ("total_profit", "Total profit"),
     ("local_profit", "Local profit"),
@@ -849,6 +980,8 @@ _PROFIT_TIMESERIES_FIELDS = (
     "local_profit",
     "origin_cross_profit",
     "serving_cross_profit",
+    "matched_success_fare",
+    "profit_upper_bound",
     "op",
     "avg_op",
     "origin_op",
@@ -892,6 +1025,7 @@ def _interval_profit_rows(
         "origin_cross_profit",
         "serving_cross_profit",
     )
+    cumulative_fields = (*component_fields, "matched_success_fare")
     for platform_id, samples in result.platform_series.items():
         ordered = sorted(samples, key=lambda sample: sample.step_index)
         if not ordered:
@@ -900,7 +1034,7 @@ def _interval_profit_rows(
         for sample in ordered:
             interval_index = int(sample.step_index) // interval_steps
             endpoints[interval_index] = sample
-        previous_cumulative = {field: 0.0 for field in component_fields}
+        previous_cumulative = {field: 0.0 for field in cumulative_fields}
         previous_cumulative_total = 0.0
         rows: list[dict[str, Any]] = []
         for interval_index, sample in sorted(endpoints.items()):
@@ -908,6 +1042,10 @@ def _interval_profit_rows(
                 field: float(getattr(sample, field)) - previous_cumulative[field]
                 for field in component_fields
             }
+            matched_success_fare = (
+                float(sample.matched_success_fare)
+                - previous_cumulative["matched_success_fare"]
+            )
             op = float(sample.total_profit) - previous_cumulative_total
             row = {
                 "platform_id": str(platform_id),
@@ -915,6 +1053,8 @@ def _interval_profit_rows(
                 "interval_start_s": float(sample.timestamp_s) - resolved_interval_s,
                 "interval_end_s": float(sample.timestamp_s),
                 **components,
+                "matched_success_fare": matched_success_fare,
+                "profit_upper_bound": matched_success_fare,
                 "op": op,
                 "avg_op": None,
                 "origin_op": op - components["serving_cross_profit"],
@@ -935,7 +1075,7 @@ def _interval_profit_rows(
             rows.append(row)
             previous_cumulative = {
                 field: float(getattr(sample, field))
-                for field in component_fields
+                for field in cumulative_fields
             }
             previous_cumulative_total = float(sample.total_profit)
 
@@ -946,13 +1086,14 @@ def _interval_profit_rows(
                     "interval_index": interval_index,
                     "interval_start_s": [],
                     "interval_end_s": [],
-                    **{field: 0.0 for field in component_fields},
+                    **{field: 0.0 for field in cumulative_fields},
                 },
             )
             aggregate["interval_start_s"].append(row["interval_start_s"])
             aggregate["interval_end_s"].append(row["interval_end_s"])
             for field in component_fields:
                 aggregate[field] += components[field]
+            aggregate["matched_success_fare"] += matched_success_fare
         platform_rows[str(platform_id)] = tuple(rows)
 
     if all_rows:
@@ -966,6 +1107,7 @@ def _interval_profit_rows(
                     "serving_cross_profit",
                 )
             }
+            matched_success_fare = float(aggregate["matched_success_fare"])
             op = fsum(components.values())
             row = {
                 "platform_id": "ALL",
@@ -975,6 +1117,8 @@ def _interval_profit_rows(
                 "interval_end_s": fsum(aggregate["interval_end_s"])
                 / len(aggregate["interval_end_s"]),
                 **components,
+                "matched_success_fare": matched_success_fare,
+                "profit_upper_bound": matched_success_fare,
                 "op": op,
                 "avg_op": op / len(platform_rows),
                 "origin_op": op - components["serving_cross_profit"],
@@ -1005,6 +1149,9 @@ def _interval_profit_rows(
                     "serving_cross_profit",
                 )
             }
+            matched_success_fare = (
+                float(aggregate["matched_success_fare"]) / platform_count
+            )
             avg_op = fsum(components.values())
             row = {
                 "platform_id": "AVG",
@@ -1014,6 +1161,8 @@ def _interval_profit_rows(
                 "interval_end_s": fsum(aggregate["interval_end_s"])
                 / platform_count,
                 **components,
+                "matched_success_fare": matched_success_fare,
+                "profit_upper_bound": matched_success_fare,
                 "op": avg_op,
                 "avg_op": avg_op,
                 "origin_op": avg_op - components["serving_cross_profit"],
@@ -1820,6 +1969,14 @@ def write_algorithm_artifacts(
             interval_s=profit_interval_s,
         )
         artifacts["profit_timeseries_csv"] = str(profit_csv_path)
+        if profit_interval_s is not None:
+            platform_metrics_path = write_platform_metrics_csv(
+                result,
+                output_dir / "platform_metrics.csv",
+                seed=seed,
+                master_seed=master_seed,
+            )
+            artifacts["platform_metrics_csv"] = str(platform_metrics_path)
         for field, _title in _PROFIT_FIELDS:
             plot_path = plot_platform_series(
                 result,
